@@ -279,6 +279,9 @@ def pretty_persistable_reference(
     but the second is no longer JSON: it is for reading, and the verbatim
     payload is what to store or send.
 
+    A legacy payload is laid out under its own member names, with the nested
+    members it holds as URL-encoded text decoded.
+
     Args:
         payload: The reference, plain or URL-encoded JSON.
         indent: Spaces per level of nesting, of the JSON and the WKT alike.

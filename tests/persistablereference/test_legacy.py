@@ -41,7 +41,7 @@ from geodetic_engine.persistablereference import (
     parse_persistable_reference,
     pretty_persistable_reference,
 )
-from geodetic_engine.persistablereference.envelope import decode
+from geodetic_engine.persistablereference.envelope import decode, json_object
 from tests.persistablereference.utils.legacy_vectors import (
     Twin,
     current_of,
@@ -655,3 +655,66 @@ def test_whatever_a_payload_of_legacy_members_holds_it_is_read_or_refused(
     for read in (parse_persistable_reference, pretty_persistable_reference):
         with suppress(PersistableReferenceError):
             read(payload)
+
+
+@pytest.mark.parametrize("twin", [*REFERENCES, *UNITS], ids=named)
+def test_a_current_payload_is_laid_out_as_it_always_was(twin: Twin) -> None:
+    assert json_object(twin.current) == json.loads(twin.current)
+
+
+@pytest.mark.parametrize("twin", REFERENCES, ids=named)
+def test_a_legacy_payload_is_laid_out_with_its_nested_members_decoded(
+    twin: Twin,
+) -> None:
+    """Under the names and in the order the payload states them."""
+    laid_out = json.loads(pretty_persistable_reference(twin.legacy))
+    assert laid_out == decoded(twin.legacy)
+    assert list(laid_out) == list(json.loads(unquote(twin.legacy)))
+
+
+def test_the_measurement_of_a_legacy_unit_is_laid_out() -> None:
+    (foot,) = (twin for twin in UNITS if twin.name == "UNIT_FT")
+    assert json_object(foot.legacy) == {
+        "ScaleOffset": {"Scale": 0.3048, "Offset": 0.0},
+        "Symbol": "ft",
+        "BaseMeasurement": {"Ancestry": "Length"},
+    }
+
+
+def test_the_wkt_of_a_nested_member_is_laid_out_too() -> None:
+    laid_out = pretty_persistable_reference(BOUND.legacy, wkt=True)
+    assert laid_out.startswith(
+        "{\n"
+        '  "LB_CRS": {\n'
+        '    "WKT":\n'
+        '      GEOGCS["GCS_Provisional_S_American_1956",\n'
+        '        DATUM["D_Provisional_S_American_1956",\n'
+    )
+    assert (
+        '  "TRF": {\n'
+        '    "WKT":\n'
+        '      GEOGTRAN["PSAD_1956_To_WGS_1984_9",\n'
+        '        GEOGCS["GCS_Provisional_S_American_1956",\n'
+    ) in laid_out
+    assert laid_out.endswith('    "Code": "4248009"\n  }\n}')
+
+
+def test_a_member_that_does_not_decode_is_laid_out_as_the_text_it_is() -> None:
+    """Laying a payload out is for reading it, broken or not."""
+    broken = {
+        "Type": "EBCRS",
+        "LB_CRS": "%7Bnot%20json",
+        "TRF": 7,
+        "CartographicTransforms": ["%5B1%5D", {"Type": "STRF"}, None],
+    }
+    assert json_object(json.dumps(broken)) == broken
+    assert json.loads(pretty_persistable_reference(quote(json.dumps(broken)))) == broken
+
+
+def test_members_nested_deeper_than_the_format_goes_are_laid_out_as_text() -> None:
+    data = decoded(DEEPEST.legacy)
+    step = data["TRF"]["CartographicTransforms"][0]
+    step["TRF"] = deepcopy(step)
+    laid_out = json_object(encoded(data))
+    kept = laid_out["TRF"]["CartographicTransforms"][0]["TRF"]
+    assert isinstance(kept, str) and kept.startswith("%7B")

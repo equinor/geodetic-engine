@@ -68,7 +68,9 @@ _RENAMED = (
 _AUTHORITY = (("authority", "auth"), ("code", "code"))
 # The member of an early bound CRS that holds a transformation of each kind.
 _TRANSFORMATION_MEMBERS = {"ST": "singleCT", "CT": "compoundCT"}
-# The member stated as a list of URL-encoded objects.
+# Members stated as the URL-encoded text of an object, and the one stated as a
+# list of them. BaseMeasurement is a unit's.
+_ENCODED = frozenset({"lb_crs", "trf", "basemeasurement"})
 _ENCODED_LIST = "cartographictransforms"
 # The deepest the format nests: an EBCRS, its TRF, and the steps of that CTRF.
 _MAX_NESTING = 2
@@ -131,6 +133,27 @@ def restated(data: dict[str, Any], read: Reader) -> dict[str, Any]:
         {'type': 'ST', 'ver': 'PE_10_3_1', 'wkt': 'GEOGTRAN[]'}
     """
     return _restated(data, read, 0)
+
+
+def expanded(data: dict[str, Any], read: Reader) -> dict[str, Any]:
+    """Decode the members an object states as the URL-encoded text of another.
+
+    For laying a payload out to be read. Every member keeps its name and its
+    place, and one that does not decode is left as the text it is.
+
+    Args:
+        data: A decoded persistableReference object, of either format.
+        read: Reads the text of a nested member into its object.
+
+    Returns:
+        The object, with its nested members as objects wherever they decode.
+
+    Example:
+        >>> import json
+        >>> expanded({"Type": "EBCRS", "LB_CRS": '{"Type": "LBCRS"}'}, json.loads)
+        {'Type': 'EBCRS', 'LB_CRS': {'Type': 'LBCRS'}}
+    """
+    return _expanded(data, read, 0)
 
 
 def _restated(data: dict[str, Any], read: Reader, depth: int) -> dict[str, Any]:
@@ -217,6 +240,31 @@ def _authority(value: Any) -> Any:
         for legacy, current in _AUTHORITY
         if (stated := _member(value, legacy)) is not None
     }
+
+
+def _expanded(data: dict[str, Any], read: Reader, depth: int) -> dict[str, Any]:
+    """Expand one object, ``depth`` members below the payload's own."""
+    result: dict[str, Any] = {}
+    for key, value in data.items():
+        folded = key.casefold()
+        if folded in _ENCODED:
+            value = _expanded_member(value, read, depth)
+        elif folded == _ENCODED_LIST and isinstance(value, list):
+            value = [_expanded_member(item, read, depth) for item in value]
+        result[key] = value
+    return result
+
+
+def _expanded_member(value: Any, read: Reader, depth: int) -> Any:
+    """Decode a nested member for reading, leaving what does not decode."""
+    if depth >= _MAX_NESTING:
+        return value
+    if isinstance(value, str):
+        try:
+            value = read(value)
+        except MalformedReferenceError:
+            return value
+    return _expanded(value, read, depth + 1) if isinstance(value, dict) else value
 
 
 def _member(data: dict[str, Any], name: str) -> Any:

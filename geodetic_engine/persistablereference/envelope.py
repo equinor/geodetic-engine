@@ -331,6 +331,8 @@ def json_object(raw: str) -> JsonObject:
 
     Unlike :func:`decode` this does not require a recognised kind, so it reads
     any reference-shaped payload, one of a kind not modelled here included.
+    Nor does it restate a legacy payload: the members keep their names, and
+    those the legacy format holds as URL-encoded text are decoded with the rest.
 
     Args:
         raw: The payload, plain or URL-encoded JSON.
@@ -342,7 +344,7 @@ def json_object(raw: str) -> JsonObject:
         MalformedReferenceError: If the payload is too large, too deeply
             nested, or not a JSON object.
     """
-    return _object(raw)
+    return legacy.expanded(_object(raw), _object)
 
 
 def _legacy(data: JsonObject) -> bool:
