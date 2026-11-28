@@ -31,6 +31,8 @@ from geodetic_engine.persistablereference import (
     to_persistable_reference,
 )
 from geodetic_engine.units import Unit, UnitError
+from tests.persistablereference.utils.legacy_vectors import reference as legacy_crs
+from tests.persistablereference.utils.legacy_vectors import units as legacy_units
 
 ED50_UTM31 = to_persistable_reference(CRS.from_epsg(23031))
 WGS84 = to_persistable_reference(CRS.from_epsg(4326))
@@ -199,6 +201,22 @@ def test_anycrs_geojson_states_its_crs() -> None:
     assert source.crs_for(3) is source.crs
     assert source.stated_by == "$.persistableReferenceCrs"
     assert source.z_unit is None
+
+
+def test_anycrs_geojson_may_state_its_crs_and_unit_in_the_legacy_format() -> None:
+    """As OSDU data from before the current persistableReference format does."""
+    crs = legacy_crs("LB_DGN95_UTM48N")
+    (foot,) = (unit for unit in legacy_units() if unit.name == "UNIT_FT")
+    document = _document(
+        [500000.0, 383543.9653706045, 10.0],
+        anycrs=True,
+        persistableReferenceCrs=crs.legacy,
+        persistableReferenceUnitZ=foot.legacy,
+    )
+    source = read_source(document)
+    assert source.crs == _crs(crs.current) == _crs("EPSG:23868")
+    assert source.stated_by == "$.persistableReferenceCrs"
+    assert source.z_unit == Unit("ft", "length", 0.3048)
 
 
 def test_a_record_id_that_does_not_resolve_gives_way_to_the_payload() -> None:
