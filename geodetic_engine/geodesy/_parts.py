@@ -1,0 +1,909 @@
+"""A CRS as a horizontal part and a height, and the order their operations go in.
+
+A compound CRS joins a horizontal CRS to a vertical one, and a geographic or
+projected CRS of three dimensions joins a horizontal position to a height above
+the ellipsoid. A datum change between two such CRSs is one operation for the
+position and another for the height, each published between CRSs of its own:
+ED50 to WGS 84 between two geographic CRSs, a geoid model between a geographic
+3D CRS and a vertical one.
+
+This module says what the parts of a CRS are, which part an operation changes,
+and in which order the operations of a transformation run. It builds no
+transformer: :mod:`geodetic_engine.geodesy.transformation` does, from the plan
+made here.
+
+Private to the package.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from pyproj import CRS
+from pyproj.exceptions import CRSError
+
+from geodetic_engine._referencing.projjson import operation_nodes
+from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
+from geodetic_engine.geodesy.operation import _VISUALIZATION_SUFFIX
+
+_GEOGRAPHIC = frozenset({"Geographic 2D CRS", "Geographic 3D CRS"})
+_GEODETIC = _GEOGRAPHIC | {"Geocentric CRS"}
+_PROJECTED = "Projected CRS"
+_HORIZONTAL = frozenset({"Geographic 2D CRS", _PROJECTED})
+_VERTICAL = "Vertical CRS"
+_COMPOUND = "Compound CRS"
+_ENSEMBLE = "Datum Ensemble"
+
+# What PROJ writes at the ends of an operation between geographic CRSs: the
+# axis order they declare, and their angular unit to and from radians.
+_AXIS_SWAP = "proj=axisswap"
+_HORIZONTAL_ORDERS = frozenset({"order=2,1", "order=2,1,3"})
+_UNIT_CONVERSION = "proj=unitconvert"
+_HORIZONTAL_UNITS = ("xy_in=", "xy_out=")
+_NO_OPERATION = "proj=noop"
+
+_TO_RADIANS = "proj=unitconvert xy_in=deg xy_out=rad"
+_TO_DEGREES = "proj=unitconvert xy_in=rad xy_out=deg"
+_DEPTH = "proj=axisswap order=1,2,-3"
+
+_LONGITUDE_LATITUDE = {
+    "subtype": "ellipsoidal",
+    "axis": [
+        {
+            "name": "Geodetic longitude",
+            "abbreviation": "Lon",
+            "direction": "east",
+            "unit": "degree",
+        },
+        {
+            "name": "Geodetic latitude",
+            "abbreviation": "Lat",
+            "direction": "north",
+            "unit": "degree",
+        },
+    ],
+}
+
+
+@dataclass(frozen=True, slots=True)
+class Datum:
+    """A datum, as far as matching an operation to a CRS needs to know it.
+
+    Attributes:
+        name: Its name. For a CRS read from WKT1, which cannot state a datum
+            ensemble, the name of the registered ensemble when the CRS is the
+            registered one.
+        members: The names of its realisations, when it is a datum ensemble.
+        figure: The semi-major axis and inverse flattening of its ellipsoid,
+            or None for a vertical datum.
+    """
+
+    name: str
+    members: frozenset[str] = frozenset()
+    figure: tuple[float, float] | None = None
+
+    def within(self, other: Datum) -> bool:
+        """Whether this datum is ``other``, or one of the realisations it groups.
+
+        An operation published on a realisation of a datum ensemble applies
+        to a CRS on the ensemble. The ensemble groups realisations that are
+        not significantly different for its accuracy, and a CRS on it says no
+        more than that its coordinates are on one of them: an operation on
+        ETRS89-NOR [EUREF89] applies to a CRS on ETRS89, with no change of
+        coordinates.
+
+        The reverse does not hold. A CRS on a realisation says which one, and
+        what an operation published on the ensemble gives is not known to be
+        on it: PROJ registers a transformation from the ensemble to each
+        realisation, with the ensemble's accuracy, which is to be named like
+        any other. Nor are two realisations of one ensemble the same datum.
+        """
+        if self.name == other.name:
+            return True
+        return self.name in other.members and _same_figure(self.figure, other.figure)
+
+    def same_as(self, other: Datum) -> bool:
+        """Whether one datum is the other, or a realisation the other groups.
+
+        Either way round, which is what two operations ask of each other: a
+        height one writes above the ellipsoid of a realisation is a height
+        another reads above the ensemble's, with nothing a CRS states at
+        stake. An operation and a CRS ask :meth:`within`.
+        """
+        return self.within(other) or other.within(self)
+
+
+@dataclass(frozen=True, slots=True)
+class Height:
+    """What the third value of a position is measured from, and how.
+
+    Attributes:
+        datum: The vertical datum of a gravity-related height or depth, or the
+            geodetic datum of the ellipsoid a height is measured above.
+        ellipsoidal: Whether it is a height above the ellipsoid.
+        metres: The length of its unit in metres.
+        up: Whether it counts upwards. False for a depth.
+        name: The name of the CRS that states it, for messages.
+    """
+
+    datum: Datum
+    ellipsoidal: bool
+    metres: float
+    up: bool
+    name: str
+
+    def same_surface(self, other: Height) -> bool:
+        """Whether both count from one surface, whatever their unit and direction.
+
+        Between the heights of two operations; see :meth:`Datum.same_as`.
+        """
+        return self.ellipsoidal == other.ellipsoidal and self.datum.same_as(other.datum)
+
+    def within(self, stated: Height) -> bool:
+        """Whether this height, of an operation, is the one a CRS states.
+
+        Counted from the same surface, or from a realisation of the datum
+        ensemble the CRS is on; see :meth:`Datum.within`.
+        """
+        return self.ellipsoidal == stated.ellipsoidal and self.datum.within(
+            stated.datum
+        )
+
+    @property
+    def described(self) -> str:
+        """The height as a message names it."""
+        if self.ellipsoidal:
+            return f"the height above the ellipsoid of {self.name!r}"
+        return repr(self.name)
+
+
+@dataclass(frozen=True, slots=True)
+class Parts:
+    """A CRS of three dimensions as a horizontal CRS and a height.
+
+    Attributes:
+        horizontal: The two-dimensional geographic or projected CRS.
+        datum: The datum of ``horizontal``.
+        height: What the third value is.
+        geographic: The CRS of longitude and latitude in degrees on
+            ``horizontal``'s datum, which is where a vertical operation reads
+            its position.
+    """
+
+    horizontal: CoordinateReferenceSystem
+    datum: Datum
+    height: Height
+    geographic: CRS
+
+
+@dataclass(frozen=True, slots=True)
+class VerticalOperation:
+    """An operation that changes the height and leaves the position alone.
+
+    Either between two vertical CRSs, or a geoid model between a geographic
+    CRS, whose height is above the ellipsoid, and a vertical one.
+
+    Attributes:
+        key: Which of the requested operations it is, counted from 0.
+        label: The operation as its request wrote it, for messages.
+        reads: The height it reads when run forwards.
+        writes: The height it writes when run forwards.
+        position: The datum of the CRS its position is given in: the
+            interpolation CRS it states, else the geographic CRS of a geoid
+            model. None when it states none.
+        steps: Its PROJ steps when run forwards, reading longitude and
+            latitude in radians: without the axis order and angular unit of
+            its own CRSs at either end.
+        projected: The projected CRS its steps read easting and northing in
+            instead, in metres, when that is the interpolation CRS it states.
+    """
+
+    key: int
+    label: str
+    reads: Height
+    writes: Height
+    position: Datum | None
+    steps: tuple[str, ...]
+    projected: CRS | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VerticalStep:
+    """A vertical operation and the direction it is run in."""
+
+    operation: VerticalOperation
+    inverse: bool
+
+    @property
+    def reads(self) -> Height:
+        """The height the step reads, in the direction it is run."""
+        return self.operation.writes if self.inverse else self.operation.reads
+
+    @property
+    def writes(self) -> Height:
+        """The height the step writes, in the direction it is run."""
+        return self.operation.reads if self.inverse else self.operation.writes
+
+
+@dataclass(frozen=True, slots=True)
+class Plan:
+    """The order a transformation between two split CRSs runs in.
+
+    Attributes:
+        before: The vertical steps run at the position in the source CRS.
+        crossing: The height the position changes CRS with.
+        three_dimensional: Whether the position changes CRS in three
+            dimensions, the height with it. Otherwise the height is carried.
+        after: The vertical steps run at the position in the target CRS.
+        arrives: The height after the position has changed CRS.
+    """
+
+    before: tuple[VerticalStep, ...]
+    crossing: Height
+    three_dimensional: bool
+    after: tuple[VerticalStep, ...]
+    arrives: Height
+
+
+def datums(crs: CRS) -> tuple[Datum, ...]:
+    """The datum of each CRS a CRS is built on, a compound CRS's parts in order.
+
+    WKT1 cannot represent ensembles. A plain geodetic datum is read as a
+    registered ensemble only when its geographic CRS is equivalent to that
+    registry definition. The registry lookup only proposes a candidate; its
+    confidence score does not establish equivalence. A name suffix is not
+    evidence that two frames are interchangeable.
+
+    A vertical CRS on a datum ensemble, such as DVR90 height, has no datum
+    here: pyproj reports none for it. What a height counts from is read by
+    ``_vertical_datum``, which does see the ensemble.
+    """
+    found = []
+    for part in crs.sub_crs_list or [crs]:
+        datum = part.datum
+        if datum is not None:
+            found.append(_datum(part, datum))
+    return tuple(found)
+
+
+def split(crs: CoordinateReferenceSystem) -> Parts | None:
+    """The horizontal CRS and the height of a CRS of three dimensions.
+
+    Returns:
+        The parts of a compound CRS of a geographic 2D or projected CRS and a
+        vertical one, or of a geographic or projected CRS with a height above
+        the ellipsoid. None for any other CRS, a bound one and a compound CRS
+        with a bound part among them.
+    """
+    whole = crs.crs
+    kind = whole.type_name
+    height: Height | None
+    if kind == _COMPOUND:
+        components = whole.sub_crs_list
+        if len(components) != 2:
+            return None
+        horizontal, vertical = components
+        if horizontal.type_name not in _HORIZONTAL or vertical.type_name != _VERTICAL:
+            return None
+        height = _vertical_height(vertical)
+    elif kind in ("Geographic 3D CRS", "Projected CRS") and len(whole.axis_info) == 3:
+        horizontal = whole.to_2d()
+        height = _ellipsoidal_height(whole)
+    else:
+        return None
+    found = datums(horizontal)
+    base = horizontal.geodetic_crs
+    if (
+        height is None
+        or base is None
+        or len(found) != 1
+        or len(horizontal.axis_info) != 2
+    ):
+        return None
+    return Parts(
+        CoordinateReferenceSystem(horizontal, horizontal.srs),
+        found[0],
+        height,
+        _longitude_latitude(base),
+    )
+
+
+def is_horizontal(source: CRS, target: CRS) -> bool:
+    """Whether an operation between two CRSs changes the horizontal datum."""
+    kinds = _GEODETIC | {_PROJECTED}
+    return source.type_name in kinds and target.type_name in kinds
+
+
+def vertical_operation(
+    key: int,
+    label: str,
+    source: CRS,
+    target: CRS,
+    definition: object,
+    steps: Sequence[str],
+) -> VerticalOperation | None:
+    """Read an operation between two CRSs as one that changes the height alone.
+
+    Args:
+        key: Which of the requested operations it is.
+        label: The operation as its request wrote it.
+        source: The CRS the operation runs from.
+        target: The CRS the operation runs to.
+        definition: The operation's PROJJSON, for its interpolation CRS.
+        steps: The operation's PROJ steps.
+
+    Returns:
+        The operation, or None when it is not a vertical operation, or is one
+        of a shape that cannot be placed in a chain: positions it reads in
+        more than one CRS, or in one that is neither geographic nor projected
+        in metres, or steps for its horizontal axes other than an axis order
+        and an angular unit at either end.
+    """
+    reads, writes = _end_height(source, target), _end_height(target, source)
+    if reads is None or writes is None or (reads.ellipsoidal and writes.ellipsoidal):
+        return None
+    stated = _interpolation(definition)
+    if len(stated) > 1:
+        return None
+    position: Datum | None = None
+    projected: CRS | None = None
+    if stated:
+        found = datums(stated[0])
+        if len(found) != 1:
+            return None
+        position = found[0]
+        if stated[0].type_name == _PROJECTED:
+            if any(axis.unit_conversion_factor != 1.0 for axis in stated[0].axis_info):
+                return None
+            projected = stated[0]
+        elif stated[0].type_name not in _GEOGRAPHIC:
+            return None
+    elif reads.ellipsoidal:
+        position = reads.datum
+    elif writes.ellipsoidal:
+        position = writes.datum
+    core = _vertical_core(steps)
+    if core is None:
+        return None
+    return VerticalOperation(key, label, reads, writes, position, core, projected)
+
+
+def plan(
+    source: Parts, target: Parts, operations: Sequence[VerticalOperation]
+) -> Plan | None:
+    """Order the vertical operations around the change of horizontal CRS.
+
+    Every operation is run once, forwards or in reverse, on a height it reads,
+    at a position on the datum it reads positions on: before the position
+    changes CRS when that is the source's datum, after when it is the
+    target's. The height then has to arrive as the target's. An operation
+    published on a realisation of a datum ensemble reads what a CRS on the
+    ensemble states, and writes it, but not the reverse; see
+    :meth:`Datum.within`.
+
+    The position changes CRS in two dimensions with a gravity-related height
+    or depth, which is carried, and with a height above the ellipsoid that is
+    already above the target's. A height above the source's ellipsoid changes
+    CRS with the position, in three dimensions.
+
+    Where more than one order does this, the one preferred hands every height
+    over under the name of its own datum. That settles the direction of a
+    transformation between a datum ensemble and one of its realisations,
+    which reads the height at either of its ends as the other: it runs from
+    the one the height is on.
+
+    Then it is the order with the fewest operations run after the position
+    changes CRS, having first put each operation that states no datum for its
+    position on the side of the height it reads as registered: forwards
+    before, in reverse after. That is an offset, which reads no position, and
+    a grid published without an interpolation CRS, such as VERTCON's, which
+    is then read at the position its source height comes with. Reversing the
+    CRSs then reverses the order, so that a transformation and its reverse
+    undo each other.
+
+    Returns:
+        The plan, or None when no order takes the source's height to the
+        target's.
+    """
+    moves = source.datum.name != target.datum.name
+    best: tuple[tuple[int, int, int], Plan] | None = None
+    for found in _plans(source, target, source.height, True, tuple(operations), ()):
+        misplaced = sum(
+            1 for step in found.before if _states_no_position(step) and step.inverse
+        ) + sum(
+            1 for step in found.after if _states_no_position(step) and not step.inverse
+        )
+        cost = (
+            _renamed(found, source.height, target.height),
+            misplaced if moves else 0,
+            len(found.after),
+        )
+        if best is None or cost < best[0]:
+            best = (cost, found)
+    return None if best is None else best[1]
+
+
+def gap(source: Parts, target: Parts, operations: Sequence[VerticalOperation]) -> str:
+    """Why no plan takes the source's height to the target's, for a message."""
+    start, end = source.height, target.height
+    if not operations:
+        change = (
+            "which takes a geoid model that was not named"
+            if start.ellipsoidal != end.ellipsoidal
+            else "a change of vertical datum that no operation named makes"
+        )
+        return (
+            f"the height changes from {start.described} to {end.described}, "
+            f"{change}; name the vertical operation as well"
+        )
+    described = "; ".join(
+        f"{operation.label} runs between {operation.reads.described} and "
+        f"{operation.writes.described}"
+        + (
+            ""
+            if operation.position is None
+            else f", at a position on {operation.position.name!r}"
+        )
+        for operation in operations
+    )
+    elsewhere = [
+        operation.label
+        for operation in operations
+        if operation.position is not None
+        and not operation.position.within(source.datum)
+        and not operation.position.within(target.datum)
+    ]
+    advice = ""
+    if elsewhere:
+        reads = "reads its position" if len(elsewhere) == 1 else "read their positions"
+        advice = (
+            f". Neither CRS is on the datum {', '.join(elsewhere)} {reads} on, "
+            "and a vertical operation is applied at a position in the source "
+            "CRS or in the target CRS: transform to a CRS on that datum first, "
+            "and on from it in a second transformation"
+        )
+    return (
+        f"no order of the vertical operations named takes the height from "
+        f"{start.described}, at a position on {source.datum.name!r}, to "
+        f"{end.described}, at a position on {target.datum.name!r}: {described}"
+        f"{advice}"
+    )
+
+
+def height_steps(current: Height, wanted: Height) -> tuple[str, ...]:
+    """PROJ steps that restate a height in another unit and direction.
+
+    Both count from the same surface; see :meth:`Height.same_surface`.
+    """
+    steps = []
+    if current.metres != wanted.metres:
+        steps.append(
+            f"{_UNIT_CONVERSION} z_in={current.metres!r} z_out={wanted.metres!r}"
+        )
+    if current.up != wanted.up:
+        steps.append(_DEPTH)
+    return tuple(steps)
+
+
+def metres_up(height: Height) -> Height:
+    """The same height in metres, counted upwards."""
+    return Height(height.datum, height.ellipsoidal, 1.0, True, height.name)
+
+
+def to_radians(steps: Sequence[str]) -> tuple[str, ...]:
+    """End a conversion to longitude and latitude in degrees in radians instead.
+
+    Args:
+        steps: The PROJ steps of a conversion that writes longitude and
+            latitude in degrees.
+
+    Returns:
+        The steps, writing radians, which is what PROJ's own steps read.
+    """
+    kept = list(without_no_operation(steps))
+    if kept and kept[-1] == _TO_DEGREES:
+        return tuple(kept[:-1])
+    return (*kept, _TO_RADIANS)
+
+
+def without_no_operation(steps: Sequence[str]) -> tuple[str, ...]:
+    """PROJ steps without those PROJ writes where there is nothing to do."""
+    return tuple(step for step in steps if _NO_OPERATION not in step.split())
+
+
+def on_datum_of(crs: CRS, other: CRS) -> CRS | None:
+    """An operation's CRS restated on the datum ensemble a caller's CRS is on.
+
+    For an operation published on a realisation and a CRS on the ensemble the
+    realisation belongs to: see :meth:`Datum.within`. The conversions between
+    the operation's CRS and the caller's then stay on one datum, which is
+    PROJ's to build, without PROJ choosing a transformation between the two.
+
+    Args:
+        crs: The CRS the operation is published from or to.
+        other: The caller's CRS.
+
+    Returns:
+        The CRS with its coordinates unchanged, or None unless ``crs`` is on
+        a realisation of the ensemble that ``other`` is on: a geographic or
+        geocentric CRS, or a vertical one where ``other`` is vertical too.
+    """
+    mine: Datum | None
+    theirs: Datum | None
+    frame: CRS | None
+    if crs.type_name == _VERTICAL and other.type_name == _VERTICAL:
+        mine, theirs, frame = _vertical_datum(crs), _vertical_datum(other), other
+    elif crs.type_name in _GEODETIC:
+        found, others = datums(crs), datums(other)
+        if len(found) != 1 or len(others) != 1:
+            return None
+        mine, theirs, frame = found[0], others[0], other.geodetic_crs
+    else:
+        return None
+    if mine is None or theirs is None or frame is None:
+        return None
+    if mine.name == theirs.name or not mine.within(theirs):
+        return None
+    node = crs.to_json_dict()
+    stated = frame.to_json_dict()
+    for key in ("datum", "datum_ensemble"):
+        node.pop(key, None)
+        if key in stated:
+            node[key] = stated[key]
+    node.pop("id", None)
+    try:
+        return CRS.from_json_dict(node)
+    except CRSError:
+        return None
+
+
+def _longitude_latitude(base: CRS) -> CRS:
+    """A geographic CRS with longitude and latitude in degrees for its axes."""
+    node = base.to_2d().to_json_dict()
+    node.pop("id", None)
+    node["coordinate_system"] = _LONGITUDE_LATITUDE
+    return CRS.from_json_dict(node)
+
+
+def projected_on(projected: CRS, geographic: CRS) -> CRS:
+    """The projection a vertical operation interpolates in, on a position's datum.
+
+    The operation's own projected CRS may be on a realisation of the datum
+    ensemble the position is on; see :meth:`Datum.within`. Stated on the
+    position's datum, the way there is a conversion, without PROJ choosing a
+    transformation between the two.
+
+    Args:
+        projected: The projected CRS the operation states.
+        geographic: A geographic CRS on the datum the position is on.
+    """
+    node = projected.to_json_dict()
+    base = node.get("base_crs")
+    stated = geographic.to_json_dict()
+    if isinstance(base, dict):
+        for key in ("datum", "datum_ensemble"):
+            base.pop(key, None)
+            if key in stated:
+                base[key] = stated[key]
+        base.pop("id", None)
+    node.pop("id", None)
+    return CRS.from_json_dict(node)
+
+
+def _datum(part: CRS, datum: Any) -> Datum:
+    """The datum of a single CRS, a WKT1 one read as its registered ensemble."""
+    definition = datum
+    geographic = part.geodetic_crs
+    if (
+        datum.type_name == "Geodetic Reference Frame"
+        and geographic is not None
+        and geographic.is_geographic
+    ):
+        horizontal = geographic.to_2d()
+        if identified := horizontal.to_authority(auth_name="EPSG", min_confidence=0):
+            registered = CRS.from_authority(*identified).to_2d()
+            ensemble = registered.datum
+            if (
+                ensemble is not None
+                and ensemble.type_name == _ENSEMBLE
+                and horizontal.equals(registered, ignore_axis_order=True)
+            ):
+                definition = ensemble
+    members = (
+        _members(definition.to_json_dict())
+        if definition.type_name == _ENSEMBLE
+        else frozenset()
+    )
+    ellipsoid = part.ellipsoid
+    figure = (
+        None
+        if ellipsoid is None
+        else (float(ellipsoid.semi_major_metre), float(ellipsoid.inverse_flattening))
+    )
+    return Datum(str(definition.name), members, figure)
+
+
+def _members(ensemble: dict[str, Any]) -> frozenset[str]:
+    """The names of the realisations a datum ensemble's PROJJSON lists."""
+    return frozenset(
+        str(member["name"])
+        for member in ensemble.get("members", ())
+        if isinstance(member, dict) and "name" in member
+    )
+
+
+def _same_figure(
+    first: tuple[float, float] | None, second: tuple[float, float] | None
+) -> bool:
+    """Whether two datums are on one ellipsoid, as far as either states one."""
+    if first is None or second is None:
+        return first is second
+    return all(
+        math.isclose(one, other, rel_tol=1e-12, abs_tol=0.0)
+        for one, other in zip(first, second, strict=True)
+    )
+
+
+def _vertical_height(crs: CRS) -> Height | None:
+    """The height or depth a vertical CRS states."""
+    datum = _vertical_datum(crs)
+    if datum is None or len(crs.axis_info) != 1:
+        return None
+    axis = crs.axis_info[0]
+    return Height(
+        datum,
+        ellipsoidal=False,
+        metres=float(axis.unit_conversion_factor),
+        up=axis.direction.lower() != "down",
+        name=_name(crs),
+    )
+
+
+def _vertical_datum(crs: CRS) -> Datum | None:
+    """The datum of a vertical CRS, or the datum ensemble it is on.
+
+    pyproj reports no datum for a vertical CRS on a datum ensemble, such as
+    DVR90 height or BI height, so the ensemble is read from the CRS's own
+    definition, with its realisations: a geoid model published to one of
+    them applies to the CRS, see :meth:`Datum.within`.
+    """
+    found = datums(crs)
+    if found:
+        return found[0] if len(found) == 1 else None
+    ensemble = crs.to_json_dict().get("datum_ensemble")
+    if not isinstance(ensemble, dict) or not ensemble.get("name"):
+        return None
+    return Datum(str(ensemble["name"]), _members(ensemble))
+
+
+def _ellipsoidal_height(crs: CRS) -> Height | None:
+    """The height above the ellipsoid of a geographic or projected CRS.
+
+    In metres and upwards for a CRS of two dimensions, which is how an
+    operation published from a geographic 2D CRS to a height reads it.
+    """
+    found = datums(crs)
+    if len(found) != 1:
+        return None
+    axes = crs.axis_info
+    metres, up = 1.0, True
+    if len(axes) == 3:
+        metres = float(axes[2].unit_conversion_factor)
+        up = axes[2].direction.lower() != "down"
+    return Height(found[0], ellipsoidal=True, metres=metres, up=up, name=_name(crs))
+
+
+def _name(crs: CRS) -> str:
+    """A CRS's name, without what PROJ appends when it normalises axis order."""
+    return str(crs.name).removesuffix(_VISUALIZATION_SUFFIX)
+
+
+def _end_height(crs: CRS, other: CRS) -> Height | None:
+    """The height an operation reads or writes at one of its CRSs.
+
+    A geoid model is also published from a geographic 3D CRS into the compound
+    CRS of its own geographic 2D CRS and the vertical one, where the height is
+    the compound CRS's.
+    """
+    kind = crs.type_name
+    if kind == _VERTICAL:
+        return _vertical_height(crs)
+    if kind in _GEOGRAPHIC:
+        return _ellipsoidal_height(crs)
+    if kind == _COMPOUND and other.type_name in _GEOGRAPHIC:
+        components = crs.sub_crs_list
+        if (
+            len(components) == 2
+            and components[0].type_name == "Geographic 2D CRS"
+            and components[1].type_name == _VERTICAL
+            and datums(components[0]) == datums(other)
+        ):
+            return _vertical_height(components[1])
+    return None
+
+
+def _interpolation(definition: object) -> list[CRS]:
+    """The interpolation CRSs an operation states, each once.
+
+    Geographic ones are one where they are on one datum, whatever their axes:
+    the operation's steps read radians from either. A projected one is its
+    own projection.
+    """
+    found: list[CRS] = []
+    for node in operation_nodes(definition):
+        stated = node.get("interpolation_crs")
+        if not isinstance(stated, dict):
+            continue
+        try:
+            interpolation = CRS.from_json_dict(stated)
+        except CRSError:
+            continue
+        if not any(_one_interpolation(interpolation, other) for other in found):
+            found.append(interpolation)
+    return found
+
+
+def _one_interpolation(first: CRS, second: CRS) -> bool:
+    if _PROJECTED in (first.type_name, second.type_name):
+        return bool(first == second)
+    return datums(first) == datums(second)
+
+
+def _vertical_core(steps: Sequence[str]) -> tuple[str, ...] | None:
+    """A vertical operation's steps without those for its horizontal axes.
+
+    PROJ writes an operation from a geographic CRS with that CRS's axis order
+    and angular unit at both ends, and an operation between two vertical CRSs
+    with neither. Stripped of them, both read longitude and latitude in
+    radians, as PROJ's own steps do, and can be placed after any conversion
+    that writes those.
+
+    Returns:
+        The steps, or None when a step for the horizontal axes is left among
+        them, which is a shape this package does not recognise.
+    """
+    core = [step.split() for step in steps if _NO_OPERATION not in step.split()]
+    for end in (0, -1):
+        while core:
+            stripped = _without_horizontal(core[end])
+            if stripped == core[end]:
+                break
+            if stripped:
+                core[end] = stripped
+                break
+            del core[end]
+    if any(_without_horizontal(step) != step for step in core):
+        return None
+    return tuple(" ".join(step) for step in core)
+
+
+def _without_horizontal(step: list[str]) -> list[str]:
+    """A step without what it does to the horizontal axes; empty if nothing is left."""
+    if _AXIS_SWAP in step:
+        return [] if _HORIZONTAL_ORDERS.intersection(step) else step
+    if _UNIT_CONVERSION in step:
+        kept = [token for token in step if not token.startswith(_HORIZONTAL_UNITS)]
+        if kept == step:
+            return step
+        vertical = any(token.startswith(("z_in=", "z_out=")) for token in kept)
+        return kept if vertical else []
+    return step
+
+
+def _states_no_position(step: VerticalStep) -> bool:
+    return step.operation.position is None
+
+
+def _renamed(found: Plan, start: Height, end: Height) -> int:
+    """How often a plan hands a height over as one on another datum.
+
+    From the source CRS to the first operation, from each operation to the
+    next, and from the last to the target CRS: a height on a realisation of
+    a datum ensemble read as one on the ensemble, or the reverse.
+    """
+    count = 0
+    height = start
+    for step in found.before:
+        count += step.reads.datum.name != height.datum.name
+        height = step.writes
+    # Across the change of horizontal CRS the height is carried as it is, or
+    # changes with the position: neither hands it over.
+    height = found.arrives
+    for step in found.after:
+        count += step.reads.datum.name != height.datum.name
+        height = step.writes
+    return count + (height.datum.name != end.datum.name)
+
+
+def _plans(
+    source: Parts,
+    target: Parts,
+    height: Height,
+    stated: bool,
+    remaining: tuple[VerticalOperation, ...],
+    before: tuple[VerticalStep, ...],
+    crossed: tuple[Height, bool, Height] | None = None,
+    after: tuple[VerticalStep, ...] = (),
+) -> Iterator[Plan]:
+    """Every order of the remaining operations that takes the height across.
+
+    ``stated`` says whether ``height`` is as a CRS states it, rather than as
+    an operation wrote it: the source's, or one that changed datum with the
+    position, which is then the target's. ``crossed`` holds the height the
+    position changed CRS with, whether it did so in three dimensions, and the
+    height it arrived with, once it has.
+    """
+    if crossed is None:
+        arrival = _cross(height, source, target)
+        if arrival is not None:
+            arrived, with_position = arrival
+            yield from _plans(
+                source,
+                target,
+                arrived,
+                stated or with_position,
+                remaining,
+                before,
+                (height, with_position, arrived),
+            )
+    elif not remaining:
+        if _arrives(height, stated, target.height):
+            yield Plan(before, crossed[0], crossed[1], after, crossed[2])
+        return
+    side = source if crossed is None else target
+    for index, operation in enumerate(remaining):
+        position = operation.position
+        if position is not None and not position.within(side.datum):
+            continue
+        rest = (*remaining[:index], *remaining[index + 1 :])
+        for inverse in (False, True):
+            step = VerticalStep(operation, inverse)
+            reads = step.reads
+            if not (reads.within(height) if stated else reads.same_surface(height)):
+                continue
+            if crossed is None:
+                yield from _plans(
+                    source, target, step.writes, False, rest, (*before, step)
+                )
+            else:
+                yield from _plans(
+                    source,
+                    target,
+                    step.writes,
+                    False,
+                    rest,
+                    before,
+                    crossed,
+                    (*after, step),
+                )
+
+
+def _arrives(height: Height, stated: bool, wanted: Height) -> bool:
+    """Whether a height is the one the target CRS states, unit and direction apart.
+
+    One that no operation wrote is still what a CRS stated, and has to count
+    from the very surface the target's counts from.
+    """
+    if not stated:
+        return height.within(wanted)
+    return (
+        height.ellipsoidal == wanted.ellipsoidal
+        and height.datum.name == wanted.datum.name
+    )
+
+
+def _cross(height: Height, source: Parts, target: Parts) -> tuple[Height, bool] | None:
+    """The height after the position changes CRS, and whether it changed with it.
+
+    Returns:
+        None for a height above an ellipsoid that is neither CRS's.
+    """
+    if not height.ellipsoidal or height.datum.same_as(target.datum):
+        return height, False
+    if height.datum.same_as(source.datum):
+        name = target.horizontal.name
+        return Height(target.datum, True, metres=1.0, up=True, name=name), True
+    return None
