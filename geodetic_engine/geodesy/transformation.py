@@ -441,7 +441,8 @@ class Transformation:
                 class); or the steps of a chain PROJ offers as one candidate.
                 Several are a set, not a sequence: where each applies follows
                 from the CRSs it runs between, so the order they are given in
-                does not matter and does not change the result. When omitted,
+                does not matter and does not change the result, and an
+                operation given more than once is one of them. When omitted,
                 only same-datum conversions or explicitly bound operations
                 are permitted.
 
@@ -476,7 +477,10 @@ class Transformation:
         self._source = CoordinateReferenceSystem.from_user_input(source_crs)
         self._database_fingerprints = database_fingerprints(database_identity())
         self._target = CoordinateReferenceSystem.from_user_input(target_crs)
-        self._requests = () if operation is None else parse_operations(operation)
+        # Each operation once, for what is built and for what is reported of it.
+        self._requests = (
+            () if operation is None else distinct_requests(parse_operations(operation))
+        )
 
         pipeline = _resolve(
             self._source,
@@ -1487,10 +1491,9 @@ def _resolve(
     candidate hands to a Helmert transformation as it stands. A candidate is
     then what is left for requests that are no operations of one part.
 
-    Several requests are a set, so one given twice is one request, also where
-    it is given by its code and by its name; see ``distinct_requests``.
+    The requests are a set, with each operation among them once; see
+    ``distinct_requests``.
     """
-    requests = distinct_requests(requests)
     if not requests:
         return _resolve_without_request(
             source, target, allow_any_operation=allow_any_operation

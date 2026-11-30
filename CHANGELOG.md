@@ -123,7 +123,14 @@ All notable changes to this project are documented here. The format follows
   registered under, which is how a candidate from `available_operations`
   names a step PROJ built without a code, is one operation as well: a geoid
   model named both ways was two to apply, and refused. So is an operation
-  stated exactly as the registry defines it beside its code or its name.
+  stated as the registry defines it beside its code or its name, whatever
+  identifiers and remarks it has: read back from its own WKT it has lost
+  those of the objects inside it. The request by code is then the one
+  applied, whichever was given first.
+- An operation named more than once is reported as it is when named once
+  (#42). `EPSG:1133` named by its code and by its name from `EPSG:23031` to
+  `EPSG:32631` was applied, and reported with neither its code nor its
+  method, under the names of the conversions around it.
 - Between two CRSs that state one datum name on two ellipsoids, or with two
   prime meridians, a transformation with no operation named is refused as
   the change of datum it is, with `AmbiguousOperationError` (#42). Only the

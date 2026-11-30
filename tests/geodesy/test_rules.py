@@ -186,6 +186,27 @@ def test_requested_operation_is_the_one_reported() -> None:
     )
 
 
+def test_an_operation_named_more_than_once_is_reported_as_named_once() -> None:
+    """ED50 / UTM zone 31N to WGS 84 / UTM zone 31N by EPSG:1133, named over again.
+
+    Two requests for it were taken for two operations named, of which no
+    single step is the one applied: the result gave the conversions around
+    the operation as its name, and neither its code nor its method.
+    """
+    once = Transformation("EPSG:23031", "EPSG:32631", operation="EPSG:1133")
+
+    for operations in (
+        ["EPSG:1133", "ED50 to WGS 84 (1)"],
+        ["ED50 to WGS 84 (1)", 1133, "urn:ogc:def:coordinateOperation:EPSG::1133"],
+        [CoordinateOperation.from_epsg(1133), "EPSG:1133"],
+    ):
+        again = Transformation("EPSG:23031", "EPSG:32631", operation=operations)
+
+        assert again.operation == once.operation
+    assert once.operation.authority_code == "EPSG:1133"
+    assert once.operation.name == "ED50 to WGS 84 (1)"
+
+
 def test_operation_folded_into_a_compound_crs_is_still_recognised() -> None:
     """A step touching only part of a compound target still satisfies its code.
 

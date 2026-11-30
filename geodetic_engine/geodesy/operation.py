@@ -119,6 +119,9 @@ The vertical one is recognised only so that it can be refused as the shape this
 package does not model, rather than fall through to being read as a name.
 """
 
+_IDENTIFIERS_AND_REMARKS = frozenset({"id", "ids", "remarks"})
+"""The PROJJSON members that define nothing of an object; see ``_definition``."""
+
 
 def _base_operation_name(name: str) -> str:
     """Strip PROJ's naming down to the underlying operation's own name.
@@ -1065,13 +1068,19 @@ def distinct_requests(
 ) -> tuple[OperationRequest, ...]:
     """The requests with each operation once, in the order first given.
 
-    A code names one operation however the reference was written, and so does
-    an operation stated exactly as the registry defines it under the code it
-    carries. A name names the operation of such a request given beside it,
-    where that is registered under the name, and that request is the one
-    kept: of two operations registered under one name, it says which. Any
-    other stated operation is one by its whole definition: it need not agree
-    with what its code looks up, and two of one name can differ in a
+    A code names one operation however the reference was written. An
+    operation stated as the registry defines it is that operation too, under
+    the code it carries or under one named beside it; ``_definition`` says
+    what is compared. Of the requests for one operation, one by code is kept
+    ahead of one that states it, whichever came first: the operations named
+    are a set, and the order they are given in changes nothing.
+
+    A name names the operation of such a request given beside it, where that
+    is registered under the name, and that request is the one kept: of two
+    operations registered under one name, it says which.
+
+    Any other stated operation is one by its whole definition: it need not
+    agree with what its code looks up, and two of one name can differ in a
     parameter.
 
     Example:
@@ -1084,7 +1093,16 @@ def distinct_requests(
     if len(requests) < 2:
         return requests
     identity = database_identity()
-    codes = [_registered_code(request, identity) for request in requests]
+    codes = [
+        None
+        if request.auth_name is None or request.code is None
+        else (request.auth_name, request.code)
+        for request in requests
+    ]
+    beside = [code for code in codes if code is not None]
+    for position, request in enumerate(requests):
+        if request.definition is not None:
+            codes[position] = _stated_code(request.definition, beside, identity)
     by_name = [
         position
         for position, request in enumerate(requests)
@@ -1103,48 +1121,77 @@ def distinct_requests(
         chosen = position
         if position in by_name:
             chosen = named.get(_name_key(request.name or ""), position)
-        code, stated = codes[chosen], requests[chosen].definition
+        found, code = requests[chosen], codes[chosen]
         if code is not None:
             key: tuple[str, ...] = ("code", *code)
-        elif stated is not None:
-            key = ("stated", stated.to_json())
+        elif found.definition is not None:
+            key = ("stated", found.definition.to_json())
         else:
-            key = ("name", _name_key(requests[chosen].name or ""))
-        kept.setdefault(key, requests[chosen])
+            key = ("name", _name_key(found.name or ""))
+        held = kept.get(key)
+        if held is None or (held.definition is not None and found.definition is None):
+            kept[key] = found
     return tuple(kept.values())
 
 
-def _registered_code(
-    request: OperationRequest, identity: DatabaseIdentity
+def _stated_code(
+    stated: CoordinateOperation,
+    beside: list[tuple[str, str]],
+    identity: DatabaseIdentity,
 ) -> tuple[str, str] | None:
-    """The authority and code of the registered operation a request is for.
+    """The authority and code of the registered operation a stated one is.
 
-    The code it names. For a stated operation, the code it carries, where its
-    definition is the one the registry gives under that code.
+    The code it carries, or one of those named beside it: the first under
+    which the registry defines the operation as it is stated.
+
+    Returns:
+        None when it is stated as none of them, and so is an operation of
+        its own.
     """
-    stated = request.definition
-    if stated is None:
-        if request.auth_name is None or request.code is None:
-            return None
-        return request.auth_name, request.code
+    codes = list(beside)
     carried = _identifier_of(stated.to_json_dict())
-    if carried is None:
-        return None
-    authority = _canonical_authority(carried[0], identity)
-    if _registered_definition(authority, carried[1], identity) != stated.to_json():
-        return None
-    return authority, carried[1]
+    if carried is not None:
+        codes.insert(0, (_canonical_authority(carried[0], identity), carried[1]))
+    definition = _definition(stated)
+    return next(
+        (
+            code
+            for code in codes
+            if _registered_definition(*code, identity) == definition
+        ),
+        None,
+    )
 
 
 @lru_cache(maxsize=256)
 def _registered_definition(
     auth_name: str, code: str, identity: DatabaseIdentity
 ) -> str | None:
-    """The PROJJSON an authority registers a coordinate operation's code under."""
+    """What defines the coordinate operation an authority registers under a code."""
     try:
-        return str(CoordinateOperation.from_authority(auth_name, code).to_json())
+        return _definition(CoordinateOperation.from_authority(auth_name, code))
     except CRSError:
         return None
+
+
+def _definition(operation: CoordinateOperation) -> str:
+    """What defines an operation: its PROJJSON without identifiers and remarks.
+
+    Its name, the CRSs it runs between, its method and parameters, its
+    accuracy and its usage all count, so an operation altered in any of them
+    is another operation. An identifier says where an object is registered
+    and a remark comments on it, and an operation written out as WKT and read
+    back has lost both from the objects inside it.
+    """
+    defining = json.loads(
+        operation.to_json(),
+        object_hook=lambda node: {
+            key: value
+            for key, value in node.items()
+            if key not in _IDENTIFIERS_AND_REMARKS
+        },
+    )
+    return json.dumps(defining, sort_keys=True)
 
 
 def _name_key(name: str) -> str:

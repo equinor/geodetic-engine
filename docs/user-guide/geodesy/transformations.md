@@ -214,8 +214,9 @@ between CRSs of its own, and the operations are named together in one list.
 The list is a set. Where each operation applies follows from the CRSs it runs
 between, each runs forwards or in reverse as the transformation requires, and
 the order they are given in does not matter. An operation named twice is
-named once, also where it is named by its code and by the name it is
-registered under, or stated as the registry defines it beside either.
+named once, and reported as named once, also where it is named by its code
+and by the name it is registered under, or stated as the registry defines it
+beside either.
 
 For most such requests this package, and not PROJ, puts the pipeline
 together, from operations PROJ builds one by one.

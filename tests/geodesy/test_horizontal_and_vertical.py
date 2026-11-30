@@ -93,6 +93,11 @@ def stated(code: int) -> CoordinateOperation:
     return CoordinateOperation.from_epsg(code)
 
 
+def read_back(code: int) -> CoordinateOperation:
+    """A registered operation from its WKT, without the identifiers inside it."""
+    return CoordinateOperation.from_string(stated(code).to_wkt())
+
+
 def stated_offset(name: str, source: int, target: int, metres: float) -> Any:
     """A vertical offset between two registered vertical CRSs, stated outright."""
     node = CoordinateOperation.from_epsg(5438).to_json_dict()
@@ -1773,7 +1778,8 @@ def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
     a code. The name was a second geoid model to apply, where the height
     takes one, and the chain was refused. A name without its code beside it
     is still the operation named. And an operation stated as the registry
-    defines it is the one its code and its name refer to.
+    defines it is the one its code and its name refer to, also read back
+    from its WKT, which keeps no identifiers for the objects inside it.
     """
     given = CASES["geoid on the source's datum"]
     source, target = crs(given.source), crs(given.target)
@@ -1787,6 +1793,8 @@ def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
         [stated(1133), model],
         [stated(3858), EGM2008, ED50_TO_WGS84, stated(1133)],
         [model, stated(3858), horizontal, stated(1133)],
+        [read_back(3858), EGM2008, ED50_TO_WGS84],
+        [horizontal, read_back(1133), model, read_back(3858)],
     ):
         named = Transformation(source, target, operation=operations)
 
@@ -1794,6 +1802,29 @@ def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
             one(expected, given.point), rel=0, abs=SAME_STEPS
         )
         assert codes(named.operation) == codes(expected.operation)
+
+
+def test_an_operation_stated_beside_its_code_is_the_one_named_in_either_order() -> None:
+    """BES2020 Saba to Saba height (1), stated as registered and named as well.
+
+    Stated, it has a step applied inverted, which PROJJSON cannot say, and it
+    is refused. Named, it is applied. Of the two requests the first was the
+    one kept, so the order they were given in decided which of those it was.
+    """
+    given = CASES["a geoid model that moves the position"]
+    source, target = crs(given.source), crs(given.target)
+    expected = chain(given)
+
+    for operations in (
+        [stated(10675), *given.operations],
+        [*given.operations, stated(10675)],
+    ):
+        named = Transformation(source, target, operation=operations)
+
+        assert one(named, given.point) == one(expected, given.point)
+        assert named.operation.parts == expected.operation.parts
+    with pytest.raises(OperationNotAvailableError, match="a step applied inverted"):
+        Transformation(source, target, operation=[stated(10675), "EPSG:10648"])
 
 
 def test_offsets_of_the_position_stated_with_a_height_are_applied() -> None:
