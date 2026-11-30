@@ -45,6 +45,7 @@ from geodetic_engine._referencing.projjson import (
     has_inverted_step as has_inverted_step,
 )
 from geodetic_engine._referencing.projjson import operation_nodes
+from geodetic_engine.geodesy import _datum, _pipeline_opt
 from geodetic_engine.geodesy.errors import OperationNotAvailableError
 from geodetic_engine.persistablereference import (
     CatalogPersistableReference,
@@ -1095,6 +1096,7 @@ def fully_requested(
         return any(request.find_in(definition) is definition for request in requests)
 
     expected_steps: list[tuple[str, ...]] = []
+    has_conversion_part = False
     for part in str(definition.get("name", "")).split(_FUSED_NAME_SEPARATOR):
         matched = next(
             (
@@ -1117,6 +1119,9 @@ def fully_requested(
             None,
         )
         if matched is None:
+            if _is_authorized_fused_conversion(part):
+                has_conversion_part = True
+                continue
             return False
         try:
             registered = (
@@ -1127,7 +1132,7 @@ def fully_requested(
                     coordinate_operation_type="TRANSFORMATION",
                 )
             )
-            steps = _executable_steps(registered.to_proj4())
+            steps = _fused_core_steps(registered.to_proj4(), strip_conversions=False)
         except (CRSError, ValueError):
             return False
         if steps is None:
@@ -1136,10 +1141,76 @@ def fully_requested(
             steps = [_inverse_tokens(step) for step in reversed(steps)]
         expected_steps.extend(steps)
     try:
-        actual_steps = _executable_steps(method.partition(": ")[2])
+        actual_steps = _fused_core_steps(
+            method.partition(": ")[2], strip_conversions=has_conversion_part
+        )
     except ValueError:
         return False
     return actual_steps is not None and actual_steps == expected_steps
+
+
+def _is_authorized_fused_conversion(part: str) -> bool:
+    """Whether an unrequested part of a fused PROJ step is a conversion or ensemble no-op."""
+    base = _base_operation_name(part)
+    if base.lower().startswith("conversion from "):
+        return True
+    try:
+        CoordinateOperation.from_name(base, coordinate_operation_type="CONVERSION")
+        return True
+    except CRSError:
+        pass
+    # PROJ inserts zero-step "X to X-Realisation" bridges between a datum ensemble
+    # and one of its member realisations. Verify both zero steps AND membership so
+    # an unrequested null transformation between two different datums is still refused.
+    try:
+        op = CoordinateOperation.from_name(
+            base, coordinate_operation_type="TRANSFORMATION"
+        )
+    except CRSError:
+        return False
+    steps = _executable_steps(op.to_proj4())
+    if steps != []:
+        return False
+    src_crs, tgt_crs = op.source_crs, op.target_crs
+    if src_crs is None or tgt_crs is None:
+        return False
+    src_datums = _datum.datums(src_crs, vertical_ensembles=True)
+    tgt_datums = _datum.datums(tgt_crs, vertical_ensembles=True)
+    return (
+        len(src_datums) == 1
+        and len(tgt_datums) == 1
+        and src_datums[0].same_as(tgt_datums[0])
+    )
+
+
+def _fused_core_steps(
+    pipeline: str | None, *, strip_conversions: bool
+) -> list[tuple[str, ...]] | None:
+    """Executable datum steps of a fused pipeline, ignoring outer xy bookkeeping."""
+    raw = _pipeline_opt.parse_steps(pipeline) if pipeline else None
+    if raw is None:
+        return None
+    stripped = _pipeline_opt.strip_horizontal_bookkeeping(raw)
+    steps: list[tuple[str, ...]] = []
+    for step in stripped:
+        tokens = tuple(sorted(token.removeprefix("+") for token in shlex.split(step)))
+        if not tokens or "proj=noop" in tokens:
+            continue
+        if _pipeline_opt.is_horizontal_bookkeeping(step):
+            continue
+        if strip_conversions and _is_conversion_step(step, tokens):
+            continue
+        steps.append(tokens)
+    return steps
+
+
+def _is_conversion_step(step: str, tokens: tuple[str, ...]) -> bool:
+    """Whether a step is a map projection or vertical unit/depth conversion."""
+    if _pipeline_opt.is_horizontal_only(step):
+        return True
+    if "proj=axisswap" in tokens and "order=1,2,-3" in tokens:
+        return True
+    return "proj=unitconvert" in tokens
 
 
 def _executable_steps(pipeline: str | None) -> list[tuple[str, ...]] | None:
@@ -1160,22 +1231,8 @@ def _executable_steps(pipeline: str | None) -> list[tuple[str, ...]] | None:
 
 
 def _inverse_tokens(step: tuple[str, ...]) -> tuple[str, ...]:
-    if "proj=axisswap" in step and "order=2,1" in step:
-        return tuple(token for token in step if token != "inv")
-    if "proj=unitconvert" in step:
-        return tuple(
-            sorted(
-                token.replace("_in=", "_temporary=")
-                .replace("_out=", "_in=")
-                .replace("_temporary=", "_out=")
-                for token in step
-            )
-        )
-    return (
-        tuple(sorted(token for token in step if token != "inv"))
-        if "inv" in step
-        else tuple(sorted((*step, "inv")))
-    )
+    inverted = _pipeline_opt.invert_step(" ".join(step))
+    return tuple(sorted(token.removeprefix("+") for token in shlex.split(inverted)))
 
 
 def datum_operation_count(definition: dict[str, Any]) -> int:

@@ -53,7 +53,7 @@ from geodetic_engine._referencing.database import (
     database_identity,
 )
 from geodetic_engine._referencing.projjson import operation_nodes
-from geodetic_engine.geodesy import _datum
+from geodetic_engine.geodesy import _datum, _pipeline_opt
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
@@ -175,6 +175,10 @@ class _Pipeline:
     reported as the pipeline. None when nothing was rewritten. See
     ``_correct_engineering_axes``.
     """
+    compiled: Transformer | None = None
+    """Single compiled PROJ pipeline executing the whole chain in one C call."""
+    pipeline_text: str | None = None
+    """Optimized pipeline text matching ``compiled`` when built from flat steps."""
 
     @property
     def executed(self) -> tuple[tuple[Transformer, TransformDirection], ...]:
@@ -193,8 +197,16 @@ class _Pipeline:
         With ``errcheck`` false, PROJ does not raise for a point it cannot
         transform, and leaves it infinite instead.
         """
-        values = columns
         times = None if epoch is None else np.full(len(columns[0]), epoch)
+        if self.compiled is not None:
+            return _apply(
+                self.compiled,
+                columns,
+                times,
+                TransformDirection.FORWARD,
+                errcheck=errcheck,
+            )
+        values = columns
         for transformer, direction in self.executed:
             if times is not None and epoch is not None:
                 # Every leg reads the observation year, not the previous output time.
@@ -227,46 +239,26 @@ class _Pipeline:
 
     @property
     def text(self) -> str | None:
-        """The whole chain as one PROJ pipeline definition, ready to be rebuilt.
-
-        Every step is flattened into a single ``proj=pipeline``, and a step
-        that was applied backwards is written out with PROJ's ``inv`` flag and
-        its own steps reversed, so what comes back is what ran rather than a
-        listing of the parts. Rebuild it with
-        :meth:`pyproj.Transformer.from_pipeline`.
-
-        It reads and writes PROJ's own components in PROJ's own order, which
-        at a vertical end is not the caller's ``xy`` order; see
-        ``_order_horizontal_for_pipeline``.
-
-        Returns:
-            The definition, or None when the steps cannot be written as one
-            pipeline without changing what they do. Provenance that cannot be
-            replayed is worse than none, so nothing is reported rather than a
-            string that only looks executable.
-        """
+        """The whole chain as one PROJ pipeline definition, ready to be rebuilt."""
+        if self.pipeline_text is not None:
+            return self.pipeline_text
         return _compose_pipeline(self.executed)
 
     @property
     def reads_declared_horizontal(self) -> bool:
-        """Whether the first step consumes its horizontal pair northing-first.
-
-        ``always_xy`` normalises the axis order of each end that has horizontal
-        axes. A vertical CRS has none, so the ``axisswap`` PROJ inserts for the
-        operation's own geographic order survives normalisation there and the
-        accompanying position is read latitude-first. Reading it off the
-        pipeline is the only statement of that order there is: the vertical
-        CRS does not declare one, and the operation's own geographic end is not
-        necessarily either CRS the caller named.
-
-        PROJ workaround, not a permanent design: see the note above
-        ``_entry_step`` below for the upstream bug and how to retire this once
-        it is fixed.
-        """
-        if not self.executed:
-            return False
-        transformer, direction = self.executed[0]
-        return _swaps_horizontal(_entry_step(transformer.definition, direction))
+        """Whether the pipeline consumes its horizontal pair northing-first."""
+        steps = (
+            _pipeline_opt.parse_steps(self.pipeline_text)
+            if self.pipeline_text is not None
+            else _composed_steps(self.executed)
+        )
+        if steps is None:
+            if not self.executed:
+                return False
+            transformer, direction = self.executed[0]
+            return _swaps_horizontal(_entry_step(transformer.definition, direction))
+        entry = next((step for step in steps if not _passes_horizontal(step)), None)
+        return entry is not None and _swaps_horizontal(entry)
 
 
 class Transformation:
@@ -396,12 +388,14 @@ class Transformation:
         self._target = CoordinateReferenceSystem.from_user_input(target_crs)
         self._requests = () if operation is None else parse_operations(operation)
 
-        pipeline = _correct_engineering_axes(
-            _resolve(
-                self._source,
-                self._target,
-                self._requests,
-                allow_any_operation=allow_any_operation,
+        pipeline = _compile_pipeline(
+            _correct_engineering_axes(
+                _resolve(
+                    self._source,
+                    self._target,
+                    self._requests,
+                    allow_any_operation=allow_any_operation,
+                )
             )
         )
         definition = pipeline.definition
@@ -2169,25 +2163,36 @@ def _apply(
     return tuple(produced[: len(values)])
 
 
+def _compile_pipeline(pipeline: _Pipeline) -> _Pipeline:
+    """Compile a multi-step chain into a single peephole-optimized PROJ Transformer."""
+    if pipeline.compiled is not None or len(pipeline.executed) <= 1:
+        return pipeline
+    steps = _composed_steps(pipeline.executed)
+    if steps is None:
+        return pipeline
+    optimized = _pipeline_opt.optimize_steps(steps)
+    text = _pipeline_opt.format_pipeline(optimized)
+    try:
+        compiled = Transformer.from_pipeline(text)
+    except (ProjError, CRSError):
+        return pipeline
+    return replace(pipeline, compiled=compiled, pipeline_text=text)
+
+
 def _compose_pipeline(
     steps: Sequence[tuple[Transformer, TransformDirection]],
 ) -> str | None:
-    """Write a sequence of transformers out as one runnable PROJ pipeline.
+    """Write a sequence of transformers out as one runnable PROJ pipeline."""
+    composed = _composed_steps(steps)
+    if composed is None:
+        return None
+    return _pipeline_opt.format_pipeline(composed)
 
-    Running several pipelines back to back is the same as running one pipeline
-    holding all of their steps in order, so the chain can be stated as a single
-    definition rather than as a list of parts a caller would have to reassemble
-    to reproduce a result.
 
-    Args:
-        steps: The transformers and the direction each one is applied in.
-
-    Returns:
-        A definition :meth:`pyproj.Transformer.from_pipeline` accepts, or None
-        when a step carries pipeline-level parameters, which PROJ applies to
-        every step of their own pipeline and which would silently reach the
-        other steps once merged.
-    """
+def _composed_steps(
+    steps: Sequence[tuple[Transformer, TransformDirection]],
+) -> list[str] | None:
+    """Flatten a sequence of transformers into PROJ step strings in execution order."""
     composed: list[str] = []
     for transformer, direction in steps:
         flattened = _pipeline_steps(transformer.definition)
@@ -2196,43 +2201,17 @@ def _compose_pipeline(
         if direction is TransformDirection.INVERSE:
             flattened = [_inverted_step(step) for step in reversed(flattened)]
         composed.extend(flattened)
-    if not composed:
-        return "proj=noop"
-    return " ".join(["proj=pipeline", *(f"step {step}" for step in composed)])
+    return composed
 
 
 def _pipeline_steps(definition: str) -> list[str] | None:
-    """Split one PROJ definition into its steps, without the ``step`` keywords.
-
-    Returns:
-        One entry per step, a definition that is not a pipeline being a single
-        step in itself, or None when the pipeline carries parameters outside
-        any step.
-    """
-    tokens = [token.removeprefix("+") for token in definition.split()]
-    if not tokens:
-        return None
-    if tokens[0] != "proj=pipeline":
-        return [" ".join(tokens)]
-
-    steps: list[list[str]] = []
-    for token in tokens[1:]:
-        if token == "step":
-            steps.append([])
-        elif not steps:
-            return None
-        else:
-            steps[-1].append(token)
-    return [" ".join(step) for step in steps if step]
+    """Split one PROJ definition into its steps, without the ``step`` keywords."""
+    return _pipeline_opt.parse_steps(definition)
 
 
 def _inverted_step(step: str) -> str:
-    """The same PROJ step run backwards, by adding or removing its ``inv`` flag."""
-    tokens = step.split()
-    if _INVERSE_FLAG in tokens:
-        tokens.remove(_INVERSE_FLAG)
-        return " ".join(tokens)
-    return f"{_INVERSE_FLAG} {step}"
+    """The same PROJ step run backwards."""
+    return _pipeline_opt.invert_step(step)
 
 
 def _output_indices(
@@ -2306,13 +2285,26 @@ def _entry_step(definition: str, direction: TransformDirection) -> str:
 
 def _swaps_horizontal(step: str) -> bool:
     """Whether a PROJ step exchanges the first two coordinate components."""
+    return _horizontal_order(step) == ["2", "1"]
+
+
+def _passes_horizontal(step: str) -> bool:
+    """Whether a PROJ step hands the first two components on unchanged."""
+    tokens = step.split()
+    if "proj=noop" in tokens:
+        return True
+    if "proj=unitconvert" in tokens:
+        return not any(token.startswith(("xy_in=", "xy_out=")) for token in tokens)
+    return _horizontal_order(step) == ["1", "2"]
+
+
+def _horizontal_order(step: str) -> list[str] | None:
     if "proj=axisswap" not in step:
-        return False
+        return None
     for token in step.split():
         if token.startswith("order="):
-            order = token.removeprefix("order=").split(",")
-            return order[:2] == ["2", "1"]
-    return False
+            return token.removeprefix("order=").split(",")[:2]
+    return None
 
 
 def _order_horizontal_for_pipeline(
