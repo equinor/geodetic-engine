@@ -22,6 +22,7 @@ Each issue links to its full entry below.
 | [`always_xy` leaves an engineering CRS in declared order](#always_xy-leaves-an-engineering-crs-in-declared-order) | Adds the missing axis swap to the pipeline |
 | [PROJ reads a Similarity transformation's ordinates in declared axis order](#proj-reads-a-similarity-transformations-ordinates-in-declared-axis-order) | Picks the reading that lands inside the area of use |
 | [PROJ gives a Helmert transformation a depth as a height](#proj-gives-a-helmert-transformation-a-depth-as-a-height) | Applies the operation between the horizontal CRSs, with the height in metres and counted upwards |
+| [PROJ reads a geoid model at a position on any datum](#proj-reads-a-geoid-model-at-a-position-on-any-datum) | Takes such a candidate only where the position is on the model's datum |
 | [PROJ turns a datum ensemble into a datum](#proj-turns-a-datum-ensemble-into-a-datum) | Reads such a datum as the ensemble the registry defines |
 | [A bound CRS looked up by code comes back unbound](#a-bound-crs-looked-up-by-code-comes-back-unbound) | Rebuilds the bound CRS from its stored definition |
 | [A bound CRS cannot carry a concatenated operation](#a-bound-crs-cannot-carry-a-concatenated-operation) | Collapses a chain of Helmert steps into one, checked to 1 mm |
@@ -235,6 +236,49 @@ Remove when
   go is `_heights_in_metres`, the condition in `_resolve` that sends one
   named operation past PROJ's candidate. PROJ still reads the depth as a
   height.
+
+### PROJ reads a geoid model at a position on any datum
+
+Symptom
+: Between a geographic CRS of three dimensions and a vertical CRS, PROJ
+  offers the vertical CRS's geoid model whatever datum the geographic CRS is
+  on, in a candidate that names the model and nothing else, and reads the
+  model at the position as given. From ED50 with a height above its
+  ellipsoid to EGM2008 height, `EPSG:3858` gives ED50 coordinates the height
+  it gives the same numbers as WGS 84 coordinates. From WGS 84 with
+  longitude counted from Paris, it reads the model at longitude 0 for a
+  point 2.337° east of Greenwich: 52.913 m at 48.85° N for a height above
+  the ellipsoid of 100 m, where the height is 55.378 m.
+
+Cause
+: PROJ builds the candidate from the model alone. It does not take the
+  position to the model's datum to read the model, and does not report the
+  candidate as a ballpark. To the compound CRS `EPSG:4326+3855`, from the
+  same CRS counted from Paris, PROJ rotates the longitude first and gives
+  55.378 m.
+
+What the package does
+: Takes a candidate that applies a vertical operation only where the
+  position is on the datum the operation reads it on, followed through the
+  candidate from the source CRS; a datum ensemble and a realisation of it
+  are one there, as they are to PROJ. A request that leaves the position on
+  another datum is refused, as it is with the model stated. The position is
+  transformed to a CRS on the model's datum first, by an operation named for
+  that.
+
+Code
+: `_reads_positions_on_their_datum` and `_from_transformer_group` in
+  `geodetic_engine/geodesy/transformation.py`; `position_datum` in
+  `geodetic_engine/geodesy/_parts.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: `test_proj_still_reads_a_geoid_model_at_a_position_on_any_datum` in
+  `tests/geodesy/test_horizontal_and_vertical.py` fails because PROJ offers
+  the model with a transformation to its datum, or not at all. PROJ still
+  offers it alone.
 
 ### PROJ turns a datum ensemble into a datum
 

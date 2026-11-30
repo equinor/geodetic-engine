@@ -1060,6 +1060,58 @@ def parse_operations(
     return tuple(requests)
 
 
+def distinct_requests(
+    requests: tuple[OperationRequest, ...],
+) -> tuple[OperationRequest, ...]:
+    """The requests with each operation once, in the order first given.
+
+    A code names one operation however the reference was written. A name
+    names the operation of a code given beside it that is registered under
+    that name, and the code is the one kept: of two operations registered
+    under one name, it says which. A stated operation is one by its whole
+    definition, since two of one name can differ in a parameter, and is not
+    the operation a code or a name looks up.
+
+    Example:
+        >>> given = parse_operations(
+        ...     ["WGS 84 to EGM2008 height (1)", "EPSG:1133", 3858, "EPSG:3858"]
+        ... )
+        >>> [request.text for request in distinct_requests(given)]
+        ['EPSG:3858', 'EPSG:1133']
+    """
+    coded: dict[str, OperationRequest] = {}
+    # The registry is asked for a code's name only where a name is to be met.
+    if any(one.definition is None and one.name is not None for one in requests):
+        identity = database_identity()
+        for request in requests:
+            if request.definition is None and request.auth_name and request.code:
+                registered = _registered_operation_name(
+                    request.auth_name, request.code, identity
+                )
+                if registered is not None:
+                    coded.setdefault(_name_key(registered), request)
+
+    kept: dict[tuple[str | None, ...], OperationRequest] = {}
+    for request in requests:
+        if request.definition is not None:
+            kept.setdefault(("stated", request.definition.to_json()), request)
+        elif request.name is None:
+            kept.setdefault(("code", request.auth_name, request.code), request)
+        else:
+            name = _name_key(request.name)
+            by_code = coded.get(name)
+            if by_code is None:
+                kept.setdefault(("name", name), request)
+            else:
+                kept.setdefault(("code", by_code.auth_name, by_code.code), by_code)
+    return tuple(kept.values())
+
+
+def _name_key(name: str) -> str:
+    """An operation's name as two references to it are compared."""
+    return _base_operation_name(name).casefold()
+
+
 def operation_references(
     reference: AnyOperationReference | Iterable[AnyOperationReference],
 ) -> tuple[AnyOperationReference, ...]:

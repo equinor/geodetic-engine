@@ -114,7 +114,21 @@ All notable changes to this project are documented here. The format follows
 - An operation named more than once is applied once (#42): the operations
   named are a set. Named twice, an operation PROJ offers no candidate with,
   such as `EPSG:11509` from `EPSG:27700` to `EPSG:4258`, was refused, and so
-  was one stated twice.
+  was one stated twice. An operation named by its code and by the name it is
+  registered under, which is how a candidate from `available_operations`
+  names a step PROJ built without a code, is one operation as well: a geoid
+  model named both ways was two to apply, and refused.
+- A geoid model named between a geographic CRS of three dimensions and a
+  vertical CRS is applied only where the geographic CRS is on the model's
+  datum (#42). PROJ offers the model whatever datum that CRS is on, and reads
+  it at the position as given: `EPSG:3858` from ED50 with a height above its
+  ellipsoid to `EPSG:3855` read ED50 coordinates as those of WGS 84, and from
+  a CRS that counts longitude from Paris it read the model 2.3° west of the
+  position, 2.5 m out at Paris. Such a request is refused, as it was with the
+  model stated, which between a vertical CRS and a CRS that states a
+  registered datum's name with another prime meridian raised pyproj's
+  `ProjError` instead. See "PROJ reads a geoid model at a position on any
+  datum" in `docs/workarounds.md`.
 
 ## 0.3.1 - 2026-11-09
 

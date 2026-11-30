@@ -214,7 +214,8 @@ between CRSs of its own, and the operations are named together in one list.
 The list is a set. Where each operation applies follows from the CRSs it runs
 between, each runs forwards or in reverse as the transformation requires, and
 the order they are given in does not matter. An operation named twice is
-named once.
+named once, also where it is named by its code and by the name it is
+registered under.
 
 For most such requests this package, and not PROJ, puts the pipeline
 together, from operations PROJ builds one by one.
@@ -357,7 +358,9 @@ A datum is the one an operation is published on by its name, its ellipsoid
 and its prime meridian together. A CRS that states the name of a registered
 datum on another ellipsoid, or with another prime meridian, is on another
 datum, and a geoid model of the registered one is not applied at its
-positions.
+positions. That holds to a vertical CRS alone as well, where PROJ offers the
+model from a geographic CRS on any datum: the request is refused, and the
+position is transformed to a CRS on the model's datum first.
 
 (time-dependent-transformations)=
 

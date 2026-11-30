@@ -381,6 +381,44 @@ def is_horizontal(source: CRS, target: CRS) -> bool:
     return source.type_name in kinds and target.type_name in kinds
 
 
+def position_datum(crs: CRS) -> Datum | None:
+    """The datum a CRS gives a position on, in longitude and latitude or a map.
+
+    Returns:
+        None for a CRS that gives no position, as a vertical one, and for one
+        whose datum cannot be read.
+    """
+    for part in crs.sub_crs_list or [crs]:
+        if part.type_name != _VERTICAL and part.geodetic_crs is not None:
+            found = datums(part)
+            return found[0] if len(found) == 1 else None
+    return None
+
+
+def has_vertical(crs: CRS) -> bool:
+    """Whether a CRS is a vertical CRS, or a compound CRS with one."""
+    return any(part.type_name == _VERTICAL for part in crs.sub_crs_list or [crs])
+
+
+def namesakes(first: CRS, second: CRS) -> tuple[str, ...]:
+    """The names two CRSs both give a datum, where it is not one datum.
+
+    One name on two ellipsoids, or with two prime meridians; see
+    :meth:`Datum.equals`.
+    """
+    theirs = datums(second)
+    return tuple(
+        sorted(
+            {
+                mine.name
+                for mine in datums(first)
+                for other in theirs
+                if mine.name == other.name and not mine.equals(other)
+            }
+        )
+    )
+
+
 def vertical_operation(
     key: int,
     label: str,

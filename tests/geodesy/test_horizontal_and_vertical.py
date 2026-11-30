@@ -74,6 +74,8 @@ EGM2008_HEIGHT = "EPSG:3855"
 ED50_TO_WGS84 = "EPSG:1133"  # Geocentric translations of about 180 m.
 EGM2008 = "EPSG:3858"  # WGS 84 to EGM2008 height (1), a geoid model.
 
+PARIS = {"name": "Paris", "longitude": 2.33722917}
+
 
 def crs(definition: str | tuple[str, str]) -> CoordinateReferenceSystem:
     """A CRS by its code, or the compound CRS of a horizontal and a vertical code."""
@@ -110,6 +112,33 @@ def namesake(code: int, **datum: Any) -> CRS:
     node["datum"].pop("id", None)
     node["datum"].update(datum)
     return CRS.from_json_dict(node)
+
+
+def from_paris(code: int) -> CRS:
+    """WGS 84 as a code registers it, on a datum of its name counted from Paris."""
+    node = CRS.from_epsg(code).to_json_dict()
+    node.pop("id", None)
+    ensemble = node.pop("datum_ensemble")
+    node["name"] = "WGS 84 (Paris)"
+    node["datum"] = {
+        "type": "GeodeticReferenceFrame",
+        "name": "World Geodetic System 1984",
+        "ellipsoid": ensemble["ellipsoid"],
+        "prime_meridian": PARIS,
+    }
+    return CRS.from_json_dict(node)
+
+
+def rotation_to_greenwich() -> CoordinateOperation:
+    """The longitude rotation from WGS 84 counted from Paris to WGS 84, stated."""
+    node = CoordinateOperation.from_epsg(1763).to_json_dict()  # NTF (Paris) to NTF (1)
+    for key in ("id", "remarks", "area", "bbox", "scope"):
+        node.pop(key, None)
+    node["name"] = "WGS 84 (Paris) to WGS 84"
+    node["source_crs"] = from_paris(4326).to_json_dict()
+    node["target_crs"] = CRS.from_epsg(4326).to_json_dict()
+    node["parameters"][0].update(value=PARIS["longitude"], unit="degree")
+    return CoordinateOperation.from_json_dict(node)
 
 
 @dataclass(frozen=True)
@@ -1700,6 +1729,34 @@ def test_an_operation_named_more_than_once_is_named_once() -> None:
         Transformation(caspian, caspian, operation=["EPSG:5438"] * 12)
 
 
+def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
+    """WGS 84 to ED50 / UTM zone 31N + EGM2008 height, the geoid model named twice.
+
+    By its code and by the name it is registered under, which is how a
+    candidate from ``available_operations`` names a step PROJ built without
+    a code. The name was a second geoid model to apply, where the height
+    takes one, and the chain was refused. A name without its code beside it
+    is still the operation named.
+    """
+    given = CASES["geoid on the source's datum"]
+    source, target = crs(given.source), crs(given.target)
+    expected = chain(given)
+    model, horizontal = "WGS 84 to EGM2008 height (1)", "ED50 to WGS 84 (1)"
+
+    for operations in (
+        [stated(1133), EGM2008, model],
+        [model, stated(1133), EGM2008],
+        [ED50_TO_WGS84, horizontal, EGM2008, model],
+        [stated(1133), model],
+    ):
+        named = Transformation(source, target, operation=operations)
+
+        assert one(named, given.point) == pytest.approx(
+            one(expected, given.point), rel=0, abs=SAME_STEPS
+        )
+        assert codes(named.operation) == codes(expected.operation)
+
+
 def test_offsets_of_the_position_stated_with_a_height_are_applied() -> None:
     """ "Geographic2D with Height Offsets", from WGS 84 to WGS 84 + EGM2008 height.
 
@@ -1782,3 +1839,97 @@ def test_a_geoid_model_is_not_applied_at_a_namesake_of_its_datum(
         crs((registered.to_2d().to_json(), vertical)),
         operation=stated(model),
     )
+
+
+def test_a_geoid_model_is_read_where_a_change_of_meridian_puts_the_position() -> None:
+    """WGS 84 counted from Paris, to WGS 84 + EGM2008 height, by EGM2008.
+
+    Longitude 0 there is 2.337 east of Greenwich, where the model is 2.47 m
+    from what it is at 0. The model is on the target's datum and is read
+    there, once the position has changed meridian. That is a change of datum,
+    and takes an operation of its own: a longitude rotation, stated here.
+    Without one the request is refused, the model stated or named.
+    """
+    source, target = crs(from_paris(4979).to_json()), crs((WGS84, EGM2008_HEIGHT))
+    on_greenwich = Transformation(WGS84_3D, target, operation=EGM2008)
+    expected = one(on_greenwich, (PARIS["longitude"], 48.85, 100.0))
+    assert abs(expected[2] - one(on_greenwich, (0.0, 48.85, 100.0))[2]) > 2.0
+
+    for model in (stated(3858), EGM2008):
+        with pytest.raises(
+            OperationNotAvailableError, match="name the horizontal operation as well"
+        ):
+            Transformation(source, target, operation=model)
+
+        both = Transformation(
+            source, target, operation=[rotation_to_greenwich(), model]
+        )
+
+        # PROJ counts Paris 0.4 mm from where EPSG does.
+        assert one(both, (0.0, 48.85, 100.0)) == pytest.approx(
+            expected, rel=0, abs=1e-8
+        )
+
+
+def test_a_geoid_model_to_a_height_alone_is_read_on_its_own_datum() -> None:
+    """ED50 with a height above its ellipsoid, to EGM2008 height, by EGM2008.
+
+    PROJ offers the model between a geographic CRS on any datum and a
+    vertical one, in a candidate that names the model and nothing else. It
+    was taken, and read ED50 coordinates as those of WGS 84; from WGS 84
+    counted from Paris it read the model 2.3 degrees west of the position.
+    Such a request is refused, either way round, as it is with the model
+    stated. From a CRS on the model's datum, or on the ensemble that datum is
+    a realisation of, the candidate is applied as it was.
+    """
+    elsewhere = [
+        (crs(CRS.from_epsg(4230).to_3d().to_json()), EGM2008_HEIGHT, 3858),
+        (crs(from_paris(4979).to_json()), EGM2008_HEIGHT, 3858),
+        (crs(namesake(7843, prime_meridian=PARIS).to_json()), "EPSG:5711", 8451),
+    ]
+    for geographic, height, code in elsewhere:
+        for source, target in ((geographic, height), (height, geographic)):
+            for model in (f"EPSG:{code}", stated(code)):
+                with pytest.raises(
+                    OperationNotAvailableError,
+                    match=r"shares a datum with|unrequested datum change",
+                ):
+                    Transformation(source, target, operation=model)
+
+    for geographic, height, model in (
+        (WGS84_3D, EGM2008_HEIGHT, EGM2008),
+        (ETRS89_3D, "EPSG:5941", "EPSG:11556"),
+    ):
+        applied = Transformation(geographic, height, operation=model).operation
+
+        assert applied.route is OperationRoute.TRANSFORMER_GROUP
+        assert applied.authority_code == model
+
+
+def test_proj_still_reads_a_geoid_model_at_a_position_on_any_datum() -> None:
+    """What PROJ offers from ED50 with a height to EGM2008 height.
+
+    What it offers from WGS 84: the geoid models of WGS 84, each alone, which
+    give ED50 coordinates the height they give the same numbers as WGS 84
+    coordinates. This fails the day PROJ offers a model with a transformation
+    to WGS 84, or not at all; see docs/workarounds.md.
+    """
+    point = (3.0, 59.5, 100.0)
+
+    def offered(geographic: CRS) -> list[tuple[str, tuple[float, ...]]]:
+        group = TransformerGroup(
+            geographic,
+            CRS.from_epsg(3855),
+            always_xy=True,
+            allow_ballpark=False,
+            crs_extent_use="none",
+            grid_check="none",
+        )
+        return [
+            (found.description, found.transform(*point)) for found in group.transformers
+        ]
+
+    from_ed50 = offered(CRS.from_epsg(4230).to_3d())
+
+    assert from_ed50
+    assert from_ed50 == offered(CRS.from_epsg(4979))

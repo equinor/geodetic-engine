@@ -14,7 +14,7 @@ from geodetic_engine.geodesy import (
     OperationRequest,
     Transformation,
 )
-from geodetic_engine.geodesy.operation import fully_requested
+from geodetic_engine.geodesy.operation import distinct_requests, fully_requested
 
 
 def test_conflicting_id_cannot_be_satisfied_by_name() -> None:
@@ -151,3 +151,61 @@ def test_modified_fused_pipeline_is_not_authorized() -> None:
         "multiplier=1", "multiplier=2"
     )
     assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def kept(*requests: OperationRequest) -> list[OperationRequest]:
+    """The requests left of those given, to compare one by one with ``is``."""
+    return list(distinct_requests(requests))
+
+
+def same(found: list[OperationRequest], *expected: OperationRequest) -> bool:
+    """Whether they are these requests themselves: a stated one equals its twin."""
+    return len(found) == len(expected) and all(
+        one is other for one, other in zip(found, expected, strict=True)
+    )
+
+
+def test_a_code_and_the_name_it_is_registered_under_are_one_request() -> None:
+    """The code is the one kept, wherever the name came: it says which operation."""
+    by_code = OperationRequest.parse("EPSG:3858")
+    by_name = OperationRequest.parse("WGS 84 to EGM2008 height (1)")
+    as_a_candidate_names_it = OperationRequest.parse(
+        "Inverse of WGS 84 to EGM2008 height (1)"
+    )
+    other = OperationRequest.parse("EPSG:1133")
+
+    assert same(kept(by_name, other, by_code, as_a_candidate_names_it), by_code, other)
+    assert same(kept(by_code, by_name, OperationRequest.parse(3858)), by_code)
+    assert same(kept(by_name, as_a_candidate_names_it), by_name)
+    assert same(kept(by_name, other), by_name, other)
+
+
+def test_a_name_two_codes_are_registered_under_is_one_of_those_given() -> None:
+    """EPSG:9223, which is deprecated, and EPSG:9225 are both "WGS 84 to ETRS89 (2)"."""
+    current, deprecated = (
+        OperationRequest.parse(code) for code in ("EPSG:9225", "EPSG:9223")
+    )
+    by_name = OperationRequest.parse("WGS 84 to ETRS89 (2)")
+
+    assert same(kept(by_name, current, deprecated), current, deprecated)
+    assert same(kept(deprecated, by_name), deprecated)
+
+
+def test_a_stated_operation_is_one_by_its_definition_and_not_by_a_code() -> None:
+    """Two of one name can differ in a parameter, and from what the code looks up."""
+    registered = CoordinateOperation.from_epsg(1133)
+    node = registered.to_json_dict()
+    node["parameters"][0]["value"] = -88
+    stated, again, altered = (
+        OperationRequest.stated(operation)
+        for operation in (
+            registered,
+            CoordinateOperation.from_epsg(1133),
+            CoordinateOperation.from_json_dict(node),
+        )
+    )
+    by_code = OperationRequest.parse("EPSG:1133")
+    by_name = OperationRequest.parse("ED50 to WGS 84 (1)")
+
+    assert same(kept(stated, by_code, again, altered), stated, by_code, altered)
+    assert same(kept(by_name, stated), by_name, stated)

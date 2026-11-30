@@ -220,6 +220,28 @@ def test_a_vertical_datum_ensemble_is_read_where_it_is_asked_for() -> None:
     assert parts.datums(in_a_compound, vertical_ensembles=True)[1] == ensemble
 
 
+@pytest.mark.parametrize(
+    ("definition", "datum_name", "vertical"),
+    [
+        (ED50_UTM31, "European Datum 1950", False),
+        (WGS84_3D, "World Geodetic System 1984 ensemble", False),
+        ("EPSG:7405", "Ordnance Survey of Great Britain 1936", True),
+        (MSL_HEIGHT, None, True),
+    ],
+    ids=["projected", "geographic 3D", "compound", "vertical"],
+)
+def test_a_position_is_on_the_datum_of_the_horizontal_crs(
+    definition: str, datum_name: str | None, vertical: bool
+) -> None:
+    """A vertical CRS gives no position, so none on any datum."""
+    given = CRS.from_user_input(definition)
+
+    found = parts.position_datum(given)
+
+    assert (None if found is None else found.name) == datum_name
+    assert parts.has_vertical(given) is vertical
+
+
 # --- which datums are one datum -----------------------------------------------
 
 
@@ -306,6 +328,17 @@ def test_a_namesake_with_another_prime_meridian_is_another_datum() -> None:
     assert not stated.within(registered)
     # NTF (Paris) states the same meridian in grads.
     assert datum("EPSG:4807").meridian == pytest.approx(2.33722917, rel=0, abs=1e-12)
+
+
+def test_two_crss_that_give_one_name_to_two_datums_are_told() -> None:
+    registered = CRS.from_epsg(7843)
+    from_paris = namesake(7843, prime_meridian=PARIS)
+
+    assert parts.namesakes(from_paris, registered) == (
+        "Geocentric Datum of Australia 2020",
+    )
+    assert parts.namesakes(registered, CRS.from_epsg(7844)) == ()
+    assert parts.namesakes(registered, CRS.from_user_input(WGS84_3D)) == ()
 
 
 def test_a_height_and_a_depth_of_one_datum_count_from_one_surface() -> None:

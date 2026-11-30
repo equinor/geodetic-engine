@@ -77,6 +77,7 @@ from geodetic_engine.geodesy.operation import (
     StatedOperation,
     base_authority,
     datum_operation_count,
+    distinct_requests,
     fully_requested,
     grid_usages,
     has_inverted_step,
@@ -1486,9 +1487,10 @@ def _resolve(
     candidate hands to a Helmert transformation as it stands. A candidate is
     then what is left for requests that are no operations of one part.
 
-    Several requests are a set, so one given twice is one request.
+    Several requests are a set, so one given twice is one request, also where
+    it is given by its code and by its name; see ``distinct_requests``.
     """
-    requests = _distinct(requests)
+    requests = distinct_requests(requests)
     if not requests:
         return _resolve_without_request(
             source, target, allow_any_operation=allow_any_operation
@@ -1546,25 +1548,6 @@ def _asked(requests: Sequence[OperationRequest]) -> str:
     """The requests as the subject of a message: what was requested."""
     named = ", ".join(str(request) for request in requests)
     return f"{named} {'was' if len(requests) == 1 else 'were'} requested"
-
-
-def _distinct(requests: tuple[OperationRequest, ...]) -> tuple[OperationRequest, ...]:
-    """The requests with each operation once, in the order first given.
-
-    A named operation is one by its code or its name, however the reference
-    was written. A stated one is one by its whole definition: two of one name
-    can differ in a parameter.
-    """
-    kept: dict[object, OperationRequest] = {}
-    for request in requests:
-        stated = request.definition
-        key: object = (
-            (request.auth_name, request.code, request.name)
-            if stated is None
-            else stated.to_json()
-        )
-        kept.setdefault(key, request)
-    return tuple(kept.values())
 
 
 def _halves(
@@ -2027,6 +2010,10 @@ def _from_transformer_group(
     Extent filtering and grid filtering are both turned off, so that an
     operation is not hidden merely because its grid is missing. A missing grid
     is then reported as a missing grid rather than as a missing operation.
+
+    A candidate that reads a vertical operation's position on another datum
+    than the operation's is passed over; see
+    ``_reads_positions_on_their_datum``.
     """
     with _proj_construction(source, target):
         group = TransformerGroup(
@@ -2048,11 +2035,64 @@ def _from_transformer_group(
                 if (request := _bound_operation(crs)) is not None
             ),
         )
-        if all(
-            request.is_satisfied_by(definition) for request in requests
-        ) and fully_requested(definition, authorized):
+        if (
+            all(request.is_satisfied_by(definition) for request in requests)
+            and fully_requested(definition, authorized)
+            and _reads_positions_on_their_datum(definition, source.crs, target.crs)
+        ):
             return transformer
     return None
+
+
+def _reads_positions_on_their_datum(
+    definition: dict[str, Any], source: CRS, target: CRS
+) -> bool:
+    """Whether a candidate reads each vertical operation's position on its datum.
+
+    PROJ workaround. Between a geographic CRS and a vertical one, PROJ offers
+    a geoid model whatever datum the geographic CRS is on, and reads the
+    model at the position as given: at ED50 coordinates for a model of
+    WGS 84, and 2.3 degrees west of the position where the CRS counts
+    longitude from Paris. Such a candidate names the operation requested and
+    nothing else, and is not that operation applied. See "PROJ reads a geoid
+    model at a position on any datum" in ``docs/workarounds.md``.
+
+    The datum the position is on is followed through the candidate from the
+    source CRS. An operation between two datums moves it, and a vertical
+    operation has to find it on the datum it reads positions on, where a
+    datum ensemble and a realisation of it are one, as they are to PROJ. From
+    a CRS that gives no position, the first such operation says which datum
+    the position given beside the height is on. Where the candidate ends, the
+    position has to be on the target's datum.
+    """
+    steps: list[tuple[dict[str, Any], CRS, CRS]] = []
+    for node in operation_nodes(definition):
+        if node.get("type") not in ("Transformation", "PointMotionOperation"):
+            continue
+        start, end = _node_crs(node, "source_crs"), _node_crs(node, "target_crs")
+        if start is not None and end is not None:
+            steps.append((node, start, end))
+    if not any(_parts.has_vertical(crs) for _, *ends in steps for crs in ends):
+        return True
+    position = _parts.position_datum(source)
+    for node, start, end in steps:
+        entry, exit_ = _parts.position_datum(start), _parts.position_datum(end)
+        if _parts.has_vertical(start) or _parts.has_vertical(end):
+            stated = _node_crs(node, "interpolation_crs")
+            reads = (
+                (None if stated is None else _parts.position_datum(stated))
+                or entry
+                or exit_
+            )
+            if reads is not None:
+                if position is None:
+                    position = reads
+                elif not position.same_as(reads):
+                    return False
+        if entry is not None and exit_ is not None and not entry.same_as(exit_):
+            position = exit_
+    wanted = _parts.position_datum(target)
+    return position is None or wanted is None or position.same_as(wanted)
 
 
 def _grids_of(request: OperationRequest) -> tuple[GridUsage, ...]:
@@ -2302,6 +2342,9 @@ def _conversion(
     the ensemble first, its coordinates unchanged, and the step is built
     there.
 
+    Two CRSs that state one datum name on two ellipsoids, or with two prime
+    meridians, are on two datums; see ``_parts.Datum.equals``.
+
     Args:
         source: The CRS the step runs from.
         target: The CRS the step runs to.
@@ -2319,6 +2362,13 @@ def _conversion(
             )
         source, target = (
             (restated, target) if published is source else (source, restated)
+        )
+    elif shared := _parts.namesakes(source, target):
+        raise OperationNotAvailableError(
+            f"applying {request} between {source.name!r} and {target.name!r} "
+            "would require an additional, unrequested datum change: they "
+            f"state {' and '.join(map(repr, shared))} on two ellipsoids, or "
+            "with two prime meridians, which makes it two datums"
         )
     return Transformer.from_crs(source, target, always_xy=True, allow_ballpark=False)
 
