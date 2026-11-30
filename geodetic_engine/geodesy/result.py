@@ -377,23 +377,7 @@ def _metadata_json_dict(
         "source_units": list(result.source_crs.axis_units),
         "target_axes": list(result.target_crs.axis_abbreviations),
         "target_units": list(result.target_crs.axis_units),
-        "operation": {
-            "requested": result.operation.requested,
-            "applied": result.operation.authority_code,
-            "name": result.operation.name,
-            "method": result.operation.method_name,
-            "accuracy_m": result.operation.accuracy,
-            "route": str(result.operation.route),
-            "steps": list(result.operation.steps),
-            "ballpark": result.operation.ballpark,
-            "requires_epoch": result.operation.requires_epoch,
-            "execution_direction": result.operation.execution_direction.value,
-            "bound_operations": list(result.operation.bound_operations),
-            "axis_order_corrected": result.operation.axis_order_corrected,
-            "definition": json.loads(result.operation.projjson)
-            if result.operation.projjson
-            else None,
-        },
+        "operation": _operation_json_dict(result.operation),
         "grids": [
             {
                 "name": grid.name,
@@ -408,4 +392,24 @@ def _metadata_json_dict(
         ],
         "pipeline": result.pipeline,
         "database_fingerprints": dict(result.database_fingerprints),
+    }
+
+
+def _operation_json_dict(operation: AppliedOperation) -> dict[str, Any]:
+    """An applied operation as plain data, the parts of a chain each the same."""
+    return {
+        "requested": operation.requested,
+        "applied": operation.authority_code,
+        "name": operation.name,
+        "method": operation.method_name,
+        "accuracy_m": operation.accuracy,
+        "route": str(operation.route),
+        "steps": list(operation.steps),
+        "ballpark": operation.ballpark,
+        "requires_epoch": operation.requires_epoch,
+        "execution_direction": operation.execution_direction.value,
+        "bound_operations": list(operation.bound_operations),
+        "axis_order_corrected": operation.axis_order_corrected,
+        "definition": json.loads(operation.projjson) if operation.projjson else None,
+        "parts": [_operation_json_dict(part) for part in operation.parts],
     }

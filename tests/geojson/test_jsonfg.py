@@ -315,6 +315,37 @@ def test_an_ad_hoc_compound_crs_converts_heights_between_datums() -> None:
     )
 
 
+def test_an_ad_hoc_compound_crs_changes_both_datums_by_two_operations() -> None:
+    """ED50 / UTM zone 31N with an EGM2008 height beside it, to WGS 84.
+
+    One operation for the position and one for the height, as a horizontal CRS
+    with a vertical CRS beside it needs when both change datum.
+    """
+    operations = ["EPSG:1133", "EPSG:3858"]
+    source = {
+        "type": "Point",
+        "coordinates": [443477.2022, 6596370.4707, 24.0745],
+        "coordRefSys": [URI.format(23031), URI.format(3855)],
+        "conformsTo": [JSONFG_CORE],
+    }
+
+    result = convert_geojson(source, "EPSG:4979", operation=operations)
+
+    joined = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:3855"),
+    )
+    expected = Transformation(joined, "EPSG:4979", operation=operations).transform(
+        (443477.2022, 6596370.4707, 24.0745)
+    )
+    assert result.document["coordinates"] == pytest.approx(
+        list(expected.coordinates[0]), abs=1e-9
+    )
+    assert result.document["coordinates"] == pytest.approx([2.0, 59.5, 70.0], abs=1e-4)
+    (applied,) = result.operations_applied
+    assert "ED50 to WGS 84 (1) + Inverse of WGS 84 to EGM2008 height (1)" in applied
+
+
 def test_a_three_dimensional_target_keeps_heights_in_json_fg() -> None:
     source = _collection(_feature(_point(9.0, 60.0, 100.0)))
     with pytest.raises(ValueError, match="three-dimensional"):

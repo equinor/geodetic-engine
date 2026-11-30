@@ -225,14 +225,17 @@ def test_operation_folded_into_a_compound_crs_is_recognised_in_reverse() -> None
 
 
 def test_two_operations_fused_into_one_step_can_both_be_named() -> None:
-    """A horizontal and a vertical operation fused into one step, named together.
+    """A horizontal and a vertical operation PROJ fuses into one step, named together.
 
     EPSG:4979 (WGS 84) to EPSG:6172 needs both a horizontal datum equivalence
     (EPSG:11028) and the vertical shift (EPSG:11559) already exercised above.
-    PROJ fuses the two into one unidentified step, joining their names with
-    " + ", since the compound target only needs each to touch part of it.
+    PROJ offers the two fused into one unidentified step, joining their names
+    with " + ", since the compound target only needs each to touch part of it.
     Naming only one would leave the other chosen without being asked for, so
-    ``operation=`` accepts a sequence naming every operation involved.
+    ``operation=`` accepts a sequence naming every operation involved, and
+    applies each to its own part of the CRSs; see
+    ``test_horizontal_and_vertical.py``. The fused step itself is still what
+    is applied when it is the candidate that is passed, see below.
     """
     transformation = Transformation(
         "EPSG:4979", "EPSG:6172", operation=["EPSG:11028", "EPSG:11559"]
@@ -482,6 +485,44 @@ def test_grids_are_reported_when_present() -> None:
     transformation = Transformation("EPSG:4979", "EPSG:3855", operation="EPSG:3858")
     assert [grid.name for grid in transformation.grids] == ["us_nga_egm08_25.tif"]
     assert all(grid.available for grid in transformation.grids)
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_a_missing_grid_is_named_for_one_operation_of_two(tmp_path: Path) -> None:
+    """A horizontal and a vertical operation applied together are each held to it.
+
+    The geoid model's grid is absent and the Helmert transformation beside it
+    reads none. The refusal is for the grid, not for the pair of operations,
+    which is in order.
+
+    Run in a fresh interpreter, as the stated NTv2 operation below is: what
+    the grid is named by depends on whether PROJ has opened it before.
+    """
+    script = (
+        "import sys\n"
+        "from geodetic_engine.geodesy import MissingGridError, Transformation\n"
+        "try:\n"
+        "    Transformation('EPSG:4979', 'EPSG:23031+3855',\n"
+        "                   operation=['EPSG:1133', 'EPSG:3858'])\n"
+        "except MissingGridError as error:\n"
+        "    print(error)\n"
+        "    sys.exit(0)\n"
+        "sys.exit('not refused')\n"
+    )
+    empty = tmp_path / "proj-no-grids"
+    empty.mkdir()
+    shutil.copy(installed_proj_db(), empty / "proj.db")
+
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PROJ_DATA": str(empty), "PROJ_NETWORK": "OFF"},
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "needs 1 grid file(s) that are not installed" in result.stdout
+    assert "egm2008" in result.stdout.lower()
 
 
 @pytest.fixture(scope="module")

@@ -198,7 +198,11 @@ class OperationRoute(StrEnum):
     """Selected from the candidates PROJ offers for the CRS pair."""
 
     CHAINED = "chained"
-    """Built from the requested operation, wrapped in same-datum conversions."""
+    """Built from the requested operation, wrapped in same-datum conversions.
+
+    Or from several, a horizontal and a vertical one, each applied to its own
+    part of the CRSs; see :attr:`AppliedOperation.parts`.
+    """
 
     BOUND = "bound"
     """Taken from the transformation a bound CRS carries in its own definition."""
@@ -247,7 +251,8 @@ class AppliedOperation:
         route: How the transformer was arrived at.
         ballpark: Whether the applied operation is a ballpark approximation.
         requires_epoch: Whether the applied operation reads the coordinate epoch.
-        steps: Names of the individual steps, for a concatenated operation.
+        steps: Names of the individual steps, for a concatenated operation;
+            for a chain of :attr:`parts`, their names in the order applied.
         execution_direction: Direction the raw operation definition is executed
             in, separate from any inversions already embedded by PROJ.
         bound_operations: References of the operations the CRSs themselves
@@ -263,6 +268,20 @@ class AppliedOperation:
             pipeline instead. When True, :meth:`to_wkt` returns None and
             :attr:`projjson` must not be replayed through PROJ; replay
             :attr:`~geodetic_engine.geodesy.result.TransformationResult.pipeline`.
+        parts: The operations applied one after the other, in that order,
+            when this package applied a horizontal and a vertical operation
+            each to its own part of the CRSs. Each is described by its own
+            definition, as published or stated, with its code, method and
+            accuracy, and with the direction it was applied in:
+            :attr:`execution_direction` is INVERSE for an operation run in
+            reverse, whose :attr:`name` then begins ``"Inverse of"``. Several
+            horizontal operations, the steps of a concatenated one, are one
+            entry, described as PROJ describes what it built of them. This
+            object then describes the chain: its :attr:`name` joins those of
+            the parts, its :attr:`accuracy` is their sum, and it has no code,
+            method or :attr:`projjson` of its own. Empty when one operation
+            was applied, and when the operations are those of a candidate
+            PROJ offers, whose steps PROJ may have fused into one.
     """
 
     requested: str | None
@@ -291,7 +310,8 @@ class AppliedOperation:
     back to PROJ in those cases silently applies that step forwards, or
     reproduces the transposition this package corrected; prefer
     :attr:`~geodetic_engine.geodesy.result.TransformationResult.pipeline`,
-    which is what actually ran.
+    which is what actually ran. Empty for a chain of several :attr:`parts`,
+    each of which has its own.
     """
 
     execution_direction: TransformDirection = TransformDirection.FORWARD
@@ -308,6 +328,9 @@ class AppliedOperation:
 
     axis_order_corrected: bool = False
     """Whether a corrected pipeline ran in place of PROJ's; see the class docstring."""
+
+    parts: tuple[AppliedOperation, ...] = ()
+    """The operations of a chain of several, in the order applied; see the class."""
 
     @property
     def authority_code(self) -> str | None:
@@ -339,7 +362,8 @@ class AppliedOperation:
             or when :attr:`axis_order_corrected` is True, since PROJ would run
             the exported operation with the axis order this package had to
             correct. Use :attr:`TransformationResult.pipeline` in those cases,
-            which states what actually ran.
+            which states what actually ran. None too for a chain of several
+            :attr:`parts`, which is no single operation; export each part.
 
         Example:
             >>> from geodetic_engine.geodesy import Transformation
@@ -997,15 +1021,14 @@ def parse_operations(
     """Parse one operation reference, or several, into requests.
 
     More than one is for the case where a single request cannot name the whole
-    operation: a compound target CRS needing a horizontal and a vertical
-    operation both pinned down, or a candidate that chains two datum
-    transformations to span the pair. PROJ fuses such pipelines into one
-    unidentified step, so naming just one part would leave the rest chosen
-    silently.
+    operation: a compound CRS whose position and height each change datum, by
+    a horizontal and a vertical operation, or a candidate that chains two
+    datum transformations to span the pair. Naming just one would leave the
+    rest unnamed, which is refused.
 
-    Several are a set, not a sequence: each request is later checked for
-    independently against whatever pipeline PROJ built, so the order they
-    are given in here does not affect which pipeline is accepted.
+    Several are a set, not a sequence: where each applies follows from the
+    CRSs it runs between, and each is checked for independently in what is
+    built, so the order they are given in here does not affect the result.
 
     Args:
         reference: A single operation reference, or an iterable of them (a
