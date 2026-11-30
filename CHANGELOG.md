@@ -52,7 +52,12 @@ All notable changes to this project are documented here. The format follows
   states, beside a change of horizontal datum. An operation is applied at a
   position on the datum it is published on by name, ellipsoid and prime
   meridian together, so not in a CRS that states a registered datum's name
-  on another ellipsoid or with another prime meridian.
+  on another ellipsoid or with another prime meridian. An operation between
+  two vertical CRSs reads its grid by longitude from Greenwich, also at a
+  position in a CRS that counts longitude from another prime meridian. A
+  geoid model whose steps move the position, as `EPSG:10675`, which is a
+  Helmert transformation, gives the height at the position as it stands,
+  and reversing the CRSs gives back the height that went in.
 - `AppliedOperation.parts` describes each operation of such a chain, in the
   order applied, with its code, method, accuracy and definition, and with
   `execution_direction` `INVERSE` where it was applied in reverse. The chain
@@ -117,7 +122,13 @@ All notable changes to this project are documented here. The format follows
   was one stated twice. An operation named by its code and by the name it is
   registered under, which is how a candidate from `available_operations`
   names a step PROJ built without a code, is one operation as well: a geoid
-  model named both ways was two to apply, and refused.
+  model named both ways was two to apply, and refused. So is an operation
+  stated exactly as the registry defines it beside its code or its name.
+- Between two CRSs that state one datum name on two ellipsoids, or with two
+  prime meridians, a transformation with no operation named is refused as
+  the change of datum it is, with `AmbiguousOperationError` (#42). Only the
+  names were compared, and PROJ was left to refuse it, as a conversion it
+  could not build.
 - A geoid model named between a geographic CRS of three dimensions and a
   vertical CRS is applied only where the geographic CRS is on the model's
   datum (#42). PROJ offers the model whatever datum that CRS is on, and reads

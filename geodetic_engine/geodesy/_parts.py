@@ -258,6 +258,25 @@ class VerticalOperation:
     steps: tuple[str, ...]
     projected: CRS | None = None
 
+    @property
+    def keeps_position(self) -> bool:
+        """Whether every step is known to leave the first two values as they are.
+
+        Not so for a geoid model that is a Helmert transformation, as
+        ``EPSG:10675``, BES2020 Saba to Saba height (1): its steps leave the
+        position on another datum, of which a vertical CRS keeps nothing.
+        """
+        return all(_changes_height_alone(step.split()) for step in self.steps)
+
+    @property
+    def between_heights(self) -> bool:
+        """Whether it runs between two vertical CRSs, with no geographic one.
+
+        PROJ then writes it no steps for a CRS of its own, and its steps read
+        longitude counted from Greenwich.
+        """
+        return not (self.reads.ellipsoidal or self.writes.ellipsoidal)
+
 
 @dataclass(frozen=True, slots=True)
 class VerticalStep:
@@ -400,19 +419,22 @@ def has_vertical(crs: CRS) -> bool:
     return any(part.type_name == _VERTICAL for part in crs.sub_crs_list or [crs])
 
 
-def namesakes(first: CRS, second: CRS) -> tuple[str, ...]:
+def namesakes(first: Sequence[Datum], second: Sequence[Datum]) -> tuple[str, ...]:
     """The names two CRSs both give a datum, where it is not one datum.
 
     One name on two ellipsoids, or with two prime meridians; see
     :meth:`Datum.equals`.
+
+    Args:
+        first: The datums of one CRS, as :func:`datums` reads them.
+        second: Those of the other.
     """
-    theirs = datums(second)
     return tuple(
         sorted(
             {
                 mine.name
-                for mine in datums(first)
-                for other in theirs
+                for mine in first
+                for other in second
                 if mine.name == other.name and not mine.equals(other)
             }
         )
@@ -682,6 +704,17 @@ def to_radians(steps: Sequence[str]) -> tuple[str, ...]:
 def without_no_operation(steps: Sequence[str]) -> tuple[str, ...]:
     """PROJ steps without those PROJ writes where there is nothing to do."""
     return tuple(step for step in steps if _NO_OPERATION not in step.split())
+
+
+def from_greenwich(meridian: float) -> str:
+    """The PROJ step that counts a longitude in radians from Greenwich.
+
+    Args:
+        meridian: The prime meridian the longitude is counted from, in
+            degrees east of Greenwich.
+    """
+    # PROJ's longlat needs an ellipsoid and does nothing with it.
+    return f"inv proj=longlat ellps=WGS84 pm={meridian!r}"
 
 
 def on_datum_of(crs: CRS, other: CRS) -> CRS | None:

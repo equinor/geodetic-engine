@@ -1065,12 +1065,14 @@ def distinct_requests(
 ) -> tuple[OperationRequest, ...]:
     """The requests with each operation once, in the order first given.
 
-    A code names one operation however the reference was written. A name
-    names the operation of a code given beside it that is registered under
-    that name, and the code is the one kept: of two operations registered
-    under one name, it says which. A stated operation is one by its whole
-    definition, since two of one name can differ in a parameter, and is not
-    the operation a code or a name looks up.
+    A code names one operation however the reference was written, and so does
+    an operation stated exactly as the registry defines it under the code it
+    carries. A name names the operation of such a request given beside it,
+    where that is registered under the name, and that request is the one
+    kept: of two operations registered under one name, it says which. Any
+    other stated operation is one by its whole definition: it need not agree
+    with what its code looks up, and two of one name can differ in a
+    parameter.
 
     Example:
         >>> given = parse_operations(
@@ -1079,32 +1081,70 @@ def distinct_requests(
         >>> [request.text for request in distinct_requests(given)]
         ['EPSG:3858', 'EPSG:1133']
     """
-    coded: dict[str, OperationRequest] = {}
-    # The registry is asked for a code's name only where a name is to be met.
-    if any(one.definition is None and one.name is not None for one in requests):
-        identity = database_identity()
-        for request in requests:
-            if request.definition is None and request.auth_name and request.code:
-                registered = _registered_operation_name(
-                    request.auth_name, request.code, identity
-                )
-                if registered is not None:
-                    coded.setdefault(_name_key(registered), request)
+    if len(requests) < 2:
+        return requests
+    identity = database_identity()
+    codes = [_registered_code(request, identity) for request in requests]
+    by_name = [
+        position
+        for position, request in enumerate(requests)
+        if codes[position] is None and request.definition is None and request.name
+    ]
+    named: dict[str, int] = {}
+    # The registry is asked for the name of a code only where a name is to be met.
+    if by_name:
+        for position, code in enumerate(codes):
+            registered = code and _registered_operation_name(*code, identity)
+            if registered:
+                named.setdefault(_name_key(registered), position)
 
-    kept: dict[tuple[str | None, ...], OperationRequest] = {}
-    for request in requests:
-        if request.definition is not None:
-            kept.setdefault(("stated", request.definition.to_json()), request)
-        elif request.name is None:
-            kept.setdefault(("code", request.auth_name, request.code), request)
+    kept: dict[tuple[str, ...], OperationRequest] = {}
+    for position, request in enumerate(requests):
+        chosen = position
+        if position in by_name:
+            chosen = named.get(_name_key(request.name or ""), position)
+        code, stated = codes[chosen], requests[chosen].definition
+        if code is not None:
+            key: tuple[str, ...] = ("code", *code)
+        elif stated is not None:
+            key = ("stated", stated.to_json())
         else:
-            name = _name_key(request.name)
-            by_code = coded.get(name)
-            if by_code is None:
-                kept.setdefault(("name", name), request)
-            else:
-                kept.setdefault(("code", by_code.auth_name, by_code.code), by_code)
+            key = ("name", _name_key(requests[chosen].name or ""))
+        kept.setdefault(key, requests[chosen])
     return tuple(kept.values())
+
+
+def _registered_code(
+    request: OperationRequest, identity: DatabaseIdentity
+) -> tuple[str, str] | None:
+    """The authority and code of the registered operation a request is for.
+
+    The code it names. For a stated operation, the code it carries, where its
+    definition is the one the registry gives under that code.
+    """
+    stated = request.definition
+    if stated is None:
+        if request.auth_name is None or request.code is None:
+            return None
+        return request.auth_name, request.code
+    carried = _identifier_of(stated.to_json_dict())
+    if carried is None:
+        return None
+    authority = _canonical_authority(carried[0], identity)
+    if _registered_definition(authority, carried[1], identity) != stated.to_json():
+        return None
+    return authority, carried[1]
+
+
+@lru_cache(maxsize=256)
+def _registered_definition(
+    auth_name: str, code: str, identity: DatabaseIdentity
+) -> str | None:
+    """The PROJJSON an authority registers a coordinate operation's code under."""
+    try:
+        return str(CoordinateOperation.from_authority(auth_name, code).to_json())
+    except CRSError:
+        return None
 
 
 def _name_key(name: str) -> str:

@@ -269,6 +269,16 @@ CASES = {
         (30.0, 45.0, 100.0),
         offered=False,
     ),
+    # BES2020 Saba to Saba height (1) is a Helmert transformation to the
+    # island's own ellipsoid, whose steps leave the position 110 m away.
+    # PROJ cannot build its candidates for the pair.
+    "a geoid model that moves the position": Case(
+        WGS84_3D,
+        "EPSG:10644",
+        ("EPSG:10648", "EPSG:10675"),
+        (-63.235, 17.635, 500.0),
+        offered=False,
+    ),
 }
 
 
@@ -766,6 +776,32 @@ def test_a_geoid_model_is_read_at_the_position_on_its_own_datum() -> None:
     # Read where it was read on the way out, to the half millimetre a Helmert
     # transformation comes back to, the height returns to a tenth of a micron.
     assert back[2] == pytest.approx(given.point[2], rel=0, abs=1e-7)
+
+
+def test_a_geoid_model_that_moves_the_position_is_undone_where_the_position_is() -> (
+    None
+):
+    """WGS 84 to BES2020 Saba + Saba height, and back.
+
+    The geoid model's steps are a Helmert transformation, and leave the
+    position on the island's own datum. A vertical CRS keeps no position, so
+    the chain puts it back as it was. Reversed from there, the steps gave a
+    height 7.7 mm from the one that went in: they undo the operation from
+    the position it left. The height is found at the position as it stands
+    instead, and the height goes out as the operations give it one by one.
+    """
+    given = CASES["a geoid model that moves the position"]
+    position = Transformation(WGS84_3D, "EPSG:10638", operation="EPSG:10648")
+    on_bes2020 = one(position, given.point)
+    (alone,) = transform(
+        "EPSG:10638", "EPSG:10642", [on_bes2020], operation="EPSG:10675"
+    ).coordinates
+
+    there = one(chain(given), given.point)
+    back = one(chain(given, reverse=True), there)
+
+    assert there == pytest.approx((*on_bes2020[:2], alone[0]), rel=0, abs=1e-9)
+    assert back == pytest.approx(given.point, rel=0, abs=1e-8)
 
 
 def test_a_helmert_transformation_is_given_the_height_at_that_point_of_the_chain() -> (
@@ -1736,7 +1772,8 @@ def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
     candidate from ``available_operations`` names a step PROJ built without
     a code. The name was a second geoid model to apply, where the height
     takes one, and the chain was refused. A name without its code beside it
-    is still the operation named.
+    is still the operation named. And an operation stated as the registry
+    defines it is the one its code and its name refer to.
     """
     given = CASES["geoid on the source's datum"]
     source, target = crs(given.source), crs(given.target)
@@ -1748,6 +1785,8 @@ def test_an_operation_named_by_its_code_and_by_its_name_is_named_once() -> None:
         [model, stated(1133), EGM2008],
         [ED50_TO_WGS84, horizontal, EGM2008, model],
         [stated(1133), model],
+        [stated(3858), EGM2008, ED50_TO_WGS84, stated(1133)],
+        [model, stated(3858), horizontal, stated(1133)],
     ):
         named = Transformation(source, target, operation=operations)
 
@@ -1869,6 +1908,62 @@ def test_a_geoid_model_is_read_where_a_change_of_meridian_puts_the_position() ->
         assert one(both, (0.0, 48.85, 100.0)) == pytest.approx(
             expected, rel=0, abs=1e-8
         )
+
+
+def test_a_change_between_namesake_datums_takes_a_named_operation() -> None:
+    """GDA2020 counted from Paris, to GDA2020 + AHD height, by AUSGeoid2020 alone.
+
+    The two CRSs state one datum name with two prime meridians. Their datum
+    names were all that was compared before a change of CRS went ahead with
+    no operation named, and it was PROJ, which calls its conversion of the
+    longitude a ballpark, that turned this one down. It is a change of datum
+    as any other, and the operation for it is asked for.
+    """
+    from_paris = namesake(7843, prime_meridian=PARIS)
+    counted_from_paris = crs(from_paris.to_json())
+    registered = crs(("EPSG:7844", "EPSG:5711"))
+
+    for model in (stated(8451), "EPSG:8451"):
+        for source, target in (
+            (counted_from_paris, registered),
+            (registered, counted_from_paris),
+        ):
+            with pytest.raises(
+                OperationNotAvailableError,
+                match="name the horizontal operation as well",
+            ) as refused:
+                Transformation(source, target, operation=model)
+            assert "with two prime meridians" in str(refused.value)
+
+    with pytest.raises(AmbiguousOperationError, match="with two prime meridians"):
+        Transformation(crs(from_paris.to_2d().to_json()), "EPSG:7844")
+
+
+def test_a_grid_between_two_heights_is_read_by_longitude_from_greenwich() -> None:
+    """NAD27 + NGVD29 height (ftUS) to NAD27 + NAVD88 height, by VERTCON.
+
+    EPSG:7974 runs between two vertical CRSs and states no CRS for the
+    position its grid is read at. PROJ's step for it reads longitude from
+    Greenwich, so from NAD27 counted from Paris the longitude is counted
+    from Greenwich first. The grid was read 2.3 degrees west of the
+    position, which was 5.6 cm out here.
+    """
+    point = (-95.0, 30.0, 32.8)
+    same_place = (point[0] - PARIS["longitude"], *point[1:])
+    counted_from_paris = namesake(4267, prime_meridian=PARIS).to_json()
+
+    def by_vertcon(horizontal: str) -> Transformation:
+        return Transformation(
+            crs((horizontal, "EPSG:5702")),
+            crs((horizontal, "EPSG:5703")),
+            operation="EPSG:7974",
+        )
+
+    expected = one(by_vertcon("EPSG:4267"), point)[2]
+    from_paris = by_vertcon(counted_from_paris)
+
+    assert one(from_paris, same_place)[2] == pytest.approx(expected, rel=0, abs=1e-9)
+    assert abs(one(from_paris, point)[2] - expected) > 0.005
 
 
 def test_a_geoid_model_to_a_height_alone_is_read_on_its_own_datum() -> None:

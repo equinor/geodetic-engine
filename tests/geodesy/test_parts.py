@@ -331,14 +331,16 @@ def test_a_namesake_with_another_prime_meridian_is_another_datum() -> None:
 
 
 def test_two_crss_that_give_one_name_to_two_datums_are_told() -> None:
-    registered = CRS.from_epsg(7843)
-    from_paris = namesake(7843, prime_meridian=PARIS)
+    registered = parts.datums(CRS.from_epsg(7843))
+    from_paris = parts.datums(namesake(7843, prime_meridian=PARIS))
 
     assert parts.namesakes(from_paris, registered) == (
         "Geocentric Datum of Australia 2020",
     )
-    assert parts.namesakes(registered, CRS.from_epsg(7844)) == ()
-    assert parts.namesakes(registered, CRS.from_user_input(WGS84_3D)) == ()
+    assert parts.namesakes(registered, parts.datums(CRS.from_epsg(7844))) == ()
+    assert (
+        parts.namesakes(registered, parts.datums(CRS.from_user_input(WGS84_3D))) == ()
+    )
 
 
 def test_a_height_and_a_depth_of_one_datum_count_from_one_surface() -> None:
@@ -794,6 +796,35 @@ def test_an_operation_to_a_vertical_crs_is_vertical_whatever_its_steps_do() -> N
 
     assert model.reads.ellipsoidal and model.writes.name == "Saba height"
     assert any("proj=helmert" in step.split() for step in model.steps)
+
+
+def test_an_operation_says_whether_its_steps_keep_the_position() -> None:
+    """A grid and an offset read it and leave it; a Helmert transformation moves it."""
+    assert vertical(3858).keeps_position
+    assert vertical(5438).keeps_position
+    assert not vertical(10675).keeps_position
+
+
+def test_an_operation_between_two_vertical_crss_reads_longitude_from_greenwich() -> (
+    None
+):
+    """VERTCON has no geographic CRS of its own; a geoid model has.
+
+    The step that counts a longitude from Greenwich adds the prime meridian
+    the longitude was counted from.
+    """
+    assert vertical(7970).between_heights
+    assert not vertical(3858).between_heights
+
+    counted = Transformer.from_pipeline(
+        "proj=pipeline step proj=unitconvert xy_in=deg xy_out=rad "
+        f"step {parts.from_greenwich(PARIS['longitude'])} "
+        "step proj=unitconvert xy_in=rad xy_out=deg"
+    )
+
+    assert counted.transform(0.0, 48.85) == pytest.approx(
+        (PARIS["longitude"], 48.85), rel=0, abs=1e-12
+    )
 
 
 # --- the order the operations run in ------------------------------------------

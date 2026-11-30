@@ -215,7 +215,7 @@ The list is a set. Where each operation applies follows from the CRSs it runs
 between, each runs forwards or in reverse as the transformation requires, and
 the order they are given in does not matter. An operation named twice is
 named once, also where it is named by its code and by the name it is
-registered under.
+registered under, or stated as the registry defines it beside either.
 
 For most such requests this package, and not PROJ, puts the pipeline
 together, from operations PROJ builds one by one.
@@ -358,9 +358,18 @@ A datum is the one an operation is published on by its name, its ellipsoid
 and its prime meridian together. A CRS that states the name of a registered
 datum on another ellipsoid, or with another prime meridian, is on another
 datum, and a geoid model of the registered one is not applied at its
-positions. That holds to a vertical CRS alone as well, where PROJ offers the
-model from a geographic CRS on any datum: the request is refused, and the
-position is transformed to a CRS on the model's datum first.
+positions. Going from one of the two to the other is a change of datum, and
+takes an operation named for it. That holds to a vertical CRS alone as well,
+where PROJ offers the model from a geographic CRS on any datum: the request
+is refused, and the position is transformed to a CRS on the model's datum
+first.
+
+A geoid model can be a transformation of all three values, as
+`EPSG:10675`, BES2020 Saba to Saba height (1), is a Helmert transformation
+to the island's own ellipsoid. The height it gives is taken, and the
+position is left as it was, since a vertical CRS has none. In reverse the
+height is the one that the model, run forwards from that position, takes to
+the height given, so that a height comes back as it went in.
 
 (time-dependent-transformations)=
 

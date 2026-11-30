@@ -1664,8 +1664,9 @@ def _from_parts(
             raise OperationNotAvailableError(
                 f"{_asked(requests)} for {_label(source)} to {_label(target)}, "
                 f"which leaves the change of horizontal datum from "
-                f"{_label(start)} to {_label(end)} unnamed; name the horizontal "
-                "operation as well"
+                f"{_label(start)} to {_label(end)} unnamed"
+                f"{_two_datums((halves[0].datum,), (halves[1].datum,))}; name "
+                "the horizontal operation as well"
             ) from error
         if order.three_dimensional and not _changes_height(leg):
             raise OperationNotAvailableError(
@@ -1809,12 +1810,27 @@ def _vertical_leg(
     An operation that interpolates in a projected CRS reads easting and
     northing there instead, and is given those.
 
+    An operation between two vertical CRSs has no steps for a CRS of its own,
+    and its steps read longitude counted from Greenwich. Where ``at`` counts
+    it from another prime meridian, it is counted from Greenwich first, or a
+    grid would be read that far east or west of the position.
+
+    An operation whose steps move the position, as a geoid model that is a
+    Helmert transformation does, is not undone by its steps reversed: those
+    would start from the position the steps left, which is not kept. Run in
+    reverse, the height is found at the position as it stands instead. The
+    steps reversed give a height close to it; the steps run forwards from
+    that height give the position they leave; and the steps reversed from
+    there, with the height to undo, give the height the operation takes to
+    it.
+
     Args:
         step: The operation and the direction it runs in.
         at: The CRS the position is in, as its parts.
         height: The height the third value is before the step.
     """
-    projected = step.operation.projected
+    operation = step.operation
+    projected = operation.projected
     conversion = Transformer.from_crs(
         at.horizontal.crs,
         at.geographic
@@ -1826,7 +1842,7 @@ def _vertical_leg(
     position = _pipeline_steps(conversion.definition)
     if position is None:
         raise OperationNotAvailableError(
-            f"{step.operation.label} reads a position that "
+            f"{operation.label} reads a position that "
             f"{_label(at.horizontal)} cannot be converted to in steps of one "
             "pipeline"
         )
@@ -1835,9 +1851,24 @@ def _vertical_leg(
         if projected is None
         else _parts.without_no_operation(position)
     )
-    core = list(step.operation.steps)
+    if projected is None and operation.between_heights and at.datum.meridian:
+        position.append(_parts.from_greenwich(at.datum.meridian))
+    core = list(operation.steps)
     if step.inverse:
-        core = [_inverted_step(one) for one in reversed(core)]
+        backwards = [_inverted_step(one) for one in reversed(core)]
+        core = (
+            backwards
+            if operation.keeps_position
+            else [
+                _HOLD_POSITION,
+                _HOLD_HEIGHT,
+                *backwards,
+                _RESTORE_POSITION,
+                *core,
+                _RESTORE_HEIGHT,
+                *backwards,
+            ]
+        )
     return [
         *_parts.height_steps(height, step.reads),
         _HOLD_POSITION,
@@ -1874,8 +1905,15 @@ def _resolve_without_request(
     WKT1 and ensemble representations can give equivalent frames different
     names. An empty request set admits a candidate only when every step is
     a conversion (or explicitly authorized by a bound CRS).
+
+    One name does not make one datum either: two CRSs that state it on two
+    ellipsoids, or with two prime meridians, are a datum change as well; see
+    ``_parts.Datum.equals``. PROJ builds a conversion of the longitude
+    between two prime meridians where a ballpark is allowed.
     """
-    if _datum_names(source.crs) != _datum_names(target.crs):
+    mine, theirs = _parts.datums(source.crs), _parts.datums(target.crs)
+    shared = _two_datums(mine, theirs)
+    if shared or {one.name for one in mine} != {one.name for one in theirs}:
         bound = _from_bound_crs(source, target)
         if bound is not None:
             return bound
@@ -1887,8 +1925,8 @@ def _resolve_without_request(
                 route=OperationRoute.TRANSFORMER_GROUP,
             )
         raise AmbiguousOperationError(
-            f"{_label(source)} to {_label(target)} involves a datum change; "
-            "every datum operation must be named explicitly. "
+            f"{_label(source)} to {_label(target)} involves a datum change"
+            f"{shared}; every datum operation must be named explicitly. "
             "allow_any_operation no longer "
             "permits automatic selection or ballpark results"
         )
@@ -2363,14 +2401,26 @@ def _conversion(
         source, target = (
             (restated, target) if published is source else (source, restated)
         )
-    elif shared := _parts.namesakes(source, target):
+    elif shared := _two_datums(_parts.datums(source), _parts.datums(target)):
         raise OperationNotAvailableError(
             f"applying {request} between {source.name!r} and {target.name!r} "
-            "would require an additional, unrequested datum change: they "
-            f"state {' and '.join(map(repr, shared))} on two ellipsoids, or "
-            "with two prime meridians, which makes it two datums"
+            f"would require an additional, unrequested datum change{shared}"
         )
     return Transformer.from_crs(source, target, always_xy=True, allow_ballpark=False)
+
+
+def _two_datums(first: Sequence[_parts.Datum], second: Sequence[_parts.Datum]) -> str:
+    """What to add to a message where two CRSs give one name to two datums.
+
+    Empty where they do not; see ``_parts.namesakes``.
+    """
+    shared = _parts.namesakes(first, second)
+    if not shared:
+        return ""
+    return (
+        f": they state {' and '.join(map(repr, shared))} on two ellipsoids, or "
+        "with two prime meridians, which makes it two datums"
+    )
 
 
 def _operation_ends(transformer: Transformer) -> tuple[CRS, CRS] | None:

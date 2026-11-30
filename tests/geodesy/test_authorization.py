@@ -191,21 +191,29 @@ def test_a_name_two_codes_are_registered_under_is_one_of_those_given() -> None:
     assert same(kept(deprecated, by_name), deprecated)
 
 
-def test_a_stated_operation_is_one_by_its_definition_and_not_by_a_code() -> None:
-    """Two of one name can differ in a parameter, and from what the code looks up."""
+def test_a_stated_operation_is_the_registered_one_only_where_it_is_identical() -> None:
+    """Stated as the registry defines it, it is what its code and its name refer to.
+
+    Altered in a parameter it is another operation, under the same code and
+    the same name, and it is kept beside them.
+    """
     registered = CoordinateOperation.from_epsg(1133)
     node = registered.to_json_dict()
     node["parameters"][0]["value"] = -88
-    stated, again, altered = (
+    stated, again, altered, altered_again = (
         OperationRequest.stated(operation)
         for operation in (
             registered,
             CoordinateOperation.from_epsg(1133),
+            CoordinateOperation.from_json_dict(node),
             CoordinateOperation.from_json_dict(node),
         )
     )
     by_code = OperationRequest.parse("EPSG:1133")
     by_name = OperationRequest.parse("ED50 to WGS 84 (1)")
 
-    assert same(kept(stated, by_code, again, altered), stated, by_code, altered)
-    assert same(kept(by_name, stated), by_name, stated)
+    assert same(kept(stated, by_code, again, altered), stated, altered)
+    assert same(kept(by_code, stated, by_name), by_code)
+    assert same(kept(by_name, stated), stated)
+    assert same(kept(by_name, altered, altered_again), by_name, altered)
+    assert same(kept(stated), stated)

@@ -169,8 +169,10 @@ them:
 | `push v_1 v_2` and `pop v_1 v_2` | Around a vertical operation. The position is set aside and put back, so the operation reads it and cannot move it |
 | `push v_3` and `pop v_3` | Around the horizontal operations. The height is held, so they are given it and cannot change it. When it runs, the package keeps the height itself and puts it back |
 | `unitconvert xy_in=deg xy_out=rad`, and back | A vertical operation's own steps read the position in radians |
+| `longlat pm=...`, inverted, and back | Before an operation between two vertical CRSs, at a position whose longitude does not count from Greenwich, which is where the operation's steps count it from |
 | `unitconvert z_in=... z_out=...` | A height in another unit, such as feet |
 | `axisswap order=1,2,-3` | A depth as a height, or back |
+| The operation's steps three times, with a `push` and `pop` of the position and of the height between them | A vertical operation whose steps move the position, run in reverse. Reversed, forwards and reversed again, they give the height at the position as it stands |
 
 ```{code-cell} python
 print(both.operation.route)
