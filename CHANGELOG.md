@@ -27,6 +27,15 @@ All notable changes to this project are documented here. The format follows
   envelope described by `listing_schema()`. Deprecated operations, which PROJ
   never offers, can now be listed.
 
+### Fixed
+
+- A CRS on a datum ensemble is read as on the ensemble also where PROJ has
+  built it with a datum in the ensemble's place, which PROJ does for every
+  CRS on an ensemble once it has identified one given as PROJJSON. A stated
+  operation was then refused as an unrequested datum change, depending on
+  what the process had been asked before. See "PROJ turns a datum ensemble
+  into a datum" in `docs/workarounds.md`.
+
 ## 0.3.1 - 2026-11-09
 
 ### Fixed

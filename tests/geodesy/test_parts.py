@@ -10,6 +10,11 @@ values a chain built from these decisions gives are held to in
 
 from __future__ import annotations
 
+import json
+import subprocess
+import sys
+from typing import Any
+
 import pytest
 from pyproj import CRS, Transformer
 from pyproj.crs import CompoundCRS, CoordinateOperation
@@ -280,6 +285,208 @@ def test_an_operations_vertical_crs_is_restated_on_a_vertical_ensemble() -> None
     assert parts.on_datum_of(realisation, CRS.from_epsg(10484)) is None
     # A vertical CRS is restated for a vertical one, not for a part of another.
     assert parts.on_datum_of(realisation, CRS.from_epsg(7416)) is None
+
+
+# --- a datum PROJ has built in an ensemble's place ----------------------------
+
+# ETRS89 as a client states it in PROJJSON. PROJ reads the ensemble out of the
+# text, without building EPSG:6258 from the registry.
+ETRS89_STATED = {
+    "type": "GeographicCRS",
+    "name": "ETRS89",
+    "datum_ensemble": {
+        "name": "European Terrestrial Reference System 1989 ensemble",
+        "members": [
+            {"name": "European Terrestrial Reference Frame 1989"},
+            {"name": "European Terrestrial Reference Frame 1990"},
+        ],
+        "ellipsoid": {
+            "name": "GRS 1980",
+            "semi_major_axis": 6378137,
+            "inverse_flattening": 298.257222101,
+        },
+        "accuracy": "0.1",
+        "id": {"authority": "EPSG", "code": 6258},
+    },
+    "coordinate_system": {
+        "subtype": "ellipsoidal",
+        "axis": [
+            {
+                "name": "Geodetic latitude",
+                "abbreviation": "Lat",
+                "direction": "north",
+                "unit": "degree",
+            },
+            {
+                "name": "Geodetic longitude",
+                "abbreviation": "Lon",
+                "direction": "east",
+                "unit": "degree",
+            },
+        ],
+    },
+    "id": {"authority": "EPSG", "code": 4258},
+}
+
+# What an interpreter of its own finds once PROJ has identified that CRS. This
+# package re-points PROJ on a thread's first call, which empties what PROJ
+# holds, so that call comes first. The end of the stated operation has been
+# through WKT, as every operation's ends have when they are read.
+ONCE_PROJ_HAS_IDENTIFIED_IT = """
+import json, sys, warnings
+warnings.simplefilter("ignore")
+from pyproj import CRS, Transformer
+from pyproj.crs import CoordinateOperation
+from geodetic_engine._referencing.database import database_identity
+from geodetic_engine.geodesy import Transformation
+from geodetic_engine.geodesy import _parts as parts
+from geodetic_engine.geodesy.errors import OperationNotAvailableError
+
+database_identity()
+CRS.from_json_dict(json.loads(sys.argv[1])).to_authority(min_confidence=100)
+built = CRS.from_epsg(4937)
+stated = Transformer.from_pipeline(
+    CoordinateOperation.from_epsg(1149).to_json(), always_xy=True
+)
+end = CRS.from_wkt(stated.source_crs.to_wkt())
+(read,) = parts.datums(built)
+(of_end,) = parts.datums(end)
+chain = Transformation(
+    "EPSG:7405", "EPSG:4937", operation=["EPSG:11509", "EPSG:11879"]
+)
+try:
+    Transformation("EPSG:4273", "EPSG:10875", operation="EPSG:1653")
+    refused = None
+except OperationNotAvailableError as error:
+    refused = str(error)
+print(json.dumps({
+    "built": [built.datum.type_name, built.datum.name],
+    "read": [read.name, len(read.members)],
+    "end": [end.datum.type_name, end.datum.to_json_dict().get("id")],
+    "of_end": [of_end.name, len(of_end.members)],
+    "point": chain.transform([(530000.0, 180000.0, 20.0)]).coordinates[0],
+    "refused": refused,
+}))
+"""
+
+
+@pytest.fixture(scope="module")
+def once_identified() -> dict[str, Any]:
+    result = subprocess.run(
+        [sys.executable, "-c", ONCE_PROJ_HAS_IDENTIFIED_IT, json.dumps(ETRS89_STATED)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    found: dict[str, Any] = json.loads(result.stdout)
+    return found
+
+
+def test_proj_still_turns_a_datum_ensemble_into_a_datum(
+    once_identified: dict[str, Any],
+) -> None:
+    """EPSG:4937, built after PROJ identified ETRS89 from PROJJSON, has no ensemble.
+
+    The day PROJ builds it on the ensemble whatever it identified before, this
+    fails, and reading a datum by its identifier can go. See "PROJ turns a
+    datum ensemble into a datum" in ``docs/workarounds.md``.
+    """
+    assert once_identified["built"] == [
+        "Geodetic Reference Frame",
+        "European Terrestrial Reference System 1989",
+    ]
+
+
+def test_a_crs_proj_built_without_its_ensemble_is_read_as_on_it(
+    once_identified: dict[str, Any],
+) -> None:
+    """By the identifier its datum states, and without one by an equivalent CRS."""
+    ensemble = datum(ETRS89)
+
+    assert once_identified["read"] == [ensemble.name, len(ensemble.members)]
+    assert once_identified["end"] == ["Geodetic Reference Frame", None]
+    assert once_identified["of_end"] == [ensemble.name, len(ensemble.members)]
+
+
+def test_what_proj_was_asked_before_does_not_decide_what_an_operation_applies_to(
+    once_identified: dict[str, Any],
+) -> None:
+    """OSTN15 and OSGM15, on a realisation of ETRS89, into EPSG:4937 all the same.
+
+    And an operation that ends on the ensemble is no more applied to a CRS on
+    a realisation in that state than in any other.
+    """
+    assert once_identified["point"] == pytest.approx(
+        (-0.12832889, 51.50399216, 65.5444), rel=0, abs=5e-5
+    )
+    assert "additional, unrequested datum change" in once_identified["refused"]
+
+
+def on_a_plain_datum(
+    semi_major: float, *, identified: bool, east_first: bool = False
+) -> CRS:
+    """A geographic CRS on "World Geodetic System 1984" stated as a datum."""
+    latitude = {
+        "name": "Geodetic latitude",
+        "abbreviation": "Lat",
+        "direction": "north",
+        "unit": "degree",
+    }
+    longitude = {
+        "name": "Geodetic longitude",
+        "abbreviation": "Lon",
+        "direction": "east",
+        "unit": "degree",
+    }
+    stated: dict[str, Any] = {
+        "type": "GeodeticReferenceFrame",
+        "name": "World Geodetic System 1984",
+        "ellipsoid": {
+            "name": "WGS 84",
+            "semi_major_axis": semi_major,
+            "inverse_flattening": 298.257223563,
+        },
+    }
+    if identified:
+        stated["id"] = {"authority": "EPSG", "code": 6326}
+    return CRS.from_json_dict(
+        {
+            "type": "GeographicCRS",
+            "name": "WGS 84 as stated",
+            "datum": stated,
+            "coordinate_system": {
+                "subtype": "ellipsoidal",
+                "axis": [longitude, latitude] if east_first else [latitude, longitude],
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("identified", "east_first"),
+    [(True, False), (False, False), (False, True)],
+    ids=["its identifier", "its name", "its name, the axes as an operation's"],
+)
+def test_a_plain_datum_the_registry_defines_as_an_ensemble_is_read_as_it(
+    identified: bool, east_first: bool
+) -> None:
+    """As PROJ writes WGS 84 in that state, and as software older than ensembles did."""
+    stated = on_a_plain_datum(6378137, identified=identified, east_first=east_first)
+
+    assert stated.datum.type_name == "Geodetic Reference Frame"
+    assert parts.datums(stated) == (datum(WGS84),)
+
+
+@pytest.mark.parametrize("identified", [True, False], ids=["identifier", "name"])
+def test_an_identifier_or_a_name_does_not_make_another_ellipsoid_the_ensemble(
+    identified: bool,
+) -> None:
+    """The registry's word is taken for the datum it defines, not for this one."""
+    (found,) = parts.datums(on_a_plain_datum(6378000, identified=identified))
+
+    assert found.name == "World Geodetic System 1984"
+    assert not found.members
 
 
 # --- what an operation changes ------------------------------------------------

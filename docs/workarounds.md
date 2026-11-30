@@ -21,6 +21,7 @@ Each issue links to its full entry below.
 | [`always_xy` leaves an axis swap at a vertical end](#always_xy-leaves-an-axis-swap-at-a-vertical-end) | Detects the leftover swap and transposes the values first |
 | [`always_xy` leaves an engineering CRS in declared order](#always_xy-leaves-an-engineering-crs-in-declared-order) | Adds the missing axis swap to the pipeline |
 | [PROJ reads a Similarity transformation's ordinates in declared axis order](#proj-reads-a-similarity-transformations-ordinates-in-declared-axis-order) | Picks the reading that lands inside the area of use |
+| [PROJ turns a datum ensemble into a datum](#proj-turns-a-datum-ensemble-into-a-datum) | Reads such a datum as the ensemble the registry defines |
 | [A bound CRS looked up by code comes back unbound](#a-bound-crs-looked-up-by-code-comes-back-unbound) | Rebuilds the bound CRS from its stored definition |
 | [A bound CRS cannot carry a concatenated operation](#a-bound-crs-cannot-carry-a-concatenated-operation) | Collapses a chain of Helmert steps into one, checked to 1 mm |
 | [A parts-per-billion scale is exported unconverted in a bound CRS](#a-parts-per-billion-scale-is-exported-unconverted-in-a-bound-crs) | Restates every scale in ppm before embedding |
@@ -187,6 +188,56 @@ Remove when
   `tests/geodesy/test_engineering_axes.py` fails the day EPSG restates it.
   The origin is still stated easting-first and PROJ still reads it in
   declared order.
+
+### PROJ turns a datum ensemble into a datum
+
+Symptom
+: After a CRS on a datum ensemble has been given as PROJJSON, `EPSG:4258`
+  and every other CRS PROJ builds on that ensemble has a datum in the
+  ensemble's place: "European Terrestrial Reference System 1989", a geodetic
+  reference frame without realisations, where it had "European Terrestrial
+  Reference System 1989 ensemble". An operation stated between CRSs that
+  still have the ensemble was then refused as an unrequested datum change,
+  and an operation published on a realisation would not be applied to a CRS
+  on the ensemble. Which of two requests came first decided it, in one
+  process, until the search path was set again.
+
+Cause
+: PROJ keeps the datums and the ensembles it has built from the registry,
+  each under its code. Identifying a CRS, comparing two with `==` and
+  writing one as WKT1 all turn an ensemble into a datum, and where PROJ has
+  not yet built that ensemble from the registry, the datum is kept under the
+  ensemble's code. A CRS built from the registry afterwards is given it. A
+  CRS read from PROJJSON has an ensemble PROJ did not build from the
+  registry, so identifying it is enough: `CRS.from_json(...)`,
+  `to_authority()`, then `CRS.from_epsg(4258)`.
+
+What the package does
+: Reads a datum that is no ensemble as the ensemble the registry defines,
+  on evidence. A datum PROJ built from the registry states the ensemble's
+  identifier, and the registry, asked for that identifier, still answers
+  with the ensemble and its realisations; it is believed where the ellipsoid
+  is the datum's own. A datum without an identifier, as a CRS has it once it
+  has been through WKT, is read as the ensemble the registry lists under its
+  name where its CRS is equivalent to a geographic CRS registered on that
+  ensemble. That is the comparison a CRS from WKT1, which cannot state an
+  ensemble, was already held to; the name only proposes the ensemble, as
+  PROJ's identification of the CRS proposes one.
+
+Code
+: `_datum`, `_ensemble_under` and `_ensemble_named` in
+  `geodetic_engine/geodesy/_parts.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: `test_proj_still_turns_a_datum_ensemble_into_a_datum` in
+  `tests/geodesy/test_parts.py` fails because PROJ builds `EPSG:4937` on the
+  ensemble whatever was identified before. `_ensemble_under` and the reading
+  of the registered CRS's datum through it can then go. `_ensemble_named`
+  also serves a CRS from WKT1 that PROJ identifies as another, and stays.
+  PROJ still turns the ensemble into a datum.
 
 ### A bound CRS looked up by code comes back unbound
 

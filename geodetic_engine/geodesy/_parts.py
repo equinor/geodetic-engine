@@ -20,11 +20,17 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from pyproj import CRS
+from pyproj.crs import Datum as RegisteredDatum
+from pyproj.crs import Ellipsoid
+from pyproj.database import query_geodetic_crs_from_datum
+from pyproj.enums import PJType
 from pyproj.exceptions import CRSError
 
+from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
 from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.operation import _VISUALIZATION_SUFFIX
@@ -251,11 +257,14 @@ class Plan:
 def datums(crs: CRS) -> tuple[Datum, ...]:
     """The datum of each CRS a CRS is built on, a compound CRS's parts in order.
 
-    WKT1 cannot represent ensembles. A plain geodetic datum is read as a
-    registered ensemble only when its geographic CRS is equivalent to that
-    registry definition. The registry lookup only proposes a candidate; its
-    confidence score does not establish equivalence. A name suffix is not
-    evidence that two frames are interchangeable.
+    WKT1 cannot represent ensembles, and PROJ at times builds a CRS with a
+    datum in an ensemble's place. A plain geodetic datum is read as a
+    registered ensemble when it states that ensemble's identifier on the
+    ensemble's ellipsoid, or when its geographic CRS is equivalent to a
+    registry definition on the ensemble. A registry lookup only proposes a
+    candidate; its confidence score does not establish equivalence. A name
+    suffix is not evidence that two frames are interchangeable. See
+    ``_datum``.
 
     A vertical CRS on a datum ensemble, such as DVR90 height, has no datum
     here: pyproj reports none for it. What a height counts from is read by
@@ -594,36 +603,167 @@ def projected_on(projected: CRS, geographic: CRS) -> CRS:
 
 
 def _datum(part: CRS, datum: Any) -> Datum:
-    """The datum of a single CRS, a WKT1 one read as its registered ensemble."""
-    definition = datum
-    geographic = part.geodetic_crs
-    if (
-        datum.type_name == "Geodetic Reference Frame"
-        and geographic is not None
-        and geographic.is_geographic
-    ):
-        horizontal = geographic.to_2d()
-        if identified := horizontal.to_authority(auth_name="EPSG", min_confidence=0):
-            registered = CRS.from_authority(*identified).to_2d()
-            ensemble = registered.datum
-            if (
-                ensemble is not None
-                and ensemble.type_name == _ENSEMBLE
-                and horizontal.equals(registered, ignore_axis_order=True)
-            ):
-                definition = ensemble
-    members = (
-        _members(definition.to_json_dict())
-        if definition.type_name == _ENSEMBLE
-        else frozenset()
-    )
+    """The datum of a single CRS, a WKT1 one read as its registered ensemble.
+
+    WKT1 cannot state an ensemble, and PROJ at times builds a CRS with a
+    datum in the ensemble's place; see ``_ensemble_under``. Either way a
+    plain datum is read as a registered ensemble only on evidence: its own
+    identifier, or a geographic CRS registered on the ensemble that the
+    CRS's own is equivalent to. PROJ's identification of the CRS proposes
+    one, and so does the registry under the datum's name.
+    """
     ellipsoid = part.ellipsoid
     figure = (
         None
         if ellipsoid is None
         else (float(ellipsoid.semi_major_metre), float(ellipsoid.inverse_flattening))
     )
-    return Datum(str(definition.name), members, figure)
+    found = _ensemble_under(datum, figure)
+    geographic = part.geodetic_crs
+    plain = found is None and datum.type_name == "Geodetic Reference Frame"
+    if plain and geographic is not None and geographic.is_geographic:
+        horizontal = geographic.to_2d()
+        if identified := horizontal.to_authority(auth_name="EPSG", min_confidence=0):
+            listed = CRS.from_authority(*identified)
+            registered = listed.to_2d()
+            # Of the CRS as listed: reduced to two dimensions, its datum no
+            # longer states the identifier ``_ensemble_under`` reads.
+            ensemble = listed.datum
+            stated = (
+                None
+                if ensemble is None
+                else (str(ensemble.name), _members(ensemble.to_json_dict()))
+                if ensemble.type_name == _ENSEMBLE
+                else _ensemble_under(ensemble, figure)
+            )
+            if stated is not None and horizontal.equals(
+                registered, ignore_axis_order=True
+            ):
+                found = stated
+        if found is None:
+            found = _ensemble_named(horizontal, datum, figure)
+    if found is None:
+        found = (
+            str(datum.name),
+            _members(datum.to_json_dict())
+            if datum.type_name == _ENSEMBLE
+            else frozenset(),
+        )
+    return Datum(*found, figure)
+
+
+def _ensemble_under(
+    datum: Any, figure: tuple[float, float] | None
+) -> tuple[str, frozenset[str]] | None:
+    """The ensemble the registry defines under a plain datum's own identifier.
+
+    PROJ workaround. Once PROJ has identified a CRS on a datum ensemble that
+    it had not yet built from the registry, as one stated in PROJJSON, it
+    builds every later CRS on that ensemble with a datum in its place: of
+    the ensemble's name without "ensemble", with the ensemble's identifier
+    and without its members. EPSG:4258 is then on "European Terrestrial
+    Reference System 1989", and no operation on a realisation of ETRS89 is
+    known to apply to it. The registry still answers for the identifier, so
+    it is asked, and believed where the ellipsoid is the datum's own. See
+    "PROJ turns a datum ensemble into a datum" in ``docs/workarounds.md``.
+
+    Returns:
+        The ensemble's name and the names of its realisations, or None when
+        the datum is an ensemble already, states no identifier, or states
+        one the registry does not define as an ensemble on its ellipsoid.
+    """
+    if datum.type_name == _ENSEMBLE:
+        return None
+    identifier = _identifier(datum)
+    if identifier is None:
+        return None
+    registered = _registered_ensemble(*identifier, database_identity())
+    if registered is None or not _same_figure(registered[2], figure):
+        return None
+    return registered[0], registered[1]
+
+
+def _ensemble_named(
+    horizontal: CRS, datum: Any, figure: tuple[float, float] | None
+) -> tuple[str, frozenset[str]] | None:
+    """The ensemble the registry lists under a plain datum's name, if it is that.
+
+    For a datum that states no identifier, on a CRS that PROJ identifies as
+    nothing or as another: the ends of an operation, whose axes PROJ has put
+    in another order, come so, and with PROJ's datum in the ensemble's place
+    where PROJ built them in that state (see ``_ensemble_under``).
+
+    The name is not the evidence. It proposes the ensemble, as PROJ's
+    identification proposes a CRS, and the datum is read as that ensemble
+    only where its CRS is equivalent to a geographic CRS registered on it.
+
+    Args:
+        horizontal: The geographic 2D CRS on the datum.
+        datum: The datum, which is no ensemble.
+        figure: Its ellipsoid's semi-major axis and inverse flattening.
+    """
+    identity = database_identity()
+    identifier = _listed_under(str(datum.name), identity)
+    if identifier is None:
+        return None
+    registered = _registered_ensemble(*identifier, identity)
+    if registered is None or not _same_figure(registered[2], figure):
+        return None
+    for candidate in query_geodetic_crs_from_datum(
+        None, *identifier, PJType.GEOGRAPHIC_2D_CRS
+    ):
+        if horizontal.equals(candidate, ignore_axis_order=True):
+            return registered[0], registered[1]
+    return None
+
+
+def _identifier(datum: Any) -> tuple[str, str] | None:
+    """The authority and code a datum states for itself."""
+    stated = datum.to_json_dict().get("id")
+    if not isinstance(stated, dict):
+        return None
+    return str(stated.get("authority")), str(stated.get("code"))
+
+
+@lru_cache(maxsize=512)
+def _listed_under(name: str, identity: DatabaseIdentity) -> tuple[str, str] | None:
+    """The identifier of the datum or ensemble the registry lists under a name."""
+    try:
+        return _identifier(RegisteredDatum.from_name(name))
+    except CRSError:
+        return None
+
+
+@lru_cache(maxsize=256)
+def _registered_ensemble(
+    authority: str, code: str, identity: DatabaseIdentity
+) -> tuple[str, frozenset[str], tuple[float, float] | None] | None:
+    """A registered datum ensemble's name, realisations and ellipsoid.
+
+    None for a code that is no datum ensemble in the active database, which
+    ``identity`` keys the answer to.
+    """
+    try:
+        registered = RegisteredDatum.from_authority(authority, code)
+    except CRSError:
+        return None
+    if registered.type_name != _ENSEMBLE:
+        return None
+    stated = registered.to_json_dict()
+    figure: tuple[float, float] | None = None
+    # pyproj reports no ellipsoid for an ensemble, which states one itself.
+    if isinstance(stated.get("ellipsoid"), dict):
+        try:
+            ellipsoid = Ellipsoid.from_json_dict(
+                {"type": "Ellipsoid", **stated["ellipsoid"]}
+            )
+        except CRSError:
+            return None
+        figure = (
+            float(ellipsoid.semi_major_metre),
+            float(ellipsoid.inverse_flattening),
+        )
+    return str(registered.name), _members(stated), figure
 
 
 def _members(ensemble: dict[str, Any]) -> frozenset[str]:
