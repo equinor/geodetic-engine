@@ -151,3 +151,44 @@ def test_modified_fused_pipeline_is_not_authorized() -> None:
         "multiplier=1", "multiplier=2"
     )
     assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def test_proj_still_turns_a_datum_ensemble_into_a_datum() -> None:
+    """Canary: PROJ downgrades EPSG:4258's ensemble after identifying PROJJSON."""
+    import subprocess
+    import sys
+
+    script = (
+        "from pyproj import CRS\n"
+        "from geodetic_engine.geodesy import _datum\n"
+        "text = CRS.from_epsg(4258).to_json()\n"
+        "CRS.from_json(text).to_authority()\n"
+        "degraded = CRS.from_epsg(4258)\n"
+        "recovered = _datum.datums(degraded)[0]\n"
+        "print(degraded.datum.type_name)\n"
+        "print(recovered.name)\n"
+        "print('ETRS89-NOR [EUREF89]' in recovered.members)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = completed.stdout.strip().splitlines()
+    assert lines[0] == "Geodetic Reference Frame"
+    assert lines[1] == "European Terrestrial Reference System 1989 ensemble"
+    assert lines[2] == "True"
+
+
+def test_realisation_operation_applies_to_ensemble_crs() -> None:
+    result = Transformation("EPSG:27700", "EPSG:4258", operation="EPSG:11509").transform(
+        (530000.0, 180000.0)
+    )
+    assert result.coordinates[0] == pytest.approx((-0.12832889, 51.50399216), abs=1e-7)
+
+
+def test_geoid_model_on_wrong_datum_is_refused() -> None:
+    with pytest.raises(OperationNotAvailableError):
+        Transformation("EPSG:4230", "EPSG:3855", operation="EPSG:3858")
+

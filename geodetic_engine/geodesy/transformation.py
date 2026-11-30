@@ -52,6 +52,8 @@ from geodetic_engine._referencing.database import (
     database_fingerprints,
     database_identity,
 )
+from geodetic_engine._referencing.projjson import operation_nodes
+from geodetic_engine.geodesy import _datum
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
@@ -1447,13 +1449,10 @@ def _resolve_without_request(
     *,
     allow_any_operation: bool,
 ) -> _Pipeline:
-    """Resolve conversions or bound operations, refusing unrequested datum shifts.
-
-    WKT1 and ensemble representations can give equivalent frames different
-    names. An empty request set admits a candidate only when every step is
-    a conversion (or explicitly authorized by a bound CRS).
-    """
-    if _datum_names(source.crs) != _datum_names(target.crs):
+    """Resolve conversions or bound operations, refusing unrequested datum shifts."""
+    mine, theirs = _datum.datums(source.crs), _datum.datums(target.crs)
+    shared = _two_datums(mine, theirs)
+    if shared or {one.name for one in mine} != {one.name for one in theirs}:
         bound = _from_bound_crs(source, target)
         if bound is not None:
             return bound
@@ -1465,8 +1464,8 @@ def _resolve_without_request(
                 route=OperationRoute.TRANSFORMER_GROUP,
             )
         raise AmbiguousOperationError(
-            f"{_label(source)} to {_label(target)} involves a datum change; "
-            "every datum operation must be named explicitly. "
+            f"{_label(source)} to {_label(target)} involves a datum change"
+            f"{shared}; every datum operation must be named explicitly. "
             "allow_any_operation no longer "
             "permits automatic selection or ballpark results"
         )
@@ -1609,11 +1608,47 @@ def _from_transformer_group(
                 if (request := _bound_operation(crs)) is not None
             ),
         )
-        if all(
-            request.is_satisfied_by(definition) for request in requests
-        ) and fully_requested(definition, authorized):
+        if (
+            all(request.is_satisfied_by(definition) for request in requests)
+            and fully_requested(definition, authorized)
+            and _reads_positions_on_their_datum(definition, source.crs, target.crs)
+        ):
             return transformer
     return None
+
+
+def _reads_positions_on_their_datum(
+    definition: dict[str, Any], source: CRS, target: CRS
+) -> bool:
+    """Ensure every vertical step in a PROJ candidate reads positions on its datum."""
+    steps: list[tuple[dict[str, Any], CRS, CRS]] = []
+    for node in operation_nodes(definition):
+        if node.get("type") not in ("Transformation", "PointMotionOperation"):
+            continue
+        start, end = _node_crs(node, "source_crs"), _node_crs(node, "target_crs")
+        if start is not None and end is not None:
+            steps.append((node, start, end))
+    if not any(_datum.has_vertical(crs) for _, *ends in steps for crs in ends):
+        return True
+    position = _datum.position_datum(source)
+    for node, start, end in steps:
+        entry, exit_ = _datum.position_datum(start), _datum.position_datum(end)
+        if _datum.has_vertical(start) or _datum.has_vertical(end):
+            stated = _node_crs(node, "interpolation_crs")
+            reads = (
+                (None if stated is None else _datum.position_datum(stated))
+                or entry
+                or exit_
+            )
+            if reads is not None:
+                if position is None:
+                    position = reads
+                elif not position.same_as(reads):
+                    return False
+        if entry is not None and exit_ is not None and not entry.same_as(exit_):
+            position = exit_
+    wanted = _datum.position_datum(target)
+    return position is None or wanted is None or position.same_as(wanted)
 
 
 def _grids_of(request: OperationRequest) -> tuple[GridUsage, ...]:
@@ -1679,31 +1714,55 @@ def _from_operation(
         )
     op_source, op_target = ends
 
-    if _datum_names(source.crs) & _datum_names(op_source):
-        direction = TransformDirection.FORWARD
-        entry, exit_ = op_source, op_target
-    elif _datum_names(source.crs) & _datum_names(op_target):
-        direction = TransformDirection.INVERSE
-        entry, exit_ = op_target, op_source
-    else:
+    direction = _direction_from(source.crs, op_source, op_target)
+    if direction is None:
         raise OperationNotAvailableError(
             f"{request} operates between {op_source.name!r} and "
             f"{op_target.name!r}, neither of which shares a datum with "
             f"{_label(source)}; it cannot be applied here"
         )
+    entry, exit_ = (
+        (op_source, op_target)
+        if direction is TransformDirection.FORWARD
+        else (op_target, op_source)
+    )
 
     steps: list[tuple[Transformer, TransformDirection]] = []
     if _datum_names(source.crs) != _datum_names(entry) or source.crs != entry:
         steps.append(
-            (_conversion(source.crs, entry, request), TransformDirection.FORWARD)
+            (
+                _conversion(source.crs, entry, request, published=entry),
+                TransformDirection.FORWARD,
+            )
         )
     steps.append((core, direction))
     if _datum_names(target.crs) != _datum_names(exit_) or target.crs != exit_:
         steps.append(
-            (_conversion(exit_, target.crs, request), TransformDirection.FORWARD)
+            (
+                _conversion(exit_, target.crs, request, published=exit_),
+                TransformDirection.FORWARD,
+            )
         )
 
     return _Pipeline(steps=tuple(steps), core=core, route=OperationRoute.CHAINED)
+
+
+def _direction_from(
+    crs: CRS, op_source: CRS, op_target: CRS
+) -> TransformDirection | None:
+    """Direction an operation runs from ``crs``, preferring exact datum match over ensemble."""
+    mine = _datum.datums(crs, vertical_ensembles=True)
+    ends = (
+        (TransformDirection.FORWARD, _datum.datums(op_source, vertical_ensembles=True)),
+        (TransformDirection.INVERSE, _datum.datums(op_target, vertical_ensembles=True)),
+    )
+    for direction, theirs in ends:
+        if any(other.equals(one) for one in mine for other in theirs):
+            return direction
+    for direction, theirs in ends:
+        if any(other.within(one) for one in mine for other in theirs):
+            return direction
+    return None
 
 
 def _stated_transformer(
@@ -1744,19 +1803,42 @@ def _stated_transformer(
         ) from error
 
 
-def _conversion(source: CRS, target: CRS, request: OperationRequest) -> Transformer:
+def _conversion(
+    source: CRS, target: CRS, request: OperationRequest, *, published: CRS
+) -> Transformer:
     """Build a step that changes representation without changing datum.
 
-    Guards the chain: if this step would move between datums it would apply a
-    datum shift the caller never asked for, on top of the one they did.
+    Allows an operation published on a realisation to attach to a CRS on its
+    datum ensemble by restating the operation end on the ensemble.
     """
     if _datum_names(source) != _datum_names(target):
+        callers = target if published is source else source
+        restated = _datum.on_datum_of(published, callers)
+        if restated is None:
+            raise OperationNotAvailableError(
+                f"applying {request} between {source.name!r} and "
+                f"{target.name!r} would require an additional, unrequested "
+                "datum change; name the full operation instead"
+            )
+        source, target = (
+            (restated, target) if published is source else (source, restated)
+        )
+    elif shared := _two_datums(_datum.datums(source), _datum.datums(target)):
         raise OperationNotAvailableError(
             f"applying {request} between {source.name!r} and {target.name!r} "
-            "would require an additional, unrequested datum change; name the "
-            "full operation instead"
+            f"would require an additional, unrequested datum change{shared}"
         )
     return Transformer.from_crs(source, target, always_xy=True, allow_ballpark=False)
+
+
+def _two_datums(first: Sequence[_datum.Datum], second: Sequence[_datum.Datum]) -> str:
+    shared = _datum.namesakes(first, second)
+    if not shared:
+        return ""
+    return (
+        f": they state {' and '.join(map(repr, shared))} on two ellipsoids, or "
+        "with two prime meridians, which makes it two datums"
+    )
 
 
 def _operation_ends(transformer: Transformer) -> tuple[CRS, CRS] | None:
@@ -1769,40 +1851,8 @@ def _operation_ends(transformer: Transformer) -> tuple[CRS, CRS] | None:
 
 
 def _datum_names(crs: CRS) -> frozenset[str]:
-    """Names of every datum the CRS is built on, including compound components.
-
-    WKT1 cannot represent ensembles. A plain geodetic datum is normalized to
-    a registered ensemble only when its geographic CRS is equivalent to that
-    registry definition. The registry lookup only proposes a candidate; its
-    confidence score does not establish equivalence. A name suffix is not evidence
-    that two frames are interchangeable.
-    """
-    parts = crs.sub_crs_list or [crs]
-    names = set()
-    for part in parts:
-        datum = part.datum
-        if datum is not None:
-            name = str(datum.name)
-            geographic = part.geodetic_crs
-            if (
-                datum.type_name == "Geodetic Reference Frame"
-                and geographic is not None
-                and geographic.is_geographic
-            ):
-                horizontal = geographic.to_2d()
-                if identified := horizontal.to_authority(
-                    auth_name="EPSG", min_confidence=0
-                ):
-                    registered = CRS.from_authority(*identified).to_2d()
-                    ensemble = registered.datum
-                    if (
-                        ensemble is not None
-                        and ensemble.type_name == "Datum Ensemble"
-                        and horizontal.equals(registered, ignore_axis_order=True)
-                    ):
-                        name = str(ensemble.name)
-            names.add(name)
-    return frozenset(names)
+    """Names of every datum the CRS is built on, including compound components."""
+    return frozenset(datum.name for datum in _datum.datums(crs))
 
 
 def _mandatory_pipeline_grids(pipeline: _Pipeline) -> set[str]:
