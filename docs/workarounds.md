@@ -21,6 +21,7 @@ Each issue links to its full entry below.
 | [`always_xy` leaves an axis swap at a vertical end](#always_xy-leaves-an-axis-swap-at-a-vertical-end) | Detects the leftover swap and transposes the values first |
 | [`always_xy` leaves an engineering CRS in declared order](#always_xy-leaves-an-engineering-crs-in-declared-order) | Adds the missing axis swap to the pipeline |
 | [PROJ reads a Similarity transformation's ordinates in declared axis order](#proj-reads-a-similarity-transformations-ordinates-in-declared-axis-order) | Picks the reading that lands inside the area of use |
+| [PROJ gives a Helmert transformation a depth as a height](#proj-gives-a-helmert-transformation-a-depth-as-a-height) | Applies the operation between the horizontal CRSs, with the height in metres and counted upwards |
 | [PROJ turns a datum ensemble into a datum](#proj-turns-a-datum-ensemble-into-a-datum) | Reads such a datum as the ensemble the registry defines |
 | [A bound CRS looked up by code comes back unbound](#a-bound-crs-looked-up-by-code-comes-back-unbound) | Rebuilds the bound CRS from its stored definition |
 | [A bound CRS cannot carry a concatenated operation](#a-bound-crs-cannot-carry-a-concatenated-operation) | Collapses a chain of Helmert steps into one, checked to 1 mm |
@@ -188,6 +189,52 @@ Remove when
   `tests/geodesy/test_engineering_axes.py` fails the day EPSG restates it.
   The origin is still stated easting-first and PROJ still reads it in
   declared order.
+
+### PROJ gives a Helmert transformation a depth as a height
+
+Symptom
+: Between two compound CRSs, PROJ hands a Helmert transformation the third
+  value as the target's vertical CRS states it. ED50 / UTM zone 31N + MSL
+  depth to WGS 84 + MSL depth with `EPSG:1133` returns
+  `(2.99835153, 59.53641593)` for a point 3 000 m down, and
+  `(2.99834999, 59.53641540)` for the same point with an MSL height of
+  −3 000 m: 10 cm apart. A depth in feet is read as a height in metres,
+  which puts the same point 22 cm off.
+
+Cause
+: PROJ converts the height between the two vertical CRSs first, and
+  transforms the position after, with `push v_3` and `pop v_3` around the
+  Helmert steps so that the third value comes back as it was. In between,
+  `cart` reads that value as a height above the ellipsoid in metres,
+  whatever the vertical CRS says it is.
+
+What the package does
+: Between two CRSs that each have a horizontal part and a height, an
+  operation requested with a height that is a depth, or is not in metres, is
+  not applied by the candidate PROJ offers for the pair. It is applied
+  between the horizontal CRSs, with the height beside it in metres and
+  counted upwards, and the height is put back afterwards as it was
+  ({ref}`horizontal-and-vertical-operations`). Several operations and stated
+  ones are always applied that way. An unidentified candidate from
+  {func}`~geodetic_engine.geodesy.available_operations`, passed as the
+  operation, is still PROJ's pipeline as PROJ built it.
+
+Code
+: `_resolve`, `_heights_in_metres` and `_from_parts` in
+  `geodetic_engine/geodesy/transformation.py`, and `_Pipeline.held`;
+  `height_steps` and `metres_up` in `geodetic_engine/geodesy/_parts.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: PROJ gives the Helmert steps the height in metres and counted upwards.
+  `test_proj_still_gives_a_helmert_transformation_a_depth_as_a_height` in
+  `tests/geodesy/test_horizontal_and_vertical.py` fails the day it does.
+  Applying operations part by part is not the workaround and stays; what can
+  go is `_heights_in_metres`, the condition in `_resolve` that sends one
+  named operation past PROJ's candidate. PROJ still reads the depth as a
+  height.
 
 ### PROJ turns a datum ensemble into a datum
 

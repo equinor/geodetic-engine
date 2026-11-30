@@ -179,9 +179,9 @@ print(result.coordinates, result.target_axes)
 ```
 
 From WGS 84 3D (`EPSG:4979`) there is also a horizontal datum change, so **both**
-operations must be named. PROJ merges the horizontal and vertical steps into
-one unidentified operation, so naming only one would leave the other chosen by
-PROJ:
+operations must be named. Each is applied to its own part of the CRSs,
+`EPSG:11028` to the position and `EPSG:11559` to the height, and the result
+describes each of them:
 
 ```{code-cell} python
 result = transform(
@@ -189,16 +189,153 @@ result = transform(
     operation=["EPSG:11028", "EPSG:11559"],
 )
 print(result.coordinates)
-print(result.operation.name)
+print(result.operation.name, "/", result.operation.route)
+for part in result.operation.parts:
+    print(part.authority_code, part.execution_direction.name, part.accuracy, "m")
 ```
 
-Naming just the vertical one is refused:
+Naming just the vertical one is refused, because the horizontal datum change
+would be left for PROJ to choose:
 
 ```{code-cell} python
 :tags: [raises-exception]
 
 transform("EPSG:4979", "EPSG:6172", (11.12789451, 63.58496782, 100.0), operation="EPSG:11559")
 ```
+
+(horizontal-and-vertical-operations)=
+
+### A horizontal and a vertical operation together
+
+Any two CRSs that each have a horizontal part and a height are transformed
+this way: two compound CRSs, or a compound CRS and a geographic 3D one. The
+position and the height can each change datum, by an operation published
+between CRSs of its own, and the operations are named together in one list.
+The list is a set. Where each operation applies follows from the CRSs it runs
+between, each runs forwards or in reverse as the transformation requires, and
+the order they are given in does not matter.
+
+For most such requests this package, and not PROJ, puts the pipeline
+together, from operations PROJ builds one by one.
+{ref}`who-built-the-pipeline` says exactly when, and which steps of the
+pipeline are the package's.
+
+British National Grid with ODN heights (`EPSG:7405`) to ETRS89 3D takes OSTN15
+for the position and OSGM15, in reverse, for the height:
+
+```{code-cell} python
+result = transform(
+    "EPSG:7405", "EPSG:4937", (530000.0, 180000.0, 20.0),
+    operation=["EPSG:11509", "EPSG:11879"],
+)
+print(result.coordinates)
+for part in result.operation.parts:
+    print(part.authority_code, "|", part.name, "|", part.execution_direction.name)
+```
+
+Either operation, or both, can be stated in full instead of named
+({ref}`persistable-reference-stated-operation`). An operation is applied as
+named, also one that is deprecated or that PROJ would not have chosen for the
+pair, as long as it connects the datums of its own part. More than two can be
+named: a height that goes from one vertical datum to another through the
+ellipsoid takes two geoid models.
+
+**Where a vertical operation is applied.** A geoid model reads a position, on
+the datum of its geographic CRS. So does a vertical offset that has a slope
+or a grid, on the datum of its interpolation CRS. The operation is applied
+where the position is on that datum: before the horizontal operation when
+that is the source's datum, after it when it is the target's. Above, OSGM15
+is a model of ETRS89, so it follows OSTN15. EGM2008 is a model of WGS 84, so
+from WGS 84 it runs first. Two codes joined by `+` name the compound CRS of a
+horizontal and a vertical CRS:
+
+```{code-cell} python
+result = transform(
+    "EPSG:4979", "EPSG:23031+3855", (2.0, 59.5, 70.0),
+    operation=["EPSG:1133", "EPSG:3858"],
+)
+print(result.coordinates)
+print([part.name for part in result.operation.parts])
+```
+
+**The height a horizontal operation is given.** A horizontal operation changes
+the position only, and the height comes out of it exactly as it went in. A
+Helmert transformation between two-dimensional CRSs still works in three
+dimensions, and needs a height to do so. It is given the height the
+transformation holds at that point, in metres and counted upwards, whatever
+the unit and direction of the vertical CRS. In the example above that is the
+EGM2008 height of 24 m, the geoid model having run. Given the ellipsoidal
+height of 70 m instead, the position would be under a millimetre away. A
+point 3 km below sea level lands in the same place whether its vertical CRS
+states a height, a depth or a depth in feet:
+
+```{code-cell} python
+for vertical, z in (("5714", -3000.0), ("5715", 3000.0), ("8051", 3000.0 / 0.3048)):
+    result = transform(
+        f"EPSG:23031+{vertical}", f"EPSG:4326+{vertical}", (500000.0, 6600000.0, z),
+        operation="EPSG:1133",
+    )
+    print(result.target_crs.name, result.coordinates)
+```
+
+The pipeline PROJ builds for such a pair gives the Helmert transformation the
+depth as a height, which puts this point 10 cm away; see {doc}`/workarounds`.
+
+**A height above the ellipsoid.** A height above the source's ellipsoid that a
+geoid model on the target's datum is to read changes datum with the position,
+in three dimensions. GDA94 3D to GDA2020 with AHD heights, by `EPSG:8048` and
+the AUSGeoid2020 model `EPSG:8451`, is transformed so.
+
+**Reversing.** Swapping the source and the target, with the same operations,
+runs the same chain backwards: each operation the other way, in the opposite
+order. An operation that states no datum for its position, such as a plain
+vertical offset, runs before the horizontal operation as published and after
+it in reverse, which keeps this true.
+
+**Datum ensembles.** A CRS on a {term}`datum ensemble`, such as ETRS89, says
+that its coordinates are on one of the ensemble's realisations, and not which.
+An operation published on a realisation therefore applies to a CRS on the
+ensemble, with no operation between the two. OSTN15 above runs to ETRS89-GBR
+[OSNet v2009], and the target is on ETRS89. A vertical datum can be an
+ensemble as well: DVR90 height is on one, and a geoid model published to
+DVR90(2023) height applies to it.
+
+The reverse is not assumed. Two realisations of one ensemble are different
+datums, and an operation published on the ensemble is applied to a CRS on a
+realisation only where PROJ offers a candidate that does so. Going from a CRS
+on the ensemble to one on a realisation is otherwise a transformation the
+database registers, which changes no coordinate and has the accuracy of the
+ensemble. It is named with the other operations. Here the source is ETRS89 /
+UTM zone 32N with NN54 heights, the target `EPSG:5972` is on the Norwegian
+realisation with NN2000 heights, and two geoid models take the height from
+one to the other through the ellipsoid:
+
+```{code-cell} python
+result = transform(
+    "EPSG:25832+5776", "EPSG:5972", (605606.253, 7052523.904, 61.742),
+    operation=["EPSG:11559", "EPSG:11556", "PROJ:ETRS89_TO_ETRS89-NOR[EUREF89]"],
+)
+print(result.coordinates)
+for part in result.operation.parts:
+    print(part.authority_code, "|", part.execution_direction.name, "|", part.accuracy, "m")
+```
+
+**What is refused.** Operations that leave a datum change of the position or
+of the height unnamed, and an operation that connects neither part:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+transform("EPSG:4979", "EPSG:23031+3855", (2.0, 59.5, 70.0), operation="EPSG:1133")
+```
+
+A vertical operation is applied at a position in the source CRS or in the
+target CRS. A geoid model on a third datum, which one horizontal operation
+leads to and another leads on from, is refused together with them, and the
+message says so. Such a request is divided at a CRS on the model's datum.
+WGS 84 to KKJ with N60 heights, by the geoid model of ETRS89-FIN [EUREF-FIN],
+is transformed to `EPSG:10690+5717` first and on from there, which gives what
+the three operations give in one pipeline of PROJ.
 
 (time-dependent-transformations)=
 

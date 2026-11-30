@@ -246,11 +246,16 @@ Route
   - `transformer_group`: the operation was selected from the candidates PROJ
     offers for the source and target CRS pair.
   - `chained`: the operation was built from the one requested, wrapped in
-    {term}`conversions <Conversion>` that stay on the same datum.
+    {term}`conversions <Conversion>` that stay on the same datum; or from
+    several, a horizontal and a vertical one, each applied to its own part of
+    the CRSs.
   - `bound`: the operation was taken from the transformation that a
     {term}`bound CRS <Bound CRS>` carries in its own definition.
   - `proj_default`: no operation was requested, so PROJ chose one and the
     choice is recorded.
+
+  Only `chained` is a pipeline this package put together, from operations and
+  conversions PROJ built; see {ref}`who-built-the-pipeline`.
 
   See {doc}`/user-guide/geodesy/results`.
 
@@ -263,8 +268,9 @@ Stated operation
   A named operation is looked up in the database, so the parameters used are
   those the database holds under that code. A stated operation is applied
   exactly as stated, even when its code is also in the database with different
-  parameters. It is applied alone and cannot be combined with other named
-  operations in a list.
+  parameters. It is applied alone, or as the horizontal or the vertical
+  operation of two between CRSs that have a horizontal part and a height. It
+  cannot name a step of a chain PROJ offers.
 
   See {ref}`persistable-reference-stated-operation`.
 

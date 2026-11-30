@@ -187,8 +187,11 @@ geogtran_wkt = json.loads(ED50_TO_WGS84_1612)["wkt"]
 print(transform("EPSG:4230", "EPSG:4326", (2.5, 63.5), operation=geogtran_wkt).coordinates)
 ```
 
-A stated operation is applied alone and cannot be mixed with other named
-operations in a list.
+A stated operation is applied alone, or as the horizontal or the vertical
+operation of two between CRSs that each have a horizontal part and a height
+({ref}`horizontal-and-vertical-operations`): a payload for the position
+beside a geoid model for the height, for example. It cannot be mixed with
+named operations as a step of a chain PROJ offers.
 
 ## Operation references
 

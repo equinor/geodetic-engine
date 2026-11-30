@@ -26,6 +26,64 @@ All notable changes to this project are documented here. The format follows
   replacements, OSDU record ids and grid availability beside them, in an
   envelope described by `listing_schema()`. Deprecated operations, which PROJ
   never offers, can now be listed.
+- A horizontal and a vertical operation are applied in one transformation
+  (#42). Between two compound CRSs, or a compound CRS and a geographic 3D
+  one, `operation=` takes the operation for the position and the operation
+  for the height together, named or stated, in any order, and applies each to
+  its own part of the CRSs, forwards or in reverse as the CRSs require: ED50
+  to WGS 84 with a geoid model, OSTN15 with OSGM15, RDNAPTRANS2018, or two
+  geoid models that take a height from one vertical datum to another. One
+  vertical operation is applied where the horizontal CRS is the same on both
+  sides, and one horizontal operation with a change from height to depth or
+  of the vertical unit. An operation is applied as named, also a deprecated
+  one and one PROJ offers no candidate with, as long as it connects the
+  datums of its own part. A vertical operation is applied at the position on
+  the datum it reads positions on. A horizontal operation is given the height
+  in metres and counted upwards, and cannot change it. A height above the
+  source's ellipsoid changes datum with the position where a geoid model on
+  the target's datum is to read it. Reversing the CRSs reverses the chain.
+  Operations that leave a datum change unnamed are still refused, with a
+  message that says which part is left. So is a vertical operation at a
+  position on a third datum, between two horizontal operations, with a
+  message that says where to divide the request.
+- `AppliedOperation.parts` describes each operation of such a chain, in the
+  order applied, with its code, method, accuracy and definition, and with
+  `execution_direction` `INVERSE` where it was applied in reverse. The chain
+  has their names joined, their accuracies summed and the route `chained`.
+  In JSON they are `operation.parts`.
+- An operation published on a realisation of a datum ensemble applies to a
+  CRS on the ensemble, with no operation between the two (#42): `EPSG:11509`,
+  OSGB36 to ETRS89-GBR [OSNet v2009], with ETRS89 (`EPSG:4258`) as the
+  target, and the geoid model `EPSG:11556`, stated, from `EPSG:4937` to
+  `EPSG:5942`. The same holds for a vertical datum ensemble, which was not
+  read before: `EPSG:10493`, ETRS89 to DVR90(2023) height, applies to DVR90
+  height (`EPSG:5799`) and to the compound CRSs on it, and CRSs on BI height
+  take a horizontal and a vertical operation like any other. The reverse is
+  unchanged. An operation published on the ensemble is applied to a CRS on a
+  realisation only where PROJ offers a candidate that does so, two
+  realisations of one ensemble are different datums, and the transformation
+  registered from an ensemble to a realisation, such as
+  `PROJ:ETRS89_TO_ETRS89-NOR[EUREF89]` or
+  `PROJ:DVR90_HEIGHT_TO_DVR90_2023_HEIGHT`, is named like any other. It can be
+  one of the operations of a chain.
+
+### Changed
+
+- Between compound CRSs, a Helmert transformation is given the height in
+  metres and counted upwards when the vertical CRS states a depth, or a unit
+  other than the metre (#42). The pipeline PROJ builds, which was applied
+  before, gives it the value as the vertical CRS states it: ED50 / UTM zone
+  31N + MSL depth to WGS 84 + MSL depth by `EPSG:1133` moves 10 cm for a
+  point 3 000 m down, and 22 cm where the depth is in feet. The height or
+  depth itself is unchanged. Such a result has the route `chained`, where it
+  had `transformer_group`. See "PROJ gives a Helmert transformation a depth
+  as a height" in `docs/workarounds.md`.
+- Several operations named between CRSs that have a horizontal part and a
+  height are applied part by part also where PROJ offers them as one
+  candidate, as for `EPSG:11028` with `EPSG:11559` from `EPSG:4979` to
+  `EPSG:6172` (#42). The coordinates are the same. The result has the route
+  `chained` and `parts`, and its name joins the operations without the
+  conversions between them.
 
 ### Fixed
 

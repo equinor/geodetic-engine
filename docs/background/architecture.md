@@ -47,6 +47,11 @@ operations against the active database, checks the requested transformation,
 and runs it through pyproj/PROJ. Results include the coordinates, the applied
 operation, grid information, the coordinate epoch and database fingerprints.
 
+PROJ builds every operation and conversion. It usually builds the whole
+pipeline as well. Where this package puts a pipeline together from PROJ's
+pieces, or writes steps of its own between them, the result records it;
+{ref}`who-built-the-pipeline` lists every such case.
+
 A custom database is not needed for ordinary EPSG definitions. When custom
 definitions are needed, distribute the enriched database and any grids it
 needs, then put it on PROJ's data search path. Runtime transformations never
