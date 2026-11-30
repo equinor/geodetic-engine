@@ -30,10 +30,11 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pytest
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from pyproj.crs import CoordinateOperation
 from pyproj.enums import TransformDirection
 from pyproj.transformer import TransformerGroup
@@ -88,6 +89,27 @@ def crs(definition: str | tuple[str, str]) -> CoordinateReferenceSystem:
 def stated(code: int) -> CoordinateOperation:
     """A registered operation as an object, which is applied as stated."""
     return CoordinateOperation.from_epsg(code)
+
+
+def stated_offset(name: str, source: int, target: int, metres: float) -> Any:
+    """A vertical offset between two registered vertical CRSs, stated outright."""
+    node = CoordinateOperation.from_epsg(5438).to_json_dict()
+    for key in ("id", "remarks", "area", "bbox", "scope"):
+        node.pop(key, None)
+    node["name"] = name
+    node["source_crs"] = CRS.from_epsg(source).to_json_dict()
+    node["target_crs"] = CRS.from_epsg(target).to_json_dict()
+    node["parameters"][0]["value"] = metres
+    return CoordinateOperation.from_json_dict(node)
+
+
+def namesake(code: int, **datum: Any) -> CRS:
+    """A registered CRS with its datum's ellipsoid or prime meridian replaced."""
+    node = CRS.from_epsg(code).to_json_dict()
+    node.pop("id", None)
+    node["datum"].pop("id", None)
+    node["datum"].update(datum)
+    return CRS.from_json_dict(node)
 
 
 @dataclass(frozen=True)
@@ -516,6 +538,8 @@ def test_operations_proj_would_not_have_chosen_are_applied_as_named(
         case("geoid on the source's datum"),
         case("geoid on the target's datum"),
         case("the same datum by its realisation"),
+        case("height changes datum with the position"),
+        case("height changes datum after its geoid"),
     ],
 )
 def test_a_stated_operation_gives_what_its_code_gives(
@@ -524,7 +548,9 @@ def test_a_stated_operation_gives_what_its_code_gives(
     """An operation stated outright is one of the two as readily as a named one.
 
     A geoid model always reaches this package stated where it comes from an
-    OSDU record, whose catalogue holds none.
+    OSDU record, whose catalogue holds none. Where a height above the
+    ellipsoid changes datum with the position, the horizontal operation is
+    applied in three dimensions stated as well; see the test below.
     """
     operations = [
         stated(int(code.removeprefix("EPSG:"))) if index in which else code
@@ -541,6 +567,37 @@ def test_a_stated_operation_gives_what_its_code_gives(
     assert produced.operation.route is OperationRoute.CHAINED
     assert codes(produced.operation) == codes(chain(given).operation)
     assert directions(produced.operation) == directions(chain(given).operation)
+
+
+def test_a_stated_operation_moves_a_height_above_the_ellipsoid_as_its_code_does() -> (
+    None
+):
+    """GDA94 to GDA2020 (1), between the two geographic 3D CRSs.
+
+    It is published between geographic 2D CRSs. Between CRSs of three
+    dimensions PROJ offers it with those promoted, and the Helmert
+    transformation then moves the height by 9 cm with the position. Stated,
+    it is built from its own definition, where PROJ sets the height aside
+    and puts it back. It is restated between the 3D CRSs first, and gives
+    what its code gives. A geoid model on the target's datum would read the
+    height 9 cm out otherwise.
+    """
+    point = (147.0, -35.0, 500.0)
+
+    named = Transformation("EPSG:4939", "EPSG:7843", operation="EPSG:8048")
+    said = Transformation("EPSG:4939", "EPSG:7843", operation=stated(8048))
+    back = Transformation("EPSG:7843", "EPSG:4939", operation=stated(8048))
+
+    assert named.operation.route is OperationRoute.TRANSFORMER_GROUP
+    assert said.operation.route is OperationRoute.CHAINED
+    assert said.operation.authority_code == "EPSG:8048"
+    produced = one(said, point)
+    assert produced == pytest.approx(one(named, point), rel=0, abs=1e-12)
+    assert point[2] - produced[2] == pytest.approx(0.0925, rel=0, abs=METRES)
+    assert one(back, produced) == pytest.approx(point, rel=0, abs=1e-6)
+    # Between its own CRSs the height is no part of what it does.
+    flat = Transformation("EPSG:4283", "EPSG:7844", operation=stated(8048))
+    assert one(flat, point)[2] == point[2]
 
 
 def test_a_persistable_reference_is_the_horizontal_operation_of_two() -> None:
@@ -1012,6 +1069,45 @@ def test_two_realisations_of_an_ensemble_are_not_one_datum() -> None:
         Transformation("EPSG:11008", "EPSG:5972", operation=stated(11556))
 
 
+@pytest.mark.parametrize("as_stated", [False, True], ids=["named", "stated"])
+def test_a_geoid_model_of_an_ensemble_beside_the_change_to_a_realisation(
+    as_stated: bool,
+) -> None:
+    """ETRS89 + NN2000 height to ETRS89-NOR [EUREF89] 3D, by EPSG:9485, and back.
+
+    The model is published on the ensemble. In reverse it writes a height
+    above the ensemble's ellipsoid, where the target states one above the
+    realisation's. The transformation named from the ensemble to the
+    realisation takes the height there with the position, in three
+    dimensions, and changes neither. Both datum changes are named, and the
+    coordinates are those of EPSG:11556, the same model on the realisation.
+    """
+    source, target = crs(("EPSG:4258", "EPSG:5941")), crs("EPSG:10874")
+    model = stated(9485) if as_stated else "EPSG:9485"
+    point = (10.65894583, 60.93562145, 23.795)
+
+    with pytest.raises(
+        OperationNotAvailableError, match="name the horizontal operation as well"
+    ):
+        Transformation(source, target, operation=model)
+
+    there = Transformation(source, target, operation=[model, ETRS89_TO_NOR])
+    back = Transformation(target, source, operation=[model, ETRS89_TO_NOR])
+    on_the_realisation = Transformation(
+        source, target, operation=["EPSG:11556", ETRS89_TO_NOR]
+    )
+
+    produced = one(there, point)
+    assert produced == pytest.approx(
+        one(on_the_realisation, point), rel=0, abs=SAME_STEPS
+    )
+    assert produced[:2] == point[:2]
+    assert codes(there.operation) == ["EPSG:9485", ETRS89_TO_NOR]
+    assert codes(back.operation) == [ETRS89_TO_NOR, "EPSG:9485"]
+    assert directions(back.operation) == reversed_chain(directions(there.operation))
+    assert one(back, produced) == pytest.approx(point, rel=0, abs=1e-8)
+
+
 def test_a_geoid_model_to_a_realisation_applies_to_a_height_on_its_ensemble() -> None:
     """ETRS89 to DVR90(2023) height (1), into ETRS89 / UTM zone 32N + DVR90 height.
 
@@ -1050,6 +1146,37 @@ def test_a_vertical_crs_on_an_ensemble_takes_a_model_to_its_realisation() -> Non
     # Another realisation of DVR90 is not the one the model is published to.
     with pytest.raises(OperationNotAvailableError, match="unrequested datum change"):
         Transformation(ETRS89_3D, "EPSG:10484", operation="EPSG:10493")
+
+
+@pytest.mark.parametrize("as_stated", [False, True], ids=["named", "stated"])
+def test_a_vertical_crs_on_an_ensemble_gives_its_height_to_the_model_in_reverse(
+    as_stated: bool,
+) -> None:
+    """DVR90 height to ETRS89 3D, by the model published to DVR90(2023) height.
+
+    The direction is found from the datum of the source CRS, and pyproj
+    reports none for a vertical CRS on a datum ensemble. Read from the CRS's
+    own definition, it is the ensemble of the model's target, and the model
+    runs in reverse, as from the realisation's own CRS. The position given
+    with the height is read in ``xy`` order behind the step that hands the
+    height over, which does nothing.
+    """
+    model = stated(10493) if as_stated else "EPSG:10493"
+    point = (9.5, 56.0, 80.0)
+    ((height,),) = transform(
+        ETRS89_3D, "EPSG:5799", [point], operation=model
+    ).coordinates
+    given = (point[0], point[1], height)
+
+    from_ensemble = Transformation("EPSG:5799", ETRS89_3D, operation=model)
+    from_realisation = Transformation("EPSG:10485", ETRS89_3D, operation=model)
+
+    assert one(from_ensemble, given) == pytest.approx(point, rel=0, abs=1e-9)
+    assert one(from_ensemble, given) == pytest.approx(
+        one(from_realisation, given), rel=0, abs=1e-12
+    )
+    assert from_ensemble.operation.authority_code == "EPSG:10493"
+    assert from_ensemble.operation.execution_direction is TransformDirection.INVERSE
 
 
 def test_a_geoid_model_to_an_ensemble_does_not_reach_a_realisations_height() -> None:
@@ -1483,3 +1610,175 @@ def test_operations_that_are_no_pair_of_parts_are_still_refused_together() -> No
 def test_no_operation_at_all_is_still_an_ambiguous_datum_change() -> None:
     with pytest.raises(AmbiguousOperationError, match="datum change"):
         Transformation(WGS84_3D, crs((ED50_UTM31, EGM2008_HEIGHT)))
+
+
+# --- operations with no one way to apply them ----------------------------------
+
+
+def test_operations_for_one_change_of_height_are_refused_in_either_order() -> None:
+    """Two offsets from Caspian height to Baltic 1977 height, of 1 m and of 2 m.
+
+    Between CRSs that both state Caspian height the two take the height
+    there by one and back by the other, which is 1 m down or 1 m up. The
+    order they were given in used to decide, and reversing the CRSs repeated
+    the shift where it should have undone it.
+    """
+    one_metre = stated_offset("up one", 5611, 5705, 1.0)
+    two_metres = stated_offset("up two", 5611, 5705, 2.0)
+    source, target = crs(("EPSG:4230", "EPSG:5611")), crs((WGS84, "EPSG:5611"))
+
+    for offsets in ([one_metre, two_metres], [two_metres, one_metre]):
+        for start, end in ((source, target), (target, source), (target, target)):
+            with pytest.raises(
+                OperationNotAvailableError,
+                match="in more than one way, to different results",
+            ):
+                Transformation(start, end, operation=[ED50_TO_WGS84, *offsets])
+
+
+def test_offsets_from_a_height_neither_crs_states_are_not_placed_by_a_guess() -> None:
+    """ED50 + Caspian height to WGS 84 + Black Sea height, by two offsets.
+
+    Both are stated from Baltic 1977 height, which neither CRS has, so no
+    side of ED50 to WGS 84 is theirs more than the other. The side decides
+    which height the Helmert transformation is given, and the two sides gave
+    positions 0.7 mm apart there and back. The offsets are applied in a
+    transformation of their own, where the horizontal CRS stays.
+    """
+    to_caspian = stated_offset("Baltic to Caspian", 5705, 5611, 10.0)
+    to_black_sea = stated_offset("Baltic to Black Sea", 5705, 5735, 30.0)
+    offsets = [to_caspian, to_black_sea]
+    caspian = crs(("EPSG:4230", "EPSG:5611"))
+    black_sea = crs((WGS84, "EPSG:5735"))
+
+    for source, target in ((caspian, black_sea), (black_sea, caspian)):
+        with pytest.raises(
+            OperationNotAvailableError, match="state no datum for their positions"
+        ) as refused:
+            Transformation(source, target, operation=[ED50_TO_WGS84, *offsets])
+        assert "in a transformation of their own" in str(refused.value)
+
+    heights = Transformation(
+        caspian, crs(("EPSG:4230", "EPSG:5735")), operation=offsets
+    )
+    assert one(heights, (30.0, 45.0, 100.0)) == pytest.approx(
+        (30.0, 45.0, 120.0), rel=0, abs=1e-9
+    )
+
+
+def test_an_operation_named_more_than_once_is_named_once() -> None:
+    """The operations named are a set, however often and however one is written.
+
+    Twelve references to one offset were twelve operations to order, there
+    and back six times over, and the search for an order did not end.
+    """
+    given = CASES["Great Britain"]
+    source, target = crs(given.source), crs(given.target)
+    expected = one(chain(given), given.point)
+
+    repeated = Transformation(
+        source,
+        target,
+        operation=[
+            *given.operations,
+            *given.operations,
+            "urn:ogc:def:coordinateOperation:EPSG::11509",
+        ],
+    )
+    stated_twice = Transformation(
+        source, target, operation=[stated(11509), "EPSG:11879", stated(11509)]
+    )
+
+    assert one(repeated, given.point) == expected
+    assert codes(repeated.operation) == codes(chain(given).operation)
+    assert one(stated_twice, given.point) == pytest.approx(
+        expected, rel=0, abs=SAME_STEPS
+    )
+    assert codes(stated_twice.operation) == codes(chain(given).operation)
+    caspian = crs((WGS84, "EPSG:5611"))
+    with pytest.raises(OperationNotAvailableError, match="EPSG:5438 was requested"):
+        Transformation(caspian, caspian, operation=["EPSG:5438"] * 12)
+
+
+def test_offsets_of_the_position_stated_with_a_height_are_applied() -> None:
+    """ "Geographic2D with Height Offsets", from WGS 84 to WGS 84 + EGM2008 height.
+
+    It offsets the latitude and the longitude with the height. Read as a
+    vertical operation it had the position put back as it was, in a result
+    that said the operation was applied. It is applied whole instead.
+    """
+    node = CoordinateOperation.from_epsg(1392).to_json_dict()
+    for key in ("id", "remarks", "area", "bbox", "scope"):
+        node.pop(key, None)
+    target = crs((WGS84, EGM2008_HEIGHT))
+    node["name"] = "stated offsets"
+    node["source_crs"] = CRS.from_epsg(4979).to_json_dict()
+    node["target_crs"] = target.crs.to_json_dict()
+    seconds_north, seconds_east, up = 3.6, 7.2, 30.0
+    for parameter, value in zip(
+        node["parameters"], (seconds_north, seconds_east, up), strict=True
+    ):
+        parameter["value"] = value
+    offsets = CoordinateOperation.from_json_dict(node)
+    point = (10.0, 60.0, 100.0)
+
+    applied = Transformation(WGS84_3D, target, operation=offsets)
+
+    assert one(applied, point) == pytest.approx(
+        (10.0 + seconds_east / 3600, 60.0 + seconds_north / 3600, 100.0 + up),
+        rel=0,
+        abs=1e-9,
+    )
+    assert applied.operation.name == "stated offsets"
+
+
+@pytest.mark.parametrize(
+    ("geographic_3d", "datum", "vertical", "model"),
+    [
+        (
+            10874,
+            {
+                "ellipsoid": {
+                    "name": "International 1924",
+                    "semi_major_axis": 6378388,
+                    "inverse_flattening": 297,
+                }
+            },
+            "EPSG:5941",
+            11556,
+        ),
+        (
+            7843,
+            {"prime_meridian": {"name": "Paris", "longitude": 2.33722917}},
+            "EPSG:5711",
+            8451,
+        ),
+    ],
+    ids=["another ellipsoid", "another prime meridian"],
+)
+def test_a_geoid_model_is_not_applied_at_a_namesake_of_its_datum(
+    geographic_3d: int, datum: dict[str, Any], vertical: str, model: int
+) -> None:
+    """A CRS can state a datum of its own under the name of a registered one.
+
+    Where only the name agrees, a position in the CRS is not one on the
+    model's datum. With a prime meridian of Paris, longitude 144.66 is 147
+    east of Greenwich, and AUSGeoid2020 read at 144.66 gave a height 4.8 m
+    out. The model is applied between the registered CRSs, as it was.
+    """
+    own = namesake(geographic_3d, **datum)
+    source = crs(own.to_json())
+    target = crs((own.to_2d().to_json(), vertical))
+
+    with pytest.raises(
+        OperationNotAvailableError,
+        match="another ellipsoid, or with another prime meridian",
+    ):
+        Transformation(source, target, operation=stated(model))
+
+    registered = CRS.from_epsg(geographic_3d)
+    Transformation(
+        crs(registered.to_json()),
+        crs((registered.to_2d().to_json(), vertical)),
+        operation=stated(model),
+    )

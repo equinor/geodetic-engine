@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pytest
 from pyproj import CRS, Transformer
+from pyproj.crs import CoordinateOperation
 
 from geodetic_engine.geodesy import CoordinateReferenceSystem, Transformation
 from tests.geodesy.conftest import xy_permutation
@@ -139,6 +140,37 @@ def test_vertical_source_reads_its_position_in_xy_order() -> None:
     transformation = Transformation("EPSG:3855", "EPSG:4979", operation="EPSG:3858")
     longitude, latitude, height = transformation.transform(
         [(-144.0, 72.0, 556.3834421379089)]
+    ).coordinates[0]
+
+    assert (longitude, latitude) == pytest.approx((-144.0, 72.0))
+    assert height == pytest.approx(548.4082, abs=1e-4)
+
+
+def test_vertical_source_reads_its_position_in_xy_order_behind_a_conversion() -> None:
+    """Also where the step that reads the position is not the pipeline's first.
+
+    A stated operation is built from its own definition, between its own
+    CRSs, and a conversion from the caller's vertical CRS is put in front:
+    here from feet to the metres the geoid model is published in. The
+    order the position is read in is then found behind that conversion.
+    Taken from the first step, it was read latitude-first.
+    """
+    feet = CRS.from_epsg(3855).to_json_dict()
+    del feet["id"]
+    feet["name"] = "EGM2008 height (ft)"
+    feet["coordinate_system"]["axis"][0]["unit"] = {
+        "type": "LinearUnit",
+        "name": "foot",
+        "conversion_factor": 0.3048,
+    }
+
+    transformation = Transformation(
+        CRS.from_json_dict(feet),
+        "EPSG:4979",
+        operation=CoordinateOperation.from_epsg(3858),
+    )
+    longitude, latitude, height = transformation.transform(
+        [(-144.0, 72.0, 556.3834421379089 / 0.3048)]
     ).coordinates[0]
 
     assert (longitude, latitude) == pytest.approx((-144.0, 72.0))

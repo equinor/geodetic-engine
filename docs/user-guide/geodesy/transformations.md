@@ -213,7 +213,8 @@ position and the height can each change datum, by an operation published
 between CRSs of its own, and the operations are named together in one list.
 The list is a set. Where each operation applies follows from the CRSs it runs
 between, each runs forwards or in reverse as the transformation requires, and
-the order they are given in does not matter.
+the order they are given in does not matter. An operation named twice is
+named once.
 
 For most such requests this package, and not PROJ, puts the pipeline
 together, from operations PROJ builds one by one.
@@ -284,7 +285,9 @@ depth as a height, which puts this point 10 cm away; see {doc}`/workarounds`.
 **A height above the ellipsoid.** A height above the source's ellipsoid that a
 geoid model on the target's datum is to read changes datum with the position,
 in three dimensions. GDA94 3D to GDA2020 with AHD heights, by `EPSG:8048` and
-the AUSGeoid2020 model `EPSG:8451`, is transformed so.
+the AUSGeoid2020 model `EPSG:8451`, is transformed so. `EPSG:8048` is
+published between geographic 2D CRSs, and is applied between their 3D forms
+here whether it is named or stated, which moves the height by 9 cm.
 
 **Reversing.** Swapping the source and the target, with the same operations,
 runs the same chain backwards: each operation the other way, in the opposite
@@ -305,7 +308,8 @@ datums, and an operation published on the ensemble is applied to a CRS on a
 realisation only where PROJ offers a candidate that does so. Going from a CRS
 on the ensemble to one on a realisation is otherwise a transformation the
 database registers, which changes no coordinate and has the accuracy of the
-ensemble. It is named with the other operations. Here the source is ETRS89 /
+ensemble. It is named with the other operations, and a height above the
+ellipsoid goes through it with the position. Here the source is ETRS89 /
 UTM zone 32N with NN54 heights, the target `EPSG:5972` is on the Norwegian
 realisation with NN2000 heights, and two geoid models take the height from
 one to the other through the ellipsoid:
@@ -336,6 +340,24 @@ message says so. Such a request is divided at a CRS on the model's datum.
 WGS 84 to KKJ with N60 heights, by the geoid model of ETRS89-FIN [EUREF-FIN],
 is transformed to `EPSG:10690+5717` first and on from there, which gives what
 the three operations give in one pipeline of PROJ.
+
+Operations that can be applied in more than one way, to different results,
+are refused as well, since nothing says which was meant:
+
+- Two operations between the same two heights, such as two offsets from one
+  vertical datum to another. Each way uses both, there by one and back by the
+  other.
+- Two operations that state no datum for their positions and are both
+  published from a height that neither CRS states, beside a change of
+  horizontal datum. Running them before the horizontal operation is as good
+  as after it, and gives it another height. They are applied in a
+  transformation of their own, between CRSs on one horizontal datum.
+
+A datum is the one an operation is published on by its name, its ellipsoid
+and its prime meridian together. A CRS that states the name of a registered
+datum on another ellipsoid, or with another prime meridian, is on another
+datum, and a geoid model of the registered one is not applied at its
+positions.
 
 (time-dependent-transformations)=
 

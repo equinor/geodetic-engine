@@ -45,7 +45,14 @@ All notable changes to this project are documented here. The format follows
   Operations that leave a datum change unnamed are still refused, with a
   message that says which part is left. So is a vertical operation at a
   position on a third datum, between two horizontal operations, with a
-  message that says where to divide the request.
+  message that says where to divide the request. And so are operations that
+  can be applied in more than one order to different results, which nothing
+  says the meaning of: two between the same two heights, and two that state
+  no datum for their positions, both published from a height neither CRS
+  states, beside a change of horizontal datum. An operation is applied at a
+  position on the datum it is published on by name, ellipsoid and prime
+  meridian together, so not in a CRS that states a registered datum's name
+  on another ellipsoid or with another prime meridian.
 - `AppliedOperation.parts` describes each operation of such a chain, in the
   order applied, with its code, method, accuracy and definition, and with
   `execution_direction` `INVERSE` where it was applied in reverse. The chain
@@ -57,8 +64,9 @@ All notable changes to this project are documented here. The format follows
   target, and the geoid model `EPSG:11556`, stated, from `EPSG:4937` to
   `EPSG:5942`. The same holds for a vertical datum ensemble, which was not
   read before: `EPSG:10493`, ETRS89 to DVR90(2023) height, applies to DVR90
-  height (`EPSG:5799`) and to the compound CRSs on it, and CRSs on BI height
-  take a horizontal and a vertical operation like any other. The reverse is
+  height (`EPSG:5799`) and to the compound CRSs on it, in either direction,
+  and CRSs on BI height take a horizontal and a vertical operation like any
+  other. The reverse is
   unchanged. An operation published on the ensemble is applied to a CRS on a
   realisation only where PROJ offers a candidate that does so, two
   realisations of one ensemble are different datums, and the transformation
@@ -93,6 +101,20 @@ All notable changes to this project are documented here. The format follows
   operation was then refused as an unrequested datum change, depending on
   what the process had been asked before. See "PROJ turns a datum ensemble
   into a datum" in `docs/workarounds.md`.
+- An operation published between geographic 2D CRSs is applied in three
+  dimensions between two CRSs that both have a height above the ellipsoid
+  also when it is stated, or is one PROJ offers no candidate with, as PROJ
+  applies the candidates it offers (#42). `EPSG:8048`, GDA94 to GDA2020 (1),
+  stated from `EPSG:4939` to `EPSG:7843` moves the height by 9 cm, as it does
+  named. The height was carried unchanged, which was 9 cm out.
+- From a vertical CRS, the position given beside the height is read in `xy`
+  order also where a conversion from that CRS comes before the operation, as
+  for a stated geoid model and a height in feet (#42). It was read latitude
+  first there.
+- An operation named more than once is applied once (#42): the operations
+  named are a set. Named twice, an operation PROJ offers no candidate with,
+  such as `EPSG:11509` from `EPSG:27700` to `EPSG:4258`, was refused, and so
+  was one stated twice.
 
 ## 0.3.1 - 2026-11-09
 

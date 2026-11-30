@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -24,9 +25,11 @@ from geodetic_engine.geodesy import CoordinateReferenceSystem
 from geodetic_engine.geodesy import _parts as parts
 from geodetic_engine.geodesy._crs_tools import compound
 from geodetic_engine.geodesy._parts import (
+    AmbiguousOrder,
     Datum,
     Height,
     Parts,
+    Plan,
     VerticalOperation,
     VerticalStep,
 )
@@ -43,6 +46,16 @@ MSL_DEPTH = "EPSG:5715"
 MSL_DEPTH_FEET = "EPSG:8051"
 EGM2008_HEIGHT = "EPSG:3855"
 NN2000_HEIGHT = "EPSG:5941"
+BALTIC_HEIGHT = "EPSG:5705"
+CASPIAN_HEIGHT = "EPSG:5611"
+BLACK_SEA_HEIGHT = "EPSG:5735"
+
+INTERNATIONAL_1924 = {
+    "name": "International 1924",
+    "semi_major_axis": 6378388,
+    "inverse_flattening": 297,
+}
+PARIS = {"name": "Paris", "longitude": 2.33722917}
 
 
 def crs(definition: str) -> CoordinateReferenceSystem:
@@ -62,6 +75,15 @@ def split(value: CoordinateReferenceSystem | str) -> Parts:
 def datum(definition: str) -> Datum:
     (found,) = parts.datums(CRS.from_user_input(definition))
     return found
+
+
+def namesake(code: int, **stated: Any) -> CRS:
+    """A registered CRS with its datum's ellipsoid or prime meridian replaced."""
+    node = CRS.from_epsg(code).to_json_dict()
+    node.pop("id", None)
+    node["datum"].pop("id", None)
+    node["datum"].update(stated)
+    return CRS.from_json_dict(node)
 
 
 def vertical(code: int, key: int = 0) -> VerticalOperation:
@@ -98,6 +120,17 @@ def offset(reads: str, writes: str, key: int = 0) -> VerticalOperation:
         None,
         ("proj=geogoffset dh=1",),
     )
+
+
+def mirrored(plan: Plan) -> tuple[tuple[VerticalStep, ...], tuple[VerticalStep, ...]]:
+    """The steps before and after the change of CRS of the same plan run backwards."""
+
+    def turned(steps: tuple[VerticalStep, ...]) -> tuple[VerticalStep, ...]:
+        return tuple(
+            VerticalStep(step.operation, not step.inverse) for step in reversed(steps)
+        )
+
+    return turned(plan.after), turned(plan.before)
 
 
 # --- which CRSs have a horizontal part and a height ---------------------------
@@ -176,6 +209,17 @@ def test_a_height_on_a_vertical_datum_ensemble_is_on_the_ensemble() -> None:
     assert not height.ellipsoidal and (height.metres, height.up) == (1.0, True)
 
 
+def test_a_vertical_datum_ensemble_is_read_where_it_is_asked_for() -> None:
+    """Not by default: the comparisons of whole CRSs were written without it."""
+    alone, in_a_compound = CRS.from_epsg(5799), CRS.from_epsg(7416)
+
+    assert parts.datums(alone) == ()
+    (ensemble,) = parts.datums(alone, vertical_ensembles=True)
+    assert ensemble.name == "Dansk Vertikal Reference 1990 ensemble"
+    assert len(parts.datums(in_a_compound)) == 1
+    assert parts.datums(in_a_compound, vertical_ensembles=True)[1] == ensemble
+
+
 # --- which datums are one datum -----------------------------------------------
 
 
@@ -215,6 +259,53 @@ def test_a_namesake_of_a_realisation_on_another_ellipsoid_is_not_the_same() -> N
 
     assert not impostor.within(ensemble)
     assert not ensemble.same_as(impostor)
+
+
+def test_a_namesake_of_a_datum_on_another_ellipsoid_is_another_datum() -> None:
+    """A CRS can state a registered datum's name on an ellipsoid of its own."""
+    registered = datum(ETRS89_NOR)
+    (stated,) = parts.datums(namesake(10874, ellipsoid=INTERNATIONAL_1924))
+
+    assert stated.name == registered.name == "EUREF89"
+    assert not stated.equals(registered)
+    assert not stated.within(registered)
+    assert not registered.same_as(stated)
+    assert registered.equals(registered)
+
+
+def test_an_ellipsoid_as_wkt_rounds_it_is_the_same_ellipsoid() -> None:
+    """ESRI states Clarke 1866 by an inverse flattening of ten digits.
+
+    The registry states its semi-minor axis, which gives five digits more.
+    GRS 1980 and WGS 84 are two ellipsoids, and differ in the ninth digit.
+    """
+    (rounded,) = parts.datums(
+        CRS.from_wkt(
+            'GEOGCS["GCS_North_American_1927",DATUM["D_North_American_1927",'
+            'SPHEROID["Clarke_1866",6378206.4,294.9786982]],'
+            'PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]]'
+        )
+    )
+    registered = datum("EPSG:4267")
+
+    assert rounded.figure != registered.figure
+    assert rounded.equals(registered)
+    on_grs80 = Datum("one name", figure=datum(ETRS89).figure)
+    on_wgs84 = Datum("one name", figure=datum(WGS84).figure)
+    assert not on_grs80.equals(on_wgs84)
+
+
+def test_a_namesake_with_another_prime_meridian_is_another_datum() -> None:
+    """Its longitudes are not those a grid of the registered datum is read at."""
+    registered = datum("EPSG:7843")
+    (stated,) = parts.datums(namesake(7843, prime_meridian=PARIS))
+
+    assert stated.name == registered.name
+    assert (registered.meridian, stated.meridian) == (0.0, 2.33722917)
+    assert not stated.equals(registered)
+    assert not stated.within(registered)
+    # NTF (Paris) states the same meridian in grads.
+    assert datum("EPSG:4807").meridian == pytest.approx(2.33722917, rel=0, abs=1e-12)
 
 
 def test_a_height_and_a_depth_of_one_datum_count_from_one_surface() -> None:
@@ -625,6 +716,53 @@ def test_a_step_for_the_horizontal_axes_between_others_is_not_recognised() -> No
     assert found is None
 
 
+@pytest.mark.parametrize(
+    ("step", "height_alone"),
+    [
+        ("proj=geogoffset dlat=3.6 dlon=7.2 dh=30", False),
+        ("proj=geogoffset dlat=0 dlon=0 dh=30", True),
+        ("proj=geogoffset dh=30", True),
+        ("inv proj=vgridshift grids=g.tif multiplier=1", True),
+        ("proj=helmert x=1 y=2 z=3", False),
+    ],
+    ids=["offsets of all three", "of zero", "of the height", "a grid", "a Helmert"],
+)
+def test_an_operation_into_a_compound_crs_is_vertical_if_it_keeps_the_position(
+    step: str, height_alone: bool
+) -> None:
+    """WGS 84 to WGS 84 + EGM2008 height, by a step that may move the position.
+
+    "Geographic2D with Height Offsets" offsets the latitude and the longitude
+    with the height. The position it gives is the compound CRS's, so the
+    operation is no vertical one: applied as one, the position would be put
+    back as it was, and the offsets requested with it dropped.
+    """
+    steps = [
+        "proj=unitconvert xy_in=deg z_in=m xy_out=rad z_out=m",
+        step,
+        "proj=unitconvert xy_in=rad xy_out=deg",
+    ]
+
+    found = parts.vertical_operation(
+        0, "stated", CRS.from_epsg(4979), CRS.from_epsg(9518), {}, steps
+    )
+
+    assert (found is not None) is height_alone
+
+
+def test_an_operation_to_a_vertical_crs_is_vertical_whatever_its_steps_do() -> None:
+    """BES2020 Saba to Saba height (1), EPSG:10675, is a Helmert transformation.
+
+    The height it leaves above the local ellipsoid is the Saba height. A
+    vertical CRS has no position, so none is part of what the operation
+    gives, and the one its steps leave behind is not kept.
+    """
+    model = vertical(10675)
+
+    assert model.reads.ellipsoidal and model.writes.name == "Saba height"
+    assert any("proj=helmert" in step.split() for step in model.steps)
+
+
 # --- the order the operations run in ------------------------------------------
 
 
@@ -717,6 +855,175 @@ def test_an_operation_that_reads_no_position_keeps_its_side_when_reversed() -> N
     assert there.before == (VerticalStep(shift, inverse=False),) and not there.after
     assert back.after == (VerticalStep(shift, inverse=True),) and not back.before
     assert there.crossing == back.crossing == shift.writes
+
+
+# Requests across a change of horizontal datum: a source, a target and the
+# vertical operations named, by code, or as an offset between two heights.
+ACROSS_A_DATUM_CHANGE: dict[str, tuple[Any, Any, list[Any]]] = {
+    "a geoid model on the source's datum": (
+        WGS84_3D,
+        (ED50_UTM31, EGM2008_HEIGHT),
+        [3858],
+    ),
+    "a height that changes datum with the position": (
+        "EPSG:4939",
+        ("EPSG:7855", "EPSG:5711"),
+        [8451],
+    ),
+    "a geoid model of an ensemble, to a realisation": (
+        (ETRS89, NN2000_HEIGHT),
+        "EPSG:10874",
+        [9485],
+    ),
+    "an offset": (
+        ("EPSG:4230", MSL_HEIGHT),
+        (WGS84, EGM2008_HEIGHT),
+        [(MSL_HEIGHT, EGM2008_HEIGHT)],
+    ),
+    "a geoid model and a transformation from an ensemble": (
+        ("EPSG:23032", "EPSG:5799"),
+        ETRS89_3D,
+        [10493, ("EPSG:5799", "EPSG:10485")],
+    ),
+    "two models on the target's datum": (
+        ("EPSG:27200", "EPSG:5759"),
+        "EPSG:4959",
+        [9312, 7840],
+    ),
+}
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "named"),
+    ACROSS_A_DATUM_CHANGE.values(),
+    ids=ACROSS_A_DATUM_CHANGE.keys(),
+)
+def test_reversing_the_crss_gives_the_same_plan_run_backwards(
+    source: str | tuple[str, str], target: str | tuple[str, str], named: list[Any]
+) -> None:
+    """Every step the other way, the last first, on the other side."""
+    operations = [
+        vertical(one, key) if isinstance(one, int) else offset(*one, key=key)
+        for key, one in enumerate(named)
+    ]
+    start = split(source if isinstance(source, str) else joined(*source))
+    end = split(target if isinstance(target, str) else joined(*target))
+
+    there = parts.plan(start, end, operations)
+    back = parts.plan(end, start, operations)
+
+    assert there is not None and back is not None
+    assert (back.before, back.after) == mirrored(there)
+    assert back.three_dimensional == there.three_dimensional
+
+
+def test_two_offsets_from_a_height_between_them_have_no_side_to_run_on() -> None:
+    """Caspian height to Black Sea height, by two offsets from Baltic 1977 height.
+
+    Each belongs on the side of the Baltic height, which neither CRS states,
+    so both before a change of horizontal datum is as good as both after it.
+    The horizontal operation is given another height by each, and reversing
+    the CRSs would pick the side that is not the reverse. Neither is planned.
+    Between CRSs on one horizontal datum the side changes nothing.
+    """
+    to_caspian = offset(BALTIC_HEIGHT, CASPIAN_HEIGHT, key=0)
+    to_black_sea = offset(BALTIC_HEIGHT, BLACK_SEA_HEIGHT, key=1)
+    operations = [to_caspian, to_black_sea]
+    caspian = split(joined("EPSG:4230", CASPIAN_HEIGHT))
+    black_sea = split(joined(WGS84, BLACK_SEA_HEIGHT))
+
+    for source, target in ((caspian, black_sea), (black_sea, caspian)):
+        with pytest.raises(AmbiguousOrder, match="state no datum for their positions"):
+            parts.plan(source, target, operations)
+
+    on_one_datum = parts.plan(
+        split(joined(WGS84, CASPIAN_HEIGHT)), black_sea, operations
+    )
+    assert on_one_datum is not None
+    assert on_one_datum.before == (
+        VerticalStep(to_caspian, inverse=True),
+        VerticalStep(to_black_sea, inverse=False),
+    )
+
+
+def test_operations_between_the_same_two_heights_have_no_one_order() -> None:
+    """Two offsets from Caspian height to Baltic 1977 height, between Caspian heights.
+
+    There by one and back by the other, or the other way about: each uses
+    both, and they give different heights. Which was given first decides
+    nothing, since the operations named are a set.
+    """
+    first = replace(offset(CASPIAN_HEIGHT, BALTIC_HEIGHT, key=0), label="first")
+    second = replace(offset(CASPIAN_HEIGHT, BALTIC_HEIGHT, key=1), label="second")
+    caspian = split(joined(WGS84, CASPIAN_HEIGHT))
+
+    with pytest.raises(AmbiguousOrder, match="in more than one way") as refused:
+        parts.plan(caspian, caspian, [first, second])
+    with pytest.raises(AmbiguousOrder, match="in more than one way"):
+        parts.plan(caspian, caspian, [second, first])
+
+    reason = str(refused.value)
+    assert "first, then second in reverse" in reason
+    assert "second, then first in reverse" in reason
+
+
+def test_a_search_for_orders_is_given_up_before_it_takes_long() -> None:
+    """Twelve offsets between the same two heights have 12! orders, and more."""
+    offsets = [
+        replace(offset(CASPIAN_HEIGHT, BALTIC_HEIGHT, key), label=f"offset {key}")
+        for key in range(12)
+    ]
+    caspian = split(joined(WGS84, CASPIAN_HEIGHT))
+
+    with pytest.raises(AmbiguousOrder, match="more orders than are tried"):
+        parts.plan(caspian, caspian, offsets)
+
+
+def test_a_height_on_an_ensemble_goes_to_a_realisation_with_the_position() -> None:
+    """EPSG:9485, a geoid model of ETRS89, to and from ETRS89-NOR [EUREF89].
+
+    In reverse the model writes a height above the ellipsoid of the ensemble,
+    at a position on it. Going to the realisation is an operation, and the
+    height goes through it with the position, in three dimensions: carried,
+    it would arrive as a height on the ensemble, which a CRS on the
+    realisation does not state. The other way it comes from the realisation
+    the same way, and the model reads it on the ensemble.
+    """
+    geoid = vertical(9485)
+    on_the_ensemble = split(joined(ETRS89, NN2000_HEIGHT))
+    on_the_realisation = split("EPSG:10874")
+
+    up = parts.plan(on_the_ensemble, on_the_realisation, [geoid])
+    down = parts.plan(on_the_realisation, on_the_ensemble, [geoid])
+
+    assert up is not None and down is not None
+    assert up.before == (VerticalStep(geoid, inverse=True),) and not up.after
+    assert up.three_dimensional and up.arrives.datum == on_the_realisation.datum
+    assert down.after == (VerticalStep(geoid, inverse=False),) and not down.before
+    assert down.three_dimensional and down.arrives.datum == on_the_ensemble.datum
+
+
+def test_an_operation_does_not_apply_to_a_namesake_of_its_datum() -> None:
+    """EPSG:11556 reads positions on EUREF89, the name a CRS here gives another datum.
+
+    On International 1924, where EUREF89 is on GRS 1980. Neither CRS is then
+    on the model's datum, and the reason says what the names do not.
+    """
+    geoid = vertical(11556)
+    stated = namesake(10874, ellipsoid=INTERNATIONAL_1924)
+    source = split(CoordinateReferenceSystem(stated, "stated"))
+    target = split(
+        compound(
+            CoordinateReferenceSystem(stated.to_2d(), "stated 2D"), crs(NN2000_HEIGHT)
+        )
+    )
+
+    assert parts.plan(source, target, [geoid]) is None
+    assert "A CRS here states 'EUREF89' on another ellipsoid" in parts.gap(
+        source, target, [geoid]
+    )
+    registered = split("EPSG:10874"), split(joined(ETRS89_NOR, NN2000_HEIGHT))
+    assert parts.plan(*registered, [geoid]) is not None
 
 
 def test_two_geoid_models_chain_through_the_ellipsoid() -> None:

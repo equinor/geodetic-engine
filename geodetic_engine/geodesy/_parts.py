@@ -53,7 +53,25 @@ _NO_OPERATION = "proj=noop"
 
 _TO_RADIANS = "proj=unitconvert xy_in=deg xy_out=rad"
 _TO_DEGREES = "proj=unitconvert xy_in=rad xy_out=deg"
-_DEPTH = "proj=axisswap order=1,2,-3"
+_DEPTH_ORDER = "order=1,2,-3"
+_DEPTH = f"{_AXIS_SWAP} {_DEPTH_ORDER}"
+
+# PROJ's steps that change the third value and read the first two, and its
+# step of offsets, which changes all three.
+_HEIGHT_STEPS = frozenset({"proj=vgridshift", "proj=vertoffset"})
+_OFFSETS = "proj=geogoffset"
+_HORIZONTAL_OFFSETS = ("dlat=", "dlon=")
+
+# What two statements of one ellipsoid or prime meridian may differ by,
+# relatively: WKT can round an inverse flattening to ten digits, and those of
+# GRS 1980 and WGS 84 differ in the ninth.
+_SAME_VALUE = 1e-9
+
+# How many steps the search for the orders of a request's vertical operations
+# takes before it is given up. Operations that connect in a line take a few
+# each. Ones that connect the same heights have as many orders as they have
+# permutations, of which none is the one meant.
+_SEARCH_LIMIT = 10_000
 
 _LONGITUDE_LATITUDE = {
     "subtype": "ellipsoidal",
@@ -74,6 +92,14 @@ _LONGITUDE_LATITUDE = {
 }
 
 
+class AmbiguousOrder(Exception):
+    """The vertical operations named have no one order to run in.
+
+    Its text is the reason, to follow "but" in a message that says what was
+    requested.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class Datum:
     """A datum, as far as matching an operation to a CRS needs to know it.
@@ -85,11 +111,23 @@ class Datum:
         members: The names of its realisations, when it is a datum ensemble.
         figure: The semi-major axis and inverse flattening of its ellipsoid,
             or None for a vertical datum.
+        meridian: The longitude of its prime meridian, in degrees east of
+            Greenwich.
     """
 
     name: str
     members: frozenset[str] = frozenset()
     figure: tuple[float, float] | None = None
+    meridian: float = 0.0
+
+    def equals(self, other: Datum) -> bool:
+        """Whether both are one datum: one name, ellipsoid and prime meridian.
+
+        The name alone does not say so. A CRS can state a datum of a
+        registered name on another ellipsoid, or with another prime meridian,
+        and what is published on the registered datum does not apply to it.
+        """
+        return self.name == other.name and self._measured_as(other)
 
     def within(self, other: Datum) -> bool:
         """Whether this datum is ``other``, or one of the realisations it groups.
@@ -107,9 +145,8 @@ class Datum:
         realisation, with the ensemble's accuracy, which is to be named like
         any other. Nor are two realisations of one ensemble the same datum.
         """
-        if self.name == other.name:
-            return True
-        return self.name in other.members and _same_figure(self.figure, other.figure)
+        named = self.name == other.name or self.name in other.members
+        return named and self._measured_as(other)
 
     def same_as(self, other: Datum) -> bool:
         """Whether one datum is the other, or a realisation the other groups.
@@ -120,6 +157,12 @@ class Datum:
         stake. An operation and a CRS ask :meth:`within`.
         """
         return self.within(other) or other.within(self)
+
+    def _measured_as(self, other: Datum) -> bool:
+        """Whether both have one ellipsoid and one prime meridian."""
+        return _same_figure(self.figure, other.figure) and math.isclose(
+            self.meridian, other.meridian, rel_tol=_SAME_VALUE, abs_tol=_SAME_VALUE
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,7 +297,7 @@ class Plan:
     arrives: Height
 
 
-def datums(crs: CRS) -> tuple[Datum, ...]:
+def datums(crs: CRS, *, vertical_ensembles: bool = False) -> tuple[Datum, ...]:
     """The datum of each CRS a CRS is built on, a compound CRS's parts in order.
 
     WKT1 cannot represent ensembles, and PROJ at times builds a CRS with a
@@ -266,15 +309,27 @@ def datums(crs: CRS) -> tuple[Datum, ...]:
     suffix is not evidence that two frames are interchangeable. See
     ``_datum``.
 
-    A vertical CRS on a datum ensemble, such as DVR90 height, has no datum
-    here: pyproj reports none for it. What a height counts from is read by
-    ``_vertical_datum``, which does see the ensemble.
+    pyproj reports no datum for a vertical CRS on a datum ensemble, such as
+    DVR90 height or BI height, and by default it has none here either: the
+    comparisons of whole CRSs that decide whether a request changes datum
+    were written to that, and are left as they are.
+
+    Args:
+        crs: The CRS.
+        vertical_ensembles: Whether to read the ensemble of such a vertical
+            CRS from its own definition, with its realisations. An operation
+            published to one of them applies to the CRS; see
+            :meth:`Datum.within`.
     """
     found = []
     for part in crs.sub_crs_list or [crs]:
         datum = part.datum
         if datum is not None:
             found.append(_datum(part, datum))
+        elif vertical_ensembles and part.type_name == _VERTICAL:
+            ensemble = part.to_json_dict().get("datum_ensemble")
+            if isinstance(ensemble, dict) and ensemble.get("name"):
+                found.append(Datum(str(ensemble["name"]), _members(ensemble)))
     return tuple(found)
 
 
@@ -349,7 +404,11 @@ def vertical_operation(
         of a shape that cannot be placed in a chain: positions it reads in
         more than one CRS, or in one that is neither geographic nor projected
         in metres, or steps for its horizontal axes other than an axis order
-        and an angular unit at either end.
+        and an angular unit at either end. None as well for an operation
+        published into a compound CRS with a step that is not known to leave
+        the position as it is, such as the latitude and longitude offsets of
+        "Geographic2D with Height Offsets": the position it gives is then
+        part of what it does, and a chain would put the position back.
     """
     reads, writes = _end_height(source, target), _end_height(target, source)
     if reads is None or writes is None or (reads.ellipsoidal and writes.ellipsoidal):
@@ -376,6 +435,12 @@ def vertical_operation(
         position = writes.datum
     core = _vertical_core(steps)
     if core is None:
+        return None
+    # An operation to a vertical CRS gives a height and no position, whatever
+    # its steps do on the way. One into a compound CRS gives both.
+    if _COMPOUND in (source.type_name, target.type_name) and not all(
+        _changes_height_alone(step.split()) for step in core
+    ):
         return None
     return VerticalOperation(key, label, reads, writes, position, core, projected)
 
@@ -404,35 +469,82 @@ def plan(
     which reads the height at either of its ends as the other: it runs from
     the one the height is on.
 
-    Then it is the order with the fewest operations run after the position
-    changes CRS, having first put each operation that states no datum for its
-    position on the side of the height it reads as registered: forwards
-    before, in reverse after. That is an offset, which reads no position, and
-    a grid published without an interpolation CRS, such as VERTCON's, which
-    is then read at the position its source height comes with. Reversing the
-    CRSs then reverses the order, so that a transformation and its reverse
-    undo each other.
+    Then each operation that states no datum for its position is put on the
+    side of the height it reads as registered: forwards before the position
+    changes CRS, in reverse after. That is an offset, which reads no
+    position, and a grid published without an interpolation CRS, such as
+    VERTCON's, which is then read at the position its source height comes
+    with. Both preferences read the same for an order and for its reverse, so
+    reversing the CRSs reverses the order, and a transformation and its
+    reverse undo each other.
+
+    Orders still equal are one order where they run the same operations in
+    the same directions and differ only in the side of an operation whose
+    position is the same on either: between CRSs on one horizontal datum,
+    and for an operation on a realisation of a datum ensemble between a CRS
+    on the ensemble and one on the realisation. The operation then runs
+    before the position changes CRS. Any other difference changes the result,
+    and nothing here says which order was meant.
 
     Returns:
         The plan, or None when no order takes the source's height to the
         target's.
+
+    Raises:
+        AmbiguousOrder: If orders equally preferred give different results:
+            they run the operations in another sequence, or put one that
+            states no datum for its position on the other side of a change
+            of horizontal datum. Or if the operations have more orders than
+            are tried.
     """
-    moves = source.datum.name != target.datum.name
-    best: tuple[tuple[int, int, int], Plan] | None = None
-    for found in _plans(source, target, source.height, True, tuple(operations), ()):
+    moves = not source.datum.equals(target.datum)
+    least: tuple[int, int] | None = None
+    best: list[Plan] = []
+    for found in _plans(source, target, operations):
         misplaced = sum(
             1 for step in found.before if _states_no_position(step) and step.inverse
         ) + sum(
             1 for step in found.after if _states_no_position(step) and not step.inverse
         )
-        cost = (
-            _renamed(found, source.height, target.height),
-            misplaced if moves else 0,
-            len(found.after),
+        cost = (_renamed(found, source, target), misplaced if moves else 0)
+        if least is None or cost < least:
+            least, best = cost, [found]
+        elif cost == least:
+            best.append(found)
+    if not best:
+        return None
+    sequences = {_sequence(found): found for found in best}
+    if len(sequences) > 1:
+        first, second = list(sequences.values())[:2]
+        raise AmbiguousOrder(
+            f"they take the height from {source.height.described} to "
+            f"{target.height.described} in more than one way, to different "
+            f"results: {_described(first)}; or {_described(second)}. Name "
+            "operations that take it there in one way only"
         )
-        if best is None or cost < best[0]:
-            best = (cost, found)
-    return None if best is None else best[1]
+    if moves:
+        sides = [
+            {step.operation.key for step in found.before if _states_no_position(step)}
+            for found in best
+        ]
+        undecided = set[int]().union(*sides) - sides[0].intersection(*sides)
+        if undecided:
+            labels = [
+                operation.label
+                for operation in operations
+                if operation.key in undecided
+            ]
+            one = len(labels) == 1
+            raise AmbiguousOrder(
+                f"{' and '.join(labels)} {'states' if one else 'state'} no datum "
+                f"for {'its position' if one else 'their positions'}, and "
+                f"{'belongs' if one else 'belong'} before the position changes "
+                "datum as much as after it, to different results. Apply the "
+                "vertical operations in a transformation of their own, between "
+                "CRSs on one horizontal datum, and change the horizontal datum "
+                "in another"
+            )
+    return min(best, key=lambda found: len(found.after))
 
 
 def gap(source: Parts, target: Parts, operations: Sequence[VerticalOperation]) -> str:
@@ -459,21 +571,32 @@ def gap(source: Parts, target: Parts, operations: Sequence[VerticalOperation]) -
         for operation in operations
     )
     elsewhere = [
-        operation.label
+        (operation.label, position)
         for operation in operations
-        if operation.position is not None
-        and not operation.position.within(source.datum)
-        and not operation.position.within(target.datum)
+        if (position := operation.position) is not None
+        and not position.within(source.datum)
+        and not position.within(target.datum)
     ]
     advice = ""
     if elsewhere:
+        labels = ", ".join(label for label, _ in elsewhere)
         reads = "reads its position" if len(elsewhere) == 1 else "read their positions"
         advice = (
-            f". Neither CRS is on the datum {', '.join(elsewhere)} {reads} on, "
+            f". Neither CRS is on the datum {labels} {reads} on, "
             "and a vertical operation is applied at a position in the source "
             "CRS or in the target CRS: transform to a CRS on that datum first, "
             "and on from it in a second transformation"
         )
+        namesakes = sorted(
+            {position.name for _, position in elsewhere}
+            & {source.datum.name, target.datum.name}
+        )
+        if namesakes:
+            advice += (
+                f". A CRS here states {' and '.join(map(repr, namesakes))} on "
+                "another ellipsoid, or with another prime meridian, than the "
+                "operation does, which makes it another datum"
+            )
     return (
         f"no order of the vertical operations named takes the height from "
         f"{start.described}, at a position on {source.datum.name!r}, to "
@@ -540,21 +663,16 @@ def on_datum_of(crs: CRS, other: CRS) -> CRS | None:
         a realisation of the ensemble that ``other`` is on: a geographic or
         geocentric CRS, or a vertical one where ``other`` is vertical too.
     """
-    mine: Datum | None
-    theirs: Datum | None
-    frame: CRS | None
-    if crs.type_name == _VERTICAL and other.type_name == _VERTICAL:
-        mine, theirs, frame = _vertical_datum(crs), _vertical_datum(other), other
-    elif crs.type_name in _GEODETIC:
-        found, others = datums(crs), datums(other)
-        if len(found) != 1 or len(others) != 1:
-            return None
-        mine, theirs, frame = found[0], others[0], other.geodetic_crs
-    else:
+    vertical = crs.type_name == _VERTICAL and other.type_name == _VERTICAL
+    if not vertical and crs.type_name not in _GEODETIC:
         return None
-    if mine is None or theirs is None or frame is None:
+    frame = other if vertical else other.geodetic_crs
+    found = datums(crs, vertical_ensembles=vertical)
+    others = datums(other, vertical_ensembles=vertical)
+    if frame is None or len(found) != 1 or len(others) != 1:
         return None
-    if mine.name == theirs.name or not mine.within(theirs):
+    mine, theirs = found[0], others[0]
+    if mine.equals(theirs) or not mine.within(theirs):
         return None
     node = crs.to_json_dict()
     stated = frame.to_json_dict()
@@ -649,7 +767,18 @@ def _datum(part: CRS, datum: Any) -> Datum:
             if datum.type_name == _ENSEMBLE
             else frozenset(),
         )
-    return Datum(*found, figure)
+    return Datum(*found, figure, _meridian(part))
+
+
+def _meridian(part: CRS) -> float:
+    """The longitude of a CRS's prime meridian, in degrees east of Greenwich."""
+    meridian = part.prime_meridian
+    # pyproj answers None or False for a CRS that has none, as a vertical one.
+    if not meridian:
+        return 0.0
+    return math.degrees(
+        float(meridian.longitude) * float(meridian.unit_conversion_factor)
+    )
 
 
 def _ensemble_under(
@@ -782,41 +911,24 @@ def _same_figure(
     if first is None or second is None:
         return first is second
     return all(
-        math.isclose(one, other, rel_tol=1e-12, abs_tol=0.0)
+        math.isclose(one, other, rel_tol=_SAME_VALUE, abs_tol=0.0)
         for one, other in zip(first, second, strict=True)
     )
 
 
 def _vertical_height(crs: CRS) -> Height | None:
     """The height or depth a vertical CRS states."""
-    datum = _vertical_datum(crs)
-    if datum is None or len(crs.axis_info) != 1:
+    found = datums(crs, vertical_ensembles=True)
+    if len(found) != 1 or len(crs.axis_info) != 1:
         return None
     axis = crs.axis_info[0]
     return Height(
-        datum,
+        found[0],
         ellipsoidal=False,
         metres=float(axis.unit_conversion_factor),
         up=axis.direction.lower() != "down",
         name=_name(crs),
     )
-
-
-def _vertical_datum(crs: CRS) -> Datum | None:
-    """The datum of a vertical CRS, or the datum ensemble it is on.
-
-    pyproj reports no datum for a vertical CRS on a datum ensemble, such as
-    DVR90 height or BI height, so the ensemble is read from the CRS's own
-    definition, with its realisations: a geoid model published to one of
-    them applies to the CRS, see :meth:`Datum.within`.
-    """
-    found = datums(crs)
-    if found:
-        return found[0] if len(found) == 1 else None
-    ensemble = crs.to_json_dict().get("datum_ensemble")
-    if not isinstance(ensemble, dict) or not ensemble.get("name"):
-        return None
-    return Datum(str(ensemble["name"]), _members(ensemble))
 
 
 def _ellipsoidal_height(crs: CRS) -> Height | None:
@@ -933,92 +1045,134 @@ def _without_horizontal(step: list[str]) -> list[str]:
     return step
 
 
+def _changes_height_alone(step: list[str]) -> bool:
+    """Whether a step is known to leave the first two values as they are."""
+    if _HEIGHT_STEPS.intersection(step):
+        return True
+    if _OFFSETS in step:
+        return all(
+            float(token.partition("=")[2]) == 0.0
+            for token in step
+            if token.startswith(_HORIZONTAL_OFFSETS)
+        )
+    if _AXIS_SWAP in step:
+        return _DEPTH_ORDER in step
+    if _UNIT_CONVERSION in step:
+        return not any(token.startswith(_HORIZONTAL_UNITS) for token in step)
+    return False
+
+
 def _states_no_position(step: VerticalStep) -> bool:
     return step.operation.position is None
 
 
-def _renamed(found: Plan, start: Height, end: Height) -> int:
+def _sequence(found: Plan) -> tuple[tuple[int, bool], ...]:
+    """The operations a plan runs and their directions, in the order run."""
+    return tuple(
+        (step.operation.key, step.inverse) for step in (*found.before, *found.after)
+    )
+
+
+def _described(found: Plan) -> str:
+    """The operations a plan runs, in order, for a message."""
+    return ", then ".join(
+        f"{step.operation.label}{' in reverse' if step.inverse else ''}"
+        for step in (*found.before, *found.after)
+    )
+
+
+def _renamed(found: Plan, source: Parts, target: Parts) -> int:
     """How often a plan hands a height over as one on another datum.
 
     From the source CRS to the first operation, from each operation to the
-    next, and from the last to the target CRS: a height on a realisation of
-    a datum ensemble read as one on the ensemble, or the reverse.
+    next, into a change of datum the height makes with the position, and
+    from the last operation to the target CRS: a height on a realisation of
+    a datum ensemble read as one on the ensemble, or the reverse. A plan and
+    its reverse hand over the same heights, and count the same.
     """
     count = 0
-    height = start
+    height = source.height
     for step in found.before:
-        count += step.reads.datum.name != height.datum.name
+        count += not step.reads.datum.equals(height.datum)
         height = step.writes
-    # Across the change of horizontal CRS the height is carried as it is, or
-    # changes with the position: neither hands it over.
+    if found.three_dimensional:
+        count += not height.datum.equals(source.datum)
+    # Carried, the height is handed to no one across the change of CRS.
     height = found.arrives
     for step in found.after:
-        count += step.reads.datum.name != height.datum.name
+        count += not step.reads.datum.equals(height.datum)
         height = step.writes
-    return count + (height.datum.name != end.datum.name)
+    return count + (not height.datum.equals(target.height.datum))
 
 
 def _plans(
-    source: Parts,
-    target: Parts,
-    height: Height,
-    stated: bool,
-    remaining: tuple[VerticalOperation, ...],
-    before: tuple[VerticalStep, ...],
-    crossed: tuple[Height, bool, Height] | None = None,
-    after: tuple[VerticalStep, ...] = (),
+    source: Parts, target: Parts, operations: Sequence[VerticalOperation]
 ) -> Iterator[Plan]:
-    """Every order of the remaining operations that takes the height across.
+    """Every order of the operations that takes the source's height to the target's.
 
-    ``stated`` says whether ``height`` is as a CRS states it, rather than as
-    an operation wrote it: the source's, or one that changed datum with the
-    position, which is then the target's. ``crossed`` holds the height the
-    position changed CRS with, whether it did so in three dimensions, and the
-    height it arrived with, once it has.
+    Raises:
+        AmbiguousOrder: If there are more orders to try than ``_SEARCH_LIMIT``.
     """
-    if crossed is None:
-        arrival = _cross(height, source, target)
-        if arrival is not None:
-            arrived, with_position = arrival
-            yield from _plans(
-                source,
-                target,
-                arrived,
-                stated or with_position,
-                remaining,
-                before,
-                (height, with_position, arrived),
+    tried = 0
+
+    def search(
+        height: Height,
+        stated: bool,
+        remaining: tuple[VerticalOperation, ...],
+        before: tuple[VerticalStep, ...],
+        crossed: tuple[Height, bool, Height] | None = None,
+        after: tuple[VerticalStep, ...] = (),
+    ) -> Iterator[Plan]:
+        """Every order of the remaining operations that takes the height across.
+
+        ``stated`` says whether ``height`` is as a CRS states it, rather than
+        as an operation wrote it: the source's, or one that changed datum
+        with the position, which is then the target's. ``crossed`` holds the
+        height the position changed CRS with, whether it did so in three
+        dimensions, and the height it arrived with, once it has.
+        """
+        nonlocal tried
+        tried += 1
+        if tried > _SEARCH_LIMIT:
+            raise AmbiguousOrder(
+                "they can be put in more orders than are tried. Name fewer "
+                "vertical operations, or apply them in more than one "
+                "transformation"
             )
-    elif not remaining:
-        if _arrives(height, stated, target.height):
-            yield Plan(before, crossed[0], crossed[1], after, crossed[2])
-        return
-    side = source if crossed is None else target
-    for index, operation in enumerate(remaining):
-        position = operation.position
-        if position is not None and not position.within(side.datum):
-            continue
-        rest = (*remaining[:index], *remaining[index + 1 :])
-        for inverse in (False, True):
-            step = VerticalStep(operation, inverse)
-            reads = step.reads
-            if not (reads.within(height) if stated else reads.same_surface(height)):
-                continue
-            if crossed is None:
-                yield from _plans(
-                    source, target, step.writes, False, rest, (*before, step)
-                )
-            else:
-                yield from _plans(
-                    source,
-                    target,
-                    step.writes,
-                    False,
-                    rest,
+        if crossed is None:
+            arrival = _cross(height, source, target)
+            if arrival is not None:
+                arrived, with_position = arrival
+                yield from search(
+                    arrived,
+                    stated or with_position,
+                    remaining,
                     before,
-                    crossed,
-                    (*after, step),
+                    (height, with_position, arrived),
                 )
+        elif not remaining:
+            if _arrives(height, stated, target.height):
+                yield Plan(before, crossed[0], crossed[1], after, crossed[2])
+            return
+        side = source if crossed is None else target
+        for index, operation in enumerate(remaining):
+            position = operation.position
+            if position is not None and not position.within(side.datum):
+                continue
+            rest = (*remaining[:index], *remaining[index + 1 :])
+            for inverse in (False, True):
+                step = VerticalStep(operation, inverse)
+                reads = step.reads
+                if not (reads.within(height) if stated else reads.same_surface(height)):
+                    continue
+                if crossed is None:
+                    yield from search(step.writes, False, rest, (*before, step))
+                else:
+                    yield from search(
+                        step.writes, False, rest, before, crossed, (*after, step)
+                    )
+
+    yield from search(source.height, True, tuple(operations), ())
 
 
 def _arrives(height: Height, stated: bool, wanted: Height) -> bool:
@@ -1029,21 +1183,37 @@ def _arrives(height: Height, stated: bool, wanted: Height) -> bool:
     """
     if not stated:
         return height.within(wanted)
-    return (
-        height.ellipsoidal == wanted.ellipsoidal
-        and height.datum.name == wanted.datum.name
+    return height.ellipsoidal == wanted.ellipsoidal and height.datum.equals(
+        wanted.datum
     )
 
 
 def _cross(height: Height, source: Parts, target: Parts) -> tuple[Height, bool] | None:
     """The height after the position changes CRS, and whether it changed with it.
 
+    A gravity-related height is carried. So is a height above the target's
+    ellipsoid, and one above the ellipsoid of a realisation of the datum
+    ensemble the target is on. A height above the source's ellipsoid, or that
+    of a realisation of the ensemble the source is on, changes datum with the
+    position.
+
+    The source's own datum is asked first. Between a CRS on a datum ensemble
+    and one on a realisation of it, a height above the source's ellipsoid is
+    then not taken to be above the target's as it stands: going from one to
+    the other is an operation, which is named, and the height goes through
+    it with the position.
+
     Returns:
         None for a height above an ellipsoid that is neither CRS's.
     """
-    if not height.ellipsoidal or height.datum.same_as(target.datum):
+    if not height.ellipsoidal:
         return height, False
-    if height.datum.same_as(source.datum):
+    datum = height.datum
+    if datum.equals(target.datum):
+        return height, False
+    if not datum.equals(source.datum) and datum.within(target.datum):
+        return height, False
+    if datum.within(source.datum):
         name = target.horizontal.name
         return Height(target.datum, True, metres=1.0, up=True, name=name), True
     return None

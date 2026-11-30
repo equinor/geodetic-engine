@@ -126,6 +126,11 @@ the operation's CRS to your target. The package runs them one after the
 other, the operation in reverse where the pair requires it. It writes no
 step.
 
+Between two CRSs that both have a height above the ellipsoid, PROJ builds an
+operation published between geographic 2D CRSs between their 3D forms
+instead, as it does for the candidates it offers. A Helmert transformation
+then changes the height with the position, stated or named.
+
 ```{code-cell} python
 joined = transform("EPSG:27700", "EPSG:4258", (530000.0, 180000.0), operation="EPSG:11509")
 print(joined.operation.route)
