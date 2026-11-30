@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import pytest
 
-from geodetic_engine.geodesy import Transformation
+from geodetic_engine.geodesy import CoordinateReferenceSystem, Transformation
+from geodetic_engine.geodesy._crs_tools import compound
 from geodetic_engine.geodesy._pipeline_opt import (
     format_pipeline,
     invert_step,
     optimize_steps,
 )
-from geodetic_engine.geodesy._crs_tools import compound
 
 
 def test_invert_step_handles_push_pop_axisswap_and_unitconvert() -> None:
@@ -90,12 +90,15 @@ def test_optimize_drops_redundant_outer_z_hold_around_inner_helmert_hold() -> No
 
 
 def test_optimize_merges_and_cancels_unitconvert_chains() -> None:
-    assert optimize_steps(
-        [
-            "proj=unitconvert z_in=0.3048 z_out=1.0",
-            "proj=unitconvert z_in=1.0 z_out=0.3048",
-        ]
-    ) == []
+    assert (
+        optimize_steps(
+            [
+                "proj=unitconvert z_in=0.3048 z_out=1.0",
+                "proj=unitconvert z_in=1.0 z_out=0.3048",
+            ]
+        )
+        == []
+    )
     assert optimize_steps(
         [
             "proj=unitconvert z_in=0.3048 z_out=1.0",
@@ -111,12 +114,21 @@ def test_chained_single_operation_compiles_to_one_transformer() -> None:
     assert result.coordinates[0] == pytest.approx((-0.12832889, 51.50399216), abs=1e-7)
     assert result.pipeline is not None
     # Intermediate rad->deg + deg->rad at the leg boundary should be cancelled.
-    assert "xy_in=rad xy_out=deg step proj=unitconvert xy_in=deg xy_out=rad" not in result.pipeline
+    assert (
+        "xy_in=rad xy_out=deg step proj=unitconvert xy_in=deg xy_out=rad"
+        not in result.pipeline
+    )
 
 
 def test_fused_compound_candidates_pass_fully_requested() -> None:
-    src = compound("EPSG:23031", "EPSG:5782")
-    tgt = compound("EPSG:25831", "EPSG:5730")
+    src = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5782"),
+    )
+    tgt = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:25831"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5730"),
+    )
     result = Transformation(src, tgt, operation=["EPSG:5661", "EPSG:5429"]).transform(
         (430600.0, 4582300.0, 12.0)
     )

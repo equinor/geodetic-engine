@@ -310,6 +310,9 @@ class AppliedOperation:
     axis_order_corrected: bool = False
     """Whether a corrected pipeline ran in place of PROJ's; see the class docstring."""
 
+    parts: tuple[AppliedOperation, ...] = ()
+    """Individual operations applied in order for a multi-operation transformation."""
+
     @property
     def authority_code(self) -> str | None:
         """``"AUTH:CODE"`` of the applied operation, or None if unidentified."""
@@ -1038,6 +1041,142 @@ def parse_operations(
     return tuple(requests)
 
 
+_NON_DEFINING_KEYS = frozenset({"id", "ids", "remarks"})
+
+
+def distinct_requests(
+    requests: tuple[OperationRequest, ...],
+) -> tuple[OperationRequest, ...]:
+    """Deduplicate operation requests by code, registered name, or defining PROJJSON.
+
+    Prefers an explicit code request over a stated or name-only equivalent so
+    input order never changes resolution.
+    """
+    if len(requests) < 2:
+        return requests
+    identity = database_identity()
+    codes: list[tuple[str, str] | None] = [
+        None if r.auth_name is None or r.code is None else (r.auth_name, r.code)
+        for r in requests
+    ]
+    beside = [c for c in codes if c is not None]
+    for idx, req in enumerate(requests):
+        if req.definition is not None:
+            codes[idx] = _stated_code(req.definition, beside, identity)
+    named_to_idx: dict[str, int] = {}
+    has_name_only = any(
+        codes[i] is None and r.definition is None and r.name
+        for i, r in enumerate(requests)
+    )
+    if has_name_only:
+        for idx, code in enumerate(codes):
+            reg_name = code and _registered_operation_name(*code, identity)
+            if reg_name:
+                named_to_idx.setdefault(_base_operation_name(reg_name).casefold(), idx)
+
+    kept: dict[tuple[str, ...], OperationRequest] = {}
+    for idx, req in enumerate(requests):
+        chosen = idx
+        if codes[idx] is None and req.definition is None and req.name:
+            chosen = named_to_idx.get(_base_operation_name(req.name).casefold(), idx)
+        found, code = requests[chosen], codes[chosen]
+        if code is not None:
+            key: tuple[str, ...] = ("code", *code)
+        elif found.definition is not None:
+            key = ("stated", _canonical_definition(found.definition))
+        else:
+            key = ("name", _base_operation_name(found.name or "").casefold())
+        held = kept.get(key)
+        if held is None or (held.definition is not None and found.definition is None):
+            kept[key] = found
+    return tuple(kept.values())
+
+
+def _stated_code(
+    stated: CoordinateOperation,
+    beside: list[tuple[str, str]],
+    identity: DatabaseIdentity,
+) -> tuple[str, str] | None:
+    candidates = list(beside)
+    carried = _identifier_of(stated.to_json_dict())
+    if carried is not None:
+        candidates.insert(0, (_canonical_authority(carried[0], identity), carried[1]))
+    defn = _canonical_definition(stated)
+    return next(
+        (c for c in candidates if _registered_definition(*c, identity) == defn),
+        None,
+    )
+
+
+@lru_cache(maxsize=256)
+def _registered_definition(
+    auth_name: str, code: str, identity: DatabaseIdentity
+) -> str | None:
+    try:
+        op = CoordinateOperation.from_authority(auth_name, code)
+        return _canonical_definition(op)
+    except CRSError:
+        return None
+
+
+def _canonical_definition(operation: CoordinateOperation) -> str:
+    cleaned = json.loads(
+        operation.to_json(),
+        object_hook=lambda node: {
+            k: v for k, v in node.items() if k not in _NON_DEFINING_KEYS
+        },
+    )
+    return json.dumps(cleaned, sort_keys=True)
+
+
+def matched_request_directions(
+    definition: dict[str, Any], requests: tuple[OperationRequest, ...]
+) -> list[tuple[OperationRequest, TransformDirection]]:
+    """Return ``(request, direction)`` pairs in candidate execution order."""
+    found: list[tuple[OperationRequest, TransformDirection]] = []
+    seen: set[int] = set()
+    identity = database_identity()
+
+    def _visit(node: dict[str, Any]) -> None:
+        if node.get("type") == "ConcatenatedOperation":
+            for step in node.get("steps", []):
+                if isinstance(step, dict):
+                    _visit(step)
+            return
+        if node.get("type") not in ("Transformation", "PointMotionOperation"):
+            return
+        name = str(node.get("name", ""))
+        parts = name.split(_FUSED_NAME_SEPARATOR)
+        for part in parts:
+            inverse = part.strip().lower().startswith("inverse of ")
+            for idx, req in enumerate(requests):
+                if idx in seen:
+                    continue
+                if req.find_in(node) is not node:
+                    continue
+                req_names = (
+                    req.name
+                    or _registered_operation_name(
+                        req.auth_name or "", req.code or "", identity
+                    )
+                    or ""
+                ).split(_FUSED_NAME_SEPARATOR)
+                if any(_operation_name_matches(part, rn) for rn in req_names):
+                    seen.add(idx)
+                    found.append(
+                        (
+                            req,
+                            TransformDirection.INVERSE
+                            if inverse
+                            else TransformDirection.FORWARD,
+                        )
+                    )
+                    break
+
+    _visit(definition)
+    return found
+
+
 def operation_references(
     reference: AnyOperationReference | Iterable[AnyOperationReference],
 ) -> tuple[AnyOperationReference, ...]:
@@ -1150,7 +1289,7 @@ def fully_requested(
 
 
 def _is_authorized_fused_conversion(part: str) -> bool:
-    """Whether an unrequested part of a fused PROJ step is a conversion or ensemble no-op."""
+    """Whether an unrequested fused-step part is a conversion or ensemble no-op."""
     base = _base_operation_name(part)
     if base.lower().startswith("conversion from "):
         return True
@@ -1171,8 +1310,16 @@ def _is_authorized_fused_conversion(part: str) -> bool:
     steps = _executable_steps(op.to_proj4())
     if steps != []:
         return False
-    src_crs, tgt_crs = op.source_crs, op.target_crs
-    if src_crs is None or tgt_crs is None:
+    op_json = op.to_json_dict()
+    src_node, tgt_node = op_json.get("source_crs"), op_json.get("target_crs")
+    if not isinstance(src_node, dict) or not isinstance(tgt_node, dict):
+        return False
+    try:
+        from pyproj import CRS
+
+        src_crs = CRS.from_json_dict(src_node)
+        tgt_crs = CRS.from_json_dict(tgt_node)
+    except CRSError:
         return False
     src_datums = _datum.datums(src_crs, vertical_ensembles=True)
     tgt_datums = _datum.datums(tgt_crs, vertical_ensembles=True)

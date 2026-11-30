@@ -74,7 +74,7 @@ def compound(
         joined = CompoundCRS(name=name, components=[horizontal.crs, vertical.crs])
     except CRSError as error:
         raise UnsupportedCRSError(f"cannot join {name!r}: {error}") from error
-    return CoordinateReferenceSystem(joined, name)
+    return CoordinateReferenceSystem(joined, joined.to_json())
 
 
 def longitude(crs: CoordinateReferenceSystem) -> tuple[float, float] | None:

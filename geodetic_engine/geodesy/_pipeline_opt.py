@@ -49,9 +49,7 @@ _Z_INVARIANT_METHODS = _PURE_2D_PROJECTIONS | frozenset(
     {"proj=hgridshift", "proj=horner", _NOOP}
 )
 
-_CANCELLABLE_BIJECTIONS = _PURE_2D_PROJECTIONS | frozenset(
-    {_AXIS_SWAP, _UNIT_CONVERT}
-)
+_CANCELLABLE_BIJECTIONS = _PURE_2D_PROJECTIONS | frozenset({_AXIS_SWAP, _UNIT_CONVERT})
 
 
 def parse_steps(definition: str) -> list[str] | None:
@@ -99,9 +97,7 @@ def invert_step(step: str) -> str:
         return _format_step([t for t in tokens if t != _INVERSE])
     if _UNIT_CONVERT in tokens:
         swapped = [
-            t.replace("_in=", "\0")
-            .replace("_out=", "_in=")
-            .replace("\0", "_out=")
+            t.replace("_in=", "\0").replace("_out=", "_in=").replace("\0", "_out=")
             for t in tokens
             if t != _INVERSE
         ]
@@ -112,7 +108,7 @@ def invert_step(step: str) -> str:
 
 
 def preserves_z(step: str) -> bool:
-    """Whether ``step`` is guaranteed to leave the third coordinate ``v_3`` untouched."""
+    """Whether ``step`` is guaranteed to leave ``v_3`` untouched."""
     tokens = _tokens(step)
     if not tokens:
         return True
@@ -126,7 +122,7 @@ def preserves_z(step: str) -> bool:
 
 
 def is_horizontal_only(step: str) -> bool:
-    """Whether ``step`` only reads/writes ``(v_1, v_2)`` and touches neither ``v_3`` nor stack."""
+    """Whether ``step`` only touches ``(v_1, v_2)``, leaving ``v_3`` and stack alone."""
     tokens = _tokens(step)
     if _PUSH in tokens or _POP in tokens:
         return False
@@ -164,10 +160,24 @@ def strip_horizontal_bookkeeping(steps: Sequence[str]) -> list[str]:
     return result
 
 
+def _is_identity_unitconvert(step: str) -> bool:
+    tokens = _tokens(step)
+    if _UNIT_CONVERT not in tokens or _INVERSE in tokens:
+        return False
+    params = _kv_params(tokens)
+    if not params:
+        return False
+    for prefix in ("xy", "z"):
+        k_in, k_out = f"{prefix}_in", f"{prefix}_out"
+        if k_in in params and k_out in params and params[k_in] != params[k_out]:
+            return False
+    return True
+
+
 def optimize_steps(steps: Sequence[str]) -> list[str]:
     """Simplify a flat PROJ step list via sound algebraic peephole rewrites.
 
-    1. Drop ``proj=noop``.
+    1. Drop ``proj=noop`` and identity ``unitconvert`` steps.
     2. Cancel adjacent inverse pairs (``rad->deg`` + ``deg->rad``, double
        ``axisswap``, ``proj=X`` + ``inv proj=X``, ``push R`` + ``pop R``).
     3. Merge consecutive same-axis ``unitconvert`` steps.
@@ -175,7 +185,11 @@ def optimize_steps(steps: Sequence[str]) -> list[str]:
     5. Remove ``proj=push v_3`` ... ``proj=pop v_3`` wrappers when nothing inside
        can modify ``v_3``.
     """
-    current = [step for step in steps if _NOOP not in _tokens(step)]
+    current = [
+        step
+        for step in steps
+        if _NOOP not in _tokens(step) and not _is_identity_unitconvert(step)
+    ]
     changed = True
     while changed:
         changed = False
@@ -212,9 +226,7 @@ def _cancels(first: str, second: str) -> bool:
     t1, t2 = _tokens(first), _tokens(second)
     # Only push followed by pop cancels (pop followed by push modifies v_i!).
     if _PUSH in t1 and _POP in t2:
-        return sorted(t for t in t1 if t != _PUSH) == sorted(
-            t for t in t2 if t != _POP
-        )
+        return sorted(t for t in t1 if t != _PUSH) == sorted(t for t in t2 if t != _POP)
     if not _CANCELLABLE_BIJECTIONS.intersection(t1):
         return False
     return sorted(_tokens(invert_step(first))) == sorted(t2)
@@ -233,11 +245,14 @@ def _merge_unitconvert(first: str, second: str) -> str | None:
         return None
     for prefix in ("xy", "z"):
         k_in, k_out = f"{prefix}_in", f"{prefix}_out"
-        if set(p1) == {k_in, k_out} and set(p2) == {k_in, k_out}:
-            if p1[k_out] == p2[k_in]:
-                if p1[k_in] == p2[k_out]:
-                    return ""
-                return f"{_UNIT_CONVERT} {k_in}={p1[k_in]} {k_out}={p2[k_out]}"
+        if (
+            set(p1) == {k_in, k_out}
+            and set(p2) == {k_in, k_out}
+            and p1[k_out] == p2[k_in]
+        ):
+            if p1[k_in] == p2[k_out]:
+                return ""
+            return f"{_UNIT_CONVERT} {k_in}={p1[k_in]} {k_out}={p2[k_out]}"
     return None
 
 
@@ -291,7 +306,8 @@ def _strip_horizontal_from_step(step: str) -> str:
         kept = [t for t in tokens if not t.startswith(_HORIZONTAL_UNIT_KEYS)]
         if kept == tokens:
             return step
-        return _format_step(kept) if any(t.startswith(_VERTICAL_UNIT_KEYS) for t in kept) else ""
+        has_z = any(t.startswith(_VERTICAL_UNIT_KEYS) for t in kept)
+        return _format_step(kept) if has_z else ""
     return step
 
 
@@ -324,4 +340,6 @@ def _tokens(step: str) -> list[str]:
 
 
 def _format_step(tokens: Sequence[str]) -> str:
-    return " ".join(shlex.quote(t) if any(c.isspace() for c in t) else t for t in tokens)
+    return " ".join(
+        shlex.quote(t) if any(c.isspace() for c in t) else t for t in tokens
+    )

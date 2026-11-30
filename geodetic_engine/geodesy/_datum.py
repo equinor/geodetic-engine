@@ -30,7 +30,7 @@ _SAME_VALUE = 1e-9
 
 @dataclass(frozen=True, slots=True)
 class Datum:
-    """Datum identity including ensemble members, ellipsoid figure, and prime meridian."""
+    """Datum identity: ensemble members, ellipsoid figure, and prime meridian."""
 
     name: str
     members: frozenset[str] = frozenset()
@@ -38,7 +38,7 @@ class Datum:
     meridian: float = 0.0
 
     def equals(self, other: Datum) -> bool:
-        """Whether both represent the exact same datum, ellipsoid, and prime meridian."""
+        """Whether both represent the same datum, ellipsoid, and prime meridian."""
         return self.name == other.name and self._measured_as(other)
 
     def within(self, other: Datum) -> bool:
@@ -52,7 +52,7 @@ class Datum:
         return named and self._measured_as(other)
 
     def same_as(self, other: Datum) -> bool:
-        """Symmetric relation between two operations' datums (either within the other)."""
+        """Symmetric relation between two operations' datums."""
         return self.within(other) or other.within(self)
 
     def _measured_as(self, other: Datum) -> bool:
@@ -95,7 +95,7 @@ def has_vertical(crs: CRS) -> bool:
 
 
 def namesakes(first: Sequence[Datum], second: Sequence[Datum]) -> tuple[str, ...]:
-    """Datum names shared by both sequences where ellipsoid or prime meridian differs."""
+    """Shared datum names where ellipsoid or prime meridian differs."""
     return tuple(
         sorted(
             {
@@ -109,7 +109,7 @@ def namesakes(first: Sequence[Datum], second: Sequence[Datum]) -> tuple[str, ...
 
 
 def on_datum_of(crs: CRS, other: CRS) -> CRS | None:
-    """Restate ``crs`` on ``other``'s datum ensemble when ``crs`` is a member realisation.
+    """Restate ``crs`` on ``other``'s datum ensemble if ``crs`` is a member realisation.
 
     Allows PROJ to construct a pure same-datum conversion without inserting a
     datum transformation between realisation and ensemble.

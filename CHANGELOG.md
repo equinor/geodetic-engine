@@ -26,6 +26,35 @@ All notable changes to this project are documented here. The format follows
   replacements, OSDU record ids and grid availability beside them, in an
   envelope described by `listing_schema()`. Deprecated operations, which PROJ
   never offers, can now be listed.
+- Horizontal and vertical operations can be combined in one transformation
+  (#42) between compound CRSs (including compound CRSs with a `BoundCRS`
+  horizontal part), 3D geographic/projected CRSs, and geocentric CRSs, whether
+  named, stated, deprecated, or spanning an intermediate hub datum. Chains
+  compile to a single peephole-optimized PROJ pipeline executing in one C call.
+- `AppliedOperation.parts` (and `operation.parts` in JSON) lists each
+  constituent operation in execution order with its code, accuracy, and
+  `execution_direction`.
+
+### Changed
+
+- Chained transformations now compile into a single peephole-optimized PROJ
+  pipeline (`Transformer.from_pipeline`) rather than executing multiple
+  `Transformer` instances in Python.
+- Helmert transformations between compound CRSs with depth or non-metre
+  vertical axes now pass the height in metres counted upwards rather than the
+  raw depth/unit value.
+
+### Fixed
+
+- Worked around a PROJ cache mutation where identifying a PROJJSON CRS on a
+  datum ensemble caused subsequent registry lookups on that ensemble to return
+  a plain datum without members.
+- `fully_requested` now recognizes conversion parts (map projections, height/depth
+  conversions, ensemble-realisation bridges) and normalized outer bookkeeping in
+  PROJ's fused compound candidates.
+- `_crs_tools.compound()` now stores PROJJSON (rather than the display name) as
+  `definition`, preventing cache collisions in `transform()` for compound CRSs
+  that share a display name but differ in vertical unit.
 
 ## 0.3.1 - 2026-11-09
 
