@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -560,3 +562,56 @@ def test_what_rfc_7946_calls_wgs_84(crs: str, expected: bool) -> None:
 
 def test_metres_are_written_as_the_service_writes_them() -> None:
     assert METRE.reference() == SERVICE_METRE
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "urn:ogc:def:crs:EPSG::4230 +proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+        "http://www.opengis.net/def/crs/EPSG/0/4230 +proj=longlat +ellps=intl +nadgrids=@x +type=crs",
+    ],
+    ids=["urn", "uri"],
+)
+def test_trailing_text_in_legacy_crs_is_refused_without_touching_files(
+    reference: str, tmp_path: Path
+) -> None:
+    """A PROJ string appended to a URN/URI never reaches PROJ or opens a FIFO."""
+    fifo = tmp_path / "blocker"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+    member = {"type": "name", "properties": {"name": reference.format(fifo=fifo)}}
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(_document([2.5, 60.0], crs=member))
+    assert raised.value.path == "$.crs"
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "CoordinateReferenceSystemID",
+        "persistableReferenceCrs",
+        "VerticalCoordinateReferenceSystemID",
+        "persistableReferenceVerticalCrs",
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "+proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+        "EPSG:4230 +proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+    ],
+    ids=["proj-string", "code-plus-proj"],
+)
+def test_anycrs_crs_members_refuse_proj_strings(
+    member: str, value: str, tmp_path: Path
+) -> None:
+    """Document CRS members never fall through to from_user_input or open a FIFO."""
+    fifo = tmp_path / "blocker"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+    members: dict[str, Any] = {member: value.format(fifo=fifo)}
+    if member.startswith(("Vertical", "persistableReferenceVertical")):
+        members["CoordinateReferenceSystemID"] = "EPSG:32631"
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(_document([2.5, 60.0, 10.0], anycrs=True, **members))
+    assert raised.value.path == f"$.{member}"

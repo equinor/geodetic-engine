@@ -39,7 +39,11 @@ from geodetic_engine._referencing.osdu_id import parse_osdu_id
 from geodetic_engine.geodesy import CoordinateReferenceSystem, UnresolvableCRSError
 from geodetic_engine.geodesy._crs_tools import compound, label, same_crs
 from geodetic_engine.geodesy.errors import UnsupportedCRSError
-from geodetic_engine.geojson._jsonfg import coord_ref_sys, crs_name, read_coord_ref_sys
+from geodetic_engine.geojson._jsonfg import (
+    coord_ref_sys,
+    crs_authority,
+    read_coord_ref_sys,
+)
 from geodetic_engine.geojson._model import (
     ANYCRS_MEMBERS,
     LEGACY_CRS,
@@ -462,10 +466,10 @@ def _plain_source(
             '{"type": "name", "properties": {"name": ...}}, not '
             f"{_shown(legacy)}",
         )
-    code = crs_name(name)
-    if code is None:
+    parsed = crs_authority(name)
+    if parsed is None:
         raise InvalidGeoJsonError(path, f"{name!r} is not a CRS URN or URL")
-    crs = _resolve(code, path)
+    crs = _resolve_authority(parsed, path)
     rfc_7946 = _is_rfc_7946(crs)
     if given is not None and not (
         same_crs(crs, given) or (rfc_7946 and _is_rfc_7946(given))
@@ -581,16 +585,22 @@ def _stated_crs(
     payload = _text(root, payload_key)
     if record is not None:
         try:
-            return _resolve(record, f"$.{record_key}"), f"$.{record_key}"
+            return (
+                _resolve_record_id(record, f"$.{record_key}"),
+                f"$.{record_key}",
+            )
         except UnresolvableCRSError as unresolved:
             if payload is None:
                 raise
             try:
-                return _resolve(payload, f"$.{payload_key}"), f"$.{payload_key}"
+                return (
+                    _resolve_payload(payload, f"$.{payload_key}"),
+                    f"$.{payload_key}",
+                )
             except UnresolvableCRSError as error:
                 raise UnresolvableCRSError(f"{unresolved}; {error}") from error
     if payload is not None:
-        return _resolve(payload, f"$.{payload_key}"), f"$.{payload_key}"
+        return _resolve_payload(payload, f"$.{payload_key}"), f"$.{payload_key}"
     return None
 
 
@@ -635,11 +645,42 @@ def _text(root: Mapping[str, Any], key: str) -> str | None:
     return value.strip()
 
 
-def _resolve(text: str, path: str) -> CoordinateReferenceSystem:
+def _resolve_authority(
+    authority_code: tuple[str, str], path: str
+) -> CoordinateReferenceSystem:
+    """Resolve an ``(authority, code)`` pair read from a document."""
     try:
-        return CoordinateReferenceSystem.from_user_input(text)
+        return CoordinateReferenceSystem.from_authority(*authority_code)
     except UnresolvableCRSError as error:
         raise UnresolvableCRSError(f"{path}: {error}") from error
+
+
+def _resolve_record_id(text: str, path: str) -> CoordinateReferenceSystem:
+    """Resolve an AnyCrs record-id member as an OSDU id or authority code."""
+    if parse_osdu_id(text) is not None:
+        try:
+            return CoordinateReferenceSystem.from_osdu_id(text)
+        except UnresolvableCRSError as error:
+            raise UnresolvableCRSError(f"{path}: {error}") from error
+    if (parsed := crs_authority(text)) is not None:
+        return _resolve_authority(parsed, path)
+    raise InvalidGeoJsonError(
+        path, f"{text!r} is not an OSDU CRS record id or authority code"
+    )
+
+
+def _resolve_payload(text: str, path: str) -> CoordinateReferenceSystem:
+    """Resolve an AnyCrs persistableReference member as a payload or code."""
+    if looks_like_reference(text):
+        try:
+            return CoordinateReferenceSystem.from_persistable_reference(text)
+        except UnresolvableCRSError as error:
+            raise UnresolvableCRSError(f"{path}: {error}") from error
+    if (parsed := crs_authority(text)) is not None:
+        return _resolve_authority(parsed, path)
+    raise InvalidGeoJsonError(
+        path, f"{text!r} is not a persistableReference or authority code"
+    )
 
 
 def _document_unit(text: str, path: str) -> Unit:

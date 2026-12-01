@@ -99,3 +99,41 @@ def test_an_integer_too_long_to_write_out_is_unresolvable() -> None:
     too_long = 10 ** (2 * sys.get_int_max_str_digits())
     with pytest.raises(UnresolvableCRSError, match="too long to be an EPSG code"):
         CoordinateReferenceSystem.from_user_input(too_long)
+
+
+def test_from_authority_resolves_authority_and_code() -> None:
+    """from_authority resolves registered authority/code pairs and caches them."""
+    wgs84 = CoordinateReferenceSystem.from_authority("EPSG", 4326)
+    assert wgs84.authority_code == "EPSG:4326"
+    assert CoordinateReferenceSystem.from_authority("EPSG", "4326") is wgs84
+    assert CoordinateReferenceSystem.from_authority("OGC", "CRS84").authority_code == (
+        "OGC:CRS84"
+    )
+
+
+@pytest.mark.parametrize(
+    ("auth", "code"),
+    [
+        (
+            "EPSG",
+            "4230 +proj=longlat +ellps=intl +nadgrids=/etc/hostname +type=crs",
+        ),
+        ("EPSG +proj=longlat", "4230"),
+        ("EPSG", "4230\n+proj=longlat"),
+        ("EPSG", ""),
+        ("", "4326"),
+        ("EPSG", True),
+    ],
+)
+def test_from_authority_refuses_malformed_tokens_before_proj(
+    auth: str, code: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Trailing PROJ strings or invalid tokens never reach pyproj."""
+    from pyproj import CRS
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("pyproj.CRS.from_authority must not be called")
+
+    monkeypatch.setattr(CRS, "from_authority", fail)
+    with pytest.raises(UnresolvableCRSError):
+        CoordinateReferenceSystem.from_authority(auth, code)  # type: ignore[arg-type]
