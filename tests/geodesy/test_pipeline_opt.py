@@ -22,8 +22,21 @@ def test_invert_step_handles_push_pop_axisswap_and_unitconvert() -> None:
         invert_step("proj=unitconvert xy_in=deg xy_out=rad")
         == "proj=unitconvert xy_out=deg xy_in=rad"
     )
+    assert (
+        invert_step("inv proj=unitconvert z_in=ft z_out=m")
+        == "proj=unitconvert z_in=ft z_out=m"
+    )
+    assert invert_step("proj=unitconvert z_out=ft") == "proj=unitconvert z_in=ft"
+    assert invert_step("inv proj=unitconvert z_out=ft") == "proj=unitconvert z_out=ft"
     assert invert_step("proj=utm zone=31") == "inv proj=utm zone=31"
     assert invert_step("inv proj=utm zone=31") == "proj=utm zone=31"
+    assert invert_step("omit_fwd proj=utm zone=31") == "inv omit_inv proj=utm zone=31"
+    assert invert_step("omit_inv inv proj=utm zone=31") == "omit_fwd proj=utm zone=31"
+    assert invert_step("omit_fwd proj=push v_3") == "omit_inv proj=pop v_3"
+    assert (
+        invert_step("omit_inv proj=axisswap order=2,1")
+        == "omit_fwd proj=axisswap order=2,1"
+    )
 
 
 def test_optimize_cancels_inverses_dead_projections_and_redundant_z_holds() -> None:
@@ -105,6 +118,33 @@ def test_optimize_merges_and_cancels_unitconvert_chains() -> None:
             "proj=unitconvert z_in=1.0 z_out=0.01",
         ]
     ) == ["proj=unitconvert z_in=0.3048 z_out=0.01"]
+    # Same-direction already-inverted unitconvert steps must not cancel.
+    same_dir = [
+        "inv proj=unitconvert z_in=ft z_out=m",
+        "inv proj=unitconvert z_in=ft z_out=m",
+    ]
+    assert optimize_steps(same_dir) == same_dir
+    # One-sided, temporal, and unknown-parameter unitconvert steps are retained.
+    assert optimize_steps(["proj=unitconvert z_out=ft"]) == [
+        "proj=unitconvert z_out=ft"
+    ]
+    assert optimize_steps(["proj=unitconvert t_in=gps_week t_out=decimalyear"]) == [
+        "proj=unitconvert t_in=gps_week t_out=decimalyear"
+    ]
+    assert optimize_steps(["proj=unitconvert xy_in=rad xy_out=rad foo=bar"]) == [
+        "proj=unitconvert xy_in=rad xy_out=rad foo=bar"
+    ]
+    assert optimize_steps(["proj=unitconvert t_in=decimalyear t_out=decimalyear"]) == []
+    # Temporal unitconvert before pop v_1 v_2 is not horizontal-only and must stay.
+    temporal_before_pop = [
+        "proj=push v_1 v_2",
+        "inv proj=unitconvert t_in=gps_week t_out=decimalyear",
+        "proj=pop v_1 v_2",
+    ]
+    assert optimize_steps(temporal_before_pop) == temporal_before_pop
+    # Steps with omit_fwd/omit_inv must not cancel as unconditional inverses.
+    omitted = ["omit_fwd proj=utm zone=31", "inv omit_inv proj=utm zone=31"]
+    assert optimize_steps(omitted) == omitted
 
 
 def test_chained_single_operation_compiles_to_one_transformer() -> None:

@@ -9,6 +9,8 @@ import shlex
 from collections.abc import Sequence
 
 _INVERSE = "inv"
+_OMIT_SWAP = {"omit_fwd": "omit_inv", "omit_inv": "omit_fwd"}
+_OMIT_FLAGS = frozenset(_OMIT_SWAP)
 _NOOP = "proj=noop"
 _AXIS_SWAP = "proj=axisswap"
 _UNIT_CONVERT = "proj=unitconvert"
@@ -19,6 +21,10 @@ _HORIZONTAL_SWAPS = frozenset({"order=2,1", "order=2,1,3"})
 _SELF_INVERSE_SWAPS = frozenset({"order=2,1", "order=2,1,3", "order=1,2,-3"})
 _HORIZONTAL_UNIT_KEYS = ("xy_in=", "xy_out=")
 _VERTICAL_UNIT_KEYS = ("z_in=", "z_out=")
+_UNIT_AXES = ("xy", "z", "t")
+_UNIT_PARAMS = frozenset(
+    f"{axis}_{side}" for axis in _UNIT_AXES for side in ("in", "out")
+)
 
 # PROJ methods guaranteed to operate purely in 2D horizontal coordinates (never
 # reading or modifying z/v_3) and to be lossless bijections for inverse cancellation.
@@ -88,7 +94,7 @@ def format_pipeline(steps: Sequence[str]) -> str:
 
 def invert_step(step: str) -> str:
     """Return the exact PROJ inverse of a single pipeline step."""
-    tokens = _tokens(step)
+    tokens = [_OMIT_SWAP.get(t, t) for t in _tokens(step)]
     if _PUSH in tokens:
         return _format_step([_POP if t == _PUSH else t for t in tokens])
     if _POP in tokens:
@@ -96,15 +102,23 @@ def invert_step(step: str) -> str:
     if _AXIS_SWAP in tokens and _SELF_INVERSE_SWAPS.intersection(tokens):
         return _format_step([t for t in tokens if t != _INVERSE])
     if _UNIT_CONVERT in tokens:
-        swapped = [
-            t.replace("_in=", "\0").replace("_out=", "_in=").replace("\0", "_out=")
-            for t in tokens
-            if t != _INVERSE
-        ]
-        return _format_step(swapped)
+        if _INVERSE in tokens:
+            return _format_step([t for t in tokens if t != _INVERSE])
+        return _format_step([_swap_unit_token(t) for t in tokens])
     if _INVERSE in tokens:
         return _format_step([t for t in tokens if t != _INVERSE])
     return _format_step([_INVERSE, *tokens])
+
+
+def _swap_unit_token(token: str) -> str:
+    key, sep, value = token.partition("=")
+    if not sep:
+        return token
+    if key.endswith("_in"):
+        return f"{key[:-3]}_out={value}"
+    if key.endswith("_out"):
+        return f"{key[:-4]}_in={value}"
+    return token
 
 
 def preserves_z(step: str) -> bool:
@@ -122,36 +136,55 @@ def preserves_z(step: str) -> bool:
 
 
 def is_horizontal_only(step: str) -> bool:
-    """Whether ``step`` only touches ``(v_1, v_2)``, leaving ``v_3`` and stack alone."""
+    """Whether ``step`` only touches ``(v_1, v_2)``, leaving z, t, and stack alone."""
     tokens = _tokens(step)
-    if _PUSH in tokens or _POP in tokens:
+    if _PUSH in tokens or _POP in tokens or _OMIT_FLAGS.intersection(tokens):
         return False
     if _AXIS_SWAP in tokens:
         return bool(_HORIZONTAL_SWAPS.intersection(tokens))
     if _UNIT_CONVERT in tokens:
-        return not any(t.startswith(_VERTICAL_UNIT_KEYS) for t in tokens)
+        return _is_horizontal_unitconvert(tokens)
     return bool(_PURE_2D_PROJECTIONS.intersection(tokens))
 
 
 def is_horizontal_bookkeeping(step: str) -> bool:
     """Whether ``step`` only adjusts horizontal axis order or angular units."""
     tokens = _tokens(step)
+    if _OMIT_FLAGS.intersection(tokens):
+        return False
     if _AXIS_SWAP in tokens:
         return bool(_HORIZONTAL_SWAPS.intersection(tokens))
     if _UNIT_CONVERT in tokens:
-        return any(t.startswith(_HORIZONTAL_UNIT_KEYS) for t in tokens) and not any(
-            t.startswith(_VERTICAL_UNIT_KEYS) for t in tokens
-        )
+        return _is_horizontal_unitconvert(tokens)
     return False
 
 
+def _is_horizontal_unitconvert(tokens: Sequence[str]) -> bool:
+    other = [t for t in tokens if t not in (_UNIT_CONVERT, _INVERSE)]
+    return bool(other) and all(t.startswith(_HORIZONTAL_UNIT_KEYS) for t in other)
+
+
 def strip_horizontal_bookkeeping(steps: Sequence[str]) -> list[str]:
-    """Strip outer horizontal axis-swap and angular unit-conversion steps."""
+    """Strip at most one outer horizontal axis-swap and unit-conversion per end."""
     result = [step for step in steps if _NOOP not in _tokens(step)]
     for end in (0, -1):
+        stripped_swap = False
+        stripped_unit = False
         while result:
-            stripped = _strip_horizontal_from_step(result[end])
-            if stripped == result[end]:
+            tokens = _tokens(result[end])
+            if _OMIT_FLAGS.intersection(tokens):
+                break
+            if _AXIS_SWAP in tokens and not stripped_swap:
+                stripped = _strip_horizontal_from_step(result[end])
+                if stripped == result[end]:
+                    break
+                stripped_swap = True
+            elif _UNIT_CONVERT in tokens and not stripped_unit:
+                stripped = _strip_horizontal_from_step(result[end])
+                if stripped == result[end]:
+                    break
+                stripped_unit = True
+            else:
                 break
             if stripped:
                 result[end] = stripped
@@ -165,13 +198,13 @@ def _is_identity_unitconvert(step: str) -> bool:
     if _UNIT_CONVERT not in tokens or _INVERSE in tokens:
         return False
     params = _kv_params(tokens)
-    if not params:
+    if not params or not params.keys() <= _UNIT_PARAMS:
         return False
-    for prefix in ("xy", "z"):
-        k_in, k_out = f"{prefix}_in", f"{prefix}_out"
-        if k_in in params and k_out in params and params[k_in] != params[k_out]:
-            return False
-    return True
+    return all(
+        params.get(f"{axis}_in") == params.get(f"{axis}_out")
+        for axis in _UNIT_AXES
+        if f"{axis}_in" in params or f"{axis}_out" in params
+    )
 
 
 def optimize_steps(steps: Sequence[str]) -> list[str]:
@@ -224,6 +257,8 @@ def _reduce_adjacent(steps: list[str]) -> list[str]:
 
 def _cancels(first: str, second: str) -> bool:
     t1, t2 = _tokens(first), _tokens(second)
+    if _OMIT_FLAGS.intersection(t1) or _OMIT_FLAGS.intersection(t2):
+        return False
     # Only push followed by pop cancels (pop followed by push modifies v_i!).
     if _PUSH in t1 and _POP in t2:
         return sorted(t for t in t1 if t != _PUSH) == sorted(t for t in t2 if t != _POP)
@@ -306,8 +341,8 @@ def _strip_horizontal_from_step(step: str) -> str:
         kept = [t for t in tokens if not t.startswith(_HORIZONTAL_UNIT_KEYS)]
         if kept == tokens:
             return step
-        has_z = any(t.startswith(_VERTICAL_UNIT_KEYS) for t in kept)
-        return _format_step(kept) if has_z else ""
+        has_other = any(t not in (_UNIT_CONVERT, _INVERSE) for t in kept)
+        return _format_step(kept) if has_other else ""
     return step
 
 
