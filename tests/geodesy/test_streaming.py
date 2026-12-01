@@ -303,7 +303,7 @@ def test_pipeline_steps_reuse_the_same_owned_buffers() -> None:
     rows = np.array([[10.0, 60.0, 100.0]])
     with patch("geodetic_engine.geodesy.transformation._apply", wraps=_apply) as apply:
         result = chained.transform_arrays(rows)
-    assert apply.call_count > 1
+    assert apply.call_count == 1
     for call in apply.call_args_list:
         for working, output in zip(call.args[1], result.columns, strict=True):
             assert working is output

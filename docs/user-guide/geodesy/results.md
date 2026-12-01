@@ -62,10 +62,27 @@ print("bound         :", op.bound_operations)
 | Route | Meaning |
 |---|---|
 | `transformer_group` | Your named operation, found among the candidates PROJ offers for the pair |
-| `chained` | Your named or stated operation, wrapped in same-datum conversions to fit the pair |
+| `chained` | Your named or stated operation(s), compiled into a single optimized PROJ pipeline with same-datum conversions |
 | `bound` | Taken from a bound CRS's own definition; `bound_operations` names it, or both of them when both CRSs are bound and no single code fits |
 | `proj_default` | Nothing named, no datum change; PROJ's conversion, recorded |
 | `any_operation` | Legacy value in old serialised results; never produced now |
+
+### Several operations (`parts`)
+
+When a transformation combines horizontal and vertical operations,
+{attr}`~geodetic_engine.geodesy.AppliedOperation.parts` lists each constituent
+operation in the order executed, with its code, accuracy, and
+`execution_direction` (`FORWARD` or `INVERSE`). In JSON output these appear
+under `operation.parts`.
+
+```{code-cell} python
+both = transform(
+    "EPSG:7405", "EPSG:4937", (530000.0, 180000.0, 20.0),
+    operation=["EPSG:11509", "EPSG:11879"],
+)
+for part in both.operation.parts:
+    print(part.authority_code, "|", part.name, "|", part.execution_direction.name)
+```
 
 ## Replaying the pipeline
 

@@ -151,3 +151,86 @@ def test_modified_fused_pipeline_is_not_authorized() -> None:
         "multiplier=1", "multiplier=2"
     )
     assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def test_interior_axisswap_around_vgridshift_is_not_authorized() -> None:
+    transformation = Transformation("EPSG:4937", "EPSG:6172", operation="EPSG:11559")
+    node = __import__("json").loads(transformation.operation.projjson)
+    vgrid = "+step +inv +proj=vgridshift +grids=no_kv_href2008a.tif +multiplier=1"
+    swapped = f"+step +proj=axisswap +order=2,1 {vgrid} +step +proj=axisswap +order=2,1"
+    assert vgrid in node["method"]["name"]
+    node["method"]["name"] = node["method"]["name"].replace(vgrid, swapped)
+    assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def test_mismatched_endpoint_vertical_adapter_is_not_authorized() -> None:
+    transformation = Transformation("EPSG:4937", "EPSG:6172", operation="EPSG:11559")
+    node = __import__("json").loads(transformation.operation.projjson)
+    node["name"] = f"{node['name']} + Conversion from metre height to metre height"
+    vgrid = "+step +inv +proj=vgridshift +grids=no_kv_href2008a.tif +multiplier=1"
+    tampered = f"{vgrid} +step +proj=unitconvert +z_in=m +z_out=ft"
+    node["method"]["name"] = node["method"]["name"].replace(vgrid, tampered)
+    assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def test_trailing_ensemble_to_realisation_bridge_is_refused() -> None:
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    ed50_alicante = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5782"),
+    )
+    etrf2000_evrf = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:9067"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5730"),
+    )
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            ed50_alicante, etrf2000_evrf, operation=["EPSG:5661", "EPSG:5429"]
+        )
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            etrf2000_evrf, ed50_alicante, operation=["EPSG:5661", "EPSG:5429"]
+        )
+
+
+def test_proj_still_turns_a_datum_ensemble_into_a_datum() -> None:
+    """Canary: PROJ downgrades EPSG:4258's ensemble after identifying PROJJSON first."""
+    import subprocess
+    import sys
+
+    text = CRS.from_epsg(4258).to_json()
+    script = (
+        "import sys\n"
+        "from pyproj import CRS\n"
+        "from geodetic_engine.geodesy import _datum\n"
+        "CRS.from_json(sys.argv[1]).to_authority()\n"
+        "degraded = CRS.from_epsg(4258)\n"
+        "recovered = _datum.datums(degraded)[0]\n"
+        "print(degraded.datum.type_name)\n"
+        "print(recovered.name)\n"
+        "print('AGRS2010 (ETRF2000)' in recovered.members)\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script, text],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = completed.stdout.strip().splitlines()
+    assert lines[0] == "Geodetic Reference Frame"
+    assert lines[1] == "European Terrestrial Reference System 1989 ensemble"
+    assert lines[2] == "True"
+
+
+def test_realisation_operation_applies_to_ensemble_crs() -> None:
+    result = Transformation(
+        "EPSG:27700", "EPSG:4258", operation="EPSG:11509"
+    ).transform((530000.0, 180000.0))
+    assert result.coordinates[0] == pytest.approx((-0.12832889, 51.50399216), abs=1e-7)
+
+
+def test_geoid_model_on_wrong_datum_is_refused() -> None:
+    with pytest.raises(OperationNotAvailableError):
+        Transformation("EPSG:4230", "EPSG:3855", operation="EPSG:3858")

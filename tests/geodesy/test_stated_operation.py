@@ -445,20 +445,24 @@ def test_a_stated_horizontal_operation_chains_between_matching_compound_crss() -
     ],
     ids=["geocentric-3d", "geographic-3d"],
 )
-def test_a_stated_3d_operation_is_refused_between_compound_crss(
+def test_a_stated_3d_operation_between_compound_crss_keeps_the_height(
     source_code: str, target_code: str, authority: str, op_code: int
 ) -> None:
-    """A 3D operation would alter the carried height under the original vertical CRS."""
+    """The height stays in its vertical CRS; the 3D operation moves only the position."""
     from geodetic_engine.geodesy import CoordinateReferenceSystem
     from geodetic_engine.geodesy._crs_tools import compound
 
     msl = CoordinateReferenceSystem.from_user_input("EPSG:5714")
     source = compound(CoordinateReferenceSystem.from_user_input(source_code), msl)
     target = compound(CoordinateReferenceSystem.from_user_input(target_code), msl)
+    operation = CoordinateOperation.from_authority(authority, op_code)
 
-    with pytest.raises(OperationNotAvailableError):
-        Transformation(
-            source,
-            target,
-            operation=CoordinateOperation.from_authority(authority, op_code),
-        )
+    stated = Transformation(source, target, operation=operation)
+    horizontal = Transformation(source_code, target_code, operation=operation)
+    expected = horizontal.transform((130.0, -30.0), coordinate_epoch=2024.5)
+    for height in (0.0, 100.0, 3000.0):
+        lon, lat, h = stated.transform(
+            (130.0, -30.0, height), coordinate_epoch=2024.5
+        ).coordinates[0]
+        assert h == height
+        assert (lon, lat) == pytest.approx(expected.coordinates[0], abs=1e-9)
