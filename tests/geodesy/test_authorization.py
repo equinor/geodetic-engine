@@ -153,6 +153,38 @@ def test_modified_fused_pipeline_is_not_authorized() -> None:
     assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
 
 
+def test_interior_axisswap_around_vgridshift_is_not_authorized() -> None:
+    transformation = Transformation("EPSG:4937", "EPSG:6172", operation="EPSG:11559")
+    node = __import__("json").loads(transformation.operation.projjson)
+    vgrid = "+step +inv +proj=vgridshift +grids=no_kv_href2008a.tif +multiplier=1"
+    swapped = f"+step +proj=axisswap +order=2,1 {vgrid} +step +proj=axisswap +order=2,1"
+    assert vgrid in node["method"]["name"]
+    node["method"]["name"] = node["method"]["name"].replace(vgrid, swapped)
+    assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
+def test_trailing_ensemble_to_realisation_bridge_is_refused() -> None:
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    ed50_alicante = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5782"),
+    )
+    etrf2000_evrf = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:9067"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5730"),
+    )
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            ed50_alicante, etrf2000_evrf, operation=["EPSG:5661", "EPSG:5429"]
+        )
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            etrf2000_evrf, ed50_alicante, operation=["EPSG:5661", "EPSG:5429"]
+        )
+
+
 def test_proj_still_turns_a_datum_ensemble_into_a_datum() -> None:
     """Canary: PROJ downgrades EPSG:4258's ensemble after identifying PROJJSON first."""
     import subprocess

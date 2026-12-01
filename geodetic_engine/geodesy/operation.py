@@ -1234,9 +1234,11 @@ def fully_requested(
     if not method.startswith("PROJ-based operation method"):
         return any(request.find_in(definition) is definition for request in requests)
 
-    expected_steps: list[tuple[str, ...]] = []
-    has_conversion_part = False
-    for part in str(definition.get("name", "")).split(_FUSED_NAME_SEPARATOR):
+    parts = str(definition.get("name", "")).split(_FUSED_NAME_SEPARATOR)
+    classified: list[tuple[str, Any]] = []
+    expected_steps: list[str] = []
+    for part in parts:
+        inverse = part.strip().lower().startswith("inverse of ")
         matched = next(
             (
                 request
@@ -1258,10 +1260,11 @@ def fully_requested(
             None,
         )
         if matched is None:
-            if _is_authorized_fused_conversion(part):
-                has_conversion_part = True
-                continue
-            return False
+            unrequested = _classify_unrequested_part(part, inverse)
+            if unrequested is None:
+                return False
+            classified.append(unrequested)
+            continue
         try:
             registered = (
                 CoordinateOperation.from_authority(matched.auth_name, matched.code)
@@ -1271,115 +1274,212 @@ def fully_requested(
                     coordinate_operation_type="TRANSFORMATION",
                 )
             )
-            steps = _fused_core_steps(registered.to_proj4(), strip_conversions=False)
+            raw = _pipeline_opt.parse_steps(registered.to_proj4())
         except (CRSError, ValueError):
             return False
-        if steps is None:
+        if raw is None:
             return False
-        if part.strip().lower().startswith("inverse of "):
-            steps = [_inverse_tokens(step) for step in reversed(steps)]
+        steps = _pipeline_opt.strip_horizontal_bookkeeping(raw)
+        if inverse:
+            steps = [_pipeline_opt.invert_step(step) for step in reversed(steps)]
         expected_steps.extend(steps)
-    try:
-        actual_steps = _fused_core_steps(
-            method.partition(": ")[2], strip_conversions=has_conversion_part
-        )
-    except ValueError:
+        classified.append(("req", _operation_datums(registered, inverse)))
+
+    req_indices = [i for i, (tag, _) in enumerate(classified) if tag == "req"]
+    first_req = req_indices[0] if req_indices else len(classified)
+    last_req = req_indices[-1] if req_indices else -1
+    node_src = _node_datums(definition, "source_crs")
+    node_tgt = _node_datums(definition, "target_crs")
+
+    leading_convs: list[tuple[str, Any]] = []
+    trailing_convs: list[tuple[str, Any]] = []
+    for i, (tag, payload) in enumerate(classified):
+        if tag == "req":
+            continue
+        if tag == "bridge":
+            if not _bridge_authorized(payload, i, classified, node_src, node_tgt):
+                return False
+            continue
+        # Endpoint conversions only; interior conversions are refused.
+        if req_indices and first_req < i < last_req:
+            return False
+        (leading_convs if i < first_req else trailing_convs).append((tag, payload))
+
+    actual_raw = _pipeline_opt.parse_steps(method.partition(": ")[2])
+    if actual_raw is None:
         return False
-    return actual_steps is not None and actual_steps == expected_steps
+    actual = _pipeline_opt.strip_horizontal_bookkeeping(
+        _pipeline_opt.optimize_steps(actual_raw)
+    )
+    for conv in leading_convs:
+        if not _consume_endpoint_conversion(actual, conv, from_start=True):
+            return False
+    for conv in reversed(trailing_convs):
+        if not _consume_endpoint_conversion(actual, conv, from_start=False):
+            return False
+
+    expected = _pipeline_opt.optimize_steps(expected_steps)
+    return [_step_tokens(s) for s in actual] == [_step_tokens(s) for s in expected]
 
 
-def _is_authorized_fused_conversion(part: str) -> bool:
-    """Whether an unrequested fused-step part is a conversion or ensemble no-op."""
+_CRS_PARAM_PREFIXES = (
+    "ellps=",
+    "a=",
+    "b=",
+    "rf=",
+    "f=",
+    "R=",
+    "pm=",
+    "units=",
+    "to_meter=",
+    "axis=",
+    "vunits=",
+    "vto_meter=",
+)
+
+
+def _classify_unrequested_part(part: str, inverse: bool) -> tuple[str, Any] | None:
+    """Classify an unrequested fused part as endpoint conversion or ensemble bridge."""
     base = _base_operation_name(part)
     if base.lower().startswith("conversion from "):
-        return True
+        return ("conv_from", None)
     try:
-        CoordinateOperation.from_name(base, coordinate_operation_type="CONVERSION")
-        return True
+        conv = CoordinateOperation.from_name(
+            base, coordinate_operation_type="CONVERSION"
+        )
     except CRSError:
-        pass
-    # PROJ inserts zero-step "X to X-Realisation" bridges between a datum ensemble
-    # and one of its member realisations. Verify both zero steps AND membership so
-    # an unrequested null transformation between two different datums is still refused.
+        conv = None
+    if conv is not None:
+        raw = _pipeline_opt.parse_steps(conv.to_proj4())
+        if raw is None:
+            return None
+        steps = _pipeline_opt.optimize_steps(raw)
+        if inverse:
+            steps = [_pipeline_opt.invert_step(step) for step in reversed(steps)]
+        return ("conv", steps)
+
+    # Zero-step "X to X-Realisation" bridge between a datum ensemble and a member.
     try:
         op = CoordinateOperation.from_name(
             base, coordinate_operation_type="TRANSFORMATION"
         )
     except CRSError:
-        return False
-    steps = _executable_steps(op.to_proj4())
-    if steps != []:
-        return False
+        return None
+    raw = _pipeline_opt.parse_steps(op.to_proj4())
+    if raw is None or _pipeline_opt.optimize_steps(raw):
+        return None
     op_json = op.to_json_dict()
-    src_node, tgt_node = op_json.get("source_crs"), op_json.get("target_crs")
-    if not isinstance(src_node, dict) or not isinstance(tgt_node, dict):
-        return False
+    src_datums = _node_datums(op_json, "source_crs")
+    tgt_datums = _node_datums(op_json, "target_crs")
+    if len(src_datums) != 1 or len(tgt_datums) != 1:
+        return None
+    pair = (tgt_datums[0], src_datums[0]) if inverse else (src_datums[0], tgt_datums[0])
+    return ("bridge", pair)
+
+
+def _bridge_authorized(
+    pair: tuple[_datum.Datum, _datum.Datum],
+    index: int,
+    classified: list[tuple[str, Any]],
+    node_src: tuple[_datum.Datum, ...],
+    node_tgt: tuple[_datum.Datum, ...],
+) -> bool:
+    """Authorize a zero-step ensemble bridge using direction and adjacent endpoints."""
+    exec_src, exec_tgt = pair
+    if exec_src.equals(exec_tgt):
+        return True
+    earlier_out = [
+        d
+        for tag, payload in classified[:index]
+        if tag == "req"
+        for d in (*payload[1], *payload[2])
+    ]
+    later_in = [
+        d
+        for tag, payload in classified[index + 1 :]
+        if tag == "req"
+        for d in (*payload[0], *payload[2])
+    ]
+    if exec_tgt.within(exec_src):
+        # Narrowing (ensemble -> realisation): only to enter a later requested op.
+        enters_requested = any(exec_tgt.equals(d) for d in later_in)
+        starts_from_valid = any(exec_src.equals(d) for d in earlier_out) or any(
+            exec_src.equals(d) for d in node_src
+        )
+        return enters_requested and starts_from_valid
+    if exec_src.within(exec_tgt):
+        # Widening (realisation -> ensemble): only after an earlier requested op.
+        leaves_requested = any(exec_src.equals(d) for d in earlier_out)
+        ends_at_valid = any(exec_tgt.equals(d) for d in later_in) or any(
+            exec_tgt.equals(d) for d in node_tgt
+        )
+        return leaves_requested and ends_at_valid
+    return False
+
+
+def _consume_endpoint_conversion(
+    actual: list[str], conv: tuple[str, Any], *, from_start: bool
+) -> bool:
+    """Verify and pop one endpoint conversion from the leading or trailing end."""
+    tag, payload = conv
+    if tag == "conv_from":
+        idx = 0 if from_start else -1
+        while actual and _is_vertical_conversion_step(actual[idx]):
+            del actual[idx]
+        return True
+    expected_steps: list[str] = payload
+    ordered = expected_steps if from_start else list(reversed(expected_steps))
+    for exp_step in ordered:
+        if not actual:
+            return False
+        idx = 0 if from_start else -1
+        exp_tokens = set(_step_tokens(exp_step))
+        act_tokens = set(_step_tokens(actual[idx]))
+        if not exp_tokens <= act_tokens:
+            return False
+        extra = act_tokens - exp_tokens
+        if not all(t.startswith(_CRS_PARAM_PREFIXES) for t in extra):
+            return False
+        del actual[idx]
+    return True
+
+
+def _is_vertical_conversion_step(step: str) -> bool:
+    tokens = _step_tokens(step)
+    if "proj=axisswap" in tokens and "order=1,2,-3" in tokens:
+        return True
+    if "proj=unitconvert" in tokens:
+        other = [t for t in tokens if t not in ("proj=unitconvert", "inv")]
+        return bool(other) and all(t.startswith(("z_in=", "z_out=")) for t in other)
+    return False
+
+
+def _operation_datums(
+    operation: CoordinateOperation, inverse: bool
+) -> tuple[
+    tuple[_datum.Datum, ...], tuple[_datum.Datum, ...], tuple[_datum.Datum, ...]
+]:
+    op_json = operation.to_json_dict()
+    src = _node_datums(op_json, "source_crs")
+    tgt = _node_datums(op_json, "target_crs")
+    interp = _node_datums(op_json, "interpolation_crs")
+    return (tgt, src, interp) if inverse else (src, tgt, interp)
+
+
+def _node_datums(definition: dict[str, Any], key: str) -> tuple[_datum.Datum, ...]:
+    node = definition.get(key)
+    if not isinstance(node, dict):
+        return ()
     try:
         from pyproj import CRS
 
-        src_crs = CRS.from_json_dict(src_node)
-        tgt_crs = CRS.from_json_dict(tgt_node)
+        return _datum.datums(CRS.from_json_dict(node), vertical_ensembles=True)
     except CRSError:
-        return False
-    src_datums = _datum.datums(src_crs, vertical_ensembles=True)
-    tgt_datums = _datum.datums(tgt_crs, vertical_ensembles=True)
-    return (
-        len(src_datums) == 1
-        and len(tgt_datums) == 1
-        and src_datums[0].same_as(tgt_datums[0])
-    )
+        return ()
 
 
-def _fused_core_steps(
-    pipeline: str | None, *, strip_conversions: bool
-) -> list[tuple[str, ...]] | None:
-    """Executable datum steps of a fused pipeline, ignoring outer xy bookkeeping."""
-    raw = _pipeline_opt.parse_steps(pipeline) if pipeline else None
-    if raw is None:
-        return None
-    stripped = _pipeline_opt.strip_horizontal_bookkeeping(raw)
-    steps: list[tuple[str, ...]] = []
-    for step in stripped:
-        tokens = tuple(sorted(token.removeprefix("+") for token in shlex.split(step)))
-        if not tokens or "proj=noop" in tokens:
-            continue
-        if _pipeline_opt.is_horizontal_bookkeeping(step):
-            continue
-        if strip_conversions and _is_conversion_step(step, tokens):
-            continue
-        steps.append(tokens)
-    return steps
-
-
-def _is_conversion_step(step: str, tokens: tuple[str, ...]) -> bool:
-    """Whether a step is a map projection or vertical unit/depth conversion."""
-    if _pipeline_opt.is_horizontal_only(step):
-        return True
-    if "proj=axisswap" in tokens and "order=1,2,-3" in tokens:
-        return True
-    return "proj=unitconvert" in tokens
-
-
-def _executable_steps(pipeline: str | None) -> list[tuple[str, ...]] | None:
-    if not pipeline:
-        return None
-    tokens = [token.removeprefix("+") for token in shlex.split(pipeline)]
-    if tokens[0] != "proj=pipeline":
-        return [] if "proj=noop" in tokens else [tuple(sorted(tokens))]
-    steps: list[list[str]] = []
-    for token in tokens[1:]:
-        if token == "step":
-            steps.append([])
-        elif not steps:
-            return None
-        else:
-            steps[-1].append(token)
-    return [tuple(sorted(step)) for step in steps if step and "proj=noop" not in step]
-
-
-def _inverse_tokens(step: tuple[str, ...]) -> tuple[str, ...]:
-    inverted = _pipeline_opt.invert_step(" ".join(step))
-    return tuple(sorted(token.removeprefix("+") for token in shlex.split(inverted)))
+def _step_tokens(step: str) -> tuple[str, ...]:
+    return tuple(sorted(token.removeprefix("+") for token in shlex.split(step)))
 
 
 def datum_operation_count(definition: dict[str, Any]) -> int:
