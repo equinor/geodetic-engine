@@ -120,7 +120,6 @@ class HorizontalOp:
     target_datum: Datum
     source_crs: CRS
     target_crs: CRS
-    core: Transformer
     required: bool = True
 
 
@@ -193,6 +192,7 @@ def split(crs: CoordinateReferenceSystem) -> CrsParts | None:
         if len(components) != 2:
             return None
         horizontal, vertical = components
+        horizontal = CoordinateReferenceSystem.from_user_input(horizontal).crs
         if horizontal.is_bound:
             bound_op = _bound_request(horizontal)
             if bound_op is None or horizontal.source_crs is None:
@@ -252,7 +252,6 @@ def horizontal_operation(
     label: str,
     source: CRS,
     target: CRS,
-    core: Transformer,
     *,
     required: bool = True,
 ) -> HorizontalOp | None:
@@ -261,7 +260,7 @@ def horizontal_operation(
     src_d, tgt_d = _datum.datums(source), _datum.datums(target)
     if len(src_d) != 1 or len(tgt_d) != 1:
         return None
-    return HorizontalOp(key, label, src_d[0], tgt_d[0], source, target, core, required)
+    return HorizontalOp(key, label, src_d[0], tgt_d[0], source, target, required)
 
 
 def vertical_operation(
@@ -377,7 +376,7 @@ def emit_steps(
     target: CrsParts,
     plan: Sequence[PlannedStep],
     *,
-    promote_3d: Callable[[Transformer], Transformer],
+    core_of: Callable[[int], Transformer],
     can_change_height: Callable[[Transformer], bool],
 ) -> list[str]:
     """Emit minimal PROJ pipeline steps in a canonical geographic-radians frame."""
@@ -397,12 +396,12 @@ def emit_steps(
             next_needed = _next_needed_height(plan[idx + 1 :], target.height)
             h_steps, cur_height, cur_datum, cur_geog = _emit_horizontal(
                 step,
+                core_of(step.op.key),
                 cur_datum,
                 cur_height,
                 cur_geog,
                 next_needed,
                 target.geographic,
-                promote_3d=promote_3d,
                 can_change_height=can_change_height,
             )
             steps.extend(h_steps)
@@ -623,13 +622,17 @@ def _plan_cost(
     cur_h = source.datum
     cur_z = source.height
     crossed_h = False
-    for step in plan:
+    last_h = max(
+        (i for i, s in enumerate(plan) if isinstance(s, PlannedHorizontal)),
+        default=-1,
+    )
+    for idx, step in enumerate(plan):
         if isinstance(step, PlannedVertical):
             renamed += int(not step.reads.datum.equals(cur_z.datum))
             if step.op.position is not None:
                 renamed += int(not step.op.position.equals(cur_h))
             elif moves and (
-                (not crossed_h and step.inverse) or (crossed_h and not step.inverse)
+                (idx < last_h and step.inverse) or (crossed_h and not step.inverse)
             ):
                 misplaced += 1
             cur_z = step.writes
@@ -718,19 +721,20 @@ def _emit_vertical(step: PlannedVertical, cur_datum: Datum, cur_geog: CRS) -> li
     core = backwards if step.inverse else forward
 
     # Case 1: Projected interpolation CRS (e.g. EPSG:10705) -> push xy, project,
-    # run vertical core, pop xy (NO dead inverse projection before pop!).
+    # run vertical core, project back to radians, pop xy (sound in both directions).
     if op.projected is not None:
         proj_crs = _projected_on(op.projected, cur_geog)
         conv = Transformer.from_crs(
             cur_geog, proj_crs, always_xy=True, allow_ballpark=False
         )
         to_proj = _from_radians(_pipeline_opt.parse_steps(conv.definition) or [])
+        from_proj = [_pipeline_opt.invert_step(s) for s in reversed(to_proj)]
         body = (
             core
             if (not step.inverse or op.keeps_position)
             else _coupled_inverse(forward, backwards)
         )
-        return [_PUSH_XY, *to_proj, *body, _POP_XY]
+        return [_PUSH_XY, *to_proj, *body, *from_proj, _POP_XY]
 
     # Case 2: Coupled vertical operation that moves (lon, lat) (e.g. EPSG:10675).
     if not op.keeps_position:
@@ -740,7 +744,8 @@ def _emit_vertical(step: PlannedVertical, cur_datum: Datum, cur_geog: CRS) -> li
     # Case 3: Vertical-to-vertical grid on a non-Greenwich meridian.
     if op.between_heights and op.position is not None and cur_datum.meridian != 0.0:
         to_greenwich = f"inv proj=longlat ellps=WGS84 pm={cur_datum.meridian!r}"
-        return [_PUSH_XY, to_greenwich, *core, _POP_XY]
+        from_greenwich = f"proj=longlat ellps=WGS84 pm={cur_datum.meridian!r}"
+        return [_PUSH_XY, to_greenwich, *core, from_greenwich, _POP_XY]
 
     # Case 4 (99% common case): Already in geographic radians on the right datum,
     # or position-free offset -- emit core directly with zero extra projections.
@@ -762,17 +767,16 @@ def _coupled_inverse(forward: list[str], backwards: list[str]) -> list[str]:
 
 def _emit_horizontal(
     step: PlannedHorizontal,
+    core_t: Transformer,
     cur_datum: Datum,
     cur_height: Height,
     cur_geog: CRS,
     next_needed: Height,
     target_geog: CRS,
     *,
-    promote_3d: Callable[[Transformer], Transformer],
     can_change_height: Callable[[Transformer], bool],
 ) -> tuple[list[str], Height, Datum, CRS]:
     op = step.op
-    core_t = promote_3d(op.core) if step.three_dimensional else op.core
     if step.three_dimensional and not can_change_height(core_t):
         raise ValueError(
             f"{step.crossing.described} must change datum with the position, "

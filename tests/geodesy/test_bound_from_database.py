@@ -169,3 +169,40 @@ def test_lookup_is_silent_without_a_database(tmp_path: Path) -> None:
     finally:
         pyproj.datadir.set_data_dir(previous)
         _clear_caches()
+
+
+def test_registry_bound_horizontal_inside_compound_preserves_binding(
+    proj_data_with_bound_crs: Path,
+) -> None:
+    """A compound CRS with a registry-loaded bound horizontal keeps its binding."""
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    # PROJ unwraps the horizontal component when loaded via CRS.from_user_input;
+    # splitting the compound CRS must restore the binding via _rebound().
+    raw_horiz = pyproj.CRS.from_user_input(f"{AUTHORITY}:{GEODETIC_CODE}")
+    assert not raw_horiz.is_bound
+    raw_compound = pyproj.CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Registry bound ED50 + EGM2008",
+            "components": [
+                raw_horiz.to_json_dict(),
+                pyproj.CRS.from_epsg(3855).to_json_dict(),
+            ],
+        }
+    )
+    direct = Transformation(
+        compound(
+            CoordinateReferenceSystem.from_user_input("EPSG:4230"),
+            CoordinateReferenceSystem.from_user_input("EPSG:3855"),
+        ),
+        "EPSG:4979",
+        operation=["EPSG:1133", "EPSG:3858"],
+    ).transform((10.75, 59.91, 50.0))
+
+    bound_res = Transformation(
+        raw_compound, "EPSG:4979", operation="EPSG:3858"
+    ).transform((10.75, 59.91, 50.0))
+
+    assert bound_res.coordinates[0] == pytest.approx(direct.coordinates[0], abs=1e-6)
+    assert bound_res.operation.bound_operations == ("EPSG:1133",)

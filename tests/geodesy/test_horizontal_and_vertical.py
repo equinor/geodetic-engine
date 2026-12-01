@@ -467,3 +467,94 @@ def test_unbridged_third_datum_vertical_op_is_refused() -> None:
     src = _compound("EPSG:23031", "EPSG:3855")
     with pytest.raises(OperationNotAvailableError):
         Transformation(src, "EPSG:4937", operation=["EPSG:5661", "EPSG:3858"])
+
+
+def test_hub_chain_with_position_free_vertical_op_reverses_unambiguously() -> None:
+    src = _compound("EPSG:23031", "EPSG:5782")
+    tgt = _compound("EPSG:25831", "EPSG:5730")
+    ops = ["EPSG:1133", "EPSG:1149", "EPSG:5429"]
+    pt = (430600.0, 4582300.0, 12.0)
+
+    fwd = transform(src, tgt, pt, operation=ops)
+    rev = transform(tgt, src, fwd.coordinates[0], operation=ops)
+    assert rev.coordinates[0] == pytest.approx(pt, abs=1e-2)
+
+
+def test_projected_interpolation_vertical_op_replays_forward_and_inverse() -> None:
+    src = _compound("EPSG:4123", "EPSG:5717")
+    tgt = _compound("EPSG:4123", "EPSG:3900")
+    pt = (25.0, 61.0, 50.0)
+
+    res = transform(src, tgt, pt, operation=CoordinateOperation.from_epsg(10705))
+    assert res.pipeline is not None
+    compiled = Transformer.from_pipeline(res.pipeline)
+    assert compiled.transform(*pt, errcheck=True) == pytest.approx(
+        res.coordinates[0], abs=1e-9
+    )
+    assert compiled.transform(
+        *res.coordinates[0], direction=TransformDirection.INVERSE, errcheck=True
+    ) == pytest.approx(pt, abs=1e-7)
+
+
+def test_unused_optional_binding_with_missing_grid_does_not_fail_pure_conversions() -> (
+    None
+):
+    from pyproj.crs import BoundCRS
+
+    from geodetic_engine.geodesy import MissingGridError
+
+    op_missing = CoordinateOperation.from_json_dict(
+        {
+            "type": "Transformation",
+            "name": "Missing grid shift",
+            "source_crs": CRS.from_epsg(4230).to_json_dict(),
+            "target_crs": CRS.from_epsg(4326).to_json_dict(),
+            "method": {"name": "NTv2", "id": {"authority": "EPSG", "code": 9615}},
+            "parameters": [
+                {
+                    "name": "Latitude and longitude difference file",
+                    "value": "no_such_grid_xyz.gsb",
+                    "id": {"authority": "EPSG", "code": 8656},
+                }
+            ],
+        }
+    )
+    bound_missing = BoundCRS(CRS.from_epsg(23031), CRS.from_epsg(4326), op_missing)
+    c_m = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Missing-grid ED50 + EGM2008 m",
+            "components": [
+                bound_missing.to_json_dict(),
+                CRS.from_epsg(3855).to_json_dict(),
+            ],
+        }
+    )
+    c_ft = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Missing-grid ED50 + EGM2008 ft",
+            "components": [
+                bound_missing.to_json_dict(),
+                _with_vertical_unit(3855, 0.3048, "foot").to_json_dict(),
+            ],
+        }
+    )
+    pt = (443477.2, 6596370.5, 24.0)
+    assert transform(c_m, c_m, pt).coordinates[0] == pytest.approx(pt, abs=1e-9)
+    assert transform(c_m, c_ft, pt).coordinates[0] == pytest.approx(
+        (pt[0], pt[1], pt[2] / 0.3048), abs=1e-6
+    )
+    with pytest.raises(MissingGridError, match=r"no_such_grid_xyz\.gsb"):
+        Transformation(c_m, "EPSG:4979", operation="EPSG:3858")
+
+
+def test_promoted_3d_horizontal_part_records_3d_definition() -> None:
+    ed50_3d = CRS.from_epsg(4230).to_3d()
+    wgs_egm = _compound("EPSG:4326", "EPSG:3855")
+    tfm = Transformation(
+        ed50_3d, wgs_egm, operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)]
+    )
+    part_def = json.loads(tfm.operation.parts[0].projjson)
+    assert len(CRS.from_json_dict(part_def["source_crs"]).axis_info) == 3
+    assert len(CRS.from_json_dict(part_def["target_crs"]).axis_info) == 3

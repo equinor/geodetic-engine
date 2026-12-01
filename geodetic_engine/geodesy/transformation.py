@@ -1528,6 +1528,17 @@ def _from_parts(
     v_ops: list[_compose.VerticalOp] = []
     cores: dict[int, Transformer] = {}
     for key, (request, required) in enumerate(entries):
+        if not required and request.definition is not None:
+            # Defer compiling optional bindings (and their grid checks) until selected.
+            ends = _definition_ends(request.definition)
+            if ends is None:
+                continue
+            h_op = _compose.horizontal_operation(
+                key, str(request), *ends, required=False
+            )
+            if h_op is not None:
+                h_ops.append(h_op)
+            continue
         try:
             core = _operation_transformer(request, source, target)
         except OperationNotAvailableError:
@@ -1540,7 +1551,7 @@ def _from_parts(
             return None
         cores[key] = core
         h_op = _compose.horizontal_operation(
-            key, str(request), *ends, core, required=required
+            key, str(request), *ends, required=required
         )
         if h_op is not None:
             h_ops.append(h_op)
@@ -1570,11 +1581,27 @@ def _from_parts(
             f"{_compose.gap(*halves, h_ops, v_ops)}"
         )
 
+    # Materialize selected optional bindings and promote 3D horizontal steps once so
+    # emit_steps and AppliedOperation.parts share the exact same transformers.
+    step_cores: dict[int, Transformer] = {}
+    for planned in plan:
+        key = planned.op.key
+        step_core = cores.get(key)
+        if step_core is None:
+            step_core = _operation_transformer(entries[key][0], source, target)
+            cores[key] = step_core
+        if (
+            isinstance(planned, _compose.PlannedHorizontal)
+            and planned.three_dimensional
+        ):
+            step_core = _in_three_dimensions(step_core)
+        step_cores[key] = step_core
+
     try:
         steps = _compose.emit_steps(
             *halves,
             plan,
-            promote_3d=_in_three_dimensions,
+            core_of=step_cores.__getitem__,
             can_change_height=_changes_height_transformer,
         )
     except (ProjError, ValueError) as error:
@@ -1606,7 +1633,7 @@ def _from_parts(
     for planned in plan:
         key = planned.op.key
         request, required = entries[key]
-        core = cores[key]
+        core = step_cores[key]
         direction = (
             TransformDirection.INVERSE
             if planned.inverse
@@ -1642,6 +1669,13 @@ def _from_parts(
         pipeline_text=text,
         parts=tuple(parts),
     )
+
+
+def _definition_ends(operation: CoordinateOperation) -> tuple[CRS, CRS] | None:
+    """The source and target CRSs declared in a stated operation's PROJJSON."""
+    node = operation.to_json_dict()
+    src, tgt = _node_crs(node, "source_crs"), _node_crs(node, "target_crs")
+    return None if src is None or tgt is None else (src, tgt)
 
 
 def _resolve_without_request(
