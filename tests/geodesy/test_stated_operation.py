@@ -401,3 +401,37 @@ def test_a_chained_3d_operation_still_refuses_2d_input_for_a_3d_target() -> None
     )
     with pytest.raises(TransformationFailedError, match="declares 3 axes"):
         stated.transform((130.0, -30.0), coordinate_epoch=2024.5)
+
+
+def test_a_stated_horizontal_operation_chains_between_matching_compound_crss() -> None:
+    """A stated horizontal shift applies when both compound CRSs share a vertical CRS."""
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    ed50_msl = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5714"),
+    )
+    wgs84_msl = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:32631"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5714"),
+    )
+    wgs84_egm = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:32631"),
+        CoordinateReferenceSystem.from_user_input("EPSG:3855"),
+    )
+
+    named = Transformation(ed50_msl, wgs84_msl, operation="EPSG:1612")
+    stated = Transformation(
+        ed50_msl, wgs84_msl, operation=CoordinateOperation.from_epsg(1612)
+    )
+    assert stated.transform((500000.0, 6650000.0, 100.0)).coordinates[0] == (
+        pytest.approx(
+            named.transform((500000.0, 6650000.0, 100.0)).coordinates[0], abs=1e-9
+        )
+    )
+
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            ed50_msl, wgs84_egm, operation=CoordinateOperation.from_epsg(1612)
+        )

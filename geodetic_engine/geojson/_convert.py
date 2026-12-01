@@ -26,6 +26,7 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     Transformation,
     TransformationFailedError,
+    UnresolvableCRSError,
 )
 from geodetic_engine.geodesy._antimeridian import (
     ANTIMERIDIANS,
@@ -35,7 +36,13 @@ from geodetic_engine.geodesy._antimeridian import (
     middles,
     turns,
 )
-from geodetic_engine.geodesy._crs_tools import axis_permutation, label, longitude
+from geodetic_engine.geodesy._crs_tools import (
+    axis_permutation,
+    compound,
+    label,
+    longitude,
+    same_crs,
+)
 from geodetic_engine.geodesy._failures import (
     failing_rows,
     first_failure,
@@ -79,6 +86,7 @@ from geodetic_engine.geojson._scope import (
     read_target,
 )
 from geodetic_engine.geojson.errors import GeoJsonCrsError
+from geodetic_engine.persistablereference import looks_like_reference
 from geodetic_engine.units import Unit
 
 if TYPE_CHECKING:
@@ -556,7 +564,7 @@ class _Converter:
             rows[:, 2] = _height_input(
                 rows[:, 2], source, crs, transformation.target_crs
             )
-            if transformation.target_crs.dimension == 2:
+            if self._target.crs.dimension == 2:
                 self._carried.append(crs_parts(crs)[1])
         epoch = self._epoch_for(source)
         self._epochs.update(dict.fromkeys(group.members, epoch))
@@ -760,7 +768,9 @@ class _Converter:
 
         Without its height axis for positions without one. With one for
         RFC 7946 positions from a 3D CRS, whose heights RFC 7946 states are
-        ellipsoidal, so they are transformed rather than carried through.
+        ellipsoidal, so they are transformed rather than carried through. For
+        AnyCrs output to a 2D target, compound with the source's vertical CRS
+        when it states one, so heights are carried in that vertical CRS.
         """
         target = self._target.crs
         if dimension == 2 and target.dimension == 3:
@@ -778,8 +788,11 @@ class _Converter:
                 "CRS, such as a compound one, or write output='anycrs'"
             )
         rfc_7946 = self._target.flavour is not Flavour.ANYCRS
-        if dimension == 3 and target.dimension == 2 and rfc_7946 and crs.dimension == 3:
-            return CoordinateReferenceSystem.from_user_input(target.crs.to_3d())
+        if dimension == 3 and target.dimension == 2:
+            if rfc_7946 and crs.dimension == 3:
+                return CoordinateReferenceSystem.from_user_input(target.crs.to_3d())
+            if not rfc_7946 and (vertical := crs_parts(crs)[1]) is not None:
+                return compound(target, vertical)
         return target
 
     def _epoch_for(self, source: Source) -> float | None:
@@ -1189,12 +1202,17 @@ class _Converter:
         carried = None
         if vertical is None and heights and self._target.crs.dimension == 2:
             carried = self._carried_vertical()
-        if carried is not None and any(s.vertical is not None for s in self._sources):
-            # The document's own vertical CRS members state it, and stay.
-            pass
-        elif carried is not None:
-            root.pop("VerticalCoordinateReferenceSystemID", None)
-            _put(root, "persistableReferenceVerticalCrs", crs_reference(carried))
+        if carried is not None:
+            stated = any(s.vertical is not None for s in self._sources)
+            if not stated:
+                root.pop("VerticalCoordinateReferenceSystemID", None)
+            existing = root.get("persistableReferenceVerticalCrs")
+            if not (
+                stated
+                and isinstance(existing, str)
+                and _same_reference(existing.strip(), carried)
+            ):
+                _put(root, "persistableReferenceVerticalCrs", crs_reference(carried))
         else:
             root.pop("VerticalCoordinateReferenceSystemID", None)
             if vertical is None:
@@ -1220,6 +1238,18 @@ class _Converter:
                 "a compound target CRS, or convert them separately"
             )
         return distinct[0] if distinct else None
+
+
+def _same_reference(payload: str, crs: CoordinateReferenceSystem) -> bool:
+    """Whether ``payload`` is a persistableReference stating ``crs``."""
+    if not looks_like_reference(payload):
+        return False
+    try:
+        return same_crs(
+            CoordinateReferenceSystem.from_persistable_reference(payload), crs
+        )
+    except UnresolvableCRSError:
+        return False
 
 
 def _put(

@@ -18,7 +18,6 @@ from geodetic_engine.geodesy import (
     MissingCoordinateEpochError,
     Transformation,
     TransformationFailedError,
-    available_operations,
 )
 from geodetic_engine.geodesy._shared import _resolved
 from geodetic_engine.geojson import (
@@ -304,8 +303,7 @@ def test_heights_carried_to_a_2d_target_keep_a_compound_source_vertical_crs() ->
             "http://www.opengis.net/def/crs/EPSG/0/3855",
         ],
     )
-    operation = available_operations("EPSG:9518", "EPSG:32631")[0]
-    result = convert_geojson(source, "EPSG:32631", output="anycrs", operation=operation)
+    result = convert_geojson(source, "EPSG:32631", output="anycrs")
     vertical = json.loads(result.document["persistableReferenceVerticalCrs"])
     assert "EGM2008" in vertical["name"]
     assert result.document["features"][0]["geometry"]["coordinates"][2] == 10.0
@@ -597,3 +595,163 @@ def test_a_stated_time_dependent_operation_preserves_2d_latitude() -> None:
     assert stated.document["features"][0]["geometry"]["coordinates"][
         1
     ] == pytest.approx(-30.0, abs=1e-4)
+
+
+def test_anycrs_heights_in_a_vertical_crs_are_carried_to_a_2d_target() -> None:
+    source = _anycrs(
+        _collection(
+            _feature({"type": "Point", "coordinates": [500000.0, 6651411.19, 100.0]})
+        )
+    )
+    source["CoordinateReferenceSystemID"] = "EPSG:32631"
+    source["VerticalCoordinateReferenceSystemID"] = "EPSG:5714"
+
+    other_zone = convert_geojson(source, "EPSG:32632", output="anycrs")
+    coords = other_zone.document["features"][0]["geometry"]["coordinates"]
+    assert coords == pytest.approx([165640.3320747901, 6666593.571785172, 100.0])
+    vertical = json.loads(other_zone.document["persistableReferenceVerticalCrs"])
+    assert vertical["authCode"] == {"auth": "EPSG", "code": "5714"}
+    assert json.loads(other_zone.document["persistableReferenceUnitZ"])["symbol"] == "m"
+
+    same_zone = convert_geojson(source, "EPSG:32631", output="anycrs")
+    assert same_zone.document["features"][0]["geometry"][
+        "coordinates"
+    ] == pytest.approx([500000.0, 6651411.19, 100.0])
+    assert "persistableReferenceVerticalCrs" in same_zone.document
+
+    in_feet = convert_geojson(source, "EPSG:32632", output="anycrs", target_unit_z="ft")
+    assert in_feet.document["features"][0]["geometry"]["coordinates"][
+        2
+    ] == pytest.approx(100.0 / 0.3048)
+    assert json.loads(in_feet.document["persistableReferenceUnitZ"])["symbol"] == "ft"
+    assert json.loads(in_feet.document["persistableReferenceVerticalCrs"])[
+        "authCode"
+    ] == {"auth": "EPSG", "code": "5714"}
+
+    back = convert_geojson(
+        in_feet.document, "EPSG:32631", output="anycrs", target_unit_z="m"
+    )
+    assert back.document["features"][0]["geometry"]["coordinates"] == pytest.approx(
+        [500000.0, 6651411.19, 100.0], abs=1e-6
+    )
+
+    as_geog = convert_geojson(source, "EPSG:4326", output="anycrs")
+    assert as_geog.document["features"][0]["geometry"]["coordinates"][2] == 100.0
+    assert json.loads(as_geog.document["persistableReferenceVerticalCrs"])[
+        "authCode"
+    ] == {"auth": "EPSG", "code": "5714"}
+
+
+def test_anycrs_heights_in_a_vertical_crs_with_horizontal_datum_change() -> None:
+    source = _anycrs(
+        _collection(
+            _feature({"type": "Point", "coordinates": [500000.0, 6650000.0, 100.0]})
+        )
+    )
+    source["CoordinateReferenceSystemID"] = "EPSG:23031"
+    source["VerticalCoordinateReferenceSystemID"] = "EPSG:5714"
+
+    with pytest.raises(AmbiguousOperationError):
+        convert_geojson(source, "EPSG:32631", output="anycrs")
+
+    named = convert_geojson(
+        source, "EPSG:32631", operation="EPSG:1612", output="anycrs"
+    )
+    stated = convert_geojson(
+        source,
+        "EPSG:32631",
+        operation=CoordinateOperation.from_epsg(1612),
+        output="anycrs",
+    )
+    expected = Transformation(
+        "EPSG:23031", "EPSG:32631", operation="EPSG:1612"
+    ).transform((500000.0, 6650000.0, 100.0))
+    for result in (named, stated):
+        coords = result.document["features"][0]["geometry"]["coordinates"]
+        assert coords == pytest.approx(list(expected.coordinates[0]), abs=1e-6)
+        assert coords[2] == pytest.approx(100.0)
+        assert json.loads(result.document["persistableReferenceVerticalCrs"])[
+            "authCode"
+        ] == {"auth": "EPSG", "code": "5714"}
+
+    bound = to_persistable_reference(
+        CRS.from_user_input(
+            "+proj=utm +zone=31 +ellps=intl +towgs84=-87,-98,-121 +units=m +no_defs +type=crs"
+        )
+    )
+    early_bound = _anycrs(
+        _collection(
+            _feature({"type": "Point", "coordinates": [500000.0, 6650000.0, 100.0]})
+        )
+    )
+    early_bound["persistableReferenceCrs"] = bound
+    early_bound["VerticalCoordinateReferenceSystemID"] = "EPSG:5714"
+    converted = convert_geojson(early_bound, "EPSG:32631", output="anycrs")
+    assert converted.document["features"][0]["geometry"]["coordinates"][
+        2
+    ] == pytest.approx(100.0)
+    assert json.loads(converted.document["persistableReferenceVerticalCrs"])[
+        "authCode"
+    ] == {"auth": "EPSG", "code": "5714"}
+
+
+def test_anycrs_vertical_reference_payload_is_kept_when_matching() -> None:
+    msl = to_persistable_reference(CRS.from_epsg(5714))
+    nn2000 = to_persistable_reference(CRS.from_epsg(5941))
+    source = _anycrs(
+        _collection(
+            _feature({"type": "Point", "coordinates": [500000.0, 6651411.19, 100.0]})
+        )
+    )
+    source["CoordinateReferenceSystemID"] = "EPSG:32631"
+    source["persistableReferenceVerticalCrs"] = msl
+    kept = convert_geojson(source, "EPSG:32632", output="anycrs")
+    assert kept.document["persistableReferenceVerticalCrs"] == msl
+
+    source["VerticalCoordinateReferenceSystemID"] = "EPSG:5714"
+    source["persistableReferenceVerticalCrs"] = nn2000
+    corrected = convert_geojson(source, "EPSG:32632", output="anycrs")
+    assert json.loads(corrected.document["persistableReferenceVerticalCrs"])[
+        "authCode"
+    ] == {"auth": "EPSG", "code": "5714"}
+
+
+def test_heights_in_vertical_crs_still_refused_for_geojson_and_jsonfg() -> None:
+    source = _anycrs(
+        _collection(
+            _feature({"type": "Point", "coordinates": [500000.0, 6651411.19, 100.0]})
+        )
+    )
+    source["CoordinateReferenceSystemID"] = "EPSG:32631"
+    source["VerticalCoordinateReferenceSystemID"] = "EPSG:5714"
+
+    with pytest.raises(AmbiguousOperationError):
+        convert_geojson(source, "EPSG:4326", output="geojson")
+    with pytest.raises(AmbiguousOperationError):
+        convert_geojson(source, "EPSG:4326", output="jsonfg")
+    with pytest.raises(ValueError, match="three-dimensional target"):
+        convert_geojson(source, "EPSG:32632", output="jsonfg")
+
+
+def test_mixed_vertical_crss_carried_to_anycrs_2d_target_are_refused() -> None:
+    source = _collection(
+        _feature(
+            None,
+            place={"type": "Point", "coordinates": [500000.0, 6651411.19, 100.0]},
+            coordRefSys=[
+                "http://www.opengis.net/def/crs/EPSG/0/32631",
+                "http://www.opengis.net/def/crs/EPSG/0/5714",
+            ],
+        ),
+        _feature(
+            None,
+            place={"type": "Point", "coordinates": [500000.0, 6651411.19, 100.0]},
+            coordRefSys=[
+                "http://www.opengis.net/def/crs/EPSG/0/32631",
+                "http://www.opengis.net/def/crs/EPSG/0/3855",
+            ],
+        ),
+        conformsTo=["http://www.opengis.net/spec/json-fg-1/1.0/conf/core"],
+    )
+    with pytest.raises(ValueError, match="different vertical CRSs"):
+        convert_geojson(source, "EPSG:32632", output="anycrs")

@@ -1519,11 +1519,7 @@ def _from_bound_crs(
         The pipeline, or None if neither CRS is bound, in which case the datum
         change really is ambiguous.
     """
-    requests = tuple(
-        request
-        for request in (_bound_operation(source), _bound_operation(target))
-        if request is not None
-    )
+    requests = (*_bound_operations(source), *_bound_operations(target))
     if not requests:
         return None
     found = _from_transformer_group(source, target, requests)
@@ -1571,27 +1567,35 @@ def _bound_transformer(
     return None
 
 
-def _bound_operation(
+def _bound_operations(
     crs: CoordinateReferenceSystem,
-) -> OperationRequest | None:
-    """The operation a bound CRS embeds, by authority code or else by name.
+) -> tuple[OperationRequest, ...]:
+    """The operation(s) a bound CRS or bound compound component embeds.
 
     A collapsed concatenated operation carries no identifier of its own, having
     been synthesised rather than published, so the name is the only handle on
     it. See :func:`~geodetic_engine.geodesy.utils.collapse_concatenated`.
     """
-    if not crs.crs.is_bound:
-        return None
-    node = crs.crs.to_json_dict().get("transformation")
-    if not isinstance(node, dict):
-        return None
-    identifier = node.get("id")
-    if isinstance(identifier, dict):
-        authority, code = identifier.get("authority"), identifier.get("code")
-        if authority is not None and code is not None:
-            return OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
-    name = node.get("name")
-    return OperationRequest.parse(str(name)) if name else None
+    parts = crs.crs.sub_crs_list if crs.crs.is_compound else [crs.crs]
+    found: list[OperationRequest] = []
+    for part in parts:
+        if not part.is_bound:
+            continue
+        node = part.to_json_dict().get("transformation")
+        if not isinstance(node, dict):
+            continue
+        identifier = node.get("id")
+        if isinstance(identifier, dict):
+            authority, code = identifier.get("authority"), identifier.get("code")
+            if authority is not None and code is not None:
+                found.append(
+                    OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
+                )
+                continue
+        name = node.get("name")
+        if name:
+            found.append(OperationRequest.parse(str(name)))
+    return tuple(found)
 
 
 def _from_transformer_group(
@@ -1619,11 +1623,8 @@ def _from_transformer_group(
         definition = transformer.to_json_dict()
         authorized = (
             *requests,
-            *(
-                request
-                for crs in (source, target)
-                if (request := _bound_operation(crs)) is not None
-            ),
+            *_bound_operations(source),
+            *_bound_operations(target),
         )
         if all(
             request.is_satisfied_by(definition) for request in requests
@@ -1695,10 +1696,29 @@ def _from_operation(
         )
     op_source, op_target = ends
 
-    if _datum_names(source.crs) & _datum_names(op_source):
+    # A horizontal operation chained between two compound CRSs that share the
+    # exact same vertical CRS transforms the horizontal part and carries the
+    # vertical component through unchanged.
+    src_crs, tgt_crs = source.crs, target.crs
+    if (
+        src_crs.is_compound
+        and tgt_crs.is_compound
+        and len(src_crs.sub_crs_list) == 2
+        and len(tgt_crs.sub_crs_list) == 2
+        and not op_source.is_compound
+        and not op_target.is_compound
+        and not op_source.is_vertical
+        and not op_target.is_vertical
+    ):
+        src_h, src_v = src_crs.sub_crs_list
+        tgt_h, tgt_v = tgt_crs.sub_crs_list
+        if src_v.equals(tgt_v):
+            src_crs, tgt_crs = src_h, tgt_h
+
+    if _datum_names(src_crs) & _datum_names(op_source):
         direction = TransformDirection.FORWARD
         entry, exit_ = op_source, op_target
-    elif _datum_names(source.crs) & _datum_names(op_target):
+    elif _datum_names(src_crs) & _datum_names(op_target):
         direction = TransformDirection.INVERSE
         entry, exit_ = op_target, op_source
     else:
@@ -1709,15 +1729,11 @@ def _from_operation(
         )
 
     steps: list[tuple[Transformer, TransformDirection]] = []
-    if _datum_names(source.crs) != _datum_names(entry) or source.crs != entry:
-        steps.append(
-            (_conversion(source.crs, entry, request), TransformDirection.FORWARD)
-        )
+    if _datum_names(src_crs) != _datum_names(entry) or src_crs != entry:
+        steps.append((_conversion(src_crs, entry, request), TransformDirection.FORWARD))
     steps.append((core, direction))
-    if _datum_names(target.crs) != _datum_names(exit_) or target.crs != exit_:
-        steps.append(
-            (_conversion(exit_, target.crs, request), TransformDirection.FORWARD)
-        )
+    if _datum_names(tgt_crs) != _datum_names(exit_) or tgt_crs != exit_:
+        steps.append((_conversion(exit_, tgt_crs, request), TransformDirection.FORWARD))
 
     return _Pipeline(steps=tuple(steps), core=core, route=OperationRoute.CHAINED)
 
