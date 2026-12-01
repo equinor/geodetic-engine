@@ -201,7 +201,8 @@ class _Pipeline:
         With ``errcheck`` false, PROJ does not raise for a point it cannot
         transform, and leaves it infinite instead.
         """
-        times = None if epoch is None else np.full(len(columns[0]), epoch)
+        count = len(columns[0]) if columns else 0
+        times = None if epoch is None else np.full(count, epoch)
         if self.compiled is not None:
             return _apply(
                 self.compiled,
@@ -210,13 +211,25 @@ class _Pipeline:
                 TransformDirection.FORWARD,
                 errcheck=errcheck,
             )
-        values = columns
+        # A 2D position leaves a geocentric leg with a Z the next leg needs to
+        # recover latitude, as one PROJ pipeline would keep it.
+        values = (
+            columns
+            if len(self.executed) <= 1 or len(columns) >= _MAX_COORDINATE_VALUES
+            else (
+                *columns,
+                *(
+                    np.zeros(count, dtype=np.float64)
+                    for _ in range(_MAX_COORDINATE_VALUES - len(columns))
+                ),
+            )
+        )
         for transformer, direction in self.executed:
             if times is not None and epoch is not None:
                 # Every leg reads the observation year, not the previous output time.
                 times.fill(epoch)
             values = _apply(transformer, values, times, direction, errcheck=errcheck)
-        return values
+        return values[: len(columns)]
 
     @property
     def core_direction(self) -> TransformDirection:
@@ -1746,11 +1759,7 @@ def _from_bound_crs(
         The pipeline, or None if neither CRS is bound, in which case the datum
         change really is ambiguous.
     """
-    requests = tuple(
-        request
-        for request in (_bound_operation(source), _bound_operation(target))
-        if request is not None
-    )
+    requests = (*_bound_operations(source), *_bound_operations(target))
     if not requests:
         return None
     found = _from_transformer_group(source, target, requests)
@@ -1798,27 +1807,35 @@ def _bound_transformer(
     return None
 
 
-def _bound_operation(
+def _bound_operations(
     crs: CoordinateReferenceSystem,
-) -> OperationRequest | None:
-    """The operation a bound CRS embeds, by authority code or else by name.
+) -> tuple[OperationRequest, ...]:
+    """The operation(s) a bound CRS or bound compound component embeds.
 
     A collapsed concatenated operation carries no identifier of its own, having
     been synthesised rather than published, so the name is the only handle on
     it. See :func:`~geodetic_engine.geodesy.utils.collapse_concatenated`.
     """
-    if not crs.crs.is_bound:
-        return None
-    node = crs.crs.to_json_dict().get("transformation")
-    if not isinstance(node, dict):
-        return None
-    identifier = node.get("id")
-    if isinstance(identifier, dict):
-        authority, code = identifier.get("authority"), identifier.get("code")
-        if authority is not None and code is not None:
-            return OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
-    name = node.get("name")
-    return OperationRequest.parse(str(name)) if name else None
+    parts = crs.crs.sub_crs_list if crs.crs.is_compound else [crs.crs]
+    found: list[OperationRequest] = []
+    for part in parts:
+        if not part.is_bound:
+            continue
+        node = part.to_json_dict().get("transformation")
+        if not isinstance(node, dict):
+            continue
+        identifier = node.get("id")
+        if isinstance(identifier, dict):
+            authority, code = identifier.get("authority"), identifier.get("code")
+            if authority is not None and code is not None:
+                found.append(
+                    OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
+                )
+                continue
+        name = node.get("name")
+        if name:
+            found.append(OperationRequest.parse(str(name)))
+    return tuple(found)
 
 
 def _from_transformer_group(
@@ -1846,11 +1863,8 @@ def _from_transformer_group(
         definition = transformer.to_json_dict()
         authorized = (
             *requests,
-            *(
-                request
-                for crs in (source, target)
-                if (request := _bound_operation(crs)) is not None
-            ),
+            *_bound_operations(source),
+            *_bound_operations(target),
         )
         if (
             all(request.is_satisfied_by(definition) for request in requests)

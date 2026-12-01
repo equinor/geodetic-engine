@@ -18,6 +18,7 @@ import json
 from dataclasses import dataclass
 from urllib.parse import quote
 
+import numpy as np
 import pytest
 from pyproj import Geod
 from pyproj.crs import CoordinateOperation
@@ -26,6 +27,7 @@ from geodetic_engine.geodesy import (
     OperationNotAvailableError,
     OperationRoute,
     Transformation,
+    TransformationFailedError,
     transform,
 )
 from geodetic_engine.persistablereference import parse_persistable_reference
@@ -341,3 +343,126 @@ def test_mutable_stated_operations_are_not_cached(as_sequence: bool) -> None:
         == transform(ED50, WGS84, POINT, operation=payload(ALTERED_X)).coordinates
     )
     assert before.coordinates != after.coordinates
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "code", "point", "epoch"),
+    [
+        ("EPSG:9000", "EPSG:7844", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:7844", "EPSG:9000", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:9000", "EPSG:7852", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:4023", "EPSG:9066", 11205, (28.5, 47.0), None),
+    ],
+    ids=["time-dependent", "time-dependent-inverse", "to-projected", "static"],
+)
+def test_a_stated_geocentric_operation_preserves_latitude_for_2d_points(
+    source: str,
+    target: str,
+    code: int,
+    point: tuple[float, float],
+    epoch: float | None,
+) -> None:
+    """Chaining a 2D point through a 3D geocentric operation keeps its Z across steps."""
+    named = Transformation(source, target, operation=f"EPSG:{code}")
+    stated = Transformation(
+        source, target, operation=CoordinateOperation.from_epsg(code)
+    )
+    assert stated.operation.route is OperationRoute.CHAINED
+
+    expected = named.transform_arrays(np.array([point]), coordinate_epoch=epoch)
+    got_2d = stated.transform_arrays(np.array([point]), coordinate_epoch=epoch)
+    got_3d = stated.transform_arrays(np.array([[*point, 0.0]]), coordinate_epoch=epoch)
+
+    assert len(got_2d.columns) == 2
+    assert [float(c[0]) for c in got_2d.columns] == pytest.approx(
+        [float(c[0]) for c in expected.columns], abs=1e-12
+    )
+    assert [float(c[0]) for c in got_2d.columns] == pytest.approx(
+        [float(c[0]) for c in got_3d.columns[:2]], abs=1e-12
+    )
+
+
+def test_a_stated_geocentric_noop_preserves_latitude_for_2d_points() -> None:
+    """Even a noop between geocentric CRSs crosses cart/inv-cart and needs Z."""
+    stated = Transformation(
+        "EPSG:9057", "EPSG:8999", operation=CoordinateOperation.from_epsg(7666)
+    )
+    got_2d = stated.transform((130.0, -30.0)).coordinates[0]
+    got_3d = stated.transform((130.0, -30.0, 0.0)).coordinates[0]
+
+    assert got_2d == pytest.approx(got_3d[:2], abs=1e-12)
+    assert got_2d[1] == pytest.approx(-30.0, abs=1e-6)
+
+
+def test_a_chained_3d_operation_still_refuses_2d_input_for_a_3d_target() -> None:
+    """Scratch Z carried between chained steps is dropped before checking output width."""
+    stated = Transformation(
+        "EPSG:9000", "EPSG:7843", operation=CoordinateOperation.from_epsg(8049)
+    )
+    with pytest.raises(TransformationFailedError, match="declares 3 axes"):
+        stated.transform((130.0, -30.0), coordinate_epoch=2024.5)
+
+
+def test_a_stated_horizontal_operation_chains_between_matching_compound_crss() -> None:
+    """A stated horizontal shift applies when both compound CRSs share a vertical CRS."""
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    ed50_msl = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:23031"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5714"),
+    )
+    wgs84_msl = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:32631"),
+        CoordinateReferenceSystem.from_user_input("EPSG:5714"),
+    )
+    wgs84_egm = compound(
+        CoordinateReferenceSystem.from_user_input("EPSG:32631"),
+        CoordinateReferenceSystem.from_user_input("EPSG:3855"),
+    )
+
+    named = Transformation(ed50_msl, wgs84_msl, operation="EPSG:1612")
+    stated = Transformation(
+        ed50_msl, wgs84_msl, operation=CoordinateOperation.from_epsg(1612)
+    )
+    assert stated.transform((500000.0, 6650000.0, 100.0)).coordinates[0] == (
+        pytest.approx(
+            named.transform((500000.0, 6650000.0, 100.0)).coordinates[0], abs=1e-9
+        )
+    )
+
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            ed50_msl, wgs84_egm, operation=CoordinateOperation.from_epsg(1612)
+        )
+
+
+@pytest.mark.parametrize(
+    ("source_code", "target_code", "authority", "op_code"),
+    [
+        ("EPSG:9000", "EPSG:7844", "EPSG", 8049),
+        ("EPSG:4283", "EPSG:9057", "ESRI", 9686),
+    ],
+    ids=["geocentric-3d", "geographic-3d"],
+)
+def test_a_stated_3d_operation_between_compound_crss_keeps_the_height(
+    source_code: str, target_code: str, authority: str, op_code: int
+) -> None:
+    """The height stays in its vertical CRS; the 3D operation moves only the position."""
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    msl = CoordinateReferenceSystem.from_user_input("EPSG:5714")
+    source = compound(CoordinateReferenceSystem.from_user_input(source_code), msl)
+    target = compound(CoordinateReferenceSystem.from_user_input(target_code), msl)
+    operation = CoordinateOperation.from_authority(authority, op_code)
+
+    stated = Transformation(source, target, operation=operation)
+    horizontal = Transformation(source_code, target_code, operation=operation)
+    expected = horizontal.transform((130.0, -30.0), coordinate_epoch=2024.5)
+    for height in (0.0, 100.0, 3000.0):
+        lon, lat, h = stated.transform(
+            (130.0, -30.0, height), coordinate_epoch=2024.5
+        ).coordinates[0]
+        assert h == height
+        assert (lon, lat) == pytest.approx(expected.coordinates[0], abs=1e-9)

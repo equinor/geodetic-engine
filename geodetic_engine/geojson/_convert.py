@@ -35,7 +35,12 @@ from geodetic_engine.geodesy._antimeridian import (
     middles,
     turns,
 )
-from geodetic_engine.geodesy._crs_tools import axis_permutation, label, longitude
+from geodetic_engine.geodesy._crs_tools import (
+    axis_permutation,
+    compound,
+    label,
+    longitude,
+)
 from geodetic_engine.geodesy._failures import (
     failing_rows,
     first_failure,
@@ -77,6 +82,7 @@ from geodetic_engine.geojson._scope import (
     crs_reference,
     read_sources,
     read_target,
+    vertical_members_stating,
 )
 from geodetic_engine.geojson.errors import GeoJsonCrsError
 from geodetic_engine.units import Unit
@@ -391,8 +397,9 @@ class _Converter:
         self._fallback: dict[int, FloatArray] = {}
         self._z_unit: Unit | None = None
         self._z_written = False
-        # The vertical CRS of each group of heights a 2D target carries through.
-        self._carried: list[CoordinateReferenceSystem | None] = []
+        # The vertical CRS of each group of heights a 2D target carries through,
+        # with the geometries of the group.
+        self._carried: list[tuple[CoordinateReferenceSystem | None, list[int]]] = []
         self._epochs: dict[int, float | None] = {}
         self._place = target.flavour is Flavour.JSONFG and not target.lonlat
         self._primary = self._primaries()
@@ -556,8 +563,8 @@ class _Converter:
             rows[:, 2] = _height_input(
                 rows[:, 2], source, crs, transformation.target_crs
             )
-            if transformation.target_crs.dimension == 2:
-                self._carried.append(crs_parts(crs)[1])
+            if self._target.crs.dimension == 2:
+                self._carried.append((crs_parts(crs)[1], group.members))
         epoch = self._epoch_for(source)
         self._epochs.update(dict.fromkeys(group.members, epoch))
         columns = self._run(transformation, rows, epoch, group)
@@ -760,7 +767,9 @@ class _Converter:
 
         Without its height axis for positions without one. With one for
         RFC 7946 positions from a 3D CRS, whose heights RFC 7946 states are
-        ellipsoidal, so they are transformed rather than carried through.
+        ellipsoidal, so they are transformed rather than carried through. For
+        AnyCrs output to a 2D target, compound with the source's vertical CRS
+        when it states one, so heights are carried in that vertical CRS.
         """
         target = self._target.crs
         if dimension == 2 and target.dimension == 3:
@@ -778,8 +787,11 @@ class _Converter:
                 "CRS, such as a compound one, or write output='anycrs'"
             )
         rfc_7946 = self._target.flavour is not Flavour.ANYCRS
-        if dimension == 3 and target.dimension == 2 and rfc_7946 and crs.dimension == 3:
-            return CoordinateReferenceSystem.from_user_input(target.crs.to_3d())
+        if dimension == 3 and target.dimension == 2:
+            if rfc_7946 and crs.dimension == 3:
+                return CoordinateReferenceSystem.from_user_input(target.crs.to_3d())
+            if not rfc_7946 and (vertical := crs_parts(crs)[1]) is not None:
+                return compound(target, vertical)
         return target
 
     def _epoch_for(self, source: Source) -> float | None:
@@ -1189,12 +1201,14 @@ class _Converter:
         carried = None
         if vertical is None and heights and self._target.crs.dimension == 2:
             carried = self._carried_vertical()
-        if carried is not None and any(s.vertical is not None for s in self._sources):
-            # The document's own vertical CRS members state it, and stay.
-            pass
-        elif carried is not None:
-            root.pop("VerticalCoordinateReferenceSystemID", None)
-            _put(root, "persistableReferenceVerticalCrs", crs_reference(carried))
+        if carried is not None:
+            # A member is kept only if it states the carried CRS here: a record
+            # id this proj.db cannot resolve may name another one elsewhere.
+            stating = vertical_members_stating(root, carried)
+            if "VerticalCoordinateReferenceSystemID" not in stating:
+                root.pop("VerticalCoordinateReferenceSystemID", None)
+            if "persistableReferenceVerticalCrs" not in stating:
+                _put(root, "persistableReferenceVerticalCrs", crs_reference(carried))
         else:
             root.pop("VerticalCoordinateReferenceSystemID", None)
             if vertical is None:
@@ -1208,10 +1222,11 @@ class _Converter:
             root.pop("persistableReferenceUnitZ", None)
 
     def _carried_vertical(self) -> CoordinateReferenceSystem | None:
-        """The vertical CRS of the heights a 2D target carries through."""
+        """The vertical CRS of the heights a 2D target carries through and writes."""
+        withdrawn = self._document.withdrawn
         distinct: list[CoordinateReferenceSystem | None] = []
-        for vertical in self._carried:
-            if vertical not in distinct:
+        for vertical, members in self._carried:
+            if vertical not in distinct and not withdrawn.issuperset(members):
                 distinct.append(vertical)
         if len(distinct) > 1:
             raise ValueError(

@@ -23,14 +23,40 @@ from geodetic_engine.geodesy._crs_tools import compound
 from geodetic_engine.geodesy.errors import UnsupportedCRSError
 from geodetic_engine.geojson.errors import InvalidGeoJsonError, UnsupportedGeoJsonError
 
+_AUTHORITY: Final = r"[A-Za-z][\w.-]*"
+_VERSION: Final = r"[\w.-]*"
+_CODE_PART: Final = r"[\w.-]+"
 _URI: Final = re.compile(
-    r"https?://www\.opengis\.net/def/crs/([^/]+)/([^/]*)/([^/?#]+)/?\Z", re.IGNORECASE
+    rf"https?://www\.opengis\.net/def/crs/({_AUTHORITY})/({_VERSION})/({_CODE_PART})/?\Z",
+    re.IGNORECASE | re.ASCII,
 )
-_URN: Final = re.compile(r"urn:ogc:def:crs:([^:]+):([^:]*):(.+)\Z", re.IGNORECASE)
-_CURIE: Final = re.compile(r"\[([A-Za-z][\w.-]*):([\w.-]+)\]\Z")
-_CODE: Final = re.compile(r"([A-Za-z][\w.-]*)::?([\w.-]+)\Z")
+_URN: Final = re.compile(
+    rf"urn:ogc:def:crs:({_AUTHORITY}):({_VERSION}):({_CODE_PART})\Z",
+    re.IGNORECASE | re.ASCII,
+)
+_CURIE: Final = re.compile(rf"\[({_AUTHORITY}):({_CODE_PART})\]\Z", re.ASCII)
+_CODE: Final = re.compile(rf"({_AUTHORITY})::?({_CODE_PART})\Z", re.ASCII)
 _URI_AUTHORITIES: Final = frozenset({"EPSG", "OGC"})
 _BASE: Final = "http://www.opengis.net/def/crs"
+
+
+def crs_authority(text: str) -> tuple[str, str] | None:
+    """``(authority, code)`` for a CRS URI, URN, safe CURIE or code, else None.
+
+    Example:
+        >>> crs_authority("http://www.opengis.net/def/crs/EPSG/0/4258")
+        ('EPSG', '4258')
+        >>> crs_authority("urn:ogc:def:crs:OGC:1.3:CRS84")
+        ('OGC', 'CRS84')
+    """
+    text = text.strip()
+    for pattern in (_URI, _URN):
+        if (match := pattern.match(text)) is not None:
+            return match.group(1).upper(), match.group(3)
+    for pattern in (_CURIE, _CODE):
+        if (match := pattern.match(text)) is not None:
+            return match.group(1).upper(), match.group(2)
+    return None
 
 
 def crs_name(text: str) -> str | None:
@@ -42,14 +68,8 @@ def crs_name(text: str) -> str | None:
         >>> crs_name("urn:ogc:def:crs:OGC:1.3:CRS84")
         'OGC:CRS84'
     """
-    text = text.strip()
-    for pattern in (_URI, _URN):
-        if (match := pattern.match(text)) is not None:
-            return f"{match.group(1).upper()}:{match.group(3)}"
-    for pattern in (_CURIE, _CODE):
-        if (match := pattern.match(text)) is not None:
-            return f"{match.group(1).upper()}:{match.group(2)}"
-    return None
+    parsed = crs_authority(text)
+    return None if parsed is None else f"{parsed[0]}:{parsed[1]}"
 
 
 def read_coord_ref_sys(
@@ -124,11 +144,11 @@ def _single(value: object, path: str) -> tuple[CoordinateReferenceSystem, float 
         path = f"{path}.href"
     if not isinstance(value, str):
         raise InvalidGeoJsonError(path, f"a CRS reference is a URI, not {value!r}")
-    name = crs_name(value)
-    if name is None:
+    parsed = crs_authority(value)
+    if parsed is None:
         raise InvalidGeoJsonError(path, f"{value!r} is not a CRS URI")
     try:
-        return CoordinateReferenceSystem.from_user_input(name), epoch
+        return CoordinateReferenceSystem.from_authority(*parsed), epoch
     except UnresolvableCRSError as error:
         raise UnresolvableCRSError(f"{path}: {error}") from error
 

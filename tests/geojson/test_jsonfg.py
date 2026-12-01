@@ -16,6 +16,7 @@ from geodetic_engine.geodesy import CoordinateReferenceSystem, Transformation
 from geodetic_engine.geodesy._crs_tools import compound
 from geodetic_engine.geojson import (
     GeoJsonCrsError,
+    InvalidGeoJsonError,
     UnsupportedGeoJsonError,
     convert_geojson,
 )
@@ -74,6 +75,20 @@ PLAIN = _collection(
         ("[EPSG:4326]", "EPSG:4326"),
         ("epsg:4326", "EPSG:4326"),
         ("not a crs", None),
+        (
+            "urn:ogc:def:crs:EPSG::4230 +proj=longlat +ellps=intl "
+            "+nadgrids=/etc/hostname +type=crs",
+            None,
+        ),
+        (
+            "http://www.opengis.net/def/crs/EPSG/0/4230 +proj=longlat "
+            "+ellps=intl +nadgrids=@x +type=crs",
+            None,
+        ),
+        ("urn:ogc:def:crs:EPSG +proj=longlat::4230", None),
+        ("urn:ogc:def:crs:EPSG:0 +proj=longlat:4230", None),
+        ("http://www.opengis.net/def/crs/EPSG +x/0/4230", None),
+        ("http://www.opengis.net/def/crs/EPSG/0 +x/4230", None),
     ],
 )
 def test_crs_references_are_read_without_fetching(text: str, name: str | None) -> None:
@@ -383,3 +398,44 @@ def test_a_compound_crs_without_a_code_is_written_as_its_parts() -> None:
         "href": URI.format(7912),
         "epoch": 2020.5,
     }
+
+
+@pytest.mark.parametrize(
+    ("coord_ref_sys_value", "expected_path"),
+    [
+        (
+            "urn:ogc:def:crs:EPSG::4230 +proj=longlat +ellps=intl "
+            "+nadgrids=/etc/hostname +type=crs",
+            "$.coordRefSys",
+        ),
+        (
+            "http://www.opengis.net/def/crs/EPSG/0/4230 +proj=longlat "
+            "+ellps=intl +nadgrids=@x +type=crs",
+            "$.coordRefSys",
+        ),
+        (
+            {
+                "type": "Reference",
+                "href": "urn:ogc:def:crs:EPSG::4230 +proj=longlat +type=crs",
+            },
+            "$.coordRefSys.href",
+        ),
+        (
+            [
+                URI.format(4326),
+                "urn:ogc:def:crs:EPSG::3855 +proj=longlat +type=crs",
+            ],
+            "$.coordRefSys[1]",
+        ),
+    ],
+    ids=["urn", "uri", "reference-href", "compound-part"],
+)
+def test_trailing_text_in_coord_ref_sys_is_refused_with_its_path(
+    coord_ref_sys_value: Any, expected_path: str
+) -> None:
+    source = _collection(
+        _feature(place=_point(60.0, 2.5)), coordRefSys=coord_ref_sys_value
+    )
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        convert_geojson(source, "EPSG:4326")
+    assert raised.value.path == expected_path
