@@ -52,6 +52,8 @@ from geodetic_engine._referencing.database import (
     database_fingerprints,
     database_identity,
 )
+from geodetic_engine._referencing.projjson import operation_nodes
+from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
@@ -75,10 +77,12 @@ from geodetic_engine.geodesy.operation import (
     StatedOperation,
     base_authority,
     datum_operation_count,
+    distinct_requests,
     fully_requested,
     grid_usages,
     has_inverted_step,
     is_ballpark,
+    matched_request_directions,
     operation_names,
     operation_references,
     parse_operations,
@@ -173,6 +177,12 @@ class _Pipeline:
     reported as the pipeline. None when nothing was rewritten. See
     ``_correct_engineering_axes``.
     """
+    compiled: Transformer | None = None
+    """Single compiled PROJ pipeline executing the whole chain in one C call."""
+    pipeline_text: str | None = None
+    """Optimized pipeline text matching ``compiled`` when built from flat steps."""
+    parts: tuple[_Part, ...] = ()
+    """Individual requested operations in execution order for a composed chain."""
 
     @property
     def executed(self) -> tuple[tuple[Transformer, TransformDirection], ...]:
@@ -191,14 +201,35 @@ class _Pipeline:
         With ``errcheck`` false, PROJ does not raise for a point it cannot
         transform, and leaves it infinite instead.
         """
-        values = columns
-        times = None if epoch is None else np.full(len(columns[0]), epoch)
+        count = len(columns[0]) if columns else 0
+        times = None if epoch is None else np.full(count, epoch)
+        if self.compiled is not None:
+            return _apply(
+                self.compiled,
+                columns,
+                times,
+                TransformDirection.FORWARD,
+                errcheck=errcheck,
+            )
+        # A 2D position leaves a geocentric leg with a Z the next leg needs to
+        # recover latitude, as one PROJ pipeline would keep it.
+        values = (
+            columns
+            if len(self.executed) <= 1 or len(columns) >= _MAX_COORDINATE_VALUES
+            else (
+                *columns,
+                *(
+                    np.zeros(count, dtype=np.float64)
+                    for _ in range(_MAX_COORDINATE_VALUES - len(columns))
+                ),
+            )
+        )
         for transformer, direction in self.executed:
             if times is not None and epoch is not None:
                 # Every leg reads the observation year, not the previous output time.
                 times.fill(epoch)
             values = _apply(transformer, values, times, direction, errcheck=errcheck)
-        return values
+        return values[: len(columns)]
 
     @property
     def core_direction(self) -> TransformDirection:
@@ -225,46 +256,34 @@ class _Pipeline:
 
     @property
     def text(self) -> str | None:
-        """The whole chain as one PROJ pipeline definition, ready to be rebuilt.
-
-        Every step is flattened into a single ``proj=pipeline``, and a step
-        that was applied backwards is written out with PROJ's ``inv`` flag and
-        its own steps reversed, so what comes back is what ran rather than a
-        listing of the parts. Rebuild it with
-        :meth:`pyproj.Transformer.from_pipeline`.
-
-        It reads and writes PROJ's own components in PROJ's own order, which
-        at a vertical end is not the caller's ``xy`` order; see
-        ``_order_horizontal_for_pipeline``.
-
-        Returns:
-            The definition, or None when the steps cannot be written as one
-            pipeline without changing what they do. Provenance that cannot be
-            replayed is worse than none, so nothing is reported rather than a
-            string that only looks executable.
-        """
+        """The whole chain as one PROJ pipeline definition, ready to be rebuilt."""
+        if self.pipeline_text is not None:
+            return self.pipeline_text
         return _compose_pipeline(self.executed)
 
     @property
     def reads_declared_horizontal(self) -> bool:
-        """Whether the first step consumes its horizontal pair northing-first.
+        """Whether the pipeline consumes its horizontal pair northing-first."""
+        steps = (
+            _pipeline_opt.parse_steps(self.pipeline_text)
+            if self.pipeline_text is not None
+            else _composed_steps(self.executed)
+        )
+        if steps is None:
+            if not self.executed:
+                return False
+            transformer, direction = self.executed[0]
+            return _swaps_horizontal(_entry_step(transformer.definition, direction))
+        entry = next((step for step in steps if not _passes_horizontal(step)), None)
+        return entry is not None and _swaps_horizontal(entry)
 
-        ``always_xy`` normalises the axis order of each end that has horizontal
-        axes. A vertical CRS has none, so the ``axisswap`` PROJ inserts for the
-        operation's own geographic order survives normalisation there and the
-        accompanying position is read latitude-first. Reading it off the
-        pipeline is the only statement of that order there is: the vertical
-        CRS does not declare one, and the operation's own geographic end is not
-        necessarily either CRS the caller named.
 
-        PROJ workaround, not a permanent design: see the note above
-        ``_entry_step`` below for the upstream bug and how to retire this once
-        it is fixed.
-        """
-        if not self.executed:
-            return False
-        transformer, direction = self.executed[0]
-        return _swaps_horizontal(_entry_step(transformer.definition, direction))
+@dataclass(frozen=True, slots=True)
+class _Part:
+    """One resolved operation within a composed multi-operation chain."""
+
+    requests: tuple[OperationRequest, ...]
+    pipeline: _Pipeline
 
 
 class Transformation:
@@ -392,52 +411,47 @@ class Transformation:
         self._source = CoordinateReferenceSystem.from_user_input(source_crs)
         self._database_fingerprints = database_fingerprints(database_identity())
         self._target = CoordinateReferenceSystem.from_user_input(target_crs)
-        self._requests = () if operation is None else parse_operations(operation)
+        self._requests = (
+            () if operation is None else distinct_requests(parse_operations(operation))
+        )
 
-        pipeline = _correct_engineering_axes(
-            _resolve(
-                self._source,
-                self._target,
+        pipeline = _resolve(
+            self._source,
+            self._target,
+            self._requests,
+            allow_any_operation=allow_any_operation,
+        )
+        if pipeline.parts:
+            examined = [
+                _examine(part.requests, part.pipeline, self._source, self._target)
+                for part in pipeline.parts
+            ]
+            applied = _describe_chain(
                 self._requests,
-                allow_any_operation=allow_any_operation,
+                pipeline,
+                [found for found, _ in examined],
             )
-        )
-        definition = pipeline.definition
-
-        unsatisfied = [r for r in self._requests if not r.is_satisfied_by(definition)]
-        if unsatisfied:
-            raise OperationNotAvailableError(
-                f"{', '.join(str(r) for r in unsatisfied)} "
-                f"{'was' if len(unsatisfied) == 1 else 'were'} requested for "
-                f"{_label(self._source)} to {_label(self._target)}, but PROJ built "
-                f"{_applied_label(definition)} instead; "
-                "refusing to substitute a different operation"
+            operations = tuple(op for _, ops in examined for op in ops)
+        else:
+            pipeline = _compile_pipeline(_correct_engineering_axes(pipeline))
+            applied, operations = _examine(
+                self._requests, pipeline, self._source, self._target
             )
+            if (
+                pipeline.route is OperationRoute.TRANSFORMER_GROUP
+                and len(self._requests) > 1
+            ):
+                tg_parts = _transformer_group_parts(
+                    pipeline.definition, self._requests, self._source, self._target
+                )
+                if tg_parts:
+                    applied = replace(applied, parts=tg_parts)
 
-        ballpark = is_ballpark(definition) or (
-            pipeline.core.description.lower().startswith("ballpark")
-        )
-        if ballpark:
-            raise BallparkTransformationError(
-                f"the only path from {_label(self._source)} to "
-                f"{_label(self._target)} is a ballpark approximation "
-                f"({pipeline.core.description!r}), which carries no usable "
-                "accuracy; no result can be given"
-            )
-
-        operations = _constituent_operations(pipeline, definition)
         self._grids = _confirm_installed(grid_usages(operations), pipeline)
         _require_grids(self._grids, self._source, self._target)
 
-        self._requires_epoch = requires_epoch(definition, operations, pipeline.text)
-        self._applied = _describe(
-            self._requests,
-            pipeline,
-            definition,
-            operations,
-            ballpark=ballpark,
-            requires_epoch=self._requires_epoch,
-        )
+        self._requires_epoch = applied.requires_epoch
+        self._applied = applied
         self._pipeline = pipeline
         self._pipeline_text = pipeline.text
 
@@ -1406,39 +1420,284 @@ def _resolve(
     allow_any_operation: bool,
 ) -> _Pipeline:
     """Build the pipeline that will be applied, recording how it was found."""
+    halves = _halves(source, target, multiple=len(requests) > 1)
     if not requests:
+        if halves is not None and any(h.bound_op is not None for h in halves):
+            composed = _from_parts(
+                source, target, halves, (), route=OperationRoute.BOUND
+            )
+            if composed is not None:
+                return composed
         return _resolve_without_request(
             source, target, allow_any_operation=allow_any_operation
         )
 
-    if any(request.definition is not None for request in requests):
-        if len(requests) > 1:
-            raise OperationNotAvailableError(
-                f"{', '.join(str(r) for r in requests)} were requested for "
-                f"{_label(source)} to {_label(target)}, but an operation stated "
-                "outright is applied on its own; it cannot be combined with "
-                "others, which are selected from what PROJ offers for the pair"
-            )
-        # Never offered to the candidate search: what PROJ publishes under the
-        # same code is a different object from the one stated here.
-        return _from_operation(source, target, requests[0])
+    stated = any(request.definition is not None for request in requests)
+    compose_first = halves is not None and (
+        stated
+        or not _heights_in_metres(halves)
+        or any(h.bound_op is not None for h in halves)
+    )
+    refusal: OperationNotAvailableError | None = None
+    if halves is not None and compose_first:
+        try:
+            composed = _from_parts(source, target, halves, requests)
+        except OperationNotAvailableError as error:
+            composed, refusal = None, error
+        if composed is not None:
+            return composed
 
-    found = _from_transformer_group(source, target, requests)
-    if found is not None:
-        return _Pipeline(
-            steps=((found, TransformDirection.FORWARD),),
-            core=found,
-            route=OperationRoute.TRANSFORMER_GROUP,
-        )
+    if not stated:
+        # Stated operations are never matched against PROJ's registry candidates.
+        found = _from_transformer_group(source, target, requests)
+        if found is not None:
+            return _Pipeline(
+                steps=((found, TransformDirection.FORWARD),),
+                core=found,
+                route=OperationRoute.TRANSFORMER_GROUP,
+            )
+
+    if refusal is not None:
+        raise refusal
+
+    if halves is not None and not compose_first:
+        composed = _from_parts(source, target, halves, requests)
+        if composed is not None:
+            return composed
+
     if len(requests) == 1:
         return _from_operation(source, target, requests[0])
+
+    if stated:
+        raise OperationNotAvailableError(
+            f"{_asked(requests)} for {_label(source)} to {_label(target)}, but "
+            "an operation stated outright is applied on its own; it is "
+            "combined with another only between CRSs that decompose into a "
+            "horizontal part and a height"
+        )
     raise OperationNotAvailableError(
-        f"{', '.join(str(r) for r in requests)} were requested for "
-        f"{_label(source)} to {_label(target)}, but no candidate PROJ offers "
-        "for this CRS pair applies all of them together; naming more than one "
-        "operation is only supported among PROJ's own candidates, not chained "
-        "by hand"
+        f"{_asked(requests)} for {_label(source)} to {_label(target)}, but no "
+        "candidate PROJ offers for this CRS pair applies all of them together, "
+        "and they do not form a valid horizontal/vertical chain for the CRSs"
     )
+
+
+def _asked(requests: Sequence[OperationRequest]) -> str:
+    named = ", ".join(str(request) for request in requests)
+    return f"{named} {'was' if len(requests) == 1 else 'were'} requested"
+
+
+def _halves(
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+    *,
+    multiple: bool = False,
+) -> tuple[_compose.CrsParts, _compose.CrsParts] | None:
+    """Decompose ``source`` and ``target`` when H+V rad-frame composition applies."""
+    has_compound = source.crs.is_compound or target.crs.is_compound
+    has_geocentric = "Geocentric CRS" in (source.crs.type_name, target.crs.type_name)
+    if not (has_compound or (multiple and has_geocentric) or multiple):
+        return None
+    start, end = _compose.split(source), _compose.split(target)
+    if start is None or end is None:
+        return None
+    # Plain 3D Geographic/Projected pairs with one op stay on PROJ/single path.
+    if not has_compound and not has_geocentric and not multiple:
+        return None
+    return start, end
+
+
+def _heights_in_metres(halves: tuple[_compose.CrsParts, _compose.CrsParts]) -> bool:
+    return all(half.height.metres == 1.0 and half.height.up for half in halves)
+
+
+def _from_parts(
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+    halves: tuple[_compose.CrsParts, _compose.CrsParts],
+    requests: tuple[OperationRequest, ...],
+    *,
+    route: OperationRoute = OperationRoute.CHAINED,
+) -> _Pipeline | None:
+    """Plan and compile a single optimized rad-frame PROJ pipeline across H+V ops."""
+    # Caller requests are bidirectional and mandatory; source/target bindings are
+    # optional and direction-constrained (source -> hub forward, hub -> target inverse)
+    # so hub round trips through the same binding stay unambiguous.
+    entries: list[tuple[OperationRequest, bool, bool | None]] = [
+        *((req, True, None) for req in requests),
+        *(
+            (half.bound_op, False, is_target)
+            for is_target, half in ((False, halves[0]), (True, halves[1]))
+            if half.bound_op is not None
+        ),
+    ]
+    if not entries:
+        return None
+    bound_ops = tuple(req for req, required, _ in entries if not required)
+
+    h_ops: list[_compose.HorizontalOp] = []
+    v_ops: list[_compose.VerticalOp] = []
+    cores: dict[int, Transformer] = {}
+    for key, (request, required, allowed_direction) in enumerate(entries):
+        if not required and request.definition is not None:
+            # Defer compiling optional bindings (and their grid checks) until selected.
+            ends = _definition_ends(request.definition)
+            if ends is None:
+                continue
+            h_op = _compose.horizontal_operation(
+                key,
+                str(request),
+                *ends,
+                required=False,
+                allowed_direction=allowed_direction,
+            )
+            if h_op is not None:
+                h_ops.append(h_op)
+            continue
+        try:
+            core = _operation_transformer(request, source, target)
+        except OperationNotAvailableError:
+            if request.definition is not None and required:
+                raise
+            return None
+        ends = _operation_ends(core)
+        steps = _pipeline_steps(core.definition)
+        if ends is None or steps is None:
+            return None
+        cores[key] = core
+        h_op = _compose.horizontal_operation(
+            key,
+            str(request),
+            *ends,
+            required=required,
+            allowed_direction=allowed_direction,
+        )
+        if h_op is not None:
+            h_ops.append(h_op)
+            continue
+        if not required:
+            continue
+        v_op = _compose.vertical_operation(
+            key, str(request), *ends, core.to_json_dict(), steps
+        )
+        if v_op is None:
+            return None
+        v_ops.append(v_op)
+
+    error_requests = requests or tuple(bound_ops)
+    try:
+        plan = _compose.plan_chain(*halves, h_ops, v_ops)
+    except _compose.AmbiguousOrder as error:
+        raise OperationNotAvailableError(
+            f"{_asked(error_requests)} for {_label(source)} to {_label(target)}, "
+            f"but {error}"
+        ) from error
+    if plan is None:
+        if not requests:
+            return None
+        raise OperationNotAvailableError(
+            f"{_asked(requests)} for {_label(source)} to {_label(target)}, but "
+            f"{_compose.gap(*halves, h_ops, v_ops)}"
+        )
+
+    # Materialize selected optional bindings and promote 3D horizontal steps once so
+    # emit_steps and AppliedOperation.parts share the exact same transformers.
+    step_cores: dict[int, Transformer] = {}
+    for planned in plan:
+        key = planned.op.key
+        step_core = cores.get(key)
+        if step_core is None:
+            step_core = _operation_transformer(entries[key][0], source, target)
+            cores[key] = step_core
+        if (
+            isinstance(planned, _compose.PlannedHorizontal)
+            and planned.three_dimensional
+        ):
+            step_core = _in_three_dimensions(step_core)
+        step_cores[key] = step_core
+
+    try:
+        steps = _compose.emit_steps(
+            *halves,
+            plan,
+            core_of=step_cores.__getitem__,
+            can_change_height=_changes_height_transformer,
+        )
+    except (ProjError, ValueError) as error:
+        raise OperationNotAvailableError(
+            f"{_asked(error_requests)} for {_label(source)} to {_label(target)}, "
+            f"but {error}"
+        ) from error
+
+    text = _pipeline_opt.format_pipeline(steps)
+    try:
+        compiled = Transformer.from_pipeline(text)
+    except ProjError as error:
+        raise OperationNotAvailableError(
+            f"PROJ cannot run the composed pipeline for {_label(source)} to "
+            f"{_label(target)}: {error}"
+        ) from error
+
+    if not plan:
+        return _Pipeline(
+            steps=((compiled, TransformDirection.FORWARD),),
+            core=compiled,
+            route=OperationRoute.PROJ_DEFAULT,
+            compiled=compiled,
+            pipeline_text=text,
+        )
+
+    parts: list[_Part] = []
+    applied_bounds: list[OperationRequest] = []
+    seen_bound_texts: set[str] = set()
+    for planned in plan:
+        key = planned.op.key
+        request, required, _ = entries[key]
+        core = step_cores[key]
+        direction = (
+            TransformDirection.INVERSE
+            if planned.inverse
+            else TransformDirection.FORWARD
+        )
+        if required:
+            part_requests: tuple[OperationRequest, ...] = (request,)
+            part_route = route
+            part_bounds: tuple[OperationRequest, ...] = ()
+        else:
+            part_requests = ()
+            part_route = OperationRoute.BOUND
+            part_bounds = (request,)
+            if request.text not in seen_bound_texts:
+                seen_bound_texts.add(request.text)
+                applied_bounds.append(request)
+        parts.append(
+            _Part(
+                part_requests,
+                _Pipeline(
+                    steps=((core, direction),),
+                    core=core,
+                    route=part_route,
+                    identified_by=part_bounds,
+                ),
+            )
+        )
+
+    return _Pipeline(
+        steps=((compiled, TransformDirection.FORWARD),),
+        core=parts[0].pipeline.core,
+        route=route,
+        identified_by=tuple(applied_bounds),
+        compiled=compiled,
+        pipeline_text=text,
+        parts=tuple(parts),
+    )
+
+
+def _definition_ends(operation: CoordinateOperation) -> tuple[CRS, CRS] | None:
+    """The source and target CRSs declared in a stated operation's PROJJSON."""
+    node = operation.to_json_dict()
+    src, tgt = _node_crs(node, "source_crs"), _node_crs(node, "target_crs")
+    return None if src is None or tgt is None else (src, tgt)
 
 
 def _resolve_without_request(
@@ -1447,13 +1706,10 @@ def _resolve_without_request(
     *,
     allow_any_operation: bool,
 ) -> _Pipeline:
-    """Resolve conversions or bound operations, refusing unrequested datum shifts.
-
-    WKT1 and ensemble representations can give equivalent frames different
-    names. An empty request set admits a candidate only when every step is
-    a conversion (or explicitly authorized by a bound CRS).
-    """
-    if _datum_names(source.crs) != _datum_names(target.crs):
+    """Resolve conversions or bound operations, refusing unrequested datum shifts."""
+    mine, theirs = _datum.datums(source.crs), _datum.datums(target.crs)
+    shared = _two_datums(mine, theirs)
+    if shared or {one.name for one in mine} != {one.name for one in theirs}:
         bound = _from_bound_crs(source, target)
         if bound is not None:
             return bound
@@ -1465,8 +1721,8 @@ def _resolve_without_request(
                 route=OperationRoute.TRANSFORMER_GROUP,
             )
         raise AmbiguousOperationError(
-            f"{_label(source)} to {_label(target)} involves a datum change; "
-            "every datum operation must be named explicitly. "
+            f"{_label(source)} to {_label(target)} involves a datum change"
+            f"{shared}; every datum operation must be named explicitly. "
             "allow_any_operation no longer "
             "permits automatic selection or ballpark results"
         )
@@ -1503,11 +1759,7 @@ def _from_bound_crs(
         The pipeline, or None if neither CRS is bound, in which case the datum
         change really is ambiguous.
     """
-    requests = tuple(
-        request
-        for request in (_bound_operation(source), _bound_operation(target))
-        if request is not None
-    )
+    requests = (*_bound_operations(source), *_bound_operations(target))
     if not requests:
         return None
     found = _from_transformer_group(source, target, requests)
@@ -1555,27 +1807,35 @@ def _bound_transformer(
     return None
 
 
-def _bound_operation(
+def _bound_operations(
     crs: CoordinateReferenceSystem,
-) -> OperationRequest | None:
-    """The operation a bound CRS embeds, by authority code or else by name.
+) -> tuple[OperationRequest, ...]:
+    """The operation(s) a bound CRS or bound compound component embeds.
 
     A collapsed concatenated operation carries no identifier of its own, having
     been synthesised rather than published, so the name is the only handle on
     it. See :func:`~geodetic_engine.geodesy.utils.collapse_concatenated`.
     """
-    if not crs.crs.is_bound:
-        return None
-    node = crs.crs.to_json_dict().get("transformation")
-    if not isinstance(node, dict):
-        return None
-    identifier = node.get("id")
-    if isinstance(identifier, dict):
-        authority, code = identifier.get("authority"), identifier.get("code")
-        if authority is not None and code is not None:
-            return OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
-    name = node.get("name")
-    return OperationRequest.parse(str(name)) if name else None
+    parts = crs.crs.sub_crs_list if crs.crs.is_compound else [crs.crs]
+    found: list[OperationRequest] = []
+    for part in parts:
+        if not part.is_bound:
+            continue
+        node = part.to_json_dict().get("transformation")
+        if not isinstance(node, dict):
+            continue
+        identifier = node.get("id")
+        if isinstance(identifier, dict):
+            authority, code = identifier.get("authority"), identifier.get("code")
+            if authority is not None and code is not None:
+                found.append(
+                    OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
+                )
+                continue
+        name = node.get("name")
+        if name:
+            found.append(OperationRequest.parse(str(name)))
+    return tuple(found)
 
 
 def _from_transformer_group(
@@ -1603,17 +1863,50 @@ def _from_transformer_group(
         definition = transformer.to_json_dict()
         authorized = (
             *requests,
-            *(
-                request
-                for crs in (source, target)
-                if (request := _bound_operation(crs)) is not None
-            ),
+            *_bound_operations(source),
+            *_bound_operations(target),
         )
-        if all(
-            request.is_satisfied_by(definition) for request in requests
-        ) and fully_requested(definition, authorized):
+        if (
+            all(request.is_satisfied_by(definition) for request in requests)
+            and fully_requested(definition, authorized)
+            and _reads_positions_on_their_datum(definition, source.crs, target.crs)
+        ):
             return transformer
     return None
+
+
+def _reads_positions_on_their_datum(
+    definition: dict[str, Any], source: CRS, target: CRS
+) -> bool:
+    """Ensure every vertical step in a PROJ candidate reads positions on its datum."""
+    steps: list[tuple[dict[str, Any], CRS, CRS]] = []
+    for node in operation_nodes(definition):
+        if node.get("type") not in ("Transformation", "PointMotionOperation"):
+            continue
+        start, end = _node_crs(node, "source_crs"), _node_crs(node, "target_crs")
+        if start is not None and end is not None:
+            steps.append((node, start, end))
+    if not any(_datum.has_vertical(crs) for _, *ends in steps for crs in ends):
+        return True
+    position = _datum.position_datum(source)
+    for node, start, end in steps:
+        entry, exit_ = _datum.position_datum(start), _datum.position_datum(end)
+        if _datum.has_vertical(start) or _datum.has_vertical(end):
+            stated = _node_crs(node, "interpolation_crs")
+            reads = (
+                (None if stated is None else _datum.position_datum(stated))
+                or entry
+                or exit_
+            )
+            if reads is not None:
+                if position is None:
+                    position = reads
+                elif not position.same_as(reads):
+                    return False
+        if entry is not None and exit_ is not None and not entry.same_as(exit_):
+            position = exit_
+    wanted = _datum.position_datum(target)
+    return position is None or wanted is None or position.same_as(wanted)
 
 
 def _grids_of(request: OperationRequest) -> tuple[GridUsage, ...]:
@@ -1643,67 +1936,129 @@ def _from_operation(
     target: CoordinateReferenceSystem,
     request: OperationRequest,
 ) -> _Pipeline:
-    """Build the named operation itself, wrapping it in same-datum conversions.
-
-    Reached when the operation is not among the candidates for this CRS pair,
-    which typically means it is published between geographic CRSs while the
-    caller is working in projected ones, or when the operation was stated
-    outright and so was never a candidate to begin with.
-    """
-    if request.definition is not None:
-        core = _stated_transformer(request, source, target)
-    else:
-        try:
-            core = Transformer.from_pipeline(
-                request.urn or request.text, always_xy=True
-            )
-        except (ProjError, CRSError) as error:
-            # PROJ reports an absent grid here as a malformed pipeline step,
-            # which says nothing about the grid. Its availability is only
-            # consulted now that building has already failed: PROJ resolves
-            # legacy grid names through proj.db's alternatives, so an operation
-            # whose grid reads as unavailable often still transforms, and
-            # checking earlier would refuse work that succeeds.
-            _require_grids(_grids_of(request), source, target)
-            raise OperationNotAvailableError(
-                f"{request} could not be built as a coordinate operation, and is "
-                f"not among the operations PROJ offers for {_label(source)} to "
-                f"{_label(target)}: {error}"
-            ) from error
-
+    """Build the named operation itself, wrapping it in same-datum conversions."""
+    core = _operation_transformer(request, source, target)
     ends = _operation_ends(core)
     if ends is None:
         raise OperationNotAvailableError(
             f"{request} does not declare the CRSs it operates between, so it "
             f"cannot be chained into {_label(source)} to {_label(target)}"
         )
+    if all(_above_ellipsoid(crs.crs) for crs in (source, target)) and all(
+        end.type_name == "Geographic 2D CRS" for end in ends
+    ):
+        core = _in_three_dimensions(core)
+        ends = _operation_ends(core) or ends
     op_source, op_target = ends
 
-    if _datum_names(source.crs) & _datum_names(op_source):
-        direction = TransformDirection.FORWARD
-        entry, exit_ = op_source, op_target
-    elif _datum_names(source.crs) & _datum_names(op_target):
-        direction = TransformDirection.INVERSE
-        entry, exit_ = op_target, op_source
-    else:
+    direction = _direction_from(source.crs, op_source, op_target)
+    if direction is None:
         raise OperationNotAvailableError(
             f"{request} operates between {op_source.name!r} and "
             f"{op_target.name!r}, neither of which shares a datum with "
             f"{_label(source)}; it cannot be applied here"
         )
+    entry, exit_ = (
+        (op_source, op_target)
+        if direction is TransformDirection.FORWARD
+        else (op_target, op_source)
+    )
 
     steps: list[tuple[Transformer, TransformDirection]] = []
     if _datum_names(source.crs) != _datum_names(entry) or source.crs != entry:
         steps.append(
-            (_conversion(source.crs, entry, request), TransformDirection.FORWARD)
+            (
+                _conversion(source.crs, entry, request, published=entry),
+                TransformDirection.FORWARD,
+            )
         )
     steps.append((core, direction))
     if _datum_names(target.crs) != _datum_names(exit_) or target.crs != exit_:
         steps.append(
-            (_conversion(exit_, target.crs, request), TransformDirection.FORWARD)
+            (
+                _conversion(exit_, target.crs, request, published=exit_),
+                TransformDirection.FORWARD,
+            )
         )
 
     return _Pipeline(steps=tuple(steps), core=core, route=OperationRoute.CHAINED)
+
+
+def _operation_transformer(
+    request: OperationRequest,
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+) -> Transformer:
+    """Build the requested operation by itself between its published CRSs."""
+    if request.definition is not None:
+        return _stated_transformer(request, source, target)
+    try:
+        return Transformer.from_pipeline(request.urn or request.text, always_xy=True)
+    except (ProjError, CRSError) as error:
+        _require_grids(_grids_of(request), source, target)
+        raise OperationNotAvailableError(
+            f"{request} could not be built as a coordinate operation, and is "
+            f"not among the operations PROJ offers for {_label(source)} to "
+            f"{_label(target)}: {error}"
+        ) from error
+
+
+def _above_ellipsoid(crs: CRS) -> bool:
+    return (
+        crs.type_name in ("Geographic 3D CRS", "Projected CRS", "Geocentric CRS")
+        and len(crs.axis_info) == _MAX_COORDINATE_VALUES
+    )
+
+
+def _in_three_dimensions(core: Transformer) -> Transformer:
+    """Promote an operation between geographic 2D CRSs to their 3D forms."""
+    definition = core.to_json_dict()
+    if has_inverted_step(definition):
+        return core
+    restated = False
+    for node in operation_nodes(definition):
+        for end in ("source_crs", "target_crs"):
+            stated = node.get(end)
+            if not isinstance(stated, dict):
+                continue
+            try:
+                crs = CRS.from_json_dict(stated)
+            except CRSError:
+                return core
+            if crs.type_name == "Geographic 2D CRS":
+                node[end] = crs.to_3d().to_json_dict()
+                restated = True
+    if not restated:
+        return core
+    try:
+        return Transformer.from_pipeline(json.dumps(definition), always_xy=True)
+    except (ProjError, CRSError):
+        return core
+
+
+def _changes_height_transformer(core: Transformer) -> bool:
+    ends = _operation_ends(core)
+    return ends is not None and all(
+        len(end.axis_info) == _MAX_COORDINATE_VALUES for end in ends
+    )
+
+
+def _direction_from(
+    crs: CRS, op_source: CRS, op_target: CRS
+) -> TransformDirection | None:
+    """Direction an operation runs from ``crs``, preferring exact datum match."""
+    mine = _datum.datums(crs, vertical_ensembles=True)
+    ends = (
+        (TransformDirection.FORWARD, _datum.datums(op_source, vertical_ensembles=True)),
+        (TransformDirection.INVERSE, _datum.datums(op_target, vertical_ensembles=True)),
+    )
+    for direction, theirs in ends:
+        if any(other.equals(one) for one in mine for other in theirs):
+            return direction
+    for direction, theirs in ends:
+        if any(other.within(one) for one in mine for other in theirs):
+            return direction
+    return None
 
 
 def _stated_transformer(
@@ -1744,19 +2099,42 @@ def _stated_transformer(
         ) from error
 
 
-def _conversion(source: CRS, target: CRS, request: OperationRequest) -> Transformer:
+def _conversion(
+    source: CRS, target: CRS, request: OperationRequest, *, published: CRS
+) -> Transformer:
     """Build a step that changes representation without changing datum.
 
-    Guards the chain: if this step would move between datums it would apply a
-    datum shift the caller never asked for, on top of the one they did.
+    Allows an operation published on a realisation to attach to a CRS on its
+    datum ensemble by restating the operation end on the ensemble.
     """
     if _datum_names(source) != _datum_names(target):
+        callers = target if published is source else source
+        restated = _datum.on_datum_of(published, callers)
+        if restated is None:
+            raise OperationNotAvailableError(
+                f"applying {request} between {source.name!r} and "
+                f"{target.name!r} would require an additional, unrequested "
+                "datum change; name the full operation instead"
+            )
+        source, target = (
+            (restated, target) if published is source else (source, restated)
+        )
+    elif shared := _two_datums(_datum.datums(source), _datum.datums(target)):
         raise OperationNotAvailableError(
             f"applying {request} between {source.name!r} and {target.name!r} "
-            "would require an additional, unrequested datum change; name the "
-            "full operation instead"
+            f"would require an additional, unrequested datum change{shared}"
         )
     return Transformer.from_crs(source, target, always_xy=True, allow_ballpark=False)
+
+
+def _two_datums(first: Sequence[_datum.Datum], second: Sequence[_datum.Datum]) -> str:
+    shared = _datum.namesakes(first, second)
+    if not shared:
+        return ""
+    return (
+        f": they state {' and '.join(map(repr, shared))} on two ellipsoids, or "
+        "with two prime meridians, which makes it two datums"
+    )
 
 
 def _operation_ends(transformer: Transformer) -> tuple[CRS, CRS] | None:
@@ -1769,40 +2147,8 @@ def _operation_ends(transformer: Transformer) -> tuple[CRS, CRS] | None:
 
 
 def _datum_names(crs: CRS) -> frozenset[str]:
-    """Names of every datum the CRS is built on, including compound components.
-
-    WKT1 cannot represent ensembles. A plain geodetic datum is normalized to
-    a registered ensemble only when its geographic CRS is equivalent to that
-    registry definition. The registry lookup only proposes a candidate; its
-    confidence score does not establish equivalence. A name suffix is not evidence
-    that two frames are interchangeable.
-    """
-    parts = crs.sub_crs_list or [crs]
-    names = set()
-    for part in parts:
-        datum = part.datum
-        if datum is not None:
-            name = str(datum.name)
-            geographic = part.geodetic_crs
-            if (
-                datum.type_name == "Geodetic Reference Frame"
-                and geographic is not None
-                and geographic.is_geographic
-            ):
-                horizontal = geographic.to_2d()
-                if identified := horizontal.to_authority(
-                    auth_name="EPSG", min_confidence=0
-                ):
-                    registered = CRS.from_authority(*identified).to_2d()
-                    ensemble = registered.datum
-                    if (
-                        ensemble is not None
-                        and ensemble.type_name == "Datum Ensemble"
-                        and horizontal.equals(registered, ignore_axis_order=True)
-                    ):
-                        name = str(ensemble.name)
-            names.add(name)
-    return frozenset(names)
+    """Names of every datum the CRS is built on, including compound components."""
+    return frozenset(datum.name for datum in _datum.datums(crs))
 
 
 def _mandatory_pipeline_grids(pipeline: _Pipeline) -> set[str]:
@@ -1964,6 +2310,104 @@ def _require_grids(
     )
 
 
+def _examine(
+    requests: tuple[OperationRequest, ...],
+    pipeline: _Pipeline,
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+) -> tuple[AppliedOperation, tuple[CoordinateOperation, ...]]:
+    """Validate a resolved pipeline against the rules and describe what it applies."""
+    definition = pipeline.definition
+
+    unsatisfied = [r for r in requests if not r.is_satisfied_by(definition)]
+    if unsatisfied:
+        raise OperationNotAvailableError(
+            f"{_asked(unsatisfied)} for {_label(source)} to {_label(target)}, "
+            f"but PROJ built {_applied_label(definition)} instead; "
+            "refusing to substitute a different operation"
+        )
+
+    if is_ballpark(definition) or (
+        pipeline.core.description.lower().startswith("ballpark")
+    ):
+        raise BallparkTransformationError(
+            f"the only path from {_label(source)} to "
+            f"{_label(target)} is a ballpark approximation "
+            f"({pipeline.core.description!r}), which carries no usable "
+            "accuracy; no result can be given"
+        )
+
+    operations = _constituent_operations(pipeline, definition)
+    applied = _describe(
+        requests,
+        pipeline,
+        definition,
+        operations,
+        ballpark=False,
+        requires_epoch=requires_epoch(definition, operations, pipeline.text),
+    )
+    return applied, operations
+
+
+def _describe_chain(
+    requests: tuple[OperationRequest, ...],
+    pipeline: _Pipeline,
+    parts: Sequence[AppliedOperation],
+) -> AppliedOperation:
+    """Summarize a multi-operation composed chain and its individual parts."""
+    requested = " + ".join(r.text for r in requests) if requests else None
+    bound_ops = tuple(r.text for r in pipeline.identified_by)
+    if len(parts) == 1:
+        return replace(
+            parts[0],
+            requested=requested,
+            route=pipeline.route,
+            bound_operations=bound_ops,
+        )
+    accuracies = [part.accuracy for part in parts]
+    known = [a for a in accuracies if a is not None]
+    return AppliedOperation(
+        requested=requested,
+        auth_name=None,
+        code=None,
+        name=" + ".join(part.name for part in parts),
+        method_name=None,
+        accuracy=round(sum(known), 9) if len(known) == len(accuracies) else None,
+        route=pipeline.route,
+        requires_epoch=any(part.requires_epoch for part in parts),
+        steps=tuple(part.name for part in parts),
+        bound_operations=bound_ops,
+        axis_order_corrected=any(part.axis_order_corrected for part in parts),
+        parts=tuple(parts),
+    )
+
+
+def _transformer_group_parts(
+    definition: dict[str, Any],
+    requests: tuple[OperationRequest, ...],
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+) -> tuple[AppliedOperation, ...]:
+    """Populate per-operation metadata for a multi-op TransformerGroup candidate."""
+    matched = matched_request_directions(definition, requests)
+    if len(matched) < 2:
+        return ()
+    described: list[AppliedOperation] = []
+    for req, direction in matched:
+        try:
+            core = _operation_transformer(req, source, target)
+            part_pipe = _Pipeline(
+                steps=((core, direction),),
+                core=core,
+                route=OperationRoute.TRANSFORMER_GROUP,
+            )
+            part_applied, _ = _examine((req,), part_pipe, source, target)
+        except OperationNotAvailableError:
+            return ()
+        described.append(part_applied)
+    return tuple(described)
+
+
 def _describe(
     requests: tuple[OperationRequest, ...],
     pipeline: _Pipeline,
@@ -2119,25 +2563,36 @@ def _apply(
     return tuple(produced[: len(values)])
 
 
+def _compile_pipeline(pipeline: _Pipeline) -> _Pipeline:
+    """Compile a multi-step chain into a single peephole-optimized PROJ Transformer."""
+    if pipeline.compiled is not None or len(pipeline.executed) <= 1:
+        return pipeline
+    steps = _composed_steps(pipeline.executed)
+    if steps is None:
+        return pipeline
+    optimized = _pipeline_opt.optimize_steps(steps)
+    text = _pipeline_opt.format_pipeline(optimized)
+    try:
+        compiled = Transformer.from_pipeline(text)
+    except (ProjError, CRSError):
+        return pipeline
+    return replace(pipeline, compiled=compiled, pipeline_text=text)
+
+
 def _compose_pipeline(
     steps: Sequence[tuple[Transformer, TransformDirection]],
 ) -> str | None:
-    """Write a sequence of transformers out as one runnable PROJ pipeline.
+    """Write a sequence of transformers out as one runnable PROJ pipeline."""
+    composed = _composed_steps(steps)
+    if composed is None:
+        return None
+    return _pipeline_opt.format_pipeline(composed)
 
-    Running several pipelines back to back is the same as running one pipeline
-    holding all of their steps in order, so the chain can be stated as a single
-    definition rather than as a list of parts a caller would have to reassemble
-    to reproduce a result.
 
-    Args:
-        steps: The transformers and the direction each one is applied in.
-
-    Returns:
-        A definition :meth:`pyproj.Transformer.from_pipeline` accepts, or None
-        when a step carries pipeline-level parameters, which PROJ applies to
-        every step of their own pipeline and which would silently reach the
-        other steps once merged.
-    """
+def _composed_steps(
+    steps: Sequence[tuple[Transformer, TransformDirection]],
+) -> list[str] | None:
+    """Flatten a sequence of transformers into PROJ step strings in execution order."""
     composed: list[str] = []
     for transformer, direction in steps:
         flattened = _pipeline_steps(transformer.definition)
@@ -2146,43 +2601,17 @@ def _compose_pipeline(
         if direction is TransformDirection.INVERSE:
             flattened = [_inverted_step(step) for step in reversed(flattened)]
         composed.extend(flattened)
-    if not composed:
-        return "proj=noop"
-    return " ".join(["proj=pipeline", *(f"step {step}" for step in composed)])
+    return composed
 
 
 def _pipeline_steps(definition: str) -> list[str] | None:
-    """Split one PROJ definition into its steps, without the ``step`` keywords.
-
-    Returns:
-        One entry per step, a definition that is not a pipeline being a single
-        step in itself, or None when the pipeline carries parameters outside
-        any step.
-    """
-    tokens = [token.removeprefix("+") for token in definition.split()]
-    if not tokens:
-        return None
-    if tokens[0] != "proj=pipeline":
-        return [" ".join(tokens)]
-
-    steps: list[list[str]] = []
-    for token in tokens[1:]:
-        if token == "step":
-            steps.append([])
-        elif not steps:
-            return None
-        else:
-            steps[-1].append(token)
-    return [" ".join(step) for step in steps if step]
+    """Split one PROJ definition into its steps, without the ``step`` keywords."""
+    return _pipeline_opt.parse_steps(definition)
 
 
 def _inverted_step(step: str) -> str:
-    """The same PROJ step run backwards, by adding or removing its ``inv`` flag."""
-    tokens = step.split()
-    if _INVERSE_FLAG in tokens:
-        tokens.remove(_INVERSE_FLAG)
-        return " ".join(tokens)
-    return f"{_INVERSE_FLAG} {step}"
+    """The same PROJ step run backwards."""
+    return _pipeline_opt.invert_step(step)
 
 
 def _output_indices(
@@ -2256,13 +2685,26 @@ def _entry_step(definition: str, direction: TransformDirection) -> str:
 
 def _swaps_horizontal(step: str) -> bool:
     """Whether a PROJ step exchanges the first two coordinate components."""
+    return _horizontal_order(step) == ["2", "1"]
+
+
+def _passes_horizontal(step: str) -> bool:
+    """Whether a PROJ step hands the first two components on unchanged."""
+    tokens = step.split()
+    if "proj=noop" in tokens:
+        return True
+    if "proj=unitconvert" in tokens:
+        return not any(token.startswith(("xy_in=", "xy_out=")) for token in tokens)
+    return _horizontal_order(step) == ["1", "2"]
+
+
+def _horizontal_order(step: str) -> list[str] | None:
     if "proj=axisswap" not in step:
-        return False
+        return None
     for token in step.split():
         if token.startswith("order="):
-            order = token.removeprefix("order=").split(",")
-            return order[:2] == ["2", "1"]
-    return False
+            return token.removeprefix("order=").split(",")[:2]
+    return None
 
 
 def _order_horizontal_for_pipeline(

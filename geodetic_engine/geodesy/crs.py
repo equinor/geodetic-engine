@@ -19,6 +19,7 @@ convention.
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -61,6 +62,12 @@ logger = logging.getLogger(__name__)
 # records that by giving the datum a reference epoch. An ensemble or a static
 # datum has no such key.
 _DYNAMIC_MARKER = "frame_reference_epoch"
+
+# Strict authority and code tokens for from_authority(), checked before PROJ
+# sees them because pyproj.CRS.from_authority concatenates them into a string
+# for proj_create, which would otherwise parse trailing text as a PROJ string.
+_AUTHORITY = re.compile(r"[A-Za-z][\w.-]*\Z", re.ASCII)
+_CODE = re.compile(r"[\w.-]+\Z", re.ASCII)
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +241,61 @@ class CoordinateReferenceSystem:
             raise UnresolvableCRSError(f"{value!r} is not an OSDU record id")
         definition = value.strip() if parse_osdu_id(value) else osdu.identifier
         return _cached(definition, database_identity())
+
+    @classmethod
+    def from_authority(
+        cls, auth_name: str, code: str | int
+    ) -> CoordinateReferenceSystem:
+        """Resolve a CRS strictly by authority name and code.
+
+        Unlike :meth:`from_user_input`, this never accepts WKT, PROJ strings,
+        OSDU ids or persistableReferences: both tokens are validated before
+        PROJ sees them so trailing text cannot turn an authority lookup into a
+        PROJ string.
+
+        Args:
+            auth_name: Authority name, for example ``"EPSG"`` or ``"OGC"``.
+            code: Code within that authority, for example ``4326`` or
+                ``"CRS84"``.
+
+        Returns:
+            The resolved CRS.
+
+        Raises:
+            UnresolvableCRSError: If either token is malformed or PROJ cannot
+                resolve the authority and code as a CRS.
+
+        Example:
+            >>> CoordinateReferenceSystem.from_authority("EPSG", 4326).authority_code
+            'EPSG:4326'
+        """
+        if not isinstance(auth_name, str):
+            raise UnresolvableCRSError(
+                f"cannot resolve a CRS from authority {type(auth_name).__name__}; "
+                "give an authority name string"
+            )
+        authority = auth_name.strip()
+        if not _AUTHORITY.match(authority):
+            raise UnresolvableCRSError(f"{auth_name!r} is not a CRS authority")
+        if isinstance(code, bool):
+            raise UnresolvableCRSError(f"{code!r} is not a CRS code")
+        if isinstance(code, int):
+            try:
+                code_text = str(code)
+            except ValueError:
+                raise UnresolvableCRSError(
+                    "cannot resolve a CRS from an integer too long to be a CRS code"
+                ) from None
+        elif isinstance(code, str):
+            code_text = code.strip()
+        else:
+            raise UnresolvableCRSError(
+                f"cannot resolve a CRS from code {type(code).__name__}; "
+                "give a string or integer code"
+            )
+        if not _CODE.match(code_text):
+            raise UnresolvableCRSError(f"{code!r} is not a CRS code")
+        return _cached_authority(authority, code_text, database_identity())
 
     @property
     def crs(self) -> CRS:
@@ -424,6 +486,22 @@ def _cached_reference(
 ) -> CoordinateReferenceSystem:
     """Resolve only persistableReferences, shared by both public constructors."""
     return CoordinateReferenceSystem(_reference(definition), definition)
+
+
+@lru_cache(maxsize=256)
+def _cached_authority(
+    auth_name: str, code: str, identity: DatabaseIdentity
+) -> CoordinateReferenceSystem:
+    """Resolve and cache a CRS strictly by validated authority name and code."""
+    definition = f"{auth_name}:{code}"
+    try:
+        crs = CRS.from_authority(auth_name, code)
+    except CRSError as error:
+        detail = skip_reason(definition) or str(error)
+        raise UnresolvableCRSError(
+            f"could not resolve {definition!r} as a CRS: {detail}"
+        ) from error
+    return CoordinateReferenceSystem(_rebound(crs, known=(auth_name, code)), definition)
 
 
 def _osdu_crs(osdu: OsduId, definition: str) -> CRS:

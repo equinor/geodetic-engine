@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -232,6 +234,28 @@ def test_a_record_id_that_does_not_resolve_gives_way_to_the_payload() -> None:
     assert source.stated_by == "$.persistableReferenceCrs"
 
 
+@pytest.mark.parametrize("vertical", [False, True], ids=["horizontal", "vertical"])
+def test_a_record_id_that_cannot_be_read_gives_way_to_the_payload(
+    vertical: bool,
+) -> None:
+    """A bare data.ID is no record id or code, but the payload beside it is read."""
+    members: dict[str, Any] = {
+        "CoordinateReferenceSystemID": "Projected:EPSG::23031",
+        "persistableReferenceCrs": ED50_UTM31,
+    }
+    if vertical:
+        members["VerticalCoordinateReferenceSystemID"] = "Vertical:EPSG::5714"
+        members["persistableReferenceVerticalCrs"] = to_persistable_reference(
+            CRS.from_epsg(5714)
+        )
+    source = read_source(_document([500000.0, 6600000.0, 1.0], anycrs=True, **members))
+    assert source.crs == _crs("EPSG:23031")
+    assert source.stated_by == "$.persistableReferenceCrs"
+    if vertical:
+        assert source.vertical is not None
+        assert same_crs(source.vertical, _crs("EPSG:5714"))
+
+
 def test_a_record_id_alone_must_resolve() -> None:
     document = _document(
         [500000.0, 6600000.0], anycrs=True, CoordinateReferenceSystemID=MISSING_ID
@@ -252,6 +276,22 @@ def test_when_neither_member_resolves_both_are_named() -> None:
         read_source(document)
     assert str(raised.value).startswith("$.CoordinateReferenceSystemID: ")
     assert "; $.persistableReferenceCrs: " in str(raised.value)
+
+
+@pytest.mark.parametrize("record", [MISSING_ID, "Projected:EPSG::23031"])
+def test_a_malformed_payload_beside_a_record_id_is_named_by_its_path(
+    record: str,
+) -> None:
+    """As when the payload stands alone."""
+    document = _document(
+        [500000.0, 6600000.0],
+        anycrs=True,
+        CoordinateReferenceSystemID=record,
+        persistableReferenceCrs="+proj=longlat",
+    )
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(document)
+    assert raised.value.path == "$.persistableReferenceCrs"
 
 
 def test_the_record_id_takes_precedence_over_the_payload() -> None:
@@ -578,3 +618,56 @@ def test_what_rfc_7946_calls_wgs_84(crs: str, expected: bool) -> None:
 
 def test_metres_are_written_as_the_service_writes_them() -> None:
     assert METRE.reference() == SERVICE_METRE
+
+
+@pytest.mark.parametrize(
+    "reference",
+    [
+        "urn:ogc:def:crs:EPSG::4230 +proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+        "http://www.opengis.net/def/crs/EPSG/0/4230 +proj=longlat +ellps=intl +nadgrids=@x +type=crs",
+    ],
+    ids=["urn", "uri"],
+)
+def test_trailing_text_in_legacy_crs_is_refused_without_touching_files(
+    reference: str, tmp_path: Path
+) -> None:
+    """A PROJ string appended to a URN/URI never reaches PROJ or opens a FIFO."""
+    fifo = tmp_path / "blocker"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+    member = {"type": "name", "properties": {"name": reference.format(fifo=fifo)}}
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(_document([2.5, 60.0], crs=member))
+    assert raised.value.path == "$.crs"
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "CoordinateReferenceSystemID",
+        "persistableReferenceCrs",
+        "VerticalCoordinateReferenceSystemID",
+        "persistableReferenceVerticalCrs",
+    ],
+)
+@pytest.mark.parametrize(
+    "value",
+    [
+        "+proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+        "EPSG:4230 +proj=longlat +ellps=intl +nadgrids={fifo} +type=crs",
+    ],
+    ids=["proj-string", "code-plus-proj"],
+)
+def test_anycrs_crs_members_refuse_proj_strings(
+    member: str, value: str, tmp_path: Path
+) -> None:
+    """Document CRS members never fall through to from_user_input or open a FIFO."""
+    fifo = tmp_path / "blocker"
+    if hasattr(os, "mkfifo"):
+        os.mkfifo(fifo)
+    members: dict[str, Any] = {member: value.format(fifo=fifo)}
+    if member.startswith(("Vertical", "persistableReferenceVertical")):
+        members["CoordinateReferenceSystemID"] = "EPSG:32631"
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(_document([2.5, 60.0, 10.0], anycrs=True, **members))
+    assert raised.value.path == f"$.{member}"

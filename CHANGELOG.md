@@ -45,6 +45,54 @@ All notable changes to this project are documented here. The format follows
   payloads, which were already read, are now tested against the service's
   own. Writing is unchanged: `to_persistable_reference()` writes the current
   format.
+- Horizontal and vertical operations can be combined in one transformation
+  (#42) between compound CRSs (including compound CRSs with a `BoundCRS`
+  horizontal part), 3D geographic/projected CRSs, and geocentric CRSs, whether
+  named, stated, deprecated, or spanning an intermediate hub datum. Chains
+  compile to a single peephole-optimized PROJ pipeline executing in one C call.
+- `AppliedOperation.parts` (and `operation.parts` in JSON) lists each
+  constituent operation in execution order with its code, accuracy, and
+  `execution_direction`.
+
+### Changed
+
+- Chained transformations now compile into a single peephole-optimized PROJ
+  pipeline (`Transformer.from_pipeline`) rather than executing multiple
+  `Transformer` instances in Python.
+- Helmert transformations between compound CRSs with depth or non-metre
+  vertical axes now pass the height in metres counted upwards rather than the
+  raw depth/unit value.
+
+### Fixed
+
+- Worked around a PROJ cache mutation where identifying a PROJJSON CRS on a
+  datum ensemble caused subsequent registry lookups on that ensemble to return
+  a plain datum without members.
+- `fully_requested` now recognizes conversion parts (map projections, height/depth
+  conversions, ensemble-realisation bridges) and normalized outer bookkeeping in
+  PROJ's fused compound candidates.
+- `_crs_tools.compound()` now stores PROJJSON (rather than the display name) as
+  `definition`, preventing cache collisions in `transform()` for compound CRSs
+  that share a display name but differ in vertical unit.
+- Two-dimensional positions transformed through a chained pipeline whose core
+  operates on three-dimensional geocentric CRSs (such as a time-dependent
+  Helmert supplied as a `pyproj.crs.CoordinateOperation`) no longer lose
+  their latitude to `0.0` (#46). Multi-step pipelines now carry all three
+  spatial components between steps, matching a single PROJ pipeline.
+- CRS URNs and URIs read from GeoJSON 2008 `crs` and JSON-FG `coordRefSys`
+  members now restrict authority, version and code tokens (with codes matching
+  `[\w.-]+`), rejecting trailing text such as injected PROJ strings with
+  `InvalidGeoJsonError` naming the JSON path (#46). Document CRS members in
+  GeoJSON, JSON-FG and AnyCrs now resolve strictly by authority and code
+  (`CoordinateReferenceSystem.from_authority`), OSDU record id or
+  persistableReference rather than `from_user_input`.
+- Converting an AnyCrs document that states a vertical CRS (or a compound
+  source CRS) to a two-dimensional target with `output="anycrs"` now carries
+  the heights in their vertical CRS instead of raising
+  `AmbiguousOperationError`, writes `persistableReferenceVerticalCrs` for that
+  vertical CRS and applies `target_unit_z` (#46). GeoJSON and JSON-FG outputs
+  continue to require an explicit vertical operation or three-dimensional
+  target.
 
 ## 0.3.1 - 2026-11-09
 

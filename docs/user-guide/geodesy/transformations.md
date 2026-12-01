@@ -189,8 +189,18 @@ result = transform(
     operation=["EPSG:11028", "EPSG:11559"],
 )
 print(result.coordinates)
-print(result.operation.name)
+print([(p.authority_code, p.execution_direction.name) for p in result.operation.parts])
 ```
+
+Operations may be named by code, stated as a `CoordinateOperation` or OSDU
+`persistableReference`, or deprecated, and may be passed in any order. Between
+compound CRSs (including compound CRSs with a bound horizontal component), 3D
+geographic/projected CRSs, and geocentric CRSs, each vertical operation runs on
+the datum it interpolates on -- on the source datum, on the target datum, or on
+an intermediate hub datum bridged by horizontal operations -- and the whole
+chain compiles into one PROJ pipeline. Depths and non-metre heights are
+converted to metres upwards for Helmert steps and restored to the target
+vertical CRS.
 
 Naming just the vertical one is refused:
 

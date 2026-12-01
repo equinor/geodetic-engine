@@ -219,3 +219,33 @@ def test_a_named_operation_lists_no_bound_operations() -> None:
     """The field is about what the CRSs declared, not what the caller named."""
     transformation = Transformation("EPSG:4230", "EPSG:4326", operation="EPSG:1133")
     assert transformation.operation.bound_operations == ()
+
+
+def test_a_compound_crs_with_a_bound_horizontal_part_uses_its_operation() -> None:
+    """Early binding survives when a vertical CRS is compounded onto the bound CRS."""
+    from pyproj import CRS
+    from pyproj.crs import BoundCRS, CoordinateOperation
+
+    from geodetic_engine.geodesy import CoordinateReferenceSystem, OperationRoute
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    bound = CoordinateReferenceSystem.from_user_input(
+        BoundCRS(
+            CRS.from_epsg(23031),
+            CRS.from_epsg(4326),
+            CoordinateOperation.from_epsg(1612),
+        )
+    )
+    msl = CoordinateReferenceSystem.from_user_input("EPSG:5714")
+    source = compound(bound, msl)
+    target = compound(CoordinateReferenceSystem.from_user_input("EPSG:32631"), msl)
+
+    transformation = Transformation(source, target)
+    assert transformation.operation.route is OperationRoute.BOUND
+    assert transformation.operation.bound_operations == ("EPSG:1612",)
+    coords = transformation.transform((500000.0, 6650000.0, 100.0)).coordinates[0]
+    expected = Transformation(
+        "EPSG:23031", "EPSG:32631", operation="EPSG:1612"
+    ).transform((500000.0, 6650000.0, 100.0))
+    assert coords == pytest.approx(expected.coordinates[0], abs=1e-6)
+    assert coords[2] == pytest.approx(100.0)
