@@ -597,7 +597,7 @@ def _stated_crs(
                     _resolve_payload(payload, f"$.{payload_key}"),
                     f"$.{payload_key}",
                 )
-            except (UnresolvableCRSError, InvalidGeoJsonError) as error:
+            except UnresolvableCRSError as error:
                 raise UnresolvableCRSError(f"{unresolved}; {error}") from error
     if payload is not None:
         return _resolve_payload(payload, f"$.{payload_key}"), f"$.{payload_key}"

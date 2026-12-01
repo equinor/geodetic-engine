@@ -260,6 +260,22 @@ def test_when_neither_member_resolves_both_are_named() -> None:
     assert "; $.persistableReferenceCrs: " in str(raised.value)
 
 
+@pytest.mark.parametrize("record", [MISSING_ID, "Projected:EPSG::23031"])
+def test_a_malformed_payload_beside_a_record_id_is_named_by_its_path(
+    record: str,
+) -> None:
+    """As when the payload stands alone."""
+    document = _document(
+        [500000.0, 6600000.0],
+        anycrs=True,
+        CoordinateReferenceSystemID=record,
+        persistableReferenceCrs="+proj=longlat",
+    )
+    with pytest.raises(InvalidGeoJsonError) as raised:
+        read_source(document)
+    assert raised.value.path == "$.persistableReferenceCrs"
+
+
 def test_the_record_id_takes_precedence_over_the_payload() -> None:
     """Even over a payload stating another CRS, as in the OSDU service."""
     document = _document(
