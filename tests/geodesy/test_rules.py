@@ -484,6 +484,39 @@ def test_grids_are_reported_when_present() -> None:
     assert all(grid.available for grid in transformation.grids)
 
 
+# ED50 / UTM zone 31N + Alicante height to ETRS89 / UTM zone 31N + EVRF2000
+# height, by ED50 to ETRS89 (14), an NTv2 grid, and an offset with slopes.
+FUSED = ("EPSG:23031+5782", "EPSG:25831+5730", ["EPSG:5661", "EPSG:5429"])
+
+
+def test_the_grid_of_a_candidate_of_one_fused_step_is_reported() -> None:
+    """PROJ offers the whole transformation as one step, with none inside it.
+
+    pyproj lists no steps for it, and the step read back from its PROJJSON
+    names no grid, so the grid was read and not reported.
+    """
+    source, target, operations = FUSED
+    transformation = Transformation(source, target, operation=operations)
+    result = transformation.transform([(430600.0, 4582300.0, 12.0)])
+
+    assert [grid.name for grid in transformation.grids] == ["es_cat_icgc_100800401.tif"]
+    assert all(grid.available for grid in transformation.grids)
+    assert result.grids == transformation.grids
+    assert "es_cat_icgc_100800401.tif" in (result.pipeline or "")
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
+    tmp_path: Path,
+) -> None:
+    source, target, operations = FUSED
+    with (
+        _without_grids(tmp_path),
+        pytest.raises(MissingGridError, match="not installed"),
+    ):
+        Transformation(source, target, operation=operations)
+
+
 @pytest.fixture(scope="module")
 def grid_payloads() -> dict[str, str]:
     """The committed OSDU payloads that state grid-based operations."""

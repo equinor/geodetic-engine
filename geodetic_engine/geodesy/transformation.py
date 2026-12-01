@@ -447,7 +447,9 @@ class Transformation:
                 if tg_parts:
                     applied = replace(applied, parts=tg_parts)
 
-        self._grids = _confirm_installed(grid_usages(operations), pipeline)
+        self._grids = _confirm_installed(
+            grid_usages(operations) or _pipeline_grids(pipeline), pipeline
+        )
         _require_grids(self._grids, self._source, self._target)
 
         self._requires_epoch = applied.requires_epoch
@@ -2167,6 +2169,24 @@ def _mandatory_pipeline_grids(pipeline: _Pipeline) -> set[str]:
             if name and not name.startswith("@")
         )
     return found
+
+
+def _pipeline_grids(pipeline: _Pipeline) -> tuple[GridUsage, ...]:
+    """The grids the compiled pipeline must read, described by PROJ.
+
+    For when none of the operations PROJ handed over names a grid. A candidate
+    that is one fused step, as between two compound CRSs on projected CRSs,
+    has no steps for pyproj to list, and the operation read back from its
+    PROJJSON has lost the grids its pipeline reads.
+    """
+    reads = _mandatory_pipeline_grids(pipeline)
+    if not reads:
+        return ()
+    try:
+        compiled = CoordinateOperation.from_string(pipeline.text or "")
+    except CRSError:
+        return ()
+    return tuple(grid for grid in grid_usages((compiled,)) if grid.name in reads)
 
 
 def _confirm_installed(

@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- `Transformation.grids`, and the grids of a result, list the grid a
+  transformation reads where PROJ applies it as one fused step: ED50 / UTM
+  zone 31N + Alicante height to ETRS89 / UTM zone 31N + EVRF2000 height, by
+  `EPSG:5661` and `EPSG:5429`, read `es_cat_icgc_100800401.tif` and listed
+  no grid. A missing grid was refused already.
+
 ## 0.3.2 - 2026-12-01
 
 ### Added
