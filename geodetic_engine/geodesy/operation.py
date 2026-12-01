@@ -14,6 +14,7 @@ are compared. Nothing here trusts a name match or a substring.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass, field
@@ -25,7 +26,7 @@ from typing import Any, Protocol, runtime_checkable
 from pyproj.crs import CoordinateOperation
 from pyproj.database import get_authorities
 from pyproj.enums import TransformDirection
-from pyproj.exceptions import CRSError
+from pyproj.exceptions import CRSError, ProjError
 
 from geodetic_engine._referencing.database import (
     DatabaseIdentity,
@@ -1310,11 +1311,35 @@ def fully_requested(
     actual = _pipeline_opt.strip_horizontal_bookkeeping(
         _pipeline_opt.optimize_steps(actual_raw)
     )
+    first_req_v = next(
+        (payload[3] for tag, payload in classified if tag == "req" and payload[3]),
+        None,
+    )
+    last_req_v = next(
+        (
+            payload[4]
+            for tag, payload in reversed(classified)
+            if tag == "req" and payload[4]
+        ),
+        None,
+    )
+    src_v = _vertical_axis(definition.get("source_crs"))
+    tgt_v = _vertical_axis(definition.get("target_crs"))
     for conv in leading_convs:
-        if not _consume_endpoint_conversion(actual, conv, from_start=True):
+        if not _consume_endpoint_conversion(
+            actual,
+            conv,
+            from_start=True,
+            vertical_ends=(src_v, first_req_v or tgt_v),
+        ):
             return False
     for conv in reversed(trailing_convs):
-        if not _consume_endpoint_conversion(actual, conv, from_start=False):
+        if not _consume_endpoint_conversion(
+            actual,
+            conv,
+            from_start=False,
+            vertical_ends=(last_req_v or src_v, tgt_v),
+        ):
             return False
 
     expected = _pipeline_opt.optimize_steps(expected_steps)
@@ -1417,15 +1442,40 @@ def _bridge_authorized(
 
 
 def _consume_endpoint_conversion(
-    actual: list[str], conv: tuple[str, Any], *, from_start: bool
+    actual: list[str],
+    conv: tuple[str, Any],
+    *,
+    from_start: bool,
+    vertical_ends: tuple[tuple[float, bool] | None, tuple[float, bool] | None],
 ) -> bool:
     """Verify and pop one endpoint conversion from the leading or trailing end."""
     tag, payload = conv
     if tag == "conv_from":
+        from_axis, to_axis = vertical_ends
+        if from_axis is None or to_axis is None:
+            return False
+        expected_scale = (from_axis[0] / to_axis[0]) * (
+            1.0 if from_axis[1] == to_axis[1] else -1.0
+        )
         idx = 0 if from_start else -1
+        popped: list[str] = []
         while actual and _is_vertical_conversion_step(actual[idx]):
-            del actual[idx]
-        return True
+            popped.append(actual.pop(idx))
+        if not from_start:
+            popped.reverse()
+        if not popped:
+            return math.isclose(1.0, expected_scale, rel_tol=1e-9)
+        try:
+            from pyproj import Transformer
+
+            scale = float(
+                Transformer.from_pipeline(
+                    _pipeline_opt.format_pipeline(popped)
+                ).transform(0.0, 0.0, 1.0)[2]
+            )
+        except ProjError:
+            return False
+        return math.isclose(scale, expected_scale, rel_tol=1e-9)
     expected_steps: list[str] = payload
     ordered = expected_steps if from_start else list(reversed(expected_steps))
     for exp_step in ordered:
@@ -1456,13 +1506,42 @@ def _is_vertical_conversion_step(step: str) -> bool:
 def _operation_datums(
     operation: CoordinateOperation, inverse: bool
 ) -> tuple[
-    tuple[_datum.Datum, ...], tuple[_datum.Datum, ...], tuple[_datum.Datum, ...]
+    tuple[_datum.Datum, ...],
+    tuple[_datum.Datum, ...],
+    tuple[_datum.Datum, ...],
+    tuple[float, bool] | None,
+    tuple[float, bool] | None,
 ]:
     op_json = operation.to_json_dict()
     src = _node_datums(op_json, "source_crs")
     tgt = _node_datums(op_json, "target_crs")
     interp = _node_datums(op_json, "interpolation_crs")
-    return (tgt, src, interp) if inverse else (src, tgt, interp)
+    src_v = _vertical_axis(op_json.get("source_crs"))
+    tgt_v = _vertical_axis(op_json.get("target_crs"))
+    return (
+        (tgt, src, interp, tgt_v, src_v)
+        if inverse
+        else (src, tgt, interp, src_v, tgt_v)
+    )
+
+
+def _vertical_axis(node: Any) -> tuple[float, bool] | None:
+    if not isinstance(node, dict):
+        return None
+    try:
+        from pyproj import CRS
+
+        crs = CRS.from_json_dict(node)
+    except CRSError:
+        return None
+    for part in crs.sub_crs_list or [crs]:
+        if part.type_name == "Vertical CRS" and len(part.axis_info) == 1:
+            axis = part.axis_info[0]
+            return float(axis.unit_conversion_factor), axis.direction.lower() != "down"
+    if len(crs.axis_info) == 3 and crs.type_name != "Geocentric CRS":
+        axis = crs.axis_info[2]
+        return float(axis.unit_conversion_factor), axis.direction.lower() != "down"
+    return None
 
 
 def _node_datums(definition: dict[str, Any], key: str) -> tuple[_datum.Datum, ...]:

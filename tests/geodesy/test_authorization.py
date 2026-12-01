@@ -163,6 +163,16 @@ def test_interior_axisswap_around_vgridshift_is_not_authorized() -> None:
     assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
 
 
+def test_mismatched_endpoint_vertical_adapter_is_not_authorized() -> None:
+    transformation = Transformation("EPSG:4937", "EPSG:6172", operation="EPSG:11559")
+    node = __import__("json").loads(transformation.operation.projjson)
+    node["name"] = f"{node['name']} + Conversion from metre height to metre height"
+    vgrid = "+step +inv +proj=vgridshift +grids=no_kv_href2008a.tif +multiplier=1"
+    tampered = f"{vgrid} +step +proj=unitconvert +z_in=m +z_out=ft"
+    node["method"]["name"] = node["method"]["name"].replace(vgrid, tampered)
+    assert not fully_requested(node, (OperationRequest.parse("EPSG:11559"),))
+
+
 def test_trailing_ensemble_to_realisation_bridge_is_refused() -> None:
     from geodetic_engine.geodesy import CoordinateReferenceSystem
     from geodetic_engine.geodesy._crs_tools import compound
