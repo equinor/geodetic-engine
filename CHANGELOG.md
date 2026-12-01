@@ -27,6 +27,28 @@ All notable changes to this project are documented here. The format follows
   envelope described by `listing_schema()`. Deprecated operations, which PROJ
   never offers, can now be listed.
 
+### Fixed
+
+- Two-dimensional positions transformed through a chained pipeline whose core
+  operates on three-dimensional geocentric CRSs (such as a time-dependent
+  Helmert supplied as a `pyproj.crs.CoordinateOperation`) no longer lose
+  their latitude to `0.0` (#46). Multi-step pipelines now carry all three
+  spatial components between steps, matching a single PROJ pipeline.
+- CRS URNs and URIs read from GeoJSON 2008 `crs` and JSON-FG `coordRefSys`
+  members now restrict authority, version and code tokens (with codes matching
+  `[\w.-]+`), rejecting trailing text such as injected PROJ strings with
+  `InvalidGeoJsonError` naming the JSON path (#46). Document CRS members in
+  GeoJSON, JSON-FG and AnyCrs now resolve strictly by authority and code
+  (`CoordinateReferenceSystem.from_authority`), OSDU record id or
+  persistableReference rather than `from_user_input`.
+- Converting an AnyCrs document that states a vertical CRS (or a compound
+  source CRS) to a two-dimensional target with `output="anycrs"` now carries
+  the heights in their vertical CRS instead of raising
+  `AmbiguousOperationError`, writes `persistableReferenceVerticalCrs` for that
+  vertical CRS and applies `target_unit_z` (#46). GeoJSON and JSON-FG outputs
+  continue to require an explicit vertical operation or three-dimensional
+  target.
+
 ## 0.3.1 - 2026-11-09
 
 ### Fixed
