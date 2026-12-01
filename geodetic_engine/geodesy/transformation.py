@@ -448,7 +448,7 @@ class Transformation:
                     applied = replace(applied, parts=tg_parts)
 
         self._grids = _confirm_installed(
-            grid_usages(operations) or _pipeline_grids(pipeline), pipeline
+            grid_usages(operations) or _pipeline_grids(pipeline.text), pipeline
         )
         _require_grids(self._grids, self._source, self._target)
 
@@ -1285,7 +1285,7 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
     )
     area = transformer.area_of_use
     ballpark = is_ballpark(definition)
-    grids = grid_usages(operations)
+    grids = grid_usages(operations) or _pipeline_grids(transformer.definition)
     return OperationCandidate(
         auth_name=None if identifier is None else identifier[0],
         code=None if identifier is None else identifier[1],
@@ -2153,14 +2153,14 @@ def _datum_names(crs: CRS) -> frozenset[str]:
     return frozenset(datum.name for datum in _datum.datums(crs))
 
 
-def _mandatory_pipeline_grids(pipeline: _Pipeline) -> set[str]:
-    """Grid files the compiled pipeline must read, under PROJ's own filenames.
+def _mandatory_pipeline_grids(text: str | None) -> set[str]:
+    """Grid files a PROJ pipeline must read, under PROJ's own filenames.
 
     A name prefixed with ``@`` is one PROJ will run without, so it proves
     nothing about what is installed and is not returned here.
     """
     found: set[str] = set()
-    for token in (pipeline.text or "").split():
+    for token in (text or "").split():
         if not token.startswith("grids="):
             continue
         found.update(
@@ -2171,19 +2171,19 @@ def _mandatory_pipeline_grids(pipeline: _Pipeline) -> set[str]:
     return found
 
 
-def _pipeline_grids(pipeline: _Pipeline) -> tuple[GridUsage, ...]:
-    """The grids the compiled pipeline must read, described by PROJ.
+def _pipeline_grids(text: str | None) -> tuple[GridUsage, ...]:
+    """The grids a PROJ pipeline must read, described by PROJ.
 
     For when none of the operations PROJ handed over names a grid. A candidate
     that is one fused step, as between two compound CRSs on projected CRSs,
     has no steps for pyproj to list, and the operation read back from its
     PROJJSON has lost the grids its pipeline reads.
     """
-    reads = _mandatory_pipeline_grids(pipeline)
+    reads = _mandatory_pipeline_grids(text)
     if not reads:
         return ()
     try:
-        compiled = CoordinateOperation.from_string(pipeline.text or "")
+        compiled = CoordinateOperation.from_string(text or "")
     except CRSError:
         return ()
     return tuple(grid for grid in grid_usages((compiled,)) if grid.name in reads)
@@ -2223,7 +2223,7 @@ def _confirm_installed(
         disk, plus one entry per file the pipeline reads that the registry did
         not name and that is not installed.
     """
-    reads = _mandatory_pipeline_grids(pipeline)
+    reads = _mandatory_pipeline_grids(pipeline.text)
     if not reads:
         return grids
     if is_network_enabled():

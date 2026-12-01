@@ -505,16 +505,70 @@ def test_the_grid_of_a_candidate_of_one_fused_step_is_reported() -> None:
     assert "es_cat_icgc_100800401.tif" in (result.pipeline or "")
 
 
-@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_the_grid_of_a_candidate_of_one_fused_step_is_listed_with_it() -> None:
+    source, target, _ = FUSED
+    (candidate,) = (
+        candidate
+        for candidate in available_operations(source, target)
+        if "ED50 to ETRS89 (14) + Alicante height" in candidate.name
+    )
+
+    assert [grid.name for grid in candidate.grids] == ["es_cat_icgc_100800401.tif"]
+    assert all(grid.available for grid in candidate.grids)
+    assert candidate.usable
+
+
 def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
     tmp_path: Path,
 ) -> None:
-    source, target, operations = FUSED
-    with (
-        _without_grids(tmp_path),
-        pytest.raises(MissingGridError, match="not installed"),
-    ):
-        Transformation(source, target, operation=operations)
+    """No grid anywhere PROJ looks, and none to fetch.
+
+    Run in a fresh interpreter: PROJ settles its user grid directory, where
+    ``projsync`` and its network cache write, once per context.
+    """
+    script = (
+        "import json, sys, warnings\n"
+        "from geodetic_engine.geodesy import (\n"
+        "    MissingGridError, Transformation, available_operations)\n"
+        "warnings.simplefilter('ignore')\n"
+        "source, target, operations = json.loads(sys.argv[1])\n"
+        "grid = 'es_cat_icgc_100800401.tif'\n"
+        "usable = [c.name for c in available_operations(source, target)\n"
+        "          if c.usable and grid in (c.projjson or '')]\n"
+        "if usable:\n"
+        "    sys.exit(f'usable without the grid: {usable}')\n"
+        "try:\n"
+        "    Transformation(source, target, operation=operations)\n"
+        "except MissingGridError as error:\n"
+        "    print(error)\n"
+        "    sys.exit(0)\n"
+        "sys.exit('not refused')\n"
+    )
+    empty = tmp_path / "proj-no-grids"
+    empty.mkdir()
+    shutil.copy(installed_proj_db(), empty / "proj.db")
+    user = tmp_path / "proj-user"
+    user.mkdir()
+    environment = {
+        **{
+            key: value
+            for key, value in os.environ.items()
+            if not key.startswith("PROJ_")
+        },
+        "PROJ_DATA": str(empty),
+        "PROJ_NETWORK": "OFF",
+        "PROJ_USER_WRITABLE_DIRECTORY": str(user),
+    }
+
+    result = subprocess.run(
+        [sys.executable, "-c", script, json.dumps(FUSED)],
+        env=environment,
+        capture_output=True,
+        text=True,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "not installed" in result.stdout
 
 
 @pytest.fixture(scope="module")

@@ -11,7 +11,8 @@ All notable changes to this project are documented here. The format follows
   transformation reads where PROJ applies it as one fused step: ED50 / UTM
   zone 31N + Alicante height to ETRS89 / UTM zone 31N + EVRF2000 height, by
   `EPSG:5661` and `EPSG:5429`, read `es_cat_icgc_100800401.tif` and listed
-  no grid. A missing grid was refused already.
+  no grid. A missing grid was refused already. So does such a candidate from
+  `available_operations`, whose `usable` now takes its grid into account.
 
 ## 0.3.2 - 2026-12-01
 
