@@ -77,6 +77,9 @@ def test_optimize_cancels_inverses_and_redundant_z_holds_while_keeping_pop_xy_ad
 def test_parse_and_format_preserve_windows_paths_and_proj_quoting() -> None:
     from pyproj import Transformer
 
+    assert parse_steps(None) is None
+    assert parse_steps("") is None
+
     win = r"+proj=pipeline +step +proj=hgridshift +grids=@C:\grids\ntv2.gsb"
     assert parse_steps(win) == [r"proj=hgridshift grids=@C:\grids\ntv2.gsb"]
 
@@ -88,6 +91,25 @@ def test_parse_and_format_preserve_windows_paths_and_proj_quoting() -> None:
         formatted == r'proj=pipeline step proj=hgridshift grids="@C:\my grids\a""b.gsb"'
     )
     assert Transformer.from_pipeline(formatted) is not None
+
+
+def test_map_projections_and_temporal_unitconvert_do_not_cancel() -> None:
+    from pyproj import Transformer
+
+    # Map projection + inverse normalizes 351 deg -> -9 deg and checks domain.
+    merc_pair = ["proj=merc ellps=WGS84", "inv proj=merc ellps=WGS84"]
+    assert optimize_steps(merc_pair) == merc_pair
+
+    # decimalyear -> yyyymmdd -> decimalyear truncates sub-day fractional epochs.
+    temporal_pair = [
+        "proj=unitconvert t_in=decimalyear t_out=yyyymmdd",
+        "proj=unitconvert t_in=yyyymmdd t_out=decimalyear",
+    ]
+    assert optimize_steps(temporal_pair) == temporal_pair
+    t = Transformer.from_pipeline(format_pipeline(optimize_steps(temporal_pair)))
+    assert t.transform(0.0, 0.0, 0.0, 2020.5015)[3] != pytest.approx(
+        2020.5015, abs=1e-4
+    )
 
 
 def test_preserves_z_rejects_vertical_modifiers_and_retains_z_holds() -> None:

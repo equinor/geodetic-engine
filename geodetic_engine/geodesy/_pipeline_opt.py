@@ -20,6 +20,7 @@ _HORIZONTAL_SWAPS = frozenset({"order=2,1", "order=2,1,3"})
 _SELF_INVERSE_SWAPS = frozenset({"order=2,1", "order=2,1,3", "order=1,2,-3"})
 _HORIZONTAL_UNIT_KEYS = ("xy_in=", "xy_out=")
 _VERTICAL_UNIT_KEYS = ("z_in=", "z_out=")
+_TEMPORAL_UNIT_KEYS = ("t_in=", "t_out=")
 _VERTICAL_MODIFIER_KEYS = ("z_0=", "vunits=", "vto_meter=", "axis=", "geoidgrids=")
 _UNIT_AXES = ("xy", "z", "t")
 _UNIT_PARAMS = frozenset(
@@ -55,7 +56,7 @@ _Z_INVARIANT_METHODS = _PURE_2D_PROJECTIONS | frozenset(
     {"proj=hgridshift", "proj=horner", _NOOP}
 )
 
-_CANCELLABLE_BIJECTIONS = _PURE_2D_PROJECTIONS | frozenset({_AXIS_SWAP, _UNIT_CONVERT})
+_CANCELLABLE_BIJECTIONS = frozenset({_AXIS_SWAP, _UNIT_CONVERT})
 
 
 def split_tokens(text: str) -> list[str]:
@@ -100,12 +101,14 @@ def split_tokens(text: str) -> list[str]:
     return tokens
 
 
-def parse_steps(definition: str) -> list[str] | None:
+def parse_steps(definition: str | None) -> list[str] | None:
     """Split a PROJ pipeline definition into step strings without ``step`` keywords.
 
-    Returns ``None`` if the definition is empty or has pipeline-level parameters
-    before the first ``step`` (which cannot be merged safely into another pipeline).
+    Returns ``None`` if the definition is missing or empty, or has pipeline-level
+    parameters before the first ``step`` (which cannot be merged safely).
     """
+    if not definition:
+        return None
     try:
         tokens = split_tokens(definition)
     except ValueError:
@@ -290,6 +293,9 @@ def _cancels(first: str, second: str) -> bool:
     if _PUSH in t1 and _POP in t2 and _INVERSE not in t1 and _INVERSE not in t2:
         return sorted(t for t in t1 if t != _PUSH) == sorted(t for t in t2 if t != _POP)
     if not _CANCELLABLE_BIJECTIONS.intersection(t1):
+        return False
+    # Temporal unitconvert (e.g. decimalyear -> yyyymmdd) can round sub-day epochs.
+    if _UNIT_CONVERT in t1 and any(t.startswith(_TEMPORAL_UNIT_KEYS) for t in t1):
         return False
     return sorted(_tokens(invert_step(first))) == sorted(t2)
 
