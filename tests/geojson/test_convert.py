@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 import pytest
 from pyproj import CRS
+from pyproj.crs import CoordinateOperation
 
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
@@ -569,3 +570,30 @@ def test_a_legacy_crs_member_is_read_and_dropped() -> None:
     assert "crs" not in result.document
     lon, lat = result.document["features"][0]["geometry"]["coordinates"]
     assert lon == pytest.approx(3.0) and 59.9 < lat < 60.1
+
+
+def test_a_stated_time_dependent_operation_preserves_2d_latitude() -> None:
+    source = _anycrs(
+        _collection(_feature({"type": "Point", "coordinates": [130.0, -30.0]}))
+    )
+    source["CoordinateReferenceSystemID"] = "EPSG:9000"
+    named = convert_geojson(
+        source,
+        "EPSG:7844",
+        operation="EPSG:8049",
+        coordinate_epoch=2024.5,
+        output="anycrs",
+    )
+    stated = convert_geojson(
+        source,
+        "EPSG:7844",
+        operation=CoordinateOperation.from_epsg(8049),
+        coordinate_epoch=2024.5,
+        output="anycrs",
+    )
+    assert stated.document["features"][0]["geometry"]["coordinates"] == pytest.approx(
+        named.document["features"][0]["geometry"]["coordinates"], abs=1e-12
+    )
+    assert stated.document["features"][0]["geometry"]["coordinates"][
+        1
+    ] == pytest.approx(-30.0, abs=1e-4)

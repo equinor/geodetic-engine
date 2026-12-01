@@ -191,14 +191,30 @@ class _Pipeline:
         With ``errcheck`` false, PROJ does not raise for a point it cannot
         transform, and leaves it infinite instead.
         """
-        values = columns
-        times = None if epoch is None else np.full(len(columns[0]), epoch)
+        count = len(columns[0]) if columns else 0
+        # Carry all three spatial components between steps of a chained
+        # pipeline, as a single PROJ pipeline does: a 2D position entering a
+        # geocentric leg produces a non-zero Z after ``proj=cart`` that later
+        # legs need to recover latitude. Scratch buffers are dropped at the end
+        # so the output width stays equal to the caller's.
+        values = (
+            columns
+            if len(self.executed) <= 1 or len(columns) >= _MAX_COORDINATE_VALUES
+            else (
+                *columns,
+                *(
+                    np.zeros(count, dtype=np.float64)
+                    for _ in range(_MAX_COORDINATE_VALUES - len(columns))
+                ),
+            )
+        )
+        times = None if epoch is None else np.full(count, epoch)
         for transformer, direction in self.executed:
             if times is not None and epoch is not None:
                 # Every leg reads the observation year, not the previous output time.
                 times.fill(epoch)
             values = _apply(transformer, values, times, direction, errcheck=errcheck)
-        return values
+        return values[: len(columns)]
 
     @property
     def core_direction(self) -> TransformDirection:

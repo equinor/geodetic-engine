@@ -18,6 +18,7 @@ import json
 from dataclasses import dataclass
 from urllib.parse import quote
 
+import numpy as np
 import pytest
 from pyproj import Geod
 from pyproj.crs import CoordinateOperation
@@ -26,6 +27,7 @@ from geodetic_engine.geodesy import (
     OperationNotAvailableError,
     OperationRoute,
     Transformation,
+    TransformationFailedError,
     transform,
 )
 from geodetic_engine.persistablereference import parse_persistable_reference
@@ -341,3 +343,61 @@ def test_mutable_stated_operations_are_not_cached(as_sequence: bool) -> None:
         == transform(ED50, WGS84, POINT, operation=payload(ALTERED_X)).coordinates
     )
     assert before.coordinates != after.coordinates
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "code", "point", "epoch"),
+    [
+        ("EPSG:9000", "EPSG:7844", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:7844", "EPSG:9000", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:9000", "EPSG:7852", 8049, (130.0, -30.0), 2024.5),
+        ("EPSG:4023", "EPSG:9066", 11205, (28.5, 47.0), None),
+    ],
+    ids=["time-dependent", "time-dependent-inverse", "to-projected", "static"],
+)
+def test_a_stated_geocentric_operation_preserves_latitude_for_2d_points(
+    source: str,
+    target: str,
+    code: int,
+    point: tuple[float, float],
+    epoch: float | None,
+) -> None:
+    """Chaining a 2D point through a 3D geocentric operation keeps its Z across steps."""
+    named = Transformation(source, target, operation=f"EPSG:{code}")
+    stated = Transformation(
+        source, target, operation=CoordinateOperation.from_epsg(code)
+    )
+    assert stated.operation.route is OperationRoute.CHAINED
+
+    expected = named.transform_arrays(np.array([point]), coordinate_epoch=epoch)
+    got_2d = stated.transform_arrays(np.array([point]), coordinate_epoch=epoch)
+    got_3d = stated.transform_arrays(np.array([[*point, 0.0]]), coordinate_epoch=epoch)
+
+    assert len(got_2d.columns) == 2
+    assert [float(c[0]) for c in got_2d.columns] == pytest.approx(
+        [float(c[0]) for c in expected.columns], abs=1e-12
+    )
+    assert [float(c[0]) for c in got_2d.columns] == pytest.approx(
+        [float(c[0]) for c in got_3d.columns[:2]], abs=1e-12
+    )
+
+
+def test_a_stated_geocentric_noop_preserves_latitude_for_2d_points() -> None:
+    """Even a noop between geocentric CRSs crosses cart/inv-cart and needs Z."""
+    stated = Transformation(
+        "EPSG:9057", "EPSG:8999", operation=CoordinateOperation.from_epsg(7666)
+    )
+    got_2d = stated.transform((130.0, -30.0)).coordinates[0]
+    got_3d = stated.transform((130.0, -30.0, 0.0)).coordinates[0]
+
+    assert got_2d == pytest.approx(got_3d[:2], abs=1e-12)
+    assert got_2d[1] == pytest.approx(-30.0, abs=1e-6)
+
+
+def test_a_chained_3d_operation_still_refuses_2d_input_for_a_3d_target() -> None:
+    """Scratch Z carried between chained steps is dropped before checking output width."""
+    stated = Transformation(
+        "EPSG:9000", "EPSG:7843", operation=CoordinateOperation.from_epsg(8049)
+    )
+    with pytest.raises(TransformationFailedError, match="declares 3 axes"):
+        stated.transform((130.0, -30.0), coordinate_epoch=2024.5)
