@@ -5,7 +5,6 @@ Private to the package.
 
 from __future__ import annotations
 
-import shlex
 from collections.abc import Sequence
 
 _INVERSE = "inv"
@@ -21,6 +20,7 @@ _HORIZONTAL_SWAPS = frozenset({"order=2,1", "order=2,1,3"})
 _SELF_INVERSE_SWAPS = frozenset({"order=2,1", "order=2,1,3", "order=1,2,-3"})
 _HORIZONTAL_UNIT_KEYS = ("xy_in=", "xy_out=")
 _VERTICAL_UNIT_KEYS = ("z_in=", "z_out=")
+_VERTICAL_MODIFIER_KEYS = ("z_0=", "vunits=", "vto_meter=", "axis=", "geoidgrids=")
 _UNIT_AXES = ("xy", "z", "t")
 _UNIT_PARAMS = frozenset(
     f"{axis}_{side}" for axis in _UNIT_AXES for side in ("in", "out")
@@ -58,6 +58,48 @@ _Z_INVARIANT_METHODS = _PURE_2D_PROJECTIONS | frozenset(
 _CANCELLABLE_BIJECTIONS = _PURE_2D_PROJECTIONS | frozenset({_AXIS_SWAP, _UNIT_CONVERT})
 
 
+def split_tokens(text: str) -> list[str]:
+    """Split a PROJ pipeline or step string using PROJ's quoting rules.
+
+    Tokens are separated by whitespace outside double quotes. Backslashes are
+    literal (preserving Windows paths), and ``""`` inside double quotes
+    represents a literal ``"``. Raises ``ValueError`` on an unclosed quote.
+    """
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    has_token = False
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                    continue
+                in_quotes = False
+            else:
+                buf.append(ch)
+        elif ch.isspace():
+            if has_token:
+                tokens.append("".join(buf).removeprefix("+"))
+                buf.clear()
+                has_token = False
+        elif ch == '"':
+            in_quotes = True
+            has_token = True
+        else:
+            buf.append(ch)
+            has_token = True
+        i += 1
+    if in_quotes:
+        raise ValueError("unclosed double quote in PROJ pipeline")
+    if has_token:
+        tokens.append("".join(buf).removeprefix("+"))
+    return tokens
+
+
 def parse_steps(definition: str) -> list[str] | None:
     """Split a PROJ pipeline definition into step strings without ``step`` keywords.
 
@@ -65,7 +107,7 @@ def parse_steps(definition: str) -> list[str] | None:
     before the first ``step`` (which cannot be merged safely into another pipeline).
     """
     try:
-        tokens = [token.removeprefix("+") for token in shlex.split(definition)]
+        tokens = split_tokens(definition)
     except ValueError:
         return None
     if not tokens:
@@ -126,6 +168,8 @@ def preserves_z(step: str) -> bool:
     tokens = _tokens(step)
     if not tokens:
         return True
+    if any(t.startswith(_VERTICAL_MODIFIER_KEYS) for t in tokens):
+        return False
     if _AXIS_SWAP in tokens:
         return bool(_HORIZONTAL_SWAPS.intersection(tokens))
     if _UNIT_CONVERT in tokens:
@@ -133,18 +177,6 @@ def preserves_z(step: str) -> bool:
     if _PUSH in tokens or _POP in tokens:
         return "v_3" not in tokens
     return bool(_Z_INVARIANT_METHODS.intersection(tokens))
-
-
-def is_horizontal_only(step: str) -> bool:
-    """Whether ``step`` only touches ``(v_1, v_2)``, leaving z, t, and stack alone."""
-    tokens = _tokens(step)
-    if _PUSH in tokens or _POP in tokens or _OMIT_FLAGS.intersection(tokens):
-        return False
-    if _AXIS_SWAP in tokens:
-        return bool(_HORIZONTAL_SWAPS.intersection(tokens))
-    if _UNIT_CONVERT in tokens:
-        return _is_horizontal_unitconvert(tokens)
-    return bool(_PURE_2D_PROJECTIONS.intersection(tokens))
 
 
 def is_horizontal_bookkeeping(step: str) -> bool:
@@ -212,10 +244,9 @@ def optimize_steps(steps: Sequence[str]) -> list[str]:
 
     1. Drop ``proj=noop`` and identity ``unitconvert`` steps.
     2. Cancel adjacent inverse pairs (``rad->deg`` + ``deg->rad``, double
-       ``axisswap``, ``proj=X`` + ``inv proj=X``, ``push R`` + ``pop R``).
+       ``axisswap``, ``proj=X`` + ``inv proj=X``, forward ``push R`` + ``pop R``).
     3. Merge consecutive same-axis ``unitconvert`` steps.
-    4. Remove dead horizontal-only steps immediately before ``proj=pop v_1 v_2``.
-    5. Remove ``proj=push v_3`` ... ``proj=pop v_3`` wrappers when nothing inside
+    4. Remove ``proj=push v_3`` ... ``proj=pop v_3`` wrappers when nothing inside
        can modify ``v_3``.
     """
     current = [
@@ -229,10 +260,6 @@ def optimize_steps(steps: Sequence[str]) -> list[str]:
         reduced = _reduce_adjacent(current)
         if reduced != current:
             current, changed = reduced, True
-            continue
-        trimmed = _drop_dead_before_pop_xy(current)
-        if trimmed != current:
-            current, changed = trimmed, True
             continue
         unwrapped = _drop_redundant_z_hold(current)
         if unwrapped != current:
@@ -259,8 +286,8 @@ def _cancels(first: str, second: str) -> bool:
     t1, t2 = _tokens(first), _tokens(second)
     if _OMIT_FLAGS.intersection(t1) or _OMIT_FLAGS.intersection(t2):
         return False
-    # Only push followed by pop cancels (pop followed by push modifies v_i!).
-    if _PUSH in t1 and _POP in t2:
+    # Only forward push followed by forward pop cancels (pop-then-push modifies v_i!).
+    if _PUSH in t1 and _POP in t2 and _INVERSE not in t1 and _INVERSE not in t2:
         return sorted(t for t in t1 if t != _PUSH) == sorted(t for t in t2 if t != _POP)
     if not _CANCELLABLE_BIJECTIONS.intersection(t1):
         return False
@@ -291,16 +318,6 @@ def _merge_unitconvert(first: str, second: str) -> str | None:
     return None
 
 
-def _drop_dead_before_pop_xy(steps: list[str]) -> list[str]:
-    out: list[str] = []
-    for step in steps:
-        if _is_pop_xy(step):
-            while out and is_horizontal_only(out[-1]):
-                out.pop()
-        out.append(step)
-    return out
-
-
 def _drop_redundant_z_hold(steps: list[str]) -> list[str]:
     """Remove matched ``push v_3`` ... ``pop v_3`` pairs that guard no z-write."""
     stack: list[int] = []
@@ -328,9 +345,14 @@ def _z_protected_region_is_redundant(steps: list[str], start: int, end: int) -> 
             if depth == 0:
                 return False
             depth -= 1
-        elif depth == 0 and not preserves_z(step):
+        elif _touches_z_stack(step) or (depth == 0 and not preserves_z(step)):
             return False
     return depth == 0
+
+
+def _touches_z_stack(step: str) -> bool:
+    tokens = _tokens(step)
+    return (_PUSH in tokens or _POP in tokens) and "v_3" in tokens
 
 
 def _strip_horizontal_from_step(step: str) -> str:
@@ -354,10 +376,6 @@ def _is_pop_z(step: str) -> bool:
     return sorted(_tokens(step)) == [_POP, "v_3"]
 
 
-def _is_pop_xy(step: str) -> bool:
-    return sorted(_tokens(step)) == [_POP, "v_1", "v_2"]
-
-
 def _kv_params(tokens: list[str]) -> dict[str, str] | None:
     params: dict[str, str] = {}
     for token in tokens:
@@ -371,10 +389,17 @@ def _kv_params(tokens: list[str]) -> dict[str, str] | None:
 
 
 def _tokens(step: str) -> list[str]:
-    return [token.removeprefix("+") for token in shlex.split(step)]
+    return split_tokens(step)
 
 
 def _format_step(tokens: Sequence[str]) -> str:
-    return " ".join(
-        shlex.quote(t) if any(c.isspace() for c in t) else t for t in tokens
-    )
+    return " ".join(_format_token(t) for t in tokens)
+
+
+def _format_token(token: str) -> str:
+    if not any(ch.isspace() or ch == '"' for ch in token):
+        return token
+    key, sep, value = token.partition("=")
+    if sep:
+        return f'{key}="{value.replace(chr(34), chr(34) * 2)}"'
+    return f'"{token.replace(chr(34), chr(34) * 2)}"'

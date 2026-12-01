@@ -10,6 +10,8 @@ from geodetic_engine.geodesy._pipeline_opt import (
     format_pipeline,
     invert_step,
     optimize_steps,
+    parse_steps,
+    preserves_z,
 )
 
 
@@ -39,7 +41,9 @@ def test_invert_step_handles_push_pop_axisswap_and_unitconvert() -> None:
     )
 
 
-def test_optimize_cancels_inverses_dead_projections_and_redundant_z_holds() -> None:
+def test_optimize_cancels_inverses_and_redundant_z_holds_while_keeping_pop_xy_adapters() -> (
+    None
+):
     raw = [
         "proj=push v_3",
         "inv proj=utm zone=31 ellps=intl",
@@ -64,9 +68,56 @@ def test_optimize_cancels_inverses_dead_projections_and_redundant_z_holds() -> N
         "proj=push v_1 v_2",
         "inv proj=utm zone=31 ellps=GRS80",
         "proj=vgridshift grids=geoid.tif",
+        "proj=utm zone=31 ellps=GRS80",
         "proj=pop v_1 v_2",
     ]
     assert format_pipeline([]) == "proj=noop"
+
+
+def test_parse_and_format_preserve_windows_paths_and_proj_quoting() -> None:
+    from pyproj import Transformer
+
+    win = r"+proj=pipeline +step +proj=hgridshift +grids=@C:\grids\ntv2.gsb"
+    assert parse_steps(win) == [r"proj=hgridshift grids=@C:\grids\ntv2.gsb"]
+
+    spaced = r'+proj=pipeline +step +proj=hgridshift +grids="@C:\my grids\a""b.gsb"'
+    steps = parse_steps(spaced)
+    assert steps == [r'proj=hgridshift grids="@C:\my grids\a""b.gsb"']
+    formatted = format_pipeline(steps)
+    assert (
+        formatted == r'proj=pipeline step proj=hgridshift grids="@C:\my grids\a""b.gsb"'
+    )
+    assert Transformer.from_pipeline(formatted) is not None
+
+
+def test_preserves_z_rejects_vertical_modifiers_and_retains_z_holds() -> None:
+    for modifier in (
+        "z_0=10",
+        "vunits=ft",
+        "vto_meter=0.3048",
+        "axis=end",
+        "geoidgrids=egm.gtx",
+    ):
+        step = f"proj=utm zone=31 ellps=WGS84 {modifier}"
+        assert not preserves_z(step)
+        wrapped = ["proj=push v_3", step, "proj=pop v_3"]
+        assert optimize_steps(wrapped) == wrapped
+
+
+def test_inverse_push_pop_and_mixed_register_z_stack_ops_are_retained() -> None:
+    # inv push + inv pop executes as pop then push, not an identity.
+    inv_pair = ["inv proj=push v_3", "inv proj=pop v_3"]
+    assert optimize_steps(inv_pair) == inv_pair
+
+    # Mixed-register push v_1 v_3 inside a nested push/pop v_3 must retain outer hold.
+    mixed = [
+        "proj=push v_3",
+        "proj=push v_3",
+        "proj=push v_1 v_3",
+        "proj=pop v_3",
+        "proj=pop v_3",
+    ]
+    assert optimize_steps(mixed) == mixed
 
 
 def test_optimize_preserves_z_hold_when_inner_step_modifies_z() -> None:

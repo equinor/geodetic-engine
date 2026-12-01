@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import re
-import shlex
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -1479,7 +1478,7 @@ def _node_datums(definition: dict[str, Any], key: str) -> tuple[_datum.Datum, ..
 
 
 def _step_tokens(step: str) -> tuple[str, ...]:
-    return tuple(sorted(token.removeprefix("+") for token in shlex.split(step)))
+    return tuple(sorted(_pipeline_opt.split_tokens(step)))
 
 
 def datum_operation_count(definition: dict[str, Any]) -> int:
