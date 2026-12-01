@@ -1507,34 +1507,36 @@ def _from_parts(
     route: OperationRoute = OperationRoute.CHAINED,
 ) -> _Pipeline | None:
     """Plan and compile a single optimized rad-frame PROJ pipeline across H+V ops."""
-    bound_ops: list[OperationRequest] = []
-    seen_bound: set[str] = set()
-    for half in halves:
-        bound = half.bound_op
-        if bound is None:
-            continue
-        sig = bound.definition.to_json() if bound.definition is not None else bound.text
-        if sig not in seen_bound:
-            seen_bound.add(sig)
-            bound_ops.append(bound)
-    entries: list[tuple[OperationRequest, bool]] = [
-        *((req, True) for req in requests),
-        *((bound, False) for bound in bound_ops),
+    # Caller requests are bidirectional and mandatory; source/target bindings are
+    # optional and direction-constrained (source -> hub forward, hub -> target inverse)
+    # so hub round trips through the same binding stay unambiguous.
+    entries: list[tuple[OperationRequest, bool, bool | None]] = [
+        *((req, True, None) for req in requests),
+        *(
+            (half.bound_op, False, is_target)
+            for is_target, half in ((False, halves[0]), (True, halves[1]))
+            if half.bound_op is not None
+        ),
     ]
     if not entries:
         return None
+    bound_ops = tuple(req for req, required, _ in entries if not required)
 
     h_ops: list[_compose.HorizontalOp] = []
     v_ops: list[_compose.VerticalOp] = []
     cores: dict[int, Transformer] = {}
-    for key, (request, required) in enumerate(entries):
+    for key, (request, required, allowed_direction) in enumerate(entries):
         if not required and request.definition is not None:
             # Defer compiling optional bindings (and their grid checks) until selected.
             ends = _definition_ends(request.definition)
             if ends is None:
                 continue
             h_op = _compose.horizontal_operation(
-                key, str(request), *ends, required=False
+                key,
+                str(request),
+                *ends,
+                required=False,
+                allowed_direction=allowed_direction,
             )
             if h_op is not None:
                 h_ops.append(h_op)
@@ -1551,7 +1553,11 @@ def _from_parts(
             return None
         cores[key] = core
         h_op = _compose.horizontal_operation(
-            key, str(request), *ends, required=required
+            key,
+            str(request),
+            *ends,
+            required=required,
+            allowed_direction=allowed_direction,
         )
         if h_op is not None:
             h_ops.append(h_op)
@@ -1630,9 +1636,10 @@ def _from_parts(
 
     parts: list[_Part] = []
     applied_bounds: list[OperationRequest] = []
+    seen_bound_texts: set[str] = set()
     for planned in plan:
         key = planned.op.key
-        request, required = entries[key]
+        request, required, _ = entries[key]
         core = step_cores[key]
         direction = (
             TransformDirection.INVERSE
@@ -1647,7 +1654,9 @@ def _from_parts(
             part_requests = ()
             part_route = OperationRoute.BOUND
             part_bounds = (request,)
-            applied_bounds.append(request)
+            if request.text not in seen_bound_texts:
+                seen_bound_texts.add(request.text)
+                applied_bounds.append(request)
         parts.append(
             _Part(
                 part_requests,

@@ -558,3 +558,57 @@ def test_promoted_3d_horizontal_part_records_3d_definition() -> None:
     part_def = json.loads(tfm.operation.parts[0].projjson)
     assert len(CRS.from_json_dict(part_def["source_crs"]).axis_info) == 3
     assert len(CRS.from_json_dict(part_def["target_crs"]).axis_info) == 3
+
+
+def test_same_bound_horizontal_supports_hub_round_trip_between_geoids() -> None:
+    from pyproj.crs import BoundCRS
+
+    b31 = BoundCRS(
+        CRS.from_epsg(23031), CRS.from_epsg(4326), CoordinateOperation.from_epsg(1133)
+    )
+    c_egm08 = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Bound ED50 + EGM2008",
+            "components": [b31.to_json_dict(), CRS.from_epsg(3855).to_json_dict()],
+        }
+    )
+    c_egm96 = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Bound ED50 + EGM96",
+            "components": [b31.to_json_dict(), CRS.from_epsg(5773).to_json_dict()],
+        }
+    )
+    ops = [CoordinateOperation.from_epsg(3858), CoordinateOperation.from_epsg(10084)]
+    pt = (443477.2022, 6596370.4707, 24.0745)
+
+    fwd = transform(c_egm08, c_egm96, pt, operation=ops)
+    assert [(p.authority_code, p.execution_direction) for p in fwd.operation.parts] == [
+        ("EPSG:1133", TransformDirection.FORWARD),
+        ("EPSG:3858", TransformDirection.INVERSE),
+        ("EPSG:10084", TransformDirection.FORWARD),
+        ("EPSG:1133", TransformDirection.INVERSE),
+    ]
+    assert fwd.operation.bound_operations == ("EPSG:1133",)
+    rev = transform(c_egm96, c_egm08, fwd.coordinates[0], operation=ops)
+    assert rev.coordinates[0] == pytest.approx(pt, abs=1e-2)
+
+
+def test_intermediate_hub_allows_ensemble_geoid_at_realisation_both_ways() -> None:
+    op_r_to_wgs = CoordinateOperation.from_epsg(1149).to_json_dict()
+    op_r_to_wgs["source_crs"] = CoordinateOperation.from_epsg(11509).to_json_dict()[
+        "target_crs"
+    ]
+    op_r_to_wgs.pop("id", None)
+    op_r_to_wgs["name"] = "ETRS89-GBR to WGS 84"
+    h2 = CoordinateOperation.from_json_dict(op_r_to_wgs)
+    ops = ["EPSG:11509", CoordinateOperation.from_epsg(7711), h2]
+    pt = (530000.0, 180000.0, 20.0)
+
+    fwd = transform("EPSG:7405", "EPSG:4979", pt, operation=ops)
+    assert fwd.coordinates[0] == pytest.approx(
+        (-0.12832889, 51.50399216, 65.5444), abs=1e-4
+    )
+    rev = transform("EPSG:4979", "EPSG:7405", fwd.coordinates[0], operation=ops)
+    assert rev.coordinates[0] == pytest.approx(pt, abs=1e-4)

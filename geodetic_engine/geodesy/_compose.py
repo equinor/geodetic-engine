@@ -121,6 +121,7 @@ class HorizontalOp:
     source_crs: CRS
     target_crs: CRS
     required: bool = True
+    allowed_direction: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,13 +255,16 @@ def horizontal_operation(
     target: CRS,
     *,
     required: bool = True,
+    allowed_direction: bool | None = None,
 ) -> HorizontalOp | None:
     if not is_horizontal(source, target):
         return None
     src_d, tgt_d = _datum.datums(source), _datum.datums(target)
     if len(src_d) != 1 or len(tgt_d) != 1:
         return None
-    return HorizontalOp(key, label, src_d[0], tgt_d[0], source, target, required)
+    return HorizontalOp(
+        key, label, src_d[0], tgt_d[0], source, target, required, allowed_direction
+    )
 
 
 def vertical_operation(
@@ -380,6 +384,14 @@ def emit_steps(
     can_change_height: Callable[[Transformer], bool],
 ) -> list[str]:
     """Emit minimal PROJ pipeline steps in a canonical geographic-radians frame."""
+    if (
+        not plan
+        and not source.geocentric
+        and not target.geocentric
+        and source.horizontal.crs == target.horizontal.crs
+    ):
+        return _pipeline_opt.optimize_steps(height_steps(source.height, target.height))
+
     steps: list[str] = []
     steps.extend(_entry_to_rad(source))
 
@@ -559,14 +571,19 @@ def _search_plans(
             bit = 1 << idx
             if h_mask & bit:
                 continue
-            for inverse in (False, True):
+            directions = (
+                (False, True)
+                if h_op.allowed_direction is None
+                else (h_op.allowed_direction,)
+            )
+            for inverse in directions:
                 entry_d = h_op.target_datum if inverse else h_op.source_datum
                 exit_d = h_op.source_datum if inverse else h_op.target_datum
                 if h_stated and not entry_d.within(h_datum):
                     continue
                 if not h_stated and not entry_d.same_as(h_datum):
                     continue
-                crossed = _cross_height(height, h_datum, exit_d)
+                crossed = _cross_height(height, h_datum, exit_d, v_stated=v_stated)
                 if crossed is None:
                     continue
                 arrived, is_3d = crossed
@@ -587,7 +604,7 @@ def _search_plans(
 
 
 def _cross_height(
-    height: Height, from_datum: Datum, to_datum: Datum
+    height: Height, from_datum: Datum, to_datum: Datum, *, v_stated: bool
 ) -> tuple[Height, bool] | None:
     if not height.ellipsoidal:
         return height, False
@@ -596,7 +613,7 @@ def _cross_height(
         return height, False
     if not datum.equals(from_datum) and datum.within(to_datum):
         return height, False
-    if datum.within(from_datum):
+    if datum.within(from_datum) if v_stated else datum.same_as(from_datum):
         return Height(to_datum, True, 1.0, True, to_datum.name), True
     return None
 
