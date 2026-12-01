@@ -17,7 +17,6 @@ from dataclasses import dataclass
 from typing import Any
 
 from pyproj import CRS, Transformer
-from pyproj.crs import CoordinateOperation
 from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.projjson import operation_nodes
@@ -122,6 +121,7 @@ class HorizontalOp:
     source_crs: CRS
     target_crs: CRS
     core: Transformer
+    required: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,14 +248,20 @@ def is_horizontal(source: CRS, target: CRS) -> bool:
 
 
 def horizontal_operation(
-    key: int, label: str, source: CRS, target: CRS, core: Transformer
+    key: int,
+    label: str,
+    source: CRS,
+    target: CRS,
+    core: Transformer,
+    *,
+    required: bool = True,
 ) -> HorizontalOp | None:
     if not is_horizontal(source, target):
         return None
     src_d, tgt_d = _datum.datums(source), _datum.datums(target)
     if len(src_d) != 1 or len(tgt_d) != 1:
         return None
-    return HorizontalOp(key, label, src_d[0], tgt_d[0], source, target, core)
+    return HorizontalOp(key, label, src_d[0], tgt_d[0], source, target, core, required)
 
 
 def vertical_operation(
@@ -314,7 +320,7 @@ def plan_chain(
     intermediate hub datum traversed by horizontal operations.
     """
     moves = not source.datum.equals(target.datum)
-    least: tuple[int, int] | None = None
+    least: tuple[int, int, int] | None = None
     best: list[tuple[PlannedStep, ...]] = []
 
     for candidate in _search_plans(source, target, h_ops, v_ops):
@@ -486,6 +492,7 @@ def _search_plans(
     h_ops: Sequence[HorizontalOp],
     v_ops: Sequence[VerticalOp],
 ) -> Iterator[tuple[PlannedStep, ...]]:
+    req_h = sum(1 << i for i, op in enumerate(h_ops) if op.required)
     full_h = (1 << len(h_ops)) - 1
     full_v = (1 << len(v_ops)) - 1
     tried = 0
@@ -506,7 +513,7 @@ def _search_plans(
                 "they can be put in more orders than are tried. Name fewer "
                 "operations or split into multiple transformations"
             )
-        if h_mask == full_h and v_mask == full_v:
+        if (h_mask & req_h) == req_h and v_mask == full_v:
             h_ok = (
                 h_datum.equals(target.datum)
                 if h_stated
@@ -515,7 +522,9 @@ def _search_plans(
             v_ok = _height_arrives(height, v_stated, target.height)
             if h_ok and v_ok:
                 yield acc
-            return
+                return
+            if h_mask == full_h:
+                return
 
         # Try unused vertical operations at the current horizontal datum.
         for idx, v_op in enumerate(v_ops):
@@ -607,7 +616,8 @@ def _plan_cost(
     target: CrsParts,
     *,
     moves: bool,
-) -> tuple[int, int]:
+) -> tuple[int, int, int]:
+    optional = 0
     renamed = 0
     misplaced = 0
     cur_h = source.datum
@@ -624,6 +634,7 @@ def _plan_cost(
                 misplaced += 1
             cur_z = step.writes
         else:
+            optional += int(not step.op.required)
             entry_d = step.op.target_datum if step.inverse else step.op.source_datum
             renamed += int(not entry_d.equals(cur_h))
             if step.three_dimensional:
@@ -633,7 +644,7 @@ def _plan_cost(
             crossed_h = True
     renamed += int(not cur_h.equals(target.datum))
     renamed += int(not cur_z.datum.equals(target.height.datum))
-    return renamed, misplaced
+    return optional, renamed, misplaced
 
 
 def _op_sequence(plan: tuple[PlannedStep, ...]) -> tuple[tuple[int, bool], ...]:
@@ -847,19 +858,19 @@ def _from_radians(steps: Sequence[str]) -> list[str]:
 
 
 def _bound_request(crs: CRS) -> OperationRequest | None:
-    node = crs.to_json_dict().get("transformation")
-    if not isinstance(node, dict):
+    operation = crs.coordinate_operation
+    if operation is None:
         return None
-    identifier = node.get("id")
+    name = str(operation.name)
+    text = name
+    identifier = operation.to_json_dict().get("id")
     if isinstance(identifier, dict):
         authority, code = identifier.get("authority"), identifier.get("code")
         if authority is not None and code is not None:
-            return OperationRequest.parse(f"{base_authority(str(authority))}:{code}")
-    try:
-        return OperationRequest.stated(CoordinateOperation.from_json_dict(node))
-    except CRSError:
-        name = node.get("name")
-        return OperationRequest.parse(str(name)) if name else None
+            text = f"{base_authority(str(authority))}:{code}"
+    return OperationRequest(
+        text=text, auth_name=None, code=None, name=name, definition=operation
+    )
 
 
 def _longitude_latitude(base: CRS) -> CRS:

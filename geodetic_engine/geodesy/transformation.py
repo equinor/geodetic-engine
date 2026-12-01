@@ -1507,19 +1507,31 @@ def _from_parts(
     route: OperationRoute = OperationRoute.CHAINED,
 ) -> _Pipeline | None:
     """Plan and compile a single optimized rad-frame PROJ pipeline across H+V ops."""
-    bound_ops = tuple(h.bound_op for h in halves if h.bound_op is not None)
-    effective = distinct_requests((*requests, *bound_ops))
-    if not effective:
+    bound_ops: list[OperationRequest] = []
+    seen_bound: set[str] = set()
+    for half in halves:
+        bound = half.bound_op
+        if bound is None:
+            continue
+        sig = bound.definition.to_json() if bound.definition is not None else bound.text
+        if sig not in seen_bound:
+            seen_bound.add(sig)
+            bound_ops.append(bound)
+    entries: list[tuple[OperationRequest, bool]] = [
+        *((req, True) for req in requests),
+        *((bound, False) for bound in bound_ops),
+    ]
+    if not entries:
         return None
 
     h_ops: list[_compose.HorizontalOp] = []
     v_ops: list[_compose.VerticalOp] = []
     cores: dict[int, Transformer] = {}
-    for key, request in enumerate(effective):
+    for key, (request, required) in enumerate(entries):
         try:
             core = _operation_transformer(request, source, target)
         except OperationNotAvailableError:
-            if request.definition is not None:
+            if request.definition is not None and required:
                 raise
             return None
         ends = _operation_ends(core)
@@ -1527,9 +1539,13 @@ def _from_parts(
         if ends is None or steps is None:
             return None
         cores[key] = core
-        h_op = _compose.horizontal_operation(key, str(request), *ends, core)
+        h_op = _compose.horizontal_operation(
+            key, str(request), *ends, core, required=required
+        )
         if h_op is not None:
             h_ops.append(h_op)
+            continue
+        if not required:
             continue
         v_op = _compose.vertical_operation(
             key, str(request), *ends, core.to_json_dict(), steps
@@ -1538,15 +1554,19 @@ def _from_parts(
             return None
         v_ops.append(v_op)
 
+    error_requests = requests or tuple(bound_ops)
     try:
         plan = _compose.plan_chain(*halves, h_ops, v_ops)
     except _compose.AmbiguousOrder as error:
         raise OperationNotAvailableError(
-            f"{_asked(effective)} for {_label(source)} to {_label(target)}, but {error}"
+            f"{_asked(error_requests)} for {_label(source)} to {_label(target)}, "
+            f"but {error}"
         ) from error
     if plan is None:
+        if not requests:
+            return None
         raise OperationNotAvailableError(
-            f"{_asked(effective)} for {_label(source)} to {_label(target)}, but "
+            f"{_asked(requests)} for {_label(source)} to {_label(target)}, but "
             f"{_compose.gap(*halves, h_ops, v_ops)}"
         )
 
@@ -1557,9 +1577,10 @@ def _from_parts(
             promote_3d=_in_three_dimensions,
             can_change_height=_changes_height_transformer,
         )
-    except (CRSError, ValueError) as error:
+    except (ProjError, ValueError) as error:
         raise OperationNotAvailableError(
-            f"{_asked(effective)} for {_label(source)} to {_label(target)}, but {error}"
+            f"{_asked(error_requests)} for {_label(source)} to {_label(target)}, "
+            f"but {error}"
         ) from error
 
     text = _pipeline_opt.format_pipeline(steps)
@@ -1571,19 +1592,44 @@ def _from_parts(
             f"{_label(target)}: {error}"
         ) from error
 
+    if not plan:
+        return _Pipeline(
+            steps=((compiled, TransformDirection.FORWARD),),
+            core=compiled,
+            route=OperationRoute.PROJ_DEFAULT,
+            compiled=compiled,
+            pipeline_text=text,
+        )
+
     parts: list[_Part] = []
+    applied_bounds: list[OperationRequest] = []
     for planned in plan:
         key = planned.op.key
+        request, required = entries[key]
         core = cores[key]
         direction = (
             TransformDirection.INVERSE
             if planned.inverse
             else TransformDirection.FORWARD
         )
+        if required:
+            part_requests: tuple[OperationRequest, ...] = (request,)
+            part_route = route
+            part_bounds: tuple[OperationRequest, ...] = ()
+        else:
+            part_requests = ()
+            part_route = OperationRoute.BOUND
+            part_bounds = (request,)
+            applied_bounds.append(request)
         parts.append(
             _Part(
-                (effective[key],),
-                _Pipeline(steps=((core, direction),), core=core, route=route),
+                part_requests,
+                _Pipeline(
+                    steps=((core, direction),),
+                    core=core,
+                    route=part_route,
+                    identified_by=part_bounds,
+                ),
             )
         )
 
@@ -1591,7 +1637,7 @@ def _from_parts(
         steps=((compiled, TransformDirection.FORWARD),),
         core=parts[0].pipeline.core,
         route=route,
-        identified_by=bound_ops if route is OperationRoute.BOUND else (),
+        identified_by=tuple(applied_bounds),
         compiled=compiled,
         pipeline_text=text,
         parts=tuple(parts),

@@ -267,7 +267,133 @@ def test_bound_crs_inside_compound_crs_combines_with_vertical_op() -> None:
         operation="EPSG:3858",
     )
     assert res.coordinates[0] == pytest.approx((2.0, 59.5, 70.0), abs=1e-4)
+    assert res.operation.requested == "EPSG:3858"
+    assert res.operation.bound_operations == ("EPSG:1133",)
+    assert res.operation.route is OperationRoute.CHAINED
     assert [p.authority_code for p in res.operation.parts] == ["EPSG:1133", "EPSG:3858"]
+    bound_part, req_part = res.operation.parts
+    assert bound_part.requested is None
+    assert bound_part.bound_operations == ("EPSG:1133",)
+    assert bound_part.route is OperationRoute.BOUND
+    assert req_part.requested == "EPSG:3858"
+    assert req_part.bound_operations == ()
+    assert req_part.route is OperationRoute.CHAINED
+
+
+def test_bound_crs_preserves_altered_and_synthesized_parameters() -> None:
+    op1133 = CoordinateOperation.from_epsg(1133).to_json_dict()
+    op1133["parameters"][0]["value"] = -187.0
+    altered_bound = CRS.from_json_dict(
+        {
+            "type": "BoundCRS",
+            "source_crs": CRS.from_epsg(23031).to_json_dict(),
+            "target_crs": CRS.from_epsg(4326).to_json_dict(),
+            "transformation": op1133,
+        }
+    )
+    altered_compound = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Altered ED50 + EGM2008",
+            "components": [
+                altered_bound.to_json_dict(),
+                CRS.from_epsg(3855).to_json_dict(),
+            ],
+        }
+    )
+    synth_bound = altered_bound.to_json_dict()
+    synth_bound["transformation"].pop("id", None)
+    synth_bound["transformation"]["name"] = "Synthesized ED50 shift"
+    synth_bound["transformation"]["parameters"][0] = {
+        "name": "X-axis translation",
+        "value": -0.187,
+        "unit": {"type": "LinearUnit", "name": "kilometre", "conversion_factor": 1000},
+        "id": {"authority": "EPSG", "code": 8605},
+    }
+    synth_compound = CRS.from_json_dict(
+        {
+            "type": "CompoundCRS",
+            "name": "Synthesized ED50 + EGM2008",
+            "components": [synth_bound, CRS.from_epsg(3855).to_json_dict()],
+        }
+    )
+
+    pt = (443477.2022, 6596370.4707, 24.0745)
+    res_altered = transform(altered_compound, "EPSG:4979", pt, operation="EPSG:3858")
+    res_synth = transform(synth_compound, "EPSG:4979", pt, operation="EPSG:3858")
+    assert res_altered.pipeline is not None and "x=-187" in res_altered.pipeline
+    assert res_synth.coordinates[0] == pytest.approx(
+        res_altered.coordinates[0], abs=1e-12
+    )
+    assert res_synth.operation.bound_operations == ("Synthesized ED50 shift",)
+    assert res_synth.operation.parts[0].authority_code is None
+    assert res_synth.operation.parts[0].requested is None
+
+
+def test_same_bound_horizontal_bypasses_binding_for_identity_and_height_conversions() -> (
+    None
+):
+    bound_ed50 = CRS.from_json_dict(
+        {
+            "type": "BoundCRS",
+            "source_crs": CRS.from_epsg(23031).to_json_dict(),
+            "target_crs": CRS.from_epsg(4326).to_json_dict(),
+            "transformation": CoordinateOperation.from_epsg(1133).to_json_dict(),
+        }
+    )
+    egm_ft = _with_vertical_unit(3855, 0.3048, "foot")
+    egm_depth_node = CRS.from_epsg(3855).to_json_dict()
+    egm_depth_node.pop("id", None)
+    egm_depth_node["name"] = "EGM2008 depth"
+    egm_depth_node["coordinate_system"]["axis"][0]["direction"] = "down"
+
+    def _bound_comp(v_crs: dict[str, object], name: str) -> CRS:
+        return CRS.from_json_dict(
+            {
+                "type": "CompoundCRS",
+                "name": name,
+                "components": [bound_ed50.to_json_dict(), v_crs],
+            }
+        )
+
+    c_m = _bound_comp(CRS.from_epsg(3855).to_json_dict(), "Bound ED50 + EGM2008 m")
+    c_ft = _bound_comp(egm_ft.to_json_dict(), "Bound ED50 + EGM2008 ft")
+    c_depth = _bound_comp(egm_depth_node, "Bound ED50 + EGM2008 depth")
+    pt = (443477.2022, 6596370.4707, 24.0745)
+
+    ident = transform(c_m, c_m, pt)
+    assert ident.coordinates[0] == pytest.approx(pt, abs=1e-9)
+    assert ident.operation.bound_operations == ()
+
+    to_ft = transform(c_m, c_ft, pt)
+    assert to_ft.coordinates[0] == pytest.approx(
+        (pt[0], pt[1], pt[2] / 0.3048), abs=1e-6
+    )
+    assert to_ft.operation.bound_operations == ()
+
+    to_depth = transform(c_m, c_depth, pt)
+    assert to_depth.coordinates[0] == pytest.approx((pt[0], pt[1], -pt[2]), abs=1e-9)
+    assert to_depth.operation.bound_operations == ()
+
+
+def test_emit_steps_proj_error_is_wrapped_as_operation_not_available(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pyproj.exceptions import ProjError
+
+    from geodetic_engine.geodesy import _compose
+
+    def _fail(*args: object, **kwargs: object) -> list[str]:
+        raise ProjError("adapter failure")
+
+    monkeypatch.setattr(_compose, "emit_steps", _fail)
+    src = _compound("EPSG:23031", "EPSG:3855")
+    with pytest.raises(OperationNotAvailableError, match="adapter failure"):
+        Transformation(
+            src,
+            "EPSG:4979",
+            operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+        )
 
 
 def test_coupled_helmert_geoid_round_trips_accurately() -> None:
