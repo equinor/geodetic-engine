@@ -5,7 +5,7 @@ coordinate operation or a unit -- as ESRI WKT plus the authority code, name and
 version of whatever produced it. The envelope is what this module reads; the
 WKT inside it is left to :mod:`geodetic_engine.persistablereference.esriwkt`.
 
-Three things about the format make reading it less obvious than
+Four things about the format make reading it less obvious than
 ``json.loads``:
 
 * **It is often URL-encoded**, sometimes twice, because it is passed as a query
@@ -19,6 +19,10 @@ Three things about the format make reading it less obvious than
 * **The kind is not always stated.** ``type`` is the discriminator, but some
   payloads omit it, in which case the kind is settled by which members are
   present.
+* **It has an older spelling.** Legacy payloads state ``Type`` ``LBCRS`` where
+  the current ones state ``type`` ``LBC``, and hold their nested members as
+  URL-encoded text. One is restated in the current format before anything else
+  reads it, by :mod:`geodetic_engine.persistablereference.legacy`.
 
 The payload arrives from another system, so its length and nesting depth are
 capped before it is parsed.
@@ -32,6 +36,7 @@ from enum import StrEnum
 from typing import Any
 from urllib.parse import unquote_plus
 
+from geodetic_engine.persistablereference import legacy
 from geodetic_engine.persistablereference.errors import (
     MalformedReferenceError,
     UnsupportedReferenceError,
@@ -104,7 +109,8 @@ class Envelope:
 
     Attributes:
         raw: The payload exactly as it arrived.
-        data: The decoded JSON object.
+        data: The decoded JSON object, restated in the current format when the
+            payload is in the legacy one.
         kind: Which of the six kinds it states.
         name: Name the producer gave the definition, or ``""``.
         authority_code: Authority code the producer stamped on it, if any.
@@ -127,7 +133,8 @@ def looks_like_reference(value: str) -> bool:
 
     Opening as a JSON object is not enough to go on: PROJJSON opens the same
     way, and claiming one of those would stop a perfectly good CRS definition
-    from resolving. So a member only this format has must be present too.
+    from resolving. So a member only this format has must be present too, in
+    its current spelling or its legacy one.
 
     Args:
         value: Any user-supplied definition.
@@ -138,6 +145,8 @@ def looks_like_reference(value: str) -> bool:
 
     Example:
         >>> looks_like_reference('{"type":"LBC","wkt":"GEOGCS[...]"}')
+        True
+        >>> looks_like_reference('{"Type":"EBCRS","LB_CRS":"%7B...%7D"}')
         True
         >>> looks_like_reference("EPSG:4326")
         False
@@ -154,8 +163,10 @@ def looks_like_reference(value: str) -> bool:
         data = _object(text)
     except MalformedReferenceError:
         return True
-    return text_field(data, "type").upper() in Kind or bool(
-        _MARKERS.intersection(key.casefold() for key in data)
+    return (
+        text_field(data, "type").upper() in Kind
+        or _legacy(data)
+        or bool(_MARKERS.intersection(key.casefold() for key in data))
     )
 
 
@@ -163,22 +174,29 @@ def decode(raw: str) -> Envelope:
     """Read a persistableReference payload into its envelope.
 
     Args:
-        raw: The payload, plain or URL-encoded JSON.
+        raw: The payload, plain or URL-encoded JSON, in the current format or
+            the legacy one.
 
     Returns:
         The decoded envelope.
 
     Raises:
         MalformedReferenceError: If the payload is too large, too deeply
-            nested, not a JSON object, or states no recognisable kind.
+            nested, not a JSON object, or states no recognisable kind; or is a
+            legacy payload that states an unknown ``Type`` or a nested member
+            that does not decode.
         UnsupportedReferenceError: If it states a kind this package does not
             model.
 
     Example:
         >>> decode('{"type":"LBC","name":"WGS 84","wkt":"GEOGCS[...]"}').kind
         <Kind.LATE_BOUND_CRS: 'LBC'>
+        >>> decode('{"Type":"LBCRS","Name":"WGS 84","WKT":"GEOGCS[...]"}').kind
+        <Kind.LATE_BOUND_CRS: 'LBC'>
     """
     data = _object(raw)
+    if _legacy(data):
+        data = legacy.restated(data, _object)
     return Envelope(
         raw=raw,
         data=data,
@@ -210,7 +228,8 @@ def kind_of(data: JsonObject) -> Kind:
         except ValueError:
             raise UnsupportedReferenceError(
                 f"persistableReference states type {stated!r}, which is not one "
-                f"of {', '.join(kind.value for kind in Kind)}"
+                f"of {', '.join(kind.value for kind in Kind)}, nor one of the "
+                f"legacy {', '.join(legacy.TYPES)}"
             ) from None
     if field(data, "lateBoundCRS") is not None:
         return Kind.EARLY_BOUND_CRS
@@ -312,6 +331,8 @@ def json_object(raw: str) -> JsonObject:
 
     Unlike :func:`decode` this does not require a recognised kind, so it reads
     any reference-shaped payload, one of a kind not modelled here included.
+    Nor does it restate a legacy payload: the members keep their names, and
+    those the legacy format holds as URL-encoded text are decoded with the rest.
 
     Args:
         raw: The payload, plain or URL-encoded JSON.
@@ -323,7 +344,16 @@ def json_object(raw: str) -> JsonObject:
         MalformedReferenceError: If the payload is too large, too deeply
             nested, or not a JSON object.
     """
-    return _object(raw)
+    return legacy.expanded(_object(raw), _object)
+
+
+def _legacy(data: JsonObject) -> bool:
+    """Whether an object is in the legacy format rather than the current one.
+
+    One stating a current type is read as it always was, whatever else it
+    carries.
+    """
+    return text_field(data, "type").upper() not in Kind and legacy.is_legacy(data)
 
 
 def _decoded(raw: str) -> str:

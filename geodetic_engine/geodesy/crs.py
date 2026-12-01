@@ -183,7 +183,8 @@ class CoordinateReferenceSystem:
         reference and nothing else.
 
         Args:
-            payload: The payload, plain or URL-encoded JSON.
+            payload: The payload, plain or URL-encoded JSON, in the current
+                format or the legacy one.
 
         Returns:
             The resolved CRS.

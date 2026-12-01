@@ -88,6 +88,34 @@ The `type` member says what a payload states. It is read as a
 | `USO` | Unit by scale and offset | {class}`~geodetic_engine.persistablereference.UnitReference` |
 | `UAD` | Unit by the ABCD formula $y = (A + Bx)/(C + Dx)$ | {class}`~geodetic_engine.persistablereference.UnitReference` |
 
+(persistable-reference-legacy)=
+
+## The legacy format
+
+OSDU data written before the format above states the same things in an older
+one, which the OSDU CRS conversion service still accepts. This package reads
+it wherever it reads a payload, as the current-format payload stating the same
+thing:
+
+| Legacy | Current |
+|---|---|
+| `Type` `LBCRS`, `EBCRS`, `STRF`, `CTRF` | `type` `LBC`, `EBC`, `ST`, `CT` |
+| `Name`, `WKT`, `Policy` | `name`, `wkt`, `policy` |
+| `EngineVersion` | `ver` |
+| `AuthorityCode`, with `Authority` and `Code` | `authCode`, with `auth` and `code` |
+| `LB_CRS` | `lateBoundCRS` |
+| `TRF` | `singleCT` or `compoundCT`, by the kind it states |
+| `CartographicTransforms` | `cts` |
+
+The whole payload is URL-encoded, and `LB_CRS`, `TRF` and each of the
+`CartographicTransforms` are URL-encoded again inside it. A legacy unit states
+`ScaleOffset` or `ABCD`, a `Symbol`, a URL-encoded `BaseMeasurement`, and no
+`Type`.
+
+The legacy format is only read.
+{func}`~geodetic_engine.persistablereference.to_persistable_reference` writes
+the current one. See {ref}`persistable-reference-reading-legacy`.
+
 ## Three sources of a payload
 
 The same CRS can reach you as a payload in three ways. They describe the same

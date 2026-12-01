@@ -97,6 +97,21 @@ def geogtran(x_translation: float = PUBLISHED_X) -> str:
     )
 
 
+def legacy_payload(x_translation: float = PUBLISHED_X) -> str:
+    """The same transformation in the legacy (v1) format, URL-encoded as it arrives."""
+    return quote(
+        json.dumps(
+            {
+                "WKT": json.loads(payload(x_translation))["wkt"],
+                "Type": "STRF",
+                "EngineVersion": "PE_10_3_1",
+                "Name": "ED_1950_To_WGS_1984_1",
+                "AuthorityCode": {"Authority": "EPSG", "Code": "1133"},
+            }
+        )
+    )
+
+
 def test_a_stated_payload_agrees_with_the_code_it_stamps_on_itself() -> None:
     """Where the parameters do agree with the register, so must the answers."""
     stated = transform(ED50, WGS84, POINT, operation=payload())
@@ -109,6 +124,39 @@ def test_a_twice_encoded_operation_payload_is_recognised() -> None:
     assert transform(
         ED50, WGS84, POINT, operation=quote(quote(payload()))
     ).coordinates == (transform(ED50, WGS84, POINT, operation=payload()).coordinates)
+
+
+@pytest.mark.parametrize("x_translation", [PUBLISHED_X, ALTERED_X])
+def test_a_legacy_payload_states_the_operation_its_current_twin_states(
+    x_translation: float,
+) -> None:
+    """The legacy format is read for an operation as it is for a CRS.
+
+    With its own parameters applied: the altered translation moves the point
+    exactly as it does when the current format states it.
+    """
+    stated = transform(ED50, WGS84, POINT, operation=legacy_payload(x_translation))
+
+    assert stated.coordinates == (
+        transform(ED50, WGS84, POINT, operation=payload(x_translation)).coordinates
+    )
+    assert stated.operation.name == "ED_1950_To_WGS_1984_1"
+    assert stated.operation.route is OperationRoute.CHAINED
+
+
+def test_a_legacy_payload_is_the_operation_of_a_transformation_object() -> None:
+    reused = Transformation(ED50, WGS84, operation=legacy_payload(ALTERED_X))
+
+    assert reused.transform(POINT).coordinates == (
+        transform(ED50, WGS84, POINT, operation=payload(ALTERED_X)).coordinates
+    )
+
+
+def test_a_legacy_payload_stating_a_crs_is_not_an_operation() -> None:
+    crs = quote(json.dumps({"Type": "LBCRS", "WKT": ED50_ESRI}))
+
+    with pytest.raises(ValueError, match="not a coordinate operation"):
+        transform(ED50, WGS84, POINT, operation=crs)
 
 
 def test_a_parsed_reference_is_accepted_as_readily_as_its_payload() -> None:

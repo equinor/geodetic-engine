@@ -51,3 +51,15 @@ Copyright 2026 Open Geospatial Consortium; see https://www.ogc.org/legal/
 OSDU crs-conversion-service request examples and expected responses, as
 collected for an earlier prototype of this package.
 - tests/geojson/data/osdu/*.json: convertGeoJson requests and responses.
+
+This product includes third-party material in its test suite,
+tests/persistablereference, where it serves as test input and references only.
+
+OSDU crs-conversion-service
+https://community.opengroup.org/osdu/platform/system/reference/crs-conversion-service
+Commit 8f4d1c2797ebc0903ca4469ae26aa463b79bed9c
+Licensed under the Apache License, Version 2.0.
+- tests/persistablereference/legacy_vectors.json: the persistableReference
+  payloads the service's tests state in both its legacy and its current
+  format, and the test data and expected results of its point conversion
+  acceptance tests, copied unchanged into a layout of this file's own.

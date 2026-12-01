@@ -16,6 +16,7 @@ from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 
@@ -25,6 +26,10 @@ from geodetic_engine.osdudb.catalog import (
     GEODETIC_CRS,
     PROJECTED_CRS,
     OsduCatalog,
+)
+from geodetic_engine.persistablereference import (
+    Kind,
+    persistable_reference_from_catalog,
 )
 from geodetic_engine.projdb.cli import inspect_database
 from geodetic_engine.projdb.errors import ProjDbBuildError
@@ -1110,6 +1115,17 @@ def payload(data: dict[str, Any]) -> str:
     return json.dumps(data, separators=(",", ":"))
 
 
+def legacy_payload(kind: str, code: str, name: str, **members: Any) -> str:
+    """A persistableReference string in the legacy (v1) format, URL-encoded."""
+    stated = members | {
+        "Type": kind,
+        "EngineVersion": "PE_10_3_1",
+        "Name": name,
+        "AuthorityCode": {"Authority": "EPSG", "Code": code},
+    }
+    return quote(payload(stated))
+
+
 GEOGRAPHIC_REFERENCE = envelope(
     "LBC", "OSDU", "4100", "GCS_Example_2020", wkt=GEOGCS_EXAMPLE
 )
@@ -1236,6 +1252,43 @@ class TestPersistableReferences:
             ("helmert_transformation", "EPSG", "1612", "ST"),
         }
 
+    def test_a_legacy_reference_is_recorded_as_published(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Verbatim, under the kind and authority code it states the legacy way."""
+        projected = legacy_payload(
+            "LBCRS", "23031", "ED_1950_UTM_Zone_31N", WKT=PROJCS_23031
+        )
+        transformation = legacy_payload(
+            "STRF",
+            "1612",
+            "ED_1950_To_WGS_1984_23",
+            WKT=TRANSFORMATION_REFERENCE["wkt"],
+        )
+        report = run(
+            referenced(epsg_projected(), projected),
+            referenced(epsg_transformation(), transformation),
+        )
+        assert references(output_db) == {
+            EPSG_PROJECTED_ID: ("LBC", "EPSG", "23031", "PE_10_3_1", projected),
+            EPSG_TRANSFORMATION_ID: (
+                "ST",
+                "EPSG",
+                "1612",
+                "PE_10_3_1",
+                transformation,
+            ),
+        }
+        stated = report.persistable_references
+        assert stated["missing"] == stated["invalid"] == stated["warnings"] == []
+        found = persistable_reference_from_catalog(
+            EPSG_PROJECTED_ID, database=output_db
+        )
+        assert found is not None
+        assert (found.kind, found.payload) == (Kind.LATE_BOUND_CRS, projected)
+        assert found.parse().to_crs().to_epsg() == 23031
+        assert json.loads(found.pretty())["WKT"] == PROJCS_23031
+
     def test_a_record_stating_none_is_listed_and_the_build_passes(
         self, run: Build, output_db: Path
     ) -> None:
@@ -1283,6 +1336,19 @@ class TestPersistableReferences:
                 "WKT is malformed",
             ),
             (payload(TRANSFORMATION_REFERENCE), "states a single transformation"),
+            (legacy_payload("NOPE", "23031", "x", WKT=PROJCS_23031), "cannot be read"),
+            (
+                legacy_payload(
+                    "EBCRS",
+                    "23031",
+                    "x",
+                    LB_CRS=legacy_payload("LBCRS", "23031", "x", WKT='PROJCS["x",'),
+                    TRF=legacy_payload(
+                        "STRF", "1612", "x", WKT=TRANSFORMATION_REFERENCE["wkt"]
+                    ),
+                ),
+                "WKT is malformed",
+            ),
         ],
         ids=[
             "not-json",
@@ -1292,6 +1358,8 @@ class TestPersistableReferences:
             "no-ct",
             "bad-wkt-in-a-string-encoded-member",
             "wrong-entity",
+            "unknown-legacy-type",
+            "bad-wkt-in-a-legacy-member",
         ],
     )
     def test_a_reference_that_cannot_be_used_is_not_recorded(

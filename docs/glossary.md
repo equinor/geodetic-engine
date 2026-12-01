@@ -223,6 +223,7 @@ OSDU record id
 
 persistableReference
   OSDU's JSON envelope around ESRI WKT, stating a CRS, transformation or unit.
+  Read in its current format and in the legacy one that came before it.
   See {doc}`/persistable-reference/index`.
 
 PROJJSON

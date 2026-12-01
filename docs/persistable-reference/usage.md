@@ -51,6 +51,9 @@ WGS84_TO_ETRS89_TIME_SPECIFIC = r'''{"authCode":{"auth":"EPSG","code":"9225"},"n
 # Units given as a scale and an offset (USO)
 FOOT = '{"type":"USO","name":"foot","symbol":"ft","scaleOffset":{"scale":0.3048,"offset":0.0},"baseMeasurement":{"ancestry":"Length"}}'
 METRE = '{"type":"USO","name":"metre","symbol":"m","scaleOffset":{"scale":1.0,"offset":0.0},"baseMeasurement":{"ancestry":"Length"}}'
+
+# PSAD56 bound to WGS 84 by EPSG:1209, in the legacy format: from the OSDU CRS conversion service's tests
+LEGACY_PSAD56_VIA_1209 = "%7B%22LB_CRS%22%3A%22%257B%2522WKT%2522%253A%2522GEOGCS%255B%255C%2522GCS_Provisional_S_American_1956%255C%2522%252CDATUM%255B%255C%2522D_Provisional_S_American_1956%255C%2522%252CSPHEROID%255B%255C%2522International_1924%255C%2522%252C6378388.0%252C297.0%255D%255D%252CPRIMEM%255B%255C%2522Greenwich%255C%2522%252C0.0%255D%252CUNIT%255B%255C%2522Degree%255C%2522%252C0.0174532925199433%255D%252CAUTHORITY%255B%255C%2522EPSG%255C%2522%252C4248%255D%255D%2522%252C%2522Type%2522%253A%2522LBCRS%2522%252C%2522EngineVersion%2522%253A%2522PE_10_3_1%2522%252C%2522AuthorityCode%2522%253A%257B%2522Authority%2522%253A%2522EPSG%2522%252C%2522Code%2522%253A%25224248%2522%257D%252C%2522Name%2522%253A%2522GCS_Provisional_S_American_1956%2522%257D%22%2C%22TRF%22%3A%22%257B%2522WKT%2522%253A%2522GEOGTRAN%255B%255C%2522PSAD_1956_To_WGS_1984_9%255C%2522%252CGEOGCS%255B%255C%2522GCS_Provisional_S_American_1956%255C%2522%252CDATUM%255B%255C%2522D_Provisional_S_American_1956%255C%2522%252CSPHEROID%255B%255C%2522International_1924%255C%2522%252C6378388.0%252C297.0%255D%255D%252CPRIMEM%255B%255C%2522Greenwich%255C%2522%252C0.0%255D%252CUNIT%255B%255C%2522Degree%255C%2522%252C0.0174532925199433%255D%255D%252CGEOGCS%255B%255C%2522GCS_WGS_1984%255C%2522%252CDATUM%255B%255C%2522D_WGS_1984%255C%2522%252CSPHEROID%255B%255C%2522WGS_1984%255C%2522%252C6378137.0%252C298.257223563%255D%255D%252CPRIMEM%255B%255C%2522Greenwich%255C%2522%252C0.0%255D%252CUNIT%255B%255C%2522Degree%255C%2522%252C0.0174532925199433%255D%255D%252CMETHOD%255B%255C%2522Geocentric_Translation%255C%2522%255D%252CPARAMETER%255B%255C%2522X_Axis_Translation%255C%2522%252C-295.0%255D%252CPARAMETER%255B%255C%2522Y_Axis_Translation%255C%2522%252C173.0%255D%252CPARAMETER%255B%255C%2522Z_Axis_Translation%255C%2522%252C-371.0%255D%252CAUTHORITY%255B%255C%2522EPSG%255C%2522%252C1209%255D%255D%2522%252C%2522Type%2522%253A%2522STRF%2522%252C%2522EngineVersion%2522%253A%2522PE_10_3_1%2522%252C%2522AuthorityCode%2522%253A%257B%2522Authority%2522%253A%2522EPSG%2522%252C%2522Code%2522%253A%25221209%2522%257D%252C%2522Name%2522%253A%2522PSAD_1956_To_WGS_1984_9%2522%257D%22%2C%22Type%22%3A%22EBCRS%22%2C%22EngineVersion%22%3A%22PE_10_3_1%22%2C%22Name%22%3A%22PSAD56+*+DMA-Ven+%5B4248%2C1209%5D%22%2C%22AuthorityCode%22%3A%7B%22Authority%22%3A%22SLB%22%2C%22Code%22%3A%224248009%22%7D%7D"
 ```
 
 ## The six kinds of payload
@@ -104,6 +107,48 @@ payload that is itself JSON-encoded a second time is refused as malformed:
 record = json.loads(json.dumps({"kind": "osdu:wks:...", "persistableReference": WGS84}))
 parse_persistable_reference(record["persistableReference"]).name
 ```
+
+(persistable-reference-reading-legacy)=
+
+### Legacy payloads
+
+A payload in the {ref}`legacy format <persistable-reference-legacy>` is read
+by the same functions, into the reference its current-format equivalent gives.
+`version` is its `EngineVersion`, `authority_code` its `AuthorityCode`, and
+`raw` keeps the payload as it arrived:
+
+```{code-cell} python
+legacy = parse_persistable_reference(LEGACY_PSAD56_VIA_1209)
+print(f"{legacy.kind.value}  {legacy.version}  {legacy.authority_code}  {legacy.name}")
+print(f"base CRS  {legacy.late_bound.authority_code}  {legacy.late_bound.name}")
+print(f"bound by  {legacy.operation.authority_code}  {legacy.operation.method_names[0]}")
+print(legacy.raw[:40], "...")
+```
+
+It goes wherever a payload goes, as a CRS or as an `operation=`:
+
+```{code-cell} python
+from geodetic_engine.geodesy import transform
+
+result = transform(LEGACY_PSAD56_VIA_1209, WGS84, (-62.0, 9.8))
+print(result.coordinates[0], "|", result.operation.name)
+```
+
+{func}`~geodetic_engine.persistablereference.pretty_persistable_reference`
+lays one out under its own member names, with the nested members it holds as
+URL-encoded text decoded:
+
+```{code-cell} python
+from geodetic_engine.persistablereference import pretty_persistable_reference
+
+print(pretty_persistable_reference(LEGACY_PSAD56_VIA_1209))
+```
+
+A legacy payload that states a `Type` other than `LBCRS`, `EBCRS`, `STRF` or
+`CTRF`, or a nested member that does not decode, raises
+{class}`~geodetic_engine.persistablereference.MalformedReferenceError`.
+The legacy format is only read: {ref}`writing <persistable-reference-writing>`
+is in the current one.
 
 ### Recognising a payload cheaply
 
@@ -226,13 +271,15 @@ Converting between units that measure different things, such as length and
 temperature, raises
 {class}`~geodetic_engine.persistablereference.UnsupportedReferenceError`.
 
+(persistable-reference-writing)=
+
 ## Writing payloads
 
 {func}`~geodetic_engine.persistablereference.to_persistable_reference` writes a
-CRS (bound or not) or a transformation as a payload. PROJ writes ESRI WKT for
-CRSs only. For a bound CRS it silently drops the transformation. So the
-`GEOGTRAN` is assembled by this package from PROJ's definition, with ESRI's
-method names and each parameter in ESRI's units:
+CRS (bound or not) or a transformation as a payload, in the current format.
+PROJ writes ESRI WKT for CRSs only. For a bound CRS it silently drops the
+transformation. So the `GEOGTRAN` is assembled by this package from PROJ's
+definition, with ESRI's method names and each parameter in ESRI's units:
 
 ```{code-cell} python
 from pyproj import CRS

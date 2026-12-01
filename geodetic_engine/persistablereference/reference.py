@@ -340,6 +340,11 @@ type AnyReference = CrsReference | OperationReference | UnitReference
 def parse_persistable_reference(raw: str) -> AnyReference:
     """Read a persistableReference payload.
 
+    A payload in the legacy format, ``Type`` ``LBCRS``, ``EBCRS``, ``STRF`` or
+    ``CTRF``, reads as the reference the current-format payload stating the
+    same thing gives: ``version`` is its ``EngineVersion`` and
+    ``authority_code`` its ``AuthorityCode``. ``raw`` keeps either as received.
+
     Args:
         raw: The payload, plain or URL-encoded JSON.
 
@@ -348,7 +353,8 @@ def parse_persistable_reference(raw: str) -> AnyReference:
 
     Raises:
         MalformedReferenceError: If the payload is not a readable
-            persistableReference.
+            persistableReference, or is a legacy one stating an unknown
+            ``Type`` or a nested member that does not decode.
         UnsupportedReferenceError: If it states a kind this package does not
             model.
 
