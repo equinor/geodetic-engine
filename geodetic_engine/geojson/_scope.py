@@ -578,8 +578,8 @@ def _stated_crs(
 
     The record id takes precedence, as in the OSDU service. The service can
     always look it up; here it resolves only when the proj.db in use records
-    it, so an id that does not resolve gives way to the persistableReference
-    beside it, which is self-contained.
+    it, so an id that cannot be read or does not resolve gives way to the
+    persistableReference beside it, which is self-contained.
     """
     record = _text(root, record_key)
     payload = _text(root, payload_key)
@@ -589,7 +589,7 @@ def _stated_crs(
                 _resolve_record_id(record, f"$.{record_key}"),
                 f"$.{record_key}",
             )
-        except UnresolvableCRSError as unresolved:
+        except (UnresolvableCRSError, InvalidGeoJsonError) as unresolved:
             if payload is None:
                 raise
             try:
@@ -597,11 +597,29 @@ def _stated_crs(
                     _resolve_payload(payload, f"$.{payload_key}"),
                     f"$.{payload_key}",
                 )
-            except UnresolvableCRSError as error:
+            except (UnresolvableCRSError, InvalidGeoJsonError) as error:
                 raise UnresolvableCRSError(f"{unresolved}; {error}") from error
     if payload is not None:
         return _resolve_payload(payload, f"$.{payload_key}"), f"$.{payload_key}"
     return None
+
+
+def vertical_members_stating(
+    root: Mapping[str, Any], crs: CoordinateReferenceSystem
+) -> frozenset[str]:
+    """The AnyCrs vertical CRS members of ``root`` that resolve to ``crs``."""
+    found = set()
+    for key, resolve in (
+        (_VERTICAL_RECORD_ID, _resolve_record_id),
+        (_VERTICAL_PAYLOAD, _resolve_payload),
+    ):
+        try:
+            text = _text(root, key)
+            if text is not None and same_crs(resolve(text, f"$.{key}"), crs):
+                found.add(key)
+        except (UnresolvableCRSError, InvalidGeoJsonError):
+            continue
+    return frozenset(found)
 
 
 def crs_reference(crs: CoordinateReferenceSystem) -> str:

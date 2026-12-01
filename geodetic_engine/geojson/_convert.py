@@ -26,7 +26,6 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     Transformation,
     TransformationFailedError,
-    UnresolvableCRSError,
 )
 from geodetic_engine.geodesy._antimeridian import (
     ANTIMERIDIANS,
@@ -41,7 +40,6 @@ from geodetic_engine.geodesy._crs_tools import (
     compound,
     label,
     longitude,
-    same_crs,
 )
 from geodetic_engine.geodesy._failures import (
     failing_rows,
@@ -84,9 +82,9 @@ from geodetic_engine.geojson._scope import (
     crs_reference,
     read_sources,
     read_target,
+    vertical_members_stating,
 )
 from geodetic_engine.geojson.errors import GeoJsonCrsError
-from geodetic_engine.persistablereference import looks_like_reference
 from geodetic_engine.units import Unit
 
 if TYPE_CHECKING:
@@ -399,8 +397,9 @@ class _Converter:
         self._fallback: dict[int, FloatArray] = {}
         self._z_unit: Unit | None = None
         self._z_written = False
-        # The vertical CRS of each group of heights a 2D target carries through.
-        self._carried: list[CoordinateReferenceSystem | None] = []
+        # The vertical CRS of each group of heights a 2D target carries through,
+        # with the geometries of the group.
+        self._carried: list[tuple[CoordinateReferenceSystem | None, list[int]]] = []
         self._epochs: dict[int, float | None] = {}
         self._place = target.flavour is Flavour.JSONFG and not target.lonlat
         self._primary = self._primaries()
@@ -565,7 +564,7 @@ class _Converter:
                 rows[:, 2], source, crs, transformation.target_crs
             )
             if self._target.crs.dimension == 2:
-                self._carried.append(crs_parts(crs)[1])
+                self._carried.append((crs_parts(crs)[1], group.members))
         epoch = self._epoch_for(source)
         self._epochs.update(dict.fromkeys(group.members, epoch))
         columns = self._run(transformation, rows, epoch, group)
@@ -1203,15 +1202,12 @@ class _Converter:
         if vertical is None and heights and self._target.crs.dimension == 2:
             carried = self._carried_vertical()
         if carried is not None:
-            stated = any(s.vertical is not None for s in self._sources)
-            if not stated:
+            # A member is kept only if it states the carried CRS here: a record
+            # id this proj.db cannot resolve may name another one elsewhere.
+            stating = vertical_members_stating(root, carried)
+            if "VerticalCoordinateReferenceSystemID" not in stating:
                 root.pop("VerticalCoordinateReferenceSystemID", None)
-            existing = root.get("persistableReferenceVerticalCrs")
-            if not (
-                stated
-                and isinstance(existing, str)
-                and _same_reference(existing.strip(), carried)
-            ):
+            if "persistableReferenceVerticalCrs" not in stating:
                 _put(root, "persistableReferenceVerticalCrs", crs_reference(carried))
         else:
             root.pop("VerticalCoordinateReferenceSystemID", None)
@@ -1226,10 +1222,11 @@ class _Converter:
             root.pop("persistableReferenceUnitZ", None)
 
     def _carried_vertical(self) -> CoordinateReferenceSystem | None:
-        """The vertical CRS of the heights a 2D target carries through."""
+        """The vertical CRS of the heights a 2D target carries through and writes."""
+        withdrawn = self._document.withdrawn
         distinct: list[CoordinateReferenceSystem | None] = []
-        for vertical in self._carried:
-            if vertical not in distinct:
+        for vertical, members in self._carried:
+            if vertical not in distinct and not withdrawn.issuperset(members):
                 distinct.append(vertical)
         if len(distinct) > 1:
             raise ValueError(
@@ -1238,18 +1235,6 @@ class _Converter:
                 "a compound target CRS, or convert them separately"
             )
         return distinct[0] if distinct else None
-
-
-def _same_reference(payload: str, crs: CoordinateReferenceSystem) -> bool:
-    """Whether ``payload`` is a persistableReference stating ``crs``."""
-    if not looks_like_reference(payload):
-        return False
-    try:
-        return same_crs(
-            CoordinateReferenceSystem.from_persistable_reference(payload), crs
-        )
-    except UnresolvableCRSError:
-        return False
 
 
 def _put(

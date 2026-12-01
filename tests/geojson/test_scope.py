@@ -216,6 +216,28 @@ def test_a_record_id_that_does_not_resolve_gives_way_to_the_payload() -> None:
     assert source.stated_by == "$.persistableReferenceCrs"
 
 
+@pytest.mark.parametrize("vertical", [False, True], ids=["horizontal", "vertical"])
+def test_a_record_id_that_cannot_be_read_gives_way_to_the_payload(
+    vertical: bool,
+) -> None:
+    """A bare data.ID is no record id or code, but the payload beside it is read."""
+    members: dict[str, Any] = {
+        "CoordinateReferenceSystemID": "Projected:EPSG::23031",
+        "persistableReferenceCrs": ED50_UTM31,
+    }
+    if vertical:
+        members["VerticalCoordinateReferenceSystemID"] = "Vertical:EPSG::5714"
+        members["persistableReferenceVerticalCrs"] = to_persistable_reference(
+            CRS.from_epsg(5714)
+        )
+    source = read_source(_document([500000.0, 6600000.0, 1.0], anycrs=True, **members))
+    assert source.crs == _crs("EPSG:23031")
+    assert source.stated_by == "$.persistableReferenceCrs"
+    if vertical:
+        assert source.vertical is not None
+        assert same_crs(source.vertical, _crs("EPSG:5714"))
+
+
 def test_a_record_id_alone_must_resolve() -> None:
     document = _document(
         [500000.0, 6600000.0], anycrs=True, CoordinateReferenceSystemID=MISSING_ID
