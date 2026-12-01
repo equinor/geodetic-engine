@@ -1696,9 +1696,12 @@ def _from_operation(
         )
     op_source, op_target = ends
 
-    # A horizontal operation chained between two compound CRSs that share the
-    # exact same vertical CRS transforms the horizontal part and carries the
-    # vertical component through unchanged.
+    # A 2D horizontal operation chained between two compound CRSs that share
+    # the exact same vertical CRS transforms the horizontal part and carries
+    # the vertical component through unchanged. A 3D operation (geocentric or
+    # geographic 3D) would feed that vertical value into its own ellipsoidal
+    # height calculation and alter it while keeping the original vertical CRS,
+    # so only two-dimensional operations are unwrapped here.
     src_crs, tgt_crs = source.crs, target.crs
     if (
         src_crs.is_compound
@@ -1707,12 +1710,17 @@ def _from_operation(
         and len(tgt_crs.sub_crs_list) == 2
         and not op_source.is_compound
         and not op_target.is_compound
-        and not op_source.is_vertical
-        and not op_target.is_vertical
+        and len(op_source.axis_info) == 2
+        and len(op_target.axis_info) == 2
     ):
         src_h, src_v = src_crs.sub_crs_list
         tgt_h, tgt_v = tgt_crs.sub_crs_list
-        if src_v.equals(tgt_v):
+        if (
+            len(src_h.axis_info) == 2
+            and len(tgt_h.axis_info) == 2
+            and src_v.is_vertical
+            and src_v.equals(tgt_v)
+        ):
             src_crs, tgt_crs = src_h, tgt_h
 
     if _datum_names(src_crs) & _datum_names(op_source):

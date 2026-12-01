@@ -435,3 +435,30 @@ def test_a_stated_horizontal_operation_chains_between_matching_compound_crss() -
         Transformation(
             ed50_msl, wgs84_egm, operation=CoordinateOperation.from_epsg(1612)
         )
+
+
+@pytest.mark.parametrize(
+    ("source_code", "target_code", "authority", "op_code"),
+    [
+        ("EPSG:9000", "EPSG:7844", "EPSG", 8049),
+        ("EPSG:4283", "EPSG:9057", "ESRI", 9686),
+    ],
+    ids=["geocentric-3d", "geographic-3d"],
+)
+def test_a_stated_3d_operation_is_refused_between_compound_crss(
+    source_code: str, target_code: str, authority: str, op_code: int
+) -> None:
+    """A 3D operation would alter the carried height under the original vertical CRS."""
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._crs_tools import compound
+
+    msl = CoordinateReferenceSystem.from_user_input("EPSG:5714")
+    source = compound(CoordinateReferenceSystem.from_user_input(source_code), msl)
+    target = compound(CoordinateReferenceSystem.from_user_input(target_code), msl)
+
+    with pytest.raises(OperationNotAvailableError):
+        Transformation(
+            source,
+            target,
+            operation=CoordinateOperation.from_authority(authority, op_code),
+        )
