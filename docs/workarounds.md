@@ -350,18 +350,24 @@ Cause
   is not proof that its files are on disk.
 
 What the package does
-: Reads the `grids=` of the pipeline, the `file=` of a triangulation and the
-  `model=` of a deformation model -- the complete statement of what will be
-  read -- and checks each file on disk, across PROJ's search path and the
-  user-writable directory, or where PROJ opens a path as given, there. Each
-  step is read as PROJ builds it, with the parameters its pipeline states
-  for every step where it states none of its own, and only where it runs, in
-  the order it runs. A grid PROJ does without (`@`) is reported where it is
-  installed. The grids of each part of a deformation model are read from its
-  master file and required like it: PROJ opens one only at a point that
-  falls in it, and fails there. The pipeline is read from PROJ's export of
-  it, which keeps a file name with a space in its quotes; PROJ's description
-  of what it built does not. Those files are the grids reported, by a
+: Reads the `grids=` of the pipeline, the `nadgrids=` and `geoidgrids=` any
+  step may name, the `file=` of a triangulation and the `model=` of a
+  deformation model -- the complete statement of what will be read -- and
+  checks each file on disk, across PROJ's search path and the user-writable
+  directory, under the name given and then under the other name
+  `grid_alternatives` gives it, as PROJ does; or where PROJ opens a path as
+  given, there. Each step is read as PROJ builds it, with the parameters its
+  pipeline states for every step where it states none of its own, and only
+  where it runs, in the order it runs. A grid PROJ does without (`@`) is
+  reported where it is installed, or where PROJ may fetch it and
+  `grid_alternatives` gives a direct download, and otherwise not, nor held
+  against the pipeline. The grids of each part of a deformation model are
+  read from its master file and required like it: PROJ opens one only at a
+  point that falls in it, and fails there. A part that displaces nothing is
+  skipped, as PROJ skips it without opening its grid. The pipeline is read
+  from PROJ's export of it, which keeps a file name with a space in its
+  quotes; PROJ's description of what it built does not. Those files are the
+  grids reported, by a
   transformation, a result and a candidate of
   {func}`~geodetic_engine.geodesy.available_operations` alike, under the
   names PROJ reads them by. Any file absent: it is named in
@@ -385,7 +391,9 @@ Code
 : `_grids_read`, `_files_read`, `_installed_grid`, `_otherwise_offered`,
   `_built_by_file_name` and `_naming_proj_files` in
   `geodetic_engine/geodesy/transformation.py`; `exported` and
-  `steps_as_built` in `geodetic_engine/geodesy/_pipeline_opt.py`; `usages`
+  `steps_as_built` in `geodetic_engine/geodesy/_pipeline_opt.py`;
+  `other_grid_file_name` and `grid_download` in
+  `geodetic_engine/_referencing/database.py`; `usages`
   and `availability` in `geodetic_engine/catalog/_grids.py`.
 
 Upstream

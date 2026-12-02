@@ -1018,3 +1018,89 @@ def _read_grids_into(
                     aliases.setdefault(_grid_key(alias), set()).update(datasets)
         for key, datasets in aliases.items():
             found.setdefault(key, set()).update(datasets)
+
+
+@dataclass(frozen=True, slots=True)
+class GridDownload:
+    """Where PROJ downloads a grid file from, as proj.db gives it."""
+
+    url: str
+    open_license: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _GridFileNames:
+    """What proj.db's ``grid_alternatives`` says of the files PROJ reads."""
+
+    newer: Mapping[str, str]
+    """PROJ's current name for a file, by the name of its older release."""
+    older: Mapping[str, str]
+    """The name of a file's older release, by PROJ's current name for it."""
+    downloads: Mapping[str, GridDownload]
+    """Files PROJ may download directly, by either name."""
+
+
+# A file's own address and terms where it states them, else its package's, as
+# PROJ reads them.
+_GRID_FILES_QUERY = (
+    "SELECT ga.proj_grid_name, ga.old_proj_grid_name, "
+    "COALESCE(NULLIF(ga.url, ''), gp.url), "
+    "COALESCE(ga.direct_download, gp.direct_download), "
+    "COALESCE(ga.open_license, gp.open_license) "
+    "FROM grid_alternatives ga "
+    "LEFT JOIN grid_packages gp ON gp.package_name = ga.package_name"
+)
+
+
+def other_grid_file_name(name: str) -> str | None:
+    """The other name PROJ looks for a grid file under, where it does not find it.
+
+    PROJ looks for a name with ``.tif`` in it under the name of its older
+    release too, and any other name under the name of the release that
+    replaced it, as proj.db's ``grid_alternatives`` gives them.
+
+    Returns:
+        The other name, or None where the database gives none.
+    """
+    names = _grid_file_names(database_identity())
+    return (names.older if ".tif" in name else names.newer).get(name)
+
+
+def grid_download(name: str) -> GridDownload | None:
+    """Where PROJ downloads a grid file from when it may fetch it, if it knows.
+
+    Only for a file proj.db marks as a direct download, by PROJ's name for it
+    or by that of its older release.
+    """
+    return _grid_file_names(database_identity()).downloads.get(name)
+
+
+@lru_cache(maxsize=8)
+def _grid_file_names(identity: DatabaseIdentity) -> _GridFileNames:
+    """Read once per data directory, like the grid transformations above."""
+    newer: dict[str, str] = {}
+    older: dict[str, str] = {}
+    downloads: dict[str, GridDownload] = {}
+    for path, *_ in identity:
+        database = Path(path)
+        if not database.is_file():
+            continue
+        try:
+            with closing(read_only(database)) as connection:
+                tables = ("grid_alternatives", "grid_packages")
+                if not all(_has_table(connection, table) for table in tables):
+                    break
+                rows = connection.execute(_GRID_FILES_QUERY).fetchall()
+        except sqlite3.Error as error:
+            logger.debug("could not read grid files of %s: %s", database, error)
+            break
+        for current, legacy, url, direct, open_license in rows:
+            if current and legacy and legacy != current:
+                newer.setdefault(str(legacy), str(current))
+                older.setdefault(str(current), str(legacy))
+            if url and direct:
+                download = GridDownload(url=str(url), open_license=bool(open_license))
+                for name in filter(None, (current, legacy)):
+                    downloads.setdefault(str(name), download)
+        break
+    return _GridFileNames(newer=newer, older=older, downloads=downloads)

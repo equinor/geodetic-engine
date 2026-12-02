@@ -51,6 +51,8 @@ from geodetic_engine._referencing.database import (
     DatabaseIdentity,
     database_fingerprints,
     database_identity,
+    grid_download,
+    other_grid_file_name,
 )
 from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
@@ -147,8 +149,18 @@ _FILE_PARAMETERS = {
     "defmodel": ("model",),
 }
 
-# Those of them naming a list of grids, where ``@`` marks one PROJ does without.
-_GRID_LISTS = frozenset({"grids", "xy_grids", "z_grids"})
+# The parameters naming a list of grids, where ``@`` marks one PROJ does without.
+_GRID_LISTS = frozenset({"grids", "xy_grids", "z_grids", "nadgrids", "geoidgrids"})
+
+# Grids PROJ opens for any step that names them, as cs2cs applied them around a
+# projection: a datum shift and a geoid model, in this order run forwards.
+_AROUND_ANY_STEP = ("nadgrids", "geoidgrids")
+
+# The flag that has PROJ open neither of those.
+_NO_GRID_CHECK = "disable_grid_presence_check"
+
+# The displacement of a deformation model's part PROJ skips without its grid.
+_NO_DISPLACEMENT = "none"
 
 # The largest deformation model master file PROJ reads.
 _MODEL_SIZE_LIMIT = 10 * 1024 * 1024
@@ -2562,16 +2574,20 @@ def _step_files(step: str) -> Iterator[tuple[str, bool]]:
 
     In a list of grids a name with ``@`` before it is one PROJ does without,
     and ``null`` is no file. ``tinshift``'s ``file=`` and ``defmodel``'s
-    ``model=`` are one literal path each, with none of those rules.
+    ``model=`` are one literal path each, with none of those rules. Any step
+    may name ``nadgrids=`` and ``geoidgrids=`` too, which PROJ applies
+    before the step's own work run forwards and after it run backwards.
     """
     values: dict[str, str] = {}
     for token in _pipeline_opt.split_tokens(step):
         key, _, value = token.partition("=")
         values.setdefault(key, value)
     method = values.get("proj", "")
-    keys = _FILE_PARAMETERS.get(method, ())
+    own = _FILE_PARAMETERS.get(method, ())
     if method == "deformation" and values.get("grids"):
-        keys = ("grids",)
+        own = ("grids",)
+    around = () if _NO_GRID_CHECK in values else _AROUND_ANY_STEP
+    keys = (*own, *reversed(around)) if _INVERSE_FLAG in values else (*around, *own)
     for key in keys:
         value = values.get(key, "")
         if not value:
@@ -2593,7 +2609,8 @@ def _model_components(model: str) -> tuple[str, ...]:
     PROJ opens a part's grid only once a point falls in that part's extent at
     an epoch it applies to, and so fails at that point where the grid is not
     installed. Which parts a transformation reads is not known until it
-    transforms, so every one is read here.
+    transforms, so every one is read here, but for a part that displaces
+    nothing, whose grid PROJ never opens.
 
     Returns:
         The names, or none where the master file is not on disk or is not a
@@ -2611,9 +2628,11 @@ def _model_components(model: str) -> tuple[str, ...]:
     components = master.get("components") if isinstance(master, dict) else None
     names: dict[str, None] = {}
     for component in components if isinstance(components, list) else ():
-        spatial = (
-            component.get("spatial_model") if isinstance(component, dict) else None
-        )
+        if not isinstance(component, dict):
+            continue
+        if component.get("displacement_type") == _NO_DISPLACEMENT:
+            continue
+        spatial = component.get("spatial_model")
         name = spatial.get("filename") if isinstance(spatial, dict) else None
         if isinstance(name, str) and name:
             names[name] = None
@@ -2644,9 +2663,9 @@ def _grids_read(
     is gone, only to fail at the first coordinate. With PROJ's network access
     enabled a file PROJ looks for by name can be fetched on demand instead,
     so one that is not on disk is taken as available where PROJ built the
-    pipeline, or says of a pipeline it has not built that the file is. A
-    path PROJ opens as given it never fetches. A grid PROJ does without is
-    reported where it is on disk, and otherwise not.
+    pipeline, or PROJ says it can have the file. A path PROJ opens as given
+    it never fetches. A grid PROJ does without is reported where it is on
+    disk or PROJ can have it, and otherwise not, nor held against anything.
 
     Args:
         runs: The PROJ pipelines applied, as PROJ exports them, each with the
@@ -2660,51 +2679,65 @@ def _grids_read(
 
     Returns:
         One entry per file the pipelines read, in the order read. Where they
-        read none for sure, as when PROJ exports no pipeline for an
-        operation, ``stated`` as it is: there is nothing to correct it with.
+        name none, as when PROJ exports no pipeline for an operation,
+        ``stated`` as it is: there is nothing to correct it with.
     """
-    found_on_disk: dict[str, Path | None] = {}
-    files: list[str] = []
-    for read in _files_read(runs):
-        path = _installed_grid_path(read.name)
-        if read.required or path is not None:
-            found_on_disk[read.name] = path
-            files.append(read.name)
-    if not files:
+    reads = _files_read(runs)
+    if not reads:
         return stated
     known = {grid.name: grid for grid in stated}
     for grid in stated:
         if grid.url:
             known.setdefault(grid.url.rpartition("/")[2], grid)
-    if any(name not in known for name in files):
+    if any(read.name not in known for read in reads):
         for text, _ in runs:
             for grid in _described_by_proj(text):
                 known.setdefault(grid.name, grid)
     fetchable = is_network_enabled()
     found: list[GridUsage] = []
-    for name in files:
-        described = known.get(name)
-        path = found_on_disk[name]
-        available = path is not None or (
+    for read in reads:
+        described = known.get(read.name)
+        path = _installed_grid_path(read.name)
+        download = grid_download(read.name)
+        fetched = (
             fetchable
-            and _fixed_path(name) is None
-            and (built or (described is not None and described.available))
+            and _fixed_path(read.name) is None
+            and (
+                (built and read.required)
+                or (described is not None and described.available)
+                or download is not None
+            )
         )
+        available = path is not None or fetched
+        if not (read.required or available):
+            continue
+        if described is None or (download is not None and not described.url):
+            # Undescribed, or a grid PROJ does without, which PROJ describes by
+            # name alone: proj.db's word on where it comes from is all there is.
+            described = GridUsage(
+                name=read.name,
+                full_name="",
+                package_name="" if described is None else described.package_name,
+                url="" if download is None else download.url,
+                available=False,
+                open_license=download is not None and download.open_license,
+                direct_download=download is not None,
+            )
         found.append(
             GridUsage(
-                name=name,
+                name=read.name,
                 full_name=(
                     str(path)
                     if path is not None
                     else described.full_name
-                    if described is not None and available
+                    if available
                     else ""
                 ),
-                package_name="" if described is None else described.package_name,
-                url="" if described is None else described.url,
+                package_name=described.package_name,
+                url=described.url,
                 available=available,
-                open_license=described is not None and described.open_license,
-                direct_download=(described is not None and described.direct_download),
+                open_license=described.open_license,
+                direct_download=described.direct_download,
             )
         )
     return tuple(found)
@@ -2742,14 +2775,20 @@ def _operation_proj4(operation: CoordinateOperation) -> str:
 
 
 def _installed_grid_path(name: str) -> Path | None:
-    """Where PROJ finds a grid file on disk under the name it uses, if it does."""
+    """Where PROJ finds a grid file on disk, if it does.
+
+    Looked for where PROJ looks: a path PROJ opens as given, there; any other
+    name on PROJ's search path, and then under the other name proj.db gives
+    the file, of the release that replaced it or the one it replaced.
+    """
     fixed = _fixed_path(name)
     if fixed is not None:
         return fixed.absolute() if fixed.is_file() else None
-    for directory in _grid_directories():
-        candidate = Path(directory) / name
-        if candidate.is_file():
-            return candidate
+    for searched in filter(None, (name, other_grid_file_name(name))):
+        for directory in _grid_directories():
+            candidate = Path(directory) / searched
+            if candidate.is_file():
+                return candidate
     return None
 
 

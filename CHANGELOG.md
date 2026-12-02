@@ -40,10 +40,15 @@ All notable changes to this project are documented here. The format follows
   `MissingGridError` names the file to install the same way:
   `us_nga_egm08_25.tif` for `EPSG:3858`, where it could say
   `Und_min2.5x2.5_egm2008_isw=82_WGS84_TideFree`. A grid PROJ does without
-  (`@` before its name) is listed where it is installed, and the grids of
-  each part of a deformation model are listed with its master file and
-  required like it, since PROJ opens them only at a point that falls in
-  them.
+  (`@` before its name) is listed where it is installed, or where PROJ may
+  fetch it and proj.db says where from, and is otherwise neither listed nor
+  held against the transformation. The `nadgrids=` and `geoidgrids=` that
+  any step may name are read like `grids=`, and the grids of each part of a
+  deformation model are listed with its master file and required like it,
+  since PROJ opens them only at a point that falls in them; a part that
+  displaces nothing is skipped, as PROJ skips it. A file is found under the
+  other name proj.db gives it, as PROJ finds it: `conus` is
+  `us_noaa_conus.tif`.
 
 ### Fixed
 

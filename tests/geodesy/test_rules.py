@@ -806,6 +806,47 @@ _BACKWARDS = TransformDirection.INVERSE
             id="the-null-grid-is-no-file",
         ),
         pytest.param(
+            "proj=utm zone=32 geoidgrids=g.tif",
+            _FORWARDS,
+            (("g.tif", True),),
+            id="a-projection-reads-its-geoid-model",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=utm zone=32 nadgrids=@a.tif,null "
+            "geoidgrids=b.tif step proj=hgridshift grids=c.tif",
+            _FORWARDS,
+            (("a.tif", False), ("b.tif", True), ("c.tif", True)),
+            id="any-step-reads-its-datum-shift-and-geoid-model-as-a-grid-list",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=hgridshift grids=c.tif geoidgrids=b.tif "
+            "nadgrids=a.tif",
+            _FORWARDS,
+            (("a.tif", True), ("b.tif", True), ("c.tif", True)),
+            id="before-a-step-run-forwards",
+        ),
+        pytest.param(
+            "proj=pipeline step inv proj=hgridshift grids=c.tif geoidgrids=b.tif "
+            "nadgrids=a.tif",
+            _FORWARDS,
+            (("c.tif", True), ("b.tif", True), ("a.tif", True)),
+            id="after-a-step-run-backwards",
+        ),
+        pytest.param(
+            "proj=pipeline geoidgrids=shared.tif step proj=utm zone=32 "
+            "step proj=helmert x=1 geoidgrids=own.tif",
+            _FORWARDS,
+            (("shared.tif", True), ("own.tif", True)),
+            id="a-step-reads-the-pipelines-geoid-model-where-it-has-none",
+        ),
+        pytest.param(
+            "proj=utm zone=32 geoidgrids=g.tif nadgrids=n.tif "
+            "disable_grid_presence_check",
+            _FORWARDS,
+            (),
+            id="unless-told-not-to-look-for-them",
+        ),
+        pytest.param(
             "proj=pipeline step proj=helmert x=1 step proj=utm zone=31",
             _FORWARDS,
             (),
@@ -1019,7 +1060,8 @@ def test_every_part_of_a_deformation_model_is_read(tmp_path: Path) -> None:
     """PROJ opens a part's grid only once a point falls in it, too late.
 
     So every grid the master file names is reported with it, and one that
-    is not installed is missing before any coordinate is given.
+    is not installed is missing before any coordinate is given. But for a
+    part that displaces nothing, whose grid PROJ never opens.
     """
     master = tmp_path / "model.json"
     master.write_text(
@@ -1027,7 +1069,14 @@ def test_every_part_of_a_deformation_model_is_read(tmp_path: Path) -> None:
             {
                 "components": [
                     {"spatial_model": {"filename": "us_noaa_conus.tif"}},
-                    {"spatial_model": {"filename": "no_such_part.tif"}},
+                    {
+                        "displacement_type": "none",
+                        "spatial_model": {"filename": "never_opened.tif"},
+                    },
+                    {
+                        "displacement_type": "horizontal",
+                        "spatial_model": {"filename": "no_such_part.tif"},
+                    },
                     {"spatial_model": {"filename": "us_noaa_conus.tif"}},
                     {"time_function": {"type": "constant"}},
                 ]
@@ -1060,28 +1109,87 @@ def test_a_deformation_model_lists_its_parts_with_it() -> None:
 
     assert [grid.name for grid in model.grids] == [
         master.name,
-        *dict.fromkeys(part["spatial_model"]["filename"] for part in parts),
+        *dict.fromkeys(
+            part["spatial_model"]["filename"]
+            for part in parts
+            if part.get("displacement_type") != "none"
+        ),
     ]
     assert model.usable == all(grid.available for grid in model.grids)
 
 
-@pytest.mark.parametrize(
-    "pipeline",
-    [
-        pytest.param(None, id="no-pipeline"),
-        pytest.param(
-            "proj=pipeline step proj=hgridshift grids=@optional.tif",
-            id="a-pipeline-that-runs-without-its-grid",
-        ),
-    ],
-)
-def test_where_the_pipeline_names_no_file_what_the_operations_state_stands(
-    pipeline: str | None,
-) -> None:
+def test_where_the_pipeline_names_no_file_what_the_operations_state_stands() -> None:
     stated = (_stated("published.gsb"),)
 
     with _network(False):
-        assert _grids_read(_forwards(pipeline), stated, built=False) == stated
+        assert _grids_read(_forwards(None), stated, built=False) == stated
+
+
+@pytest.mark.parametrize("network", [False, True])
+@pytest.mark.parametrize("built", [False, True])
+def test_a_pipeline_that_reads_only_grids_proj_does_without_needs_none(
+    network: bool, built: bool
+) -> None:
+    """None is installed, nor known to proj.db: PROJ runs on without them.
+
+    What the operations state is no more to the point than with any other
+    pipeline: it is not held against the transformation either.
+    """
+    stated = (_stated("published.gsb"),)
+    pipeline = (
+        "proj=pipeline step proj=hgridshift grids=@no_such_grid.tif "
+        "step proj=vgridshift grids=@no_such_geoid.tif,null multiplier=1"
+    )
+
+    with _network(network):
+        assert _grids_read(_forwards(pipeline), stated, built=built) == ()
+
+
+@pytest.mark.parametrize("network", [False, True])
+def test_a_grid_proj_does_without_is_reported_where_proj_can_fetch_it(
+    network: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With network access PROJ fetches a grid proj.db names a download for.
+
+    Here no grid is on disk. PROJ describes a grid it does without by name
+    alone, so where it comes from is proj.db's word. That PROJ built the
+    pipeline says nothing of such a grid: it builds it without one.
+    """
+    monkeypatch.setattr(
+        "geodetic_engine.geodesy.transformation._grid_directories", lambda: ()
+    )
+    pipeline = "proj=hgridshift grids=@no_such_grid.tif,@us_noaa_conus.tif"
+
+    with _network(network):
+        grids = _grids_read(_forwards(pipeline), (), built=True)
+
+    if not network:
+        assert grids == ()
+        return
+    [grid] = grids
+    assert (grid.name, grid.available, grid.full_name) == (
+        "us_noaa_conus.tif",
+        True,
+        "",
+    )
+    assert grid.url == "https://cdn.proj.org/us_noaa_conus.tif"
+    assert grid.direct_download
+    assert grid.open_license
+
+
+@pytest.mark.parametrize("network", [False, True])
+def test_a_grid_is_found_under_the_other_name_proj_db_gives_it(
+    network: bool,
+) -> None:
+    """PROJ reads ``us_noaa_conus.tif`` for ``conus``, as proj.db says to."""
+    pipeline = "proj=hgridshift grids=conus"
+    assert Transformer.from_pipeline(pipeline).transform(-100, 40) != (-100, 40)
+
+    with _network(network):
+        [grid] = _grids_read(_forwards(pipeline), (), built=False)
+
+    assert (grid.name, grid.available) == ("conus", True)
+    assert Path(grid.full_name).name == "us_noaa_conus.tif"
 
 
 def _run_without_grids(
