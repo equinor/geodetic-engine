@@ -79,9 +79,11 @@ Cause
 
 What the package does
 : Before running a pipeline from a vertical source, it checks whether the
-  first step that touches the horizontal pair swaps it. If so, it transposes
-  the values first, and adds the swap to the reported `pipeline` so that
-  replaying it reproduces the result.
+  first step that runs and touches the horizontal pair swaps it. If so, it
+  transposes the values first, and adds the swap to the reported `pipeline`
+  so that replaying it reproduces the result. A step PROJ leaves out in the
+  direction the pipeline runs (`omit_fwd`, `omit_inv`) does not count, and
+  nor does one that only holds or restores the height.
 
 Code
 : `_steps_as_run`, `_swaps_horizontal`, `_order_horizontal_for_pipeline` and

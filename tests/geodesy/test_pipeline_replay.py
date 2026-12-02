@@ -33,8 +33,9 @@ from geodetic_engine.geodesy import (
     available_operations,
     transform,
 )
+from geodetic_engine.geodesy._pipeline_opt import format_pipeline
 from geodetic_engine.geodesy.operation import OperationRoute
-from geodetic_engine.geodesy.transformation import _Pipeline
+from geodetic_engine.geodesy.transformation import _composed_steps, _Pipeline
 
 ED50 = "EPSG:4230"
 WGS84 = "EPSG:4326"
@@ -327,6 +328,10 @@ _TO_RADIANS = "+step +proj=unitconvert +xy_in=deg +xy_out=rad"
 _TO_DEGREES = "+step +proj=unitconvert +xy_in=rad +xy_out=deg"
 _SWAP = "+step +proj=axisswap +order=2,1"
 _FEET = "+step +proj=unitconvert +z_in=ft +z_out=m"
+_SWAP_LEFT_OUT_FORWARDS = "+step +omit_fwd +proj=axisswap +order=2,1"
+_SWAP_LEFT_OUT_BACKWARDS = "+step +omit_inv +proj=axisswap +order=2,1"
+_HOLD_HEIGHT = "+step +proj=push +v_3"
+_RESTORE_HEIGHT = "+step +proj=pop +v_3"
 
 
 @pytest.mark.parametrize(
@@ -383,4 +388,71 @@ def test_the_first_step_is_read_of_a_pipeline_with_parameters_of_its_own(
     )
 
     assert pipeline.text is None
+    assert pipeline.reads_declared_horizontal is northing_first
+
+
+@pytest.mark.parametrize(
+    ("steps", "direction", "northing_first"),
+    [
+        pytest.param(
+            f"{_FEET} {_SWAP_LEFT_OUT_FORWARDS} {_TO_RADIANS} {_GEOID} {_TO_DEGREES}",
+            TransformDirection.FORWARD,
+            False,
+            id="a-swap-left-out-forwards",
+        ),
+        pytest.param(
+            f"{_TO_RADIANS} {_GEOID} {_TO_DEGREES} {_SWAP_LEFT_OUT_FORWARDS}",
+            TransformDirection.INVERSE,
+            True,
+            id="a-swap-left-out-forwards-run-backwards",
+        ),
+        pytest.param(
+            f"{_TO_RADIANS} {_GEOID} {_TO_DEGREES} {_SWAP_LEFT_OUT_BACKWARDS}",
+            TransformDirection.INVERSE,
+            False,
+            id="a-swap-left-out-backwards-run-backwards",
+        ),
+        pytest.param(
+            f"{_HOLD_HEIGHT} {_SWAP} {_TO_RADIANS} {_GEOID} {_TO_DEGREES} "
+            f"{_RESTORE_HEIGHT}",
+            TransformDirection.FORWARD,
+            True,
+            id="a-swap-after-the-height-is-held",
+        ),
+    ],
+)
+@pytest.mark.parametrize("compiled", [False, True], ids=["as-built", "compiled"])
+def test_only_a_step_that_runs_can_swap_the_position(
+    steps: str,
+    direction: TransformDirection,
+    northing_first: bool,
+    compiled: bool,
+) -> None:
+    """PROJ workaround, see ``_order_horizontal_for_pipeline``.
+
+    A step PROJ leaves out in the direction its pipeline runs swaps nothing,
+    and one that only holds or restores the height hands the position on.
+    A swap left out was taken for the first step to read the position, which
+    was then transposed for a pipeline reading it as given: a geoid read at
+    the wrong point.
+    """
+    transformer = Transformer.from_pipeline(f"+proj=pipeline {steps}")
+    pipeline = _Pipeline(
+        steps=((transformer, direction),),
+        core=transformer,
+        route=OperationRoute.CHAINED,
+    )
+    if compiled:
+        flat = _composed_steps(pipeline.executed)
+        assert flat is not None
+        text = format_pipeline(flat)
+        built = Transformer.from_pipeline(text)
+        pipeline = _Pipeline(
+            steps=((built, TransformDirection.FORWARD),),
+            core=built,
+            route=OperationRoute.CHAINED,
+            compiled=built,
+            pipeline_text=text,
+        )
+
     assert pipeline.reads_declared_horizontal is northing_first

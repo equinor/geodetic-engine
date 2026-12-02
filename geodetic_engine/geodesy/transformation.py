@@ -122,6 +122,12 @@ _MAX_COORDINATE_VALUES = 3
 # with a value, so it can be added or removed by name.
 _INVERSE_FLAG = "inv"
 
+# PROJ's flag for leaving a step out of a pipeline run forwards.
+_OMITTED_FORWARDS = "omit_fwd"
+
+# The registers ``push`` and ``pop`` name for the first two components.
+_HORIZONTAL_REGISTERS = frozenset({"v_1", "v_2"})
+
 # How PROJ words a grid it cannot open while building a pipeline step. The
 # message names the step, never the file.
 _MISSING_FILE_MARKER = "File not found or invalid"
@@ -291,7 +297,14 @@ class _Pipeline:
             if self.pipeline_text is not None
             else _steps_as_run(self.executed)
         )
-        entry = next((step for step in steps if not _passes_horizontal(step)), None)
+        entry = next(
+            (
+                step
+                for step in steps
+                if _runs_forwards(step) and not _passes_horizontal(step)
+            ),
+            None,
+        )
         return entry is not None and _swaps_horizontal(entry)
 
 
@@ -3107,6 +3120,11 @@ def _swaps_horizontal(step: str) -> bool:
     return _horizontal_order(step) == ["2", "1"]
 
 
+def _runs_forwards(step: str) -> bool:
+    """Whether a PROJ step runs when its pipeline runs forwards."""
+    return _OMITTED_FORWARDS not in _pipeline_opt.split_tokens(step)
+
+
 def _passes_horizontal(step: str) -> bool:
     """Whether a PROJ step hands the first two components on unchanged."""
     tokens = _pipeline_opt.split_tokens(step)
@@ -3114,6 +3132,8 @@ def _passes_horizontal(step: str) -> bool:
         return True
     if "proj=unitconvert" in tokens:
         return not any(token.startswith(("xy_in=", "xy_out=")) for token in tokens)
+    if "proj=push" in tokens or "proj=pop" in tokens:
+        return not _HORIZONTAL_REGISTERS.intersection(tokens)
     return _horizontal_order(step) == ["1", "2"]
 
 

@@ -86,6 +86,11 @@ All notable changes to this project are documented here. The format follows
 - `Transformation` from a bound CRS to a datum PROJ offers several
   candidates for, with no operation named, raises `AmbiguousOperationError`
   and no longer `TypeError`.
+- From a vertical CRS, the position given with a height is transposed for
+  PROJ only where the first step to read it swaps it. A swap PROJ leaves out
+  in the direction the pipeline runs was taken for that step, and a step
+  holding the height for one reading the position, so a geoid could be read
+  at the transposed point, or not where it should have been.
 
 ## 0.3.2 - 2026-12-01
 
