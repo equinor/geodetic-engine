@@ -54,9 +54,11 @@ All notable changes to this project are documented here. The format follows
   `available_operations` lists it as usable, and it is accepted as
   `operation=`, which refused it as offered by no candidate.
 - A transformation reading a grid file with a space in its name is no
-  longer refused for a grid that is not installed: `my grid.tif` was looked
-  for as `my`. A triangulation, which a `tinshift` step names with `file=`,
-  is looked for like a grid.
+  longer refused for a grid that is not installed (`my grid.tif` was looked
+  for as `my`), and its reported `result.pipeline` keeps the quotes so it
+  replays cleanly (both standalone and in composed horizontal+vertical
+  chains). A triangulation, which a `tinshift` step names with `file=`,
+  is checked as a single literal path.
 - `Transformation` from a bound CRS to a datum PROJ offers several
   candidates for, with no operation named, raises `AmbiguousOperationError`
   and no longer `TypeError`.

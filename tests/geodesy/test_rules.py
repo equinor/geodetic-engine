@@ -32,6 +32,7 @@ from geodetic_engine.geodesy import (
     BallparkTransformationError,
     CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
+    GridUsage,
     MissingCoordinateEpochError,
     MissingGridError,
     OperationNotAvailableError,
@@ -567,6 +568,26 @@ def test_a_pipeline_proj_cannot_open_still_names_its_grids() -> None:
             id="tinshift-takes-its-file-from-file",
         ),
         pytest.param(
+            "proj=pipeline step proj=tinshift file=regional,2026.json",
+            {"regional,2026.json"},
+            id="tinshift-file-is-one-literal-path-not-a-comma-list",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=tinshift file=@leading.json",
+            {"@leading.json"},
+            id="tinshift-file-with-leading-at-is-still-required",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=tinshift file=null",
+            {"null"},
+            id="tinshift-file-named-null-is-still-a-path",
+        ),
+        pytest.param(
+            'proj=pipeline step proj=tinshift file="my region, 2026.json"',
+            {"my region, 2026.json"},
+            id="tinshift-quoted-file-keeps-spaces-and-commas",
+        ),
+        pytest.param(
             "proj=pipeline step proj=hgridshift grids=a.tif,null",
             {"a.tif"},
             id="the-null-grid-is-no-file",
@@ -597,6 +618,31 @@ def test_a_missing_triangulation_is_missing_like_a_grid() -> None:
     assert [(grid.name, grid.available) for grid in grids] == [
         ("no_such_triangulation.json", False)
     ]
+
+
+def test_installed_renamed_grid_is_retained_beside_a_missing_grid() -> None:
+    """Dropping unused legacy names must not drop the installed file they map to."""
+    registry_grids = (
+        GridUsage("conus.las", "", "", "", False, False, False),
+        GridUsage("conus.los", "", "", "", False, False, False),
+        GridUsage("missing_vertical.tif", "", "", "", False, False, False),
+    )
+    pipeline = (
+        "+proj=pipeline +step +proj=hgridshift +grids=us_noaa_conus.tif "
+        "+step +proj=vgridshift +grids=missing_vertical.tif"
+    )
+
+    with patch(
+        "geodetic_engine.geodesy.transformation.is_network_enabled",
+        return_value=False,
+    ):
+        confirmed = _confirm_installed(registry_grids, pipeline)
+
+    assert [(grid.name, grid.available) for grid in confirmed] == [
+        ("missing_vertical.tif", False),
+        ("us_noaa_conus.tif", True),
+    ]
+    assert confirmed[1].full_name.endswith("us_noaa_conus.tif")
 
 
 def _run_without_grids(
@@ -707,37 +753,66 @@ def test_a_grid_file_with_a_space_in_its_name_is_found(tmp_path: Path) -> None:
 
     Read from that description, ``my conus copy.tif`` is a grid named ``my``,
     which is not installed, and a transformation that runs was refused for
-    it. PROJ's export of the pipeline keeps the quotes.
+    it. PROJ's export of the pipeline keeps the quotes, both for grid
+    validation and for replaying the reported pipeline (standalone or in a
+    composed horizontal+vertical chain).
     """
     script = (
         "import json, warnings\n"
-        "from pyproj import CRS\n"
+        "from pyproj import CRS, Transformer\n"
         "from pyproj.crs import CoordinateOperation\n"
-        "from geodetic_engine.geodesy import Transformation\n"
+        "from geodetic_engine.geodesy import (\n"
+        "    CoordinateReferenceSystem, Transformation, combined)\n"
+        "from geodetic_engine.geodesy._crs_tools import compound\n"
         "warnings.simplefilter('ignore')\n"
         "stated = CoordinateOperation.from_json_dict({\n"
         "    'type': 'Transformation',\n"
-        "    'name': 'NAD27 to NAD83 by a grid with a space in its name',\n"
+        "    'name': 'NAD27 to WGS 84 by a grid with a space in its name',\n"
         "    'source_crs': CRS.from_epsg(4267).to_json_dict(),\n"
-        "    'target_crs': CRS.from_epsg(4269).to_json_dict(),\n"
+        "    'target_crs': CRS.from_epsg(4326).to_json_dict(),\n"
         "    'method': {'name': 'NTv2',\n"
         "               'id': {'authority': 'EPSG', 'code': 9615}},\n"
         "    'parameters': [{\n"
         "        'name': 'Latitude and longitude difference file',\n"
         "        'value': 'my conus copy.tif',\n"
         "        'id': {'authority': 'EPSG', 'code': 8656}}]})\n"
-        "found = Transformation('EPSG:4267', 'EPSG:4269', operation=stated)\n"
+        "found = Transformation('EPSG:4267', 'EPSG:4326', operation=stated)\n"
+        "result = found.transform([(-95.0, 30.0)])\n"
+        "replayed = Transformer.from_pipeline(result.pipeline).transform(-95.0, 30.0)\n"
+        "wgs_egm = compound(\n"
+        "    CoordinateReferenceSystem.from_user_input('EPSG:4326'),\n"
+        "    CoordinateReferenceSystem.from_user_input('EPSG:3855'))\n"
+        "nad27_3d = CRS.from_epsg(4267).to_3d()\n"
+        "chained = Transformation(\n"
+        "    nad27_3d, wgs_egm, operation=combined(stated, 'EPSG:3858'))\n"
+        "chained_res = chained.transform([(-95.0, 30.0, 100.0)])\n"
+        "chained_replayed = Transformer.from_pipeline(chained_res.pipeline).transform(\n"
+        "    -95.0, 30.0, 100.0)\n"
         "print(json.dumps({\n"
         "    'grids': [(g.name, g.available) for g in found.grids],\n"
-        "    'moved': found.transform([(-95.0, 30.0)]).coordinates[0]}))\n"
+        "    'moved': result.coordinates[0],\n"
+        "    'replayed': replayed,\n"
+        "    'pipeline': result.pipeline,\n"
+        "    'chained_moved': chained_res.coordinates[0],\n"
+        "    'chained_replayed': chained_replayed,\n"
+        "    'chained_pipeline': chained_res.pipeline}))\n"
     )
 
     found = _run_without_grids(
-        tmp_path, script, keeping={"my conus copy.tif": "us_noaa_conus.tif"}
+        tmp_path,
+        script,
+        keeping={
+            "my conus copy.tif": "us_noaa_conus.tif",
+            "us_nga_egm08_25.tif": "us_nga_egm08_25.tif",
+        },
     )
 
     assert found["grids"] == [["my conus copy.tif", True]]
+    assert 'grids="my conus copy.tif"' in found["pipeline"]
     assert found["moved"] == pytest.approx((-95.00020486, 30.00021830), abs=1e-8)
+    assert found["replayed"] == pytest.approx(found["moved"], abs=1e-12)
+    assert 'grids="my conus copy.tif"' in found["chained_pipeline"]
+    assert found["chained_replayed"] == pytest.approx(found["chained_moved"], abs=1e-12)
 
 
 @pytest.fixture(scope="module")
@@ -959,6 +1034,49 @@ def test_a_candidate_withheld_over_a_published_grid_name_is_usable() -> None:
         named.transform([(-95.0, 30.0)]).coordinates
         == Transformation(nad83, nad27).transform([(-95.0, 30.0)]).coordinates
     )
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_multi_candidate_bound_crs_with_renamed_grid_recovers_all_usable() -> None:
+    """Every working candidate of a bound CRS with a renamed grid is usable.
+
+    ``TransformerGroup`` withholds every candidate for ``nad27 -> EPSG:4152``
+    and ``agd66 -> EPSG:4326`` over their published grid names, and
+    ``Transformer.from_crs`` cannot build multi-candidate pairs outright.
+    Substituting the bound CRS's resolved pipeline lets every working
+    candidate be built, reported with all its grids, and passed as
+    ``operation=``.
+    """
+    nad27 = BoundCRS(
+        CRS.from_epsg(4267),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 15851),
+    )
+    harn_candidates = available_operations(nad27, "EPSG:4152", authority="EPSG")
+    harn_usable = [c for c in harn_candidates if c.usable]
+    assert len(harn_usable) >= 2
+    for candidate in harn_usable:
+        assert all(grid.available for grid in candidate.grids)
+        tfm = Transformation(nad27, "EPSG:4152", operation=candidate)
+        result = tfm.transform([(-95.0, 30.0)])
+        assert result.pipeline is not None
+        assert Transformer.from_pipeline(result.pipeline).transform(
+            -95.0, 30.0
+        ) == pytest.approx(result.coordinates[0], abs=1e-12)
+
+    agd66 = BoundCRS(
+        CRS.from_epsg(4202),
+        CRS.from_epsg(4283),
+        CoordinateOperation.from_authority("EPSG", 1803),
+    )
+    gda_candidates = available_operations(agd66, "EPSG:4326", authority="EPSG")
+    with_both_grids = next(c for c in gda_candidates if "GDA94 to WGS 84 (3)" in c.name)
+    assert with_both_grids.usable
+    assert {g.name for g in with_both_grids.grids} == {
+        "au_icsm_A66_National_13_09_01.tif",
+        "au_icsm_GDA94_GDA2020_conformal_and_distortion.tif",
+    }
+    assert all(g.available for g in with_both_grids.grids)
 
 
 @pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")

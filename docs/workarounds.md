@@ -359,18 +359,18 @@ What the package does
   enabled a file may be fetched on demand, so its absence is then not held
   against it. A candidate of
   {func}`~geodetic_engine.geodesy.available_operations` is judged the same
-  way. One PROJ reports as not instantiable over a published name, as
-  between two CRSs bound by `EPSG:1188` and `EPSG:15851`, is built outright
-  and, where that succeeds and is confirmed to be the same operations,
-  listed as usable and accepted as `operation=`. The catalog does not ask
+  way. Candidates PROJ reports as not instantiable over a published name, as
+  with a bound CRS carrying `EPSG:15851`, are recovered either outright or by
+  substituting the bound CRS's resolved pipeline into `TransformerGroup`, and
+  are listed as usable and accepted as `operation=`. The catalog does not ask
   PROJ about a registered operation
   either: `OperationEntry.grids()` and the `grids_available` filter map each
   name the database states to PROJ's file through `grid_alternatives`, and
   look for that file on disk the same way.
 
 Code
-: `_confirm_installed`, `_installed_grid`, `_exported`, `_built_outright`
-  and `_stated_transformer` in
+: `_confirm_installed`, `_installed_grid`, `_exported`, `_built_outright`,
+  `_substitute_bound_grids`, `_recover_withheld` and `_stated_transformer` in
   `geodetic_engine/geodesy/transformation.py`; `usages` and `availability`
   in `geodetic_engine/catalog/_grids.py`.
 
