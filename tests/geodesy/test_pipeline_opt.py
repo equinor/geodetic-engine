@@ -242,7 +242,7 @@ def test_fused_compound_candidates_pass_fully_requested() -> None:
         CoordinateReferenceSystem.from_user_input("EPSG:25831"),
         CoordinateReferenceSystem.from_user_input("EPSG:5730"),
     )
-    result = Transformation(src, tgt, operation=["EPSG:5661", "EPSG:5429"]).transform(
+    result = Transformation(src, tgt, operation="EPSG:5661+EPSG:5429").transform(
         (430600.0, 4582300.0, 12.0)
     )
     assert result.coordinates[0] == pytest.approx(

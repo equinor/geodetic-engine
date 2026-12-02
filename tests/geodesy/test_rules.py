@@ -232,10 +232,10 @@ def test_two_operations_fused_into_one_step_can_both_be_named() -> None:
     PROJ fuses the two into one unidentified step, joining their names with
     " + ", since the compound target only needs each to touch part of it.
     Naming only one would leave the other chosen without being asked for, so
-    ``operation=`` accepts a sequence naming every operation involved.
+    ``operation=`` names both, joined with ``+``.
     """
     transformation = Transformation(
-        "EPSG:4979", "EPSG:6172", operation=["EPSG:11028", "EPSG:11559"]
+        "EPSG:4979", "EPSG:6172", operation="EPSG:11028+EPSG:11559"
     )
     assert transformation.operation.requested == "EPSG:11028 + EPSG:11559"
 
@@ -249,7 +249,7 @@ def test_two_operations_fused_into_one_step_can_both_be_named() -> None:
 
 def test_two_operations_fused_into_one_step_round_trip_in_reverse() -> None:
     transformation = Transformation(
-        "EPSG:6172", "EPSG:4979", operation=["EPSG:11028", "EPSG:11559"]
+        "EPSG:6172", "EPSG:4979", operation="EPSG:11028+EPSG:11559"
     )
     lon, lat, height = transformation.transform(
         (605606.253, 7052523.904, 61.742)

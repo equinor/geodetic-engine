@@ -186,13 +186,9 @@ def test_trailing_ensemble_to_realisation_bridge_is_refused() -> None:
         CoordinateReferenceSystem.from_user_input("EPSG:5730"),
     )
     with pytest.raises(OperationNotAvailableError):
-        Transformation(
-            ed50_alicante, etrf2000_evrf, operation=["EPSG:5661", "EPSG:5429"]
-        )
+        Transformation(ed50_alicante, etrf2000_evrf, operation="EPSG:5661+EPSG:5429")
     with pytest.raises(OperationNotAvailableError):
-        Transformation(
-            etrf2000_evrf, ed50_alicante, operation=["EPSG:5661", "EPSG:5429"]
-        )
+        Transformation(etrf2000_evrf, ed50_alicante, operation="EPSG:5661+EPSG:5429")
 
 
 def test_proj_still_turns_a_datum_ensemble_into_a_datum() -> None:

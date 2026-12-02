@@ -78,7 +78,7 @@ under `operation.parts`.
 ```{code-cell} python
 both = transform(
     "EPSG:7405", "EPSG:4937", (530000.0, 180000.0, 20.0),
-    operation=["EPSG:11509", "EPSG:11879"],
+    operation="EPSG:11509+EPSG:11879",
 )
 for part in both.operation.parts:
     print(part.authority_code, "|", part.name, "|", part.execution_direction.name)

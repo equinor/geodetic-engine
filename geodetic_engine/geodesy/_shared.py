@@ -12,11 +12,9 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from pyproj.crs import CoordinateOperation
-
 from geodetic_engine._referencing.database import database_identity
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
-from geodetic_engine.geodesy.operation import StatedOperation, operation_references
+from geodetic_engine.geodesy.operation import operation_references, states_an_operation
 from geodetic_engine.geodesy.transformation import Transformation
 
 
@@ -37,10 +35,7 @@ def shared_transformation(
         kept, so it is raised again the next time.
     """
     references = () if operation is None else operation_references(operation)
-    if any(
-        isinstance(reference, StatedOperation | CoordinateOperation)
-        for reference in references
-    ):
+    if any(states_an_operation(reference) for reference in references):
         return Transformation(source, target, references)
     key = (
         source.definition,

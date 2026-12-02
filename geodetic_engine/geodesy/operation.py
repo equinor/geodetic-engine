@@ -703,7 +703,137 @@ class StatedOperation(Protocol):
 type AnyOperationReference = (
     str | int | OperationReference | StatedOperation | CoordinateOperation
 )
-_REFERENCE_TYPES = (str, int, OperationCandidate, StatedOperation, CoordinateOperation)
+
+
+@dataclass(frozen=True, slots=True)
+class CombinedOperation:
+    """A horizontal operation and a vertical one, to be applied together.
+
+    What ``"EPSG:5661+EPSG:5429"`` writes as text, for operations text cannot
+    name. Build one with :func:`combined`.
+
+    Attributes:
+        horizontal: The horizontal operation, or a chain of them.
+        vertical: The vertical operation, or a chain of them.
+    """
+
+    horizontal: tuple[AnyOperationReference, ...]
+    vertical: tuple[AnyOperationReference, ...]
+
+
+def combined(
+    horizontal: AnyOperationReference | Iterable[AnyOperationReference],
+    vertical: AnyOperationReference | Iterable[AnyOperationReference],
+) -> CombinedOperation:
+    """Give a horizontal operation and a vertical one, to be applied together.
+
+    The ``+`` of ``"EPSG:5661+EPSG:5429"``, for an operation that is not
+    written as a code: a :class:`pyproj.crs.CoordinateOperation`, an OSDU
+    persistableReference payload, an operation name or an
+    :class:`OperationCandidate`.
+
+    Args:
+        horizontal: The horizontal operation, or a list of them to chain.
+        vertical: The vertical operation, or a list of them to chain.
+
+    Returns:
+        Both, to pass as ``operation=``. That the first is horizontal and the
+        second vertical is checked when the transformation is resolved.
+
+    Raises:
+        TypeError: If either side holds something that names no operation,
+            or a combination itself.
+        ValueError: If either side is empty.
+
+    Example:
+        >>> from pyproj.crs import CoordinateOperation
+        >>> both = combined("EPSG:1133", CoordinateOperation.from_epsg(3858))
+        >>> both.horizontal
+        ('EPSG:1133',)
+    """
+    return CombinedOperation(_side(horizontal, _HORIZONTAL), _side(vertical, _VERTICAL))
+
+
+def _side(
+    references: AnyOperationReference | Iterable[AnyOperationReference], kind: str
+) -> tuple[AnyOperationReference, ...]:
+    side: list[AnyOperationReference] = []
+    for item in operation_references(references):
+        if isinstance(item, CombinedOperation):
+            raise TypeError(f"the {kind} operation cannot itself be a combination")
+        side.append(item)
+    if not side:
+        raise ValueError(f"no {kind} operation was given")
+    return tuple(side)
+
+
+_REFERENCE_TYPES = (
+    str,
+    int,
+    OperationCandidate,
+    StatedOperation,
+    CoordinateOperation,
+    CombinedOperation,
+)
+
+# An authority code written as such, AUTH:CODE, with nothing a name has.
+_AUTHORITY_CODE = re.compile(r"^[A-Za-z][\w.-]*:[\w.-]+$")
+
+_HORIZONTAL = "horizontal"
+_VERTICAL = "vertical"
+# An operation with a compound CRS at either end changes both at once.
+_BOTH = "both"
+
+
+def _written_sides(text: str) -> tuple[tuple[str, ...], ...] | None:
+    """The operations a text names with ``+`` and ``[...]``, side by side.
+
+    ``"EPSG:5661+EPSG:5429"`` has two sides, the horizontal and the vertical
+    operation; ``"[EPSG:1147,EPSG:1146]"`` one, a chain of two. A bare number
+    takes the authority of the code before it, as in the compound CRS code
+    ``"EPSG:23031+5782"``.
+
+    Returns:
+        Each side's codes, or None when the text is not written that way and
+        is one reference: an operation name may hold " + " itself, and a PROJ
+        string, WKT or a payload hold both ``+`` and brackets.
+
+    Raises:
+        ValueError: If ``+`` or ``,`` leaves an empty place between codes.
+    """
+    stripped = text.strip()
+    if "+" not in stripped and not stripped.startswith("["):
+        return None
+    sides: list[tuple[str, ...]] = []
+    authority = "EPSG"
+    empty = False
+    for side in stripped.split("+"):
+        side = side.strip()
+        listed = side.startswith("[") and side.endswith("]")
+        codes: list[str] = []
+        for item in side[1:-1].split(",") if listed else (side,):
+            item = item.strip()
+            if not item:
+                empty = True
+            elif item.isdigit():
+                codes.append(f"{authority}:{item}")
+            elif _AUTHORITY_CODE.match(item):
+                codes.append(item)
+                authority = item.partition(":")[0]
+            elif parse_osdu_id(item) is not None or (
+                item.lower().startswith(_URN_PREFIX) and " " not in item
+            ):
+                codes.append(item)
+            else:
+                return None
+        sides.append(tuple(codes))
+    if empty:
+        raise ValueError(
+            f"{text!r} leaves an operation out: '+' joins a horizontal and a "
+            "vertical operation, as in 'EPSG:5661+EPSG:5429', and ',' the "
+            "operations of a chain, as in '[EPSG:1147,EPSG:1146]'"
+        )
+    return tuple(sides)
 
 
 def _stated_operation(payload: str) -> CoordinateOperation:
@@ -891,6 +1021,15 @@ class OperationRequest:
             )
 
         text = reference.strip()
+        sides = _written_sides(text)
+        if sides is not None:
+            codes = [code for side in sides for code in side]
+            if len(codes) > 1:
+                raise ValueError(
+                    f"{text!r} names {len(codes)} operations, so it cannot be "
+                    "parsed as one request; pass it to parse_operations() instead"
+                )
+            text = codes[0]
         if (osdu := parse_osdu_id(text)) is not None:
             # Before payloads, which a {{NAMESPACE}} placeholder would resemble,
             # and before the AUTH:CODE split below, which would read the data
@@ -996,20 +1135,31 @@ class OperationRequest:
 
 
 def parse_operations(
-    reference: AnyOperationReference | Iterable[AnyOperationReference],
+    reference: AnyOperationReference
+    | CombinedOperation
+    | Iterable[AnyOperationReference | CombinedOperation],
 ) -> tuple[OperationRequest, ...]:
     """Parse one operation reference, or several, into requests.
 
     More than one is for the case where a single request cannot name the whole
-    operation: a compound target CRS needing a horizontal and a vertical
-    operation both pinned down, or a candidate that chains two datum
-    transformations to span the pair. PROJ fuses such pipelines into one
-    unidentified step, so naming just one part would leave the rest chosen
-    silently.
+    operation: a compound CRS needing a horizontal and a vertical operation
+    both pinned down, or a chain of two datum transformations to span the
+    pair. PROJ fuses such pipelines into one unidentified step, so naming
+    just one part would leave the rest chosen silently.
 
-    Several are a set, not a sequence: each request is later checked for
-    independently against whatever pipeline PROJ built, so the order they
-    are given in here does not affect which pipeline is accepted.
+    A horizontal and a vertical operation are joined with ``+``, horizontal
+    first, as a compound CRS code joins its two CRSs: ``"EPSG:5661+EPSG:5429"``,
+    or ``"EPSG:5661+5429"`` with the authority given once. Everything after
+    the first ``+`` is vertical, so ``"EPSG:1568+EPSG:9312+EPSG:7840"`` chains
+    two vertical operations. Operations that are not codes are joined with
+    :func:`combined` instead.
+
+    A list, or ``[...]`` in text, chains operations of one kind, as
+    ``["EPSG:1147", "EPSG:1146"]`` does the two Helmerts of ``EPSG:8047``;
+    ``"[EPSG:1133,EPSG:1149]+EPSG:3858"`` chains on one side of ``+``. A
+    chain is a set, not a sequence: each request is later checked for
+    independently against whatever pipeline PROJ built, so the order its
+    operations are given in does not affect which pipeline is accepted.
 
     Args:
         reference: A single operation reference, or an iterable of them (a
@@ -1020,25 +1170,176 @@ def parse_operations(
             which is applied as stated rather than looked up.
 
     Returns:
-        One parsed request per reference, in the order given, with a chained
-        candidate expanded into one request per step.
+        One parsed request per operation, horizontal before vertical and
+        otherwise in the order given, with a chained candidate expanded into
+        one request per step.
 
     Raises:
         TypeError: If a reference is of a type that names no operation.
+        ValueError: If a vertical operation is given as the horizontal one or
+            the other way round, an operation that changes both is given as
+            either, a list mixes horizontal and vertical operations, or a
+            combination is given in a list.
 
     Example:
-        >>> [r.text for r in parse_operations(["EPSG:11028", "EPSG:9484"])]
+        >>> [r.text for r in parse_operations("EPSG:11028+EPSG:9484")]
         ['EPSG:11028', 'EPSG:9484']
+        >>> [r.text for r in parse_operations(["EPSG:1147", "EPSG:1146"])]
+        ['EPSG:1147', 'EPSG:1146']
     """
-    requests: list[OperationRequest] = []
-    for item in operation_references(reference):
-        if isinstance(item, CoordinateOperation):
-            requests.append(OperationRequest.stated(item))
-        elif isinstance(item, OperationCandidate):
-            requests.extend(OperationRequest.parse(text) for text in item.references)
+    items = operation_references(reference)
+    whole = _combination(items)
+    if whole is None:
+        parsed = _parsed(items)
+        if len(parsed) > 1:
+            _require_one_kind(parsed)
+    else:
+        horizontal, vertical = _parsed(whole.horizontal), _parsed(whole.vertical)
+        _require_kind(horizontal, _HORIZONTAL)
+        _require_kind(vertical, _VERTICAL)
+        parsed = horizontal + vertical
+    return tuple(request for _, requests in parsed for request in requests)
+
+
+# One reference as given, with the requests it parsed into.
+type _Parsed = list[tuple[AnyOperationReference, tuple[OperationRequest, ...]]]
+
+
+def _combination(
+    items: tuple[AnyOperationReference | CombinedOperation, ...],
+) -> CombinedOperation | None:
+    """The horizontal and vertical operations given together, if they were."""
+    for item in items:
+        if isinstance(item, str):
+            sides = _written_sides(item)
+            if sides is None or len(sides) == 1:
+                continue
+            found = CombinedOperation(
+                sides[0], tuple(code for side in sides[1:] for code in side)
+            )
+        elif isinstance(item, CombinedOperation):
+            found = item
         else:
-            requests.append(OperationRequest.parse(item))
-    return tuple(requests)
+            continue
+        if len(items) > 1:
+            raise ValueError(
+                "a horizontal and a vertical operation combined are given on "
+                "their own, not in a list: chain operations of one kind in a "
+                "list, on either side of '+'"
+            )
+        return found
+    return None
+
+
+def _parsed(items: Iterable[AnyOperationReference | CombinedOperation]) -> _Parsed:
+    """Parse each reference, expanding a chain written as ``[...]``."""
+    parsed: _Parsed = []
+    for item in items:
+        if isinstance(item, CombinedOperation) or (
+            isinstance(item, str) and len(_written_sides(item) or ()) > 1
+        ):
+            raise ValueError(
+                "a horizontal and a vertical operation combined cannot be one "
+                "side of another combination"
+            )
+        if isinstance(item, CoordinateOperation):
+            parsed.append((item, (OperationRequest.stated(item),)))
+        elif isinstance(item, OperationCandidate):
+            parsed.append(
+                (item, tuple(OperationRequest.parse(text) for text in item.references))
+            )
+        elif isinstance(item, str) and (sides := _written_sides(item)) is not None:
+            parsed.extend((code, (OperationRequest.parse(code),)) for code in sides[0])
+        else:
+            parsed.append((item, (OperationRequest.parse(item),)))
+    return parsed
+
+
+def _require_kind(parsed: _Parsed, expected: str) -> None:
+    """Refuse an operation given on the wrong side of ``+``."""
+    for item, requests in parsed:
+        kind = _kind(item, requests)
+        if kind is None or kind == expected:
+            continue
+        shown = _shown(item, requests)
+        if kind == _BOTH:
+            raise ValueError(
+                f"{shown} operates between a compound CRS and another, changing "
+                f"the horizontal position and the height at once, so it is not "
+                f"the {expected} operation of a combination; give it on its own"
+            )
+        raise ValueError(
+            f"{shown} is a {kind} operation, given as the {expected} one: the "
+            "horizontal operation comes first and the vertical after '+', as "
+            "in 'EPSG:5661+EPSG:5429'"
+        )
+
+
+def _require_one_kind(parsed: _Parsed) -> None:
+    """Refuse a list mixing horizontal and vertical operations."""
+    first: dict[str, str] = {}
+    for item, requests in parsed:
+        kind = _kind(item, requests)
+        if kind in (_HORIZONTAL, _VERTICAL):
+            first.setdefault(kind, _shown(item, requests))
+    if len(first) > 1:
+        joined = f"{first[_HORIZONTAL]}+{first[_VERTICAL]}"
+        if _written_sides(joined) is None:  # not both codes
+            joined = "EPSG:5661+EPSG:5429"
+        raise ValueError(
+            f"{first[_HORIZONTAL]} is a horizontal operation and "
+            f"{first[_VERTICAL]} a vertical one, but a list chains operations "
+            "of one kind: join a horizontal and a vertical operation with "
+            f"'+', as in '{joined}', or with combined()"
+        )
+
+
+def _shown(item: AnyOperationReference, requests: tuple[OperationRequest, ...]) -> str:
+    """A reference as an error message names it."""
+    if isinstance(item, OperationCandidate):
+        return item.authority_code or item.name
+    return requests[0].text
+
+
+def _kind(
+    item: AnyOperationReference, requests: tuple[OperationRequest, ...]
+) -> str | None:
+    """Whether an operation is horizontal, vertical or both, from its CRSs.
+
+    Vertical when either end is a vertical CRS, as for a geoid model between
+    a geographic 3D CRS and a height. None when it cannot be told, which
+    leaves the refusal, if any, to resolving it.
+    """
+    definition: dict[str, Any] | None = None
+    if isinstance(item, OperationCandidate):
+        definition = json.loads(item.projjson) if item.projjson else None
+    elif len(requests) == 1:
+        definition = _definition_of(requests[0])
+    if definition is None:
+        return None
+    ends = [
+        str((definition.get(end) or {}).get("type", ""))
+        for end in ("source_crs", "target_crs")
+    ]
+    if not all(ends):
+        return None
+    if any("Compound" in end for end in ends):
+        return _BOTH
+    return _VERTICAL if any("Vertical" in end for end in ends) else _HORIZONTAL
+
+
+def _definition_of(request: OperationRequest) -> dict[str, Any] | None:
+    """The PROJJSON of the operation requested, from the registry if named."""
+    if request.definition is not None:
+        return request.definition.to_json_dict()
+    try:
+        if request.auth_name is not None and request.code is not None:
+            return CoordinateOperation.from_authority(
+                request.auth_name, request.code
+            ).to_json_dict()
+        return CoordinateOperation.from_user_input(request.text).to_json_dict()
+    except (CRSError, ProjError):
+        return None
 
 
 _NON_DEFINING_KEYS = frozenset({"id", "ids", "remarks"})
@@ -1178,8 +1479,10 @@ def matched_request_directions(
 
 
 def operation_references(
-    reference: AnyOperationReference | Iterable[AnyOperationReference],
-) -> tuple[AnyOperationReference, ...]:
+    reference: AnyOperationReference
+    | CombinedOperation
+    | Iterable[AnyOperationReference | CombinedOperation],
+) -> tuple[AnyOperationReference | CombinedOperation, ...]:
     """One reference per operation named, whether one or several were given.
 
     Raises:
@@ -1201,12 +1504,23 @@ def operation_references(
     return references
 
 
+def states_an_operation(reference: object) -> bool:
+    """Whether a reference states an operation as an object, not as text.
+
+    Looks inside a combination, whose sides may be such objects.
+    """
+    if isinstance(reference, CombinedOperation):
+        sides = (*reference.horizontal, *reference.vertical)
+        return any(map(states_an_operation, sides))
+    return isinstance(reference, StatedOperation | CoordinateOperation)
+
+
 def _not_a_reference(value: object) -> TypeError:
     """The error for something passed as an operation that names none."""
     return TypeError(
         "operation must be an authority code, a name, an OperationCandidate, "
         "a stated operation or a pyproj CoordinateOperation, or a sequence "
-        f"of those; got {type(value).__name__}"
+        f"of those, or a combination of them; got {type(value).__name__}"
     )
 
 

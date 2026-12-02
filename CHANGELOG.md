@@ -3,6 +3,35 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- `operation=` joins a horizontal and a vertical operation with `+`,
+  horizontal first, as a compound CRS code joins its two CRSs:
+  `"EPSG:5661+EPSG:5429"`, or `"EPSG:5661+5429"` with the authority given
+  once. Everything after the first `+` is vertical, and a side may chain
+  operations of its kind in brackets, as in
+  `"[EPSG:1133,EPSG:1149]+EPSG:3858"`. Which side is which is checked: a
+  vertical operation left of `+`, a horizontal one right of it, or one
+  between a compound CRS and another on either side, is refused with a
+  `ValueError` saying so. Only codes, URNs and OSDU ids are split at `+`,
+  never an operation name, which PROJ joins with `" + "` itself, nor WKT, a
+  PROJ string or a payload.
+- `combined(horizontal, vertical)` gives a horizontal and a vertical
+  operation together where they are not codes: a `CoordinateOperation`, an
+  OSDU persistableReference payload, an operation name or an
+  `OperationCandidate`. Either side may be a list.
+
+### Changed
+
+- A list given as `operation=` chains operations of one kind, as
+  `["EPSG:1147", "EPSG:1146"]` does the two Helmerts of `EPSG:8047`. A list
+  mixing a horizontal and a vertical operation, such as
+  `["EPSG:11509", "EPSG:11879"]` documented in 0.3.2, is now refused with a
+  `ValueError` that gives the `+` spelling, `"EPSG:11509+EPSG:11879"`, or
+  `combined()` for operations that are not codes.
+
 ## 0.3.2 - 2026-12-01
 
 ### Added

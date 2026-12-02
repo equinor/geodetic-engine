@@ -197,7 +197,7 @@ def test_registry_bound_horizontal_inside_compound_preserves_binding(
             CoordinateReferenceSystem.from_user_input("EPSG:3855"),
         ),
         "EPSG:4979",
-        operation=["EPSG:1133", "EPSG:3858"],
+        operation="EPSG:1133+EPSG:3858",
     ).transform((10.75, 59.91, 50.0))
 
     bound_res = Transformation(

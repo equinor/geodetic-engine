@@ -107,7 +107,7 @@ print(result.operation.steps)
 
 `EPSG:8047` (ED50 to WGS 84 (15)) is published as two steps: `EPSG:1147` (ED50
 to ED87) then `EPSG:1146` (ED87 to WGS 84). Naming the concatenated code, or
-naming both steps, gives the same result:
+naming both steps in a list, gives the same result:
 
 ```{code-cell} python
 point = (4.12789451, 63.58496782, 100.0)
@@ -127,6 +127,9 @@ the pipeline PROJ built, so their order does not matter:
 reordered = transform("EPSG:4230", "EPSG:4326", point, operation=["EPSG:1146", "EPSG:1147"])
 reordered.coordinates == by_steps.coordinates
 ```
+
+A list chains operations of **one kind**, all horizontal or all vertical. A
+horizontal and a vertical operation are joined with `+` instead, as below.
 
 ### Grid-based horizontal transformation
 
@@ -181,19 +184,55 @@ print(result.coordinates, result.target_axes)
 From WGS 84 3D (`EPSG:4979`) there is also a horizontal datum change, so **both**
 operations must be named. PROJ merges the horizontal and vertical steps into
 one unidentified operation, so naming only one would leave the other chosen by
-PROJ:
+PROJ. Join them with `+`, horizontal first, as a compound CRS code such as
+`EPSG:23031+5782` joins its two CRSs:
 
 ```{code-cell} python
 result = transform(
     "EPSG:4979", "EPSG:6172", (11.12789451, 63.58496782, 100.0),
-    operation=["EPSG:11028", "EPSG:11559"],
+    operation="EPSG:11028+EPSG:11559",
 )
 print(result.coordinates)
 print([(p.authority_code, p.execution_direction.name) for p in result.operation.parts])
 ```
 
+The authority may be given once, `"EPSG:11028+11559"`, and spaces around `+`
+are allowed. Everything after the first `+` is vertical, so
+`"EPSG:1568+EPSG:9312+EPSG:7840"` applies one horizontal and two vertical
+operations. Several operations of one kind on either side are written in
+brackets, as in `"[EPSG:1133,EPSG:1149]+EPSG:3858"`.
+
+Which side is which is checked: a vertical operation left of `+`, a
+horizontal one right of it, or a list mixing the two, is refused with a
+`ValueError` that says so:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+transform(
+    "EPSG:4979", "EPSG:6172", (11.12789451, 63.58496782, 100.0),
+    operation=["EPSG:11028", "EPSG:11559"],
+)
+```
+
+An operation that is not a code, such as a `CoordinateOperation`, an OSDU
+`persistableReference` or an `OperationCandidate`, is joined with
+{func}`~geodetic_engine.geodesy.combined` instead of `+`:
+
+```{code-cell} python
+from pyproj.crs import CoordinateOperation
+
+from geodetic_engine.geodesy import combined
+
+stated = transform(
+    "EPSG:4979", "EPSG:6172", (11.12789451, 63.58496782, 100.0),
+    operation=combined("EPSG:11028", CoordinateOperation.from_epsg(11559)),
+)
+stated.coordinates == result.coordinates
+```
+
 Operations may be named by code, stated as a `CoordinateOperation` or OSDU
-`persistableReference`, or deprecated, and may be passed in any order. Between
+`persistableReference`, or deprecated. Between
 compound CRSs (including compound CRSs with a bound horizontal component), 3D
 geographic/projected CRSs, and geocentric CRSs, each vertical operation runs on
 the datum it interpolates on -- on the source datum, on the target datum, or on

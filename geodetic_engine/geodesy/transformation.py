@@ -68,6 +68,7 @@ from geodetic_engine.geodesy.operation import (
     _VISUALIZATION_SUFFIX,
     AppliedOperation,
     AreaOfUse,
+    CombinedOperation,
     GridUsage,
     OperationCandidate,
     OperationReference,
@@ -87,6 +88,7 @@ from geodetic_engine.geodesy.operation import (
     operation_references,
     parse_operations,
     requires_epoch,
+    states_an_operation,
 )
 from geodetic_engine.geodesy.result import (
     ArrayTransformationResult,
@@ -323,10 +325,11 @@ class Transformation:
         A compound target CRS can need a horizontal and a vertical operation
         both named: PROJ fuses the two into one unidentified step whenever
         each touches only part of the compound, so naming just one would
-        leave the other chosen silently.
+        leave the other chosen silently. They are joined with ``+``,
+        horizontal first:
 
         >>> tfm = Transformation("EPSG:4979", "EPSG:6172",
-        ...                      operation=["EPSG:11028", "EPSG:11559"])
+        ...                      operation="EPSG:11028+EPSG:11559")
 
         A datum change requires an explicit operation or bound CRS.
         Automatic datum selection and ballpark results are not supported:
@@ -356,8 +359,14 @@ class Transformation:
             | OperationReference
             | StatedOperation
             | CoordinateOperation
+            | CombinedOperation
             | Sequence[
-                str | int | OperationReference | StatedOperation | CoordinateOperation
+                str
+                | int
+                | OperationReference
+                | StatedOperation
+                | CoordinateOperation
+                | CombinedOperation
             ]
             | None
         ) = None,
@@ -375,13 +384,22 @@ class Transformation:
                 :class:`~geodetic_engine.geodesy.operation.OperationCandidate`
                 from :func:`available_operations` -- the latter is the only
                 way to pin down a candidate PROJ built with no EPSG id of its
-                own. Or several, when a compound target CRS needs more than
-                one to be pinned down (a horizontal and a vertical operation,
-                most commonly). Several are a set, not a sequence: each is
-                checked for independently against whatever pipeline PROJ
-                built, so the order they are given in does not matter and
-                does not change the result. When omitted, only same-datum
-                conversions or explicitly bound operations are permitted.
+                own. When omitted, only same-datum conversions or explicitly
+                bound operations are permitted.
+
+                A horizontal and a vertical operation, which a compound CRS
+                most commonly needs, are joined with ``+``, horizontal first,
+                as a compound CRS code joins its CRSs: ``"EPSG:5661+EPSG:5429"``
+                or ``"EPSG:5661+5429"``. Everything after the first ``+`` is
+                vertical. Operations that are not codes are joined with
+                :func:`~geodetic_engine.geodesy.combined` instead.
+
+                A list chains operations of one kind, such as
+                ``["EPSG:1147", "EPSG:1146"]``; written as text, on either
+                side of ``+``, it is ``"[EPSG:1133,EPSG:1149]+EPSG:3858"``. A
+                chain is a set, not a sequence: each operation is checked for
+                independently against whatever pipeline PROJ built, so the
+                order they are given in does not change the result.
 
                 An operation may also be stated outright rather than named: an
                 OSDU persistableReference payload, an ESRI ``GEOGTRAN``, a
@@ -390,13 +408,15 @@ class Transformation:
                 given, parameters and all, instead of being resolved against
                 PROJ's database -- which is the point, since a payload's
                 parameters need not agree with whatever a register publishes
-                under the same code. A stated operation is applied on its own
-                and cannot be combined with other references.
+                under the same code.
             allow_any_operation: Retained for call compatibility. No longer
                 enables automatic datum selection or ballpark transformations.
 
         Raises:
             UnresolvableCRSError: If either CRS cannot be constructed.
+            ValueError: If a vertical operation is given left of ``+`` or a
+                horizontal one right of it, or a list mixes horizontal and
+                vertical operations.
             OperationNotAvailableError: If the requested operation(s) cannot
                 be applied to this CRS pair, or if the operation is a
                 Similarity or Affine parametric transformation into a
@@ -1087,8 +1107,14 @@ def transform(
         | OperationReference
         | StatedOperation
         | CoordinateOperation
+        | CombinedOperation
         | Sequence[
-            str | int | OperationReference | StatedOperation | CoordinateOperation
+            str
+            | int
+            | OperationReference
+            | StatedOperation
+            | CoordinateOperation
+            | CombinedOperation
         ]
         | None
     ) = None,
@@ -1120,9 +1146,10 @@ def transform(
         operation: EPSG coordinate operation to apply, for example
             ``"EPSG:15670"``, or an
             :class:`~geodetic_engine.geodesy.operation.OperationCandidate`
-            from :func:`available_operations`. Or several, when a compound
-            target CRS needs more than one pinned down -- order does not
-            matter, see :class:`Transformation`. Or the operation itself,
+            from :func:`available_operations`. Or a horizontal and a vertical
+            operation joined with ``+``, as in ``"EPSG:5661+EPSG:5429"``, or
+            a list chaining operations of one kind; see
+            :class:`Transformation`. Or the operation itself,
             stated as an OSDU persistableReference payload, an ESRI
             ``GEOGTRAN``, a :class:`pyproj.crs.CoordinateOperation` or a
             parsed reference, which is then applied as given rather than
@@ -1160,10 +1187,7 @@ def transform(
         ((597868.38..., 6642681.51...),)
     """
     references = () if operation is None else operation_references(operation)
-    if any(
-        isinstance(reference, (StatedOperation, CoordinateOperation))
-        for reference in references
-    ):
+    if any(states_an_operation(reference) for reference in references):
         resolved = Transformation(
             source_crs, target_crs, references, allow_any_operation=allow_any_operation
         )
@@ -1367,7 +1391,8 @@ def _cached_transformation(
         str
         | int
         | OperationReference
-        | tuple[str | int | OperationReference, ...]
+        | CombinedOperation
+        | tuple[str | int | OperationReference | CombinedOperation, ...]
         | None
     ),
     allow_any_operation: bool,
