@@ -16,11 +16,12 @@ import sys
 from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pyproj
 import pytest
-from pyproj import CRS
+from pyproj import CRS, Transformer
 from pyproj.crs import CoordinateOperation
 from pyproj.crs.crs import BoundCRS
 from pyproj.enums import TransformDirection
@@ -43,7 +44,9 @@ from geodetic_engine.geodesy import (
 )
 from geodetic_engine.geodesy.operation import is_ballpark
 from geodetic_engine.geodesy.transformation import (
+    _confirm_installed,
     _datum_names,
+    _mandatory_pipeline_grids,
     _Pipeline,
     _pipeline_grids,
     _require_in_range,
@@ -526,47 +529,109 @@ def test_a_pipeline_proj_cannot_open_still_names_its_grids() -> None:
         "step proj=vgridshift grids=@optional_grid.tif multiplier=1"
     )
 
-    with patch(
-        "geodetic_engine.geodesy.transformation.is_network_enabled",
-        return_value=False,
-    ):
-        grids = _pipeline_grids(pipeline)
+    grids = _pipeline_grids(pipeline)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("no_such_grid.tif", False)
     ]
 
 
-def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    ("pipeline", "files"),
+    [
+        pytest.param(
+            "proj=pipeline step proj=hgridshift grids=a.tif,@b.tif "
+            "step proj=vgridshift grids=c.tif multiplier=1",
+            {"a.tif", "c.tif"},
+            id="as-proj-describes-a-transformer",
+        ),
+        pytest.param(
+            "+proj=pipeline +step +proj=hgridshift +grids=a.tif "
+            "+step +inv +proj=vgridshift +grids=c.tif +multiplier=1",
+            {"a.tif", "c.tif"},
+            id="as-proj-exports-an-operation",
+        ),
+        pytest.param(
+            'proj=pipeline step proj=hgridshift grids="A66 National (13.09.01).gsb"',
+            {"A66 National (13.09.01).gsb"},
+            id="a-name-with-spaces-is-quoted",
+        ),
+        pytest.param(
+            'proj=pipeline step proj=hgridshift grids="@not needed.gsb,is needed.gsb"',
+            {"is needed.gsb"},
+            id="a-quoted-optional-grid-stays-optional",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=tinshift file=fi_nls_ykj_etrs35fin.json",
+            {"fi_nls_ykj_etrs35fin.json"},
+            id="tinshift-takes-its-file-from-file",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=hgridshift grids=a.tif,null",
+            {"a.tif"},
+            id="the-null-grid-is-no-file",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=helmert x=1 step proj=utm zone=31",
+            set(),
+            id="no-grid",
+        ),
+    ],
+)
+def test_the_files_of_a_pipeline_are_read_as_proj_reads_it(
+    pipeline: str, files: set[str]
 ) -> None:
-    """No grid anywhere PROJ looks, and none to fetch.
+    assert _mandatory_pipeline_grids(pipeline) == files
 
-    Run in a fresh interpreter: PROJ settles its user grid directory, where
+
+def test_a_missing_triangulation_is_missing_like_a_grid() -> None:
+    """A tinshift step names its file with ``file=``, and is held to it too."""
+    pipeline = "proj=pipeline step proj=tinshift file=no_such_triangulation.json"
+
+    with patch(
+        "geodetic_engine.geodesy.transformation.is_network_enabled",
+        return_value=False,
+    ):
+        grids = _confirm_installed((), pipeline)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        ("no_such_triangulation.json", False)
+    ]
+
+
+def _run_without_grids(
+    tmp_path: Path,
+    script: str,
+    *arguments: str,
+    keeping: dict[str, str] | None = None,
+) -> Any:
+    """Run a script where PROJ has its database, no grid, and none to fetch.
+
+    In a fresh interpreter: PROJ settles its user grid directory, where
     ``projsync`` and its network cache write, once per context.
+
+    Args:
+        tmp_path: Where to put what PROJ is pointed at.
+        script: The Python source to run.
+        *arguments: Its command line.
+        keeping: Grids PROJ is to have all the same: the name to give each,
+            and the installed grid to copy it from.
+
+    Returns:
+        What the script printed, read as JSON.
     """
-    script = (
-        "import json, sys, warnings\n"
-        "from geodetic_engine.geodesy import (\n"
-        "    MissingGridError, Transformation, available_operations)\n"
-        "warnings.simplefilter('ignore')\n"
-        "source, target, operations = json.loads(sys.argv[1])\n"
-        "candidates = [\n"
-        "    {'usable': c.usable,\n"
-        "     'grids': [(g.name, g.available) for g in c.grids]}\n"
-        "    for c in available_operations(source, target)\n"
-        "    if 'ED50 to ETRS89 (14) + Alicante height' in c.name]\n"
-        "try:\n"
-        "    Transformation(source, target, operation=operations)\n"
-        "except MissingGridError as error:\n"
-        "    refused = str(error)\n"
-        "else:\n"
-        "    refused = None\n"
-        "print(json.dumps({'candidates': candidates, 'refused': refused}))\n"
-    )
     empty = tmp_path / "proj-no-grids"
     empty.mkdir()
     shutil.copy(installed_proj_db(), empty / "proj.db")
+    for name, installed in (keeping or {}).items():
+        shutil.copy(
+            next(
+                path
+                for directory in pyproj.datadir.get_data_dir().split(os.pathsep)
+                if (path := Path(directory) / installed).is_file()
+            ),
+            empty / name,
+        )
     user = tmp_path / "proj-user"
     user.mkdir()
     environment = {
@@ -581,18 +646,98 @@ def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
     }
 
     result = subprocess.run(
-        [sys.executable, "-c", script, json.dumps(FUSED)],
+        [sys.executable, "-c", script, *arguments],
         env=environment,
         capture_output=True,
         text=True,
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    found = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+# What a script prints of each candidate it lists.
+_LISTED = (
+    "{'usable': c.usable,\n"
+    " 'grids': [(g.name, g.available) for g in c.grids],\n"
+    " 'exports': [c.projjson, c.to_json_dict(), c.to_wkt()]}\n"
+)
+
+
+def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
+    tmp_path: Path,
+) -> None:
+    """No grid anywhere PROJ looks, and none to fetch.
+
+    The candidate is listed, not usable, and with nothing to export: PROJ
+    states a candidate it does not build in the axis order the CRSs declare.
+    """
+    script = (
+        "import json, sys, warnings\n"
+        "from geodetic_engine.geodesy import (\n"
+        "    MissingGridError, Transformation, available_operations)\n"
+        "warnings.simplefilter('ignore')\n"
+        "source, target, operations = json.loads(sys.argv[1])\n"
+        f"candidates = [{_LISTED}"
+        "    for c in available_operations(source, target)\n"
+        "    if 'ED50 to ETRS89 (14) + Alicante height' in c.name]\n"
+        "try:\n"
+        "    Transformation(source, target, operation=operations)\n"
+        "except MissingGridError as error:\n"
+        "    refused = str(error)\n"
+        "else:\n"
+        "    refused = None\n"
+        "print(json.dumps({'candidates': candidates, 'refused': refused}))\n"
+    )
+
+    found = _run_without_grids(tmp_path, script, json.dumps(FUSED))
+
     assert found["candidates"] == [
-        {"usable": False, "grids": [["es_cat_icgc_100800401.tif", False]]}
+        {
+            "usable": False,
+            "grids": [["es_cat_icgc_100800401.tif", False]],
+            "exports": ["", None, None],
+        }
     ]
     assert "not installed" in (found["refused"] or "")
+
+
+def test_a_grid_file_with_a_space_in_its_name_is_found(tmp_path: Path) -> None:
+    """PROJ describes what it built with the quotes of a file name gone.
+
+    Read from that description, ``my conus copy.tif`` is a grid named ``my``,
+    which is not installed, and a transformation that runs was refused for
+    it. PROJ's export of the pipeline keeps the quotes.
+    """
+    script = (
+        "import json, warnings\n"
+        "from pyproj import CRS\n"
+        "from pyproj.crs import CoordinateOperation\n"
+        "from geodetic_engine.geodesy import Transformation\n"
+        "warnings.simplefilter('ignore')\n"
+        "stated = CoordinateOperation.from_json_dict({\n"
+        "    'type': 'Transformation',\n"
+        "    'name': 'NAD27 to NAD83 by a grid with a space in its name',\n"
+        "    'source_crs': CRS.from_epsg(4267).to_json_dict(),\n"
+        "    'target_crs': CRS.from_epsg(4269).to_json_dict(),\n"
+        "    'method': {'name': 'NTv2',\n"
+        "               'id': {'authority': 'EPSG', 'code': 9615}},\n"
+        "    'parameters': [{\n"
+        "        'name': 'Latitude and longitude difference file',\n"
+        "        'value': 'my conus copy.tif',\n"
+        "        'id': {'authority': 'EPSG', 'code': 8656}}]})\n"
+        "found = Transformation('EPSG:4267', 'EPSG:4269', operation=stated)\n"
+        "print(json.dumps({\n"
+        "    'grids': [(g.name, g.available) for g in found.grids],\n"
+        "    'moved': found.transform([(-95.0, 30.0)]).coordinates[0]}))\n"
+    )
+
+    found = _run_without_grids(
+        tmp_path, script, keeping={"my conus copy.tif": "us_noaa_conus.tif"}
+    )
+
+    assert found["grids"] == [["my conus copy.tif", True]]
+    assert found["moved"] == pytest.approx((-95.00020486, 30.00021830), abs=1e-8)
 
 
 @pytest.fixture(scope="module")
@@ -781,6 +926,116 @@ def test_two_bound_crss_chain_without_being_told_which_operation() -> None:
     result = transformation.transform([(-95.0, 30.0)])
     assert "us_noaa_conus.tif" in (result.pipeline or "")
     assert result.coordinates[0] == pytest.approx((-94.99979514, 29.99978169), abs=1e-8)
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_a_candidate_withheld_over_a_published_grid_name_is_usable() -> None:
+    """The candidate of the test above is listed as the operation that runs.
+
+    Judged on the ``conus.las`` it states, it was listed as unusable for a
+    missing grid. It is judged on ``us_noaa_conus.tif``, the file its pipeline
+    reads, and described from what PROJ builds for the pair, so it can be
+    given as ``operation=`` like any other candidate.
+    """
+    wgs84 = CRS.from_epsg(4326)
+    nad83 = BoundCRS(
+        CRS.from_epsg(4269), wgs84, CoordinateOperation.from_authority("EPSG", 1188)
+    )
+    nad27 = BoundCRS(
+        CRS.from_epsg(4267), wgs84, CoordinateOperation.from_authority("EPSG", 15851)
+    )
+
+    (candidate,) = available_operations(nad83, nad27)
+
+    assert candidate.usable
+    assert [(grid.name, grid.available) for grid in candidate.grids] == [
+        ("conus.las", True),
+        ("conus.los", True),
+    ]
+    assert candidate.references == ("EPSG:1188", "EPSG:15851")
+    named = Transformation(nad83, nad27, operation=candidate)
+    assert named.operation.route == OperationRoute.TRANSFORMER_GROUP
+    assert (
+        named.transform([(-95.0, 30.0)]).coordinates
+        == Transformation(nad83, nad27).transform([(-95.0, 30.0)]).coordinates
+    )
+
+
+@pytest.mark.filterwarnings("ignore:Best transformation is not available.*:UserWarning")
+def test_the_export_of_a_withheld_candidate_takes_longitude_first() -> None:
+    """What is exported is what PROJ built, in the xy order of the values.
+
+    PROJ states a candidate it withholds in the axis order its CRSs declare,
+    latitude first for NAD27 and WGS 84. Read back, that would take the
+    longitude of a point for its latitude.
+    """
+    nad27 = BoundCRS(
+        CRS.from_epsg(4267),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 15851),
+    )
+
+    (candidate,) = available_operations(nad27, "EPSG:4326")
+
+    assert candidate.usable
+    assert candidate.authority_code == "EPSG:15851"
+    exported = candidate.to_json_dict()
+    assert exported is not None
+    replayed = Transformer.from_pipeline(json.dumps(exported)).transform(-95.0, 30.0)
+    applied = Transformation(nad27, "EPSG:4326", operation=candidate).transform(
+        [(-95.0, 30.0)]
+    )
+    assert replayed == pytest.approx(applied.coordinates[0], abs=1e-12)
+    assert replayed == pytest.approx((-95.00020486, 30.00021830), abs=1e-8)
+
+
+def test_a_withheld_candidate_whose_file_is_missing_is_not_usable(
+    tmp_path: Path,
+) -> None:
+    """Judged on the file its pipeline reads, which is not there either.
+
+    What is missing is named as PROJ reads it, not as the authority published
+    it, and nothing is exported for a candidate PROJ does not build.
+    """
+    script = (
+        "import json, warnings\n"
+        "from pyproj import CRS\n"
+        "from pyproj.crs import CoordinateOperation\n"
+        "from pyproj.crs.crs import BoundCRS\n"
+        "from geodetic_engine.geodesy import available_operations\n"
+        "warnings.simplefilter('ignore')\n"
+        "wgs84 = CRS.from_epsg(4326)\n"
+        "nad83 = BoundCRS(CRS.from_epsg(4269), wgs84,\n"
+        "                 CoordinateOperation.from_authority('EPSG', 1188))\n"
+        "nad27 = BoundCRS(CRS.from_epsg(4267), wgs84,\n"
+        "                 CoordinateOperation.from_authority('EPSG', 15851))\n"
+        f"print(json.dumps([{_LISTED}"
+        "    for c in available_operations(nad83, nad27)]))\n"
+    )
+
+    assert _run_without_grids(tmp_path, script) == [
+        {
+            "usable": False,
+            "grids": [["us_noaa_conus.tif", False]],
+            "exports": ["", None, None],
+        }
+    ]
+
+
+def test_a_bound_crs_to_a_datum_proj_has_several_candidates_for_is_ambiguous() -> None:
+    """PROJ then chooses by coordinate and describes none, so none is confirmed.
+
+    The CRS declares its operation to WGS 84 only; the one from there to
+    OSGB36 is still the caller's to name.
+    """
+    ed50 = BoundCRS(
+        CRS.from_epsg(4230),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 1133),
+    )
+
+    with pytest.raises(AmbiguousOperationError):
+        Transformation(ed50, "EPSG:4277")
 
 
 @contextmanager

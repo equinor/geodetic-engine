@@ -42,7 +42,24 @@ All notable changes to this project are documented here. The format follows
   `available_operations`, whose `usable` now takes its grid into account.
 - `available_operations` lists a candidate whose grid is not installed, as
   its documentation said it did, after the others and with `usable` False.
-  PROJ cannot build such a candidate, so it was left out.
+  PROJ cannot build such a candidate, so it was left out. It has nothing to
+  export, `to_json_dict()` and `to_wkt()` returning None: PROJ states a
+  candidate it does not build in the axis order the CRSs declare, not in
+  the xy order of this package's values.
+- A candidate is judged on the files its pipeline reads, as a
+  transformation is, not on the names an authority published for them.
+  Between a CRS bound by `EPSG:1188` and one bound by `EPSG:15851`, which
+  states `conus.las`, PROJ reports the one candidate as needing a grid that
+  is not installed, though it reads the installed `us_noaa_conus.tif`.
+  `available_operations` lists it as usable, and it is accepted as
+  `operation=`, which refused it as offered by no candidate.
+- A transformation reading a grid file with a space in its name is no
+  longer refused for a grid that is not installed: `my grid.tif` was looked
+  for as `my`. A triangulation, which a `tinshift` step names with `file=`,
+  is looked for like a grid.
+- `Transformation` from a bound CRS to a datum PROJ offers several
+  candidates for, with no operation named, raises `AmbiguousOperationError`
+  and no longer `TypeError`.
 
 ## 0.3.2 - 2026-12-01
 

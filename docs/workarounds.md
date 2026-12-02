@@ -346,22 +346,31 @@ Cause
   is not proof that its files are on disk.
 
 What the package does
-: Reads the `grids=` of the compiled pipeline -- the complete statement of
-  what will be read -- and checks each file on disk, across PROJ's search
-  path and the user-writable directory. Every file present: the registry's
-  "missing" names are taken as satisfied. Any file absent: it is reported
-  under PROJ's own name in
+: Reads the `grids=` and, for a triangulation, the `file=` of the pipeline
+  -- the complete statement of what will be read -- and checks each file on
+  disk, across PROJ's search path and the user-writable directory. The
+  pipeline is read from PROJ's export of it, which keeps a file name with a
+  space in its quotes; PROJ's description of what it built does not. Every
+  file present: the registry's "missing" names are taken as satisfied. Any
+  file absent: it is reported under PROJ's own name in
   {class}`~geodetic_engine.geodesy.MissingGridError`, at construction. A
   stated operation PROJ cannot build for want of a file is refused the same
   way, naming the grids its definition cites. With PROJ's network access
   enabled a file may be fetched on demand, so its absence is then not held
-  against it. The catalog does not ask PROJ about a registered operation
+  against it. A candidate of
+  {func}`~geodetic_engine.geodesy.available_operations` is judged the same
+  way. One PROJ reports as not instantiable over a published name, as
+  between two CRSs bound by `EPSG:1188` and `EPSG:15851`, is built outright
+  and, where that succeeds and is confirmed to be the same operations,
+  listed as usable and accepted as `operation=`. The catalog does not ask
+  PROJ about a registered operation
   either: `OperationEntry.grids()` and the `grids_available` filter map each
   name the database states to PROJ's file through `grid_alternatives`, and
   look for that file on disk the same way.
 
 Code
-: `_confirm_installed`, `_installed_grid` and `_stated_transformer` in
+: `_confirm_installed`, `_installed_grid`, `_exported`, `_built_outright`
+  and `_stated_transformer` in
   `geodetic_engine/geodesy/transformation.py`; `usages` and `availability`
   in `geodetic_engine/catalog/_grids.py`.
 
@@ -370,7 +379,8 @@ Upstream
 
 Remove when
 : PROJ reports availability for the substituted file and refuses to compile a
-  step whose file is gone. `test_a_superseded_grid_filename_is_not_reported_missing`
+  step whose file is gone. `test_a_superseded_grid_filename_is_not_reported_missing`,
+  `test_a_candidate_withheld_over_a_published_grid_name_is_usable`
   and the three `*_names_its_missing_grid` tests in
   `tests/geodesy/test_rules.py` cover both directions, and
   `test_grids_available_is_whether_geodesy_can_build_the_operation` in

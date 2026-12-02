@@ -524,13 +524,16 @@ class OperationCandidate:
             box, or None.
         ballpark: Whether this candidate is a ballpark approximation.
         requires_epoch: Whether applying it would need a coordinate epoch.
-        grids: Grid files it depends on. Not all need be installed.
-        usable: Whether it could be applied right now: not a ballpark, and
-            every grid it depends on is installed.
+        grids: Grid files it depends on. Not all need be installed: each is
+            judged on the file PROJ would read, which PROJ may ship under
+            another name than the one the authority published.
+        usable: Whether it could be applied right now: PROJ builds it here,
+            it is not a ballpark, and every grid it depends on is installed.
         steps: The substantive operations this candidate applies, in pipeline
             order, excluding the axis-order bookkeeping PROJ inserts around
             them. Always at least one.
-        projjson: PROJJSON of the pipeline PROJ would build. Read it through
+        projjson: PROJJSON of the pipeline PROJ would build, empty where PROJ
+            does not build the candidate here. Read it through
             :meth:`to_json_dict` or :meth:`to_wkt` rather than directly.
     """
 
@@ -552,6 +555,11 @@ class OperationCandidate:
     step is applied inverted. Feeding it back to PROJ in that case silently
     applies that step forwards; prefer the transformation's PROJ pipeline
     string, which keeps the inversion explicit.
+
+    Empty for a candidate PROJ does not build here, as when a grid it reads is
+    not installed. PROJ states such a candidate in the axis order its CRSs
+    declare, not in the ``xy`` order of this package's values, so what there
+    is to export would take a longitude for a latitude once it could be run.
     """
 
     @property
@@ -616,11 +624,12 @@ class OperationCandidate:
         annotation while :attr:`name` does not.
 
         Returns:
-            The PROJJSON as a dict, or None where PROJ gave the candidate none
-            or the pipeline cannot be exported faithfully because a step is
-            applied inverted (see ``has_inverted_step``). The raw text is
-            still on :attr:`projjson` for anyone who needs to inspect it
-            knowing that caveat.
+            The PROJJSON as a dict, or None where PROJ does not build the
+            candidate here, as when a grid it reads is not installed, or the
+            pipeline cannot be exported faithfully because a step is applied
+            inverted (see ``has_inverted_step``). In the latter case the raw
+            text is still on :attr:`projjson` for anyone who needs to inspect
+            it knowing that caveat.
 
         Example:
             >>> from geodetic_engine.geodesy import available_operations
@@ -649,12 +658,13 @@ class OperationCandidate:
 
         Returns:
             The WKT2 of the candidate, or None where it cannot be exported
-            faithfully: either PROJ built something that is not a coordinate
-            operation in its own right, or a step is applied inverted and
-            WKT2 cannot say so (see ``has_inverted_step``). Transform a
-            point and read
+            faithfully: PROJ does not build the candidate here, as when a
+            grid it reads is not installed, or built something that is not a
+            coordinate operation in its own right, or a step is applied
+            inverted and WKT2 cannot say so (see ``has_inverted_step``).
+            Transform a point and read
             :attr:`~geodetic_engine.geodesy.result.TransformationResult.pipeline`
-            in the latter case, which keeps the inversion explicit.
+            in the last case, which keeps the inversion explicit.
 
         Example:
             >>> from geodetic_engine.geodesy import available_operations
