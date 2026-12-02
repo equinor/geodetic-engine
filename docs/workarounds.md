@@ -78,13 +78,15 @@ Cause
   internal geographic CRS is never stripped.
 
 What the package does
-: Before running a pipeline from a vertical source, it checks whether the entry
-  step swaps the horizontal pair. If so, it transposes the values first, and
-  adds the swap to the reported `pipeline` so that replaying it reproduces the
-  result.
+: Before running a pipeline from a vertical source, it checks whether the
+  first step that runs and touches the horizontal pair swaps it. If so, it
+  transposes the values first, and adds the swap to the reported `pipeline`
+  so that replaying it reproduces the result. A step PROJ leaves out in the
+  direction the pipeline runs (`omit_fwd`, `omit_inv`) does not count, and
+  nor does one that only holds or restores the height.
 
 Code
-: `_entry_step`, `_swaps_horizontal`, `_order_horizontal_for_pipeline` and
+: `_steps_as_run`, `_swaps_horizontal`, `_order_horizontal_for_pipeline` and
   `_report_horizontal_swap` in `geodetic_engine/geodesy/transformation.py`,
   and `_Pipeline.reads_declared_horizontal`. The call is in
   {meth}`Transformation.transform <geodetic_engine.geodesy.Transformation.transform>`.
@@ -334,7 +336,9 @@ Symptom
 : `EPSG:15851` cites `conus.las`/`conus.los`, which PROJ no longer ships.
   PROJ reads `us_noaa_conus.tif` instead, but reports the published names as
   unavailable. Believing that would refuse a transformation that runs
-  correctly. The opposite failure exists too: PROJ keeps opened grids in
+  correctly. A CRS bound by such an operation states the published names
+  itself, and PROJ then reports every candidate through it as one it cannot
+  build. The opposite failure exists too: PROJ keeps opened grids in
   memory, so a pipeline compiled while `us_noaa_conus.tif` was present still
   compiles once it is gone and fails at the first coordinate; and an
   operation stated outright (an OSDU payload) whose grid is absent fails to
@@ -346,32 +350,63 @@ Cause
   is not proof that its files are on disk.
 
 What the package does
-: Reads the `grids=` of the compiled pipeline -- the complete statement of
-  what will be read -- and checks each file on disk, across PROJ's search
-  path and the user-writable directory. Every file present: the registry's
-  "missing" names are taken as satisfied. Any file absent: it is reported
-  under PROJ's own name in
-  {class}`~geodetic_engine.geodesy.MissingGridError`, at construction. A
-  stated operation PROJ cannot build for want of a file is refused the same
-  way, naming the grids its definition cites. With PROJ's network access
-  enabled a file may be fetched on demand, so its absence is then not held
-  against it. The catalog does not ask PROJ about a registered operation
-  either: `OperationEntry.grids()` and the `grids_available` filter map each
-  name the database states to PROJ's file through `grid_alternatives`, and
-  look for that file on disk the same way.
+: Reads the `grids=` of the pipeline, the `nadgrids=` and `geoidgrids=` any
+  step may name, the `file=` of a triangulation and the `model=` of a
+  deformation model -- the complete statement of what will be read -- and
+  checks each file on disk, across PROJ's search path and the user-writable
+  directory, under the name given and then under the other name
+  `grid_alternatives` gives it, as PROJ does; or where PROJ opens a path as
+  given, there. Each step is read as PROJ builds it, with the parameters its
+  pipeline states for every step where it states none of its own, and only
+  where it runs, in the order it runs. A grid PROJ does without (`@`) is
+  reported where it is installed, or where PROJ may fetch it and
+  `grid_alternatives` gives a direct download, and otherwise not, nor held
+  against the pipeline. The grids of each part of a deformation model are
+  read from its master file and required like it: PROJ opens one only at a
+  point that falls in it, and fails there. A part that displaces nothing is
+  skipped, as PROJ skips it without opening its grid. The pipeline is read
+  from PROJ's export of it, which keeps a file name with a space in its
+  quotes; PROJ's description of what it built does not. Those files are the
+  grids reported, by a
+  transformation, a result and a candidate of
+  {func}`~geodetic_engine.geodesy.available_operations` alike, under the
+  names PROJ reads them by. Any file absent: it is named in
+  {class}`~geodetic_engine.geodesy.MissingGridError`, at construction. An
+  operation PROJ cannot build for want of a file, stated outright or asked
+  for by code or name, is refused the same way, naming the files its own
+  pipeline would read. With PROJ's network access enabled a file PROJ looks
+  for by name may be fetched on demand, so its absence is then not held
+  against a pipeline PROJ could not have built without it. The part of a
+  deformation model, which PROJ opens only at a point in it, is held to a
+  download `grid_alternatives` gives. A candidate PROJ reports it cannot build
+  though every file it reads is installed, as with a bound CRS carrying
+  `EPSG:15851`, is built by the names of its files: asked for outright where
+  it is the only one, otherwise with the operation of the bound CRS restated
+  as the pipeline PROJ runs for it. It is then listed as usable and accepted
+  as `operation=`, and applied where both CRSs declare their operation. The
+  catalog does not ask PROJ about a registered operation either:
+  `OperationEntry.grids()` and the `grids_available` filter map each name the
+  database states to PROJ's file through `grid_alternatives`, and look for
+  that file on disk the same way.
 
 Code
-: `_confirm_installed`, `_installed_grid` and `_stated_transformer` in
-  `geodetic_engine/geodesy/transformation.py`; `usages` and `availability`
-  in `geodetic_engine/catalog/_grids.py`.
+: `_grids_read`, `_files_read`, `_installed_grid`, `_otherwise_offered`,
+  `_built_by_file_name` and `_naming_proj_files` in
+  `geodetic_engine/geodesy/transformation.py`; `exported` and
+  `steps_as_built` in `geodetic_engine/geodesy/_pipeline_opt.py`;
+  `other_grid_file_name` and `grid_download` in
+  `geodetic_engine/_referencing/database.py`; `usages`
+  and `availability` in `geodetic_engine/catalog/_grids.py`.
 
 Upstream
 : None referenced.
 
 Remove when
 : PROJ reports availability for the substituted file and refuses to compile a
-  step whose file is gone. `test_a_superseded_grid_filename_is_not_reported_missing`
-  and the three `*_names_its_missing_grid` tests in
+  step whose file is gone. `test_a_superseded_grid_filename_is_not_reported_missing`,
+  `test_a_candidate_withheld_over_a_published_grid_name_is_usable`,
+  `test_multi_candidate_bound_crs_with_renamed_grid_recovers_all_usable`
+  and the `*_names_its_missing_grid` tests in
   `tests/geodesy/test_rules.py` cover both directions, and
   `test_grids_available_is_whether_geodesy_can_build_the_operation` in
   `tests/catalog/test_operations.py` the catalog. `conus.las` and

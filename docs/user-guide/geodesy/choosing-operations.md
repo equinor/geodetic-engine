@@ -32,9 +32,9 @@ They are in PROJ's ranking order. Each is an
 | `name`, `method_name` | As published |
 | `accuracy` | Stated accuracy in metres, or None; a ballpark always has None |
 | `area_of_use` | Where the operation is valid, as an {class}`~geodetic_engine.geodesy.AreaOfUse` |
-| `usable` | Whether it could be applied here: not a ballpark, and every grid installed |
-| `ballpark` | Whether it is a ballpark approximation |
-| `grids` | {class}`~geodetic_engine.geodesy.GridUsage` for each grid it reads |
+| `usable` | Whether it could be applied here: PROJ builds it, it is not a ballpark, and every grid is installed |
+| `ballpark` | Whether it is a ballpark approximation, or applies one among its operations |
+| `grids` | {class}`~geodetic_engine.geodesy.GridUsage` for each grid file it reads, named as PROJ reads it |
 | `requires_epoch` | Whether it reads a coordinate epoch |
 | `steps`, `is_chained`, `references` | The individual operations, for a chain |
 
@@ -130,6 +130,25 @@ ballpark is PROJ's only option. No result can be produced for that pair:
 
 ```{code-cell} python
 [(c.name, c.ballpark) for c in available_operations("EPSG:4241", "EPSG:4283")]
+```
+
+## Candidates whose grid is not installed
+
+A candidate PROJ cannot build here, because a grid it reads is not installed,
+is listed after the others with `usable` False. Its `grids` name the file
+that is missing, under the name PROJ reads it by, which is the one to
+install. It has nothing to export until then:
+{meth}`~geodetic_engine.geodesy.OperationCandidate.to_wkt` and
+{meth}`~geodetic_engine.geodesy.OperationCandidate.to_json_dict` return None.
+Passed as `operation=` all the same, it is refused with a
+{class}`~geodetic_engine.geodesy.MissingGridError` that names the file
+({ref}`missing-grid-error`).
+
+```{code-cell} python
+nad27_to_nad83 = available_operations("EPSG:4267", "EPSG:4269", allow_ballpark=False)
+for c in nad27_to_nad83:
+    missing = [g.name for g in c.grids if not g.available]
+    print(f"{c.authority_code!s:10} usable={c.usable!s:5} missing={missing}")
 ```
 
 ## Exporting a candidate

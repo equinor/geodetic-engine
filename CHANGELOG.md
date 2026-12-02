@@ -31,6 +31,77 @@ All notable changes to this project are documented here. The format follows
   `["EPSG:11509", "EPSG:11879"]` documented in 0.3.2, is now refused with a
   `ValueError` that gives the `+` spelling, `"EPSG:11509+EPSG:11879"`, or
   `combined()` for operations that are not codes.
+- The grids of a transformation, of a result and of a candidate from
+  `available_operations` are the files PROJ reads, each once, in the order
+  read and under the name PROJ reads it by. A grid an operation states
+  under the name its authority published was reported under that name: a
+  CRS bound by `EPSG:15851` gave `conus.las` and `conus.los` for the
+  `us_noaa_conus.tif` that is read, and left out a file read beside it.
+  `MissingGridError` names the file to install the same way:
+  `us_nga_egm08_25.tif` for `EPSG:3858`, where it could say
+  `Und_min2.5x2.5_egm2008_isw=82_WGS84_TideFree`. A grid PROJ does without
+  (`@` before its name) is listed where it is installed, or where PROJ may
+  fetch it and proj.db says where from, and is otherwise neither listed nor
+  held against the transformation. The `nadgrids=` and `geoidgrids=` that
+  any step may name are read like `grids=`, and the grids of each part of a
+  deformation model are listed with its master file and required like it,
+  since PROJ opens them only at a point that falls in them; a part that
+  displaces nothing is skipped, as PROJ skips it. A file is found under the
+  other name proj.db gives it, as PROJ finds it: `conus` is
+  `us_noaa_conus.tif`.
+
+### Fixed
+
+- `Transformation.grids`, and the grids of a result, list the grid a
+  transformation reads where PROJ applies it as one fused step: ED50 / UTM
+  zone 31N + Alicante height to ETRS89 / UTM zone 31N + EVRF2000 height, by
+  `EPSG:5661` and `EPSG:5429`, read `es_cat_icgc_100800401.tif` and listed
+  no grid. A missing grid was refused already. So does such a candidate from
+  `available_operations`, whose `usable` now takes its grid into account.
+- `available_operations` lists a candidate whose grid is not installed, as
+  its documentation said it did, after the others and with `usable` False.
+  PROJ cannot build such a candidate, so it was left out. It has nothing to
+  export, `to_json_dict()` and `to_wkt()` returning None: PROJ states a
+  candidate it does not build in the axis order the CRSs declare, not in
+  the xy order of this package's values. Passed as `operation=`, or asked
+  for by name, it is refused with `MissingGridError` naming the file, as it
+  is when asked for by code.
+- A candidate PROJ reports it cannot build, though every file it reads is
+  installed, is built all the same. PROJ tests the grid names an operation
+  states, and a CRS bound by `EPSG:15851` states `conus.las`, where PROJ
+  reads the installed `us_noaa_conus.tif`. `available_operations` lists the
+  candidates through such a CRS as usable, and they are accepted as
+  `operation=`, which refused them as offered by no candidate. Where the
+  file is missing, two CRSs that both declare their operation are refused
+  with `MissingGridError`, no longer as an ambiguous datum change.
+- A usable candidate from `available_operations` is accepted as
+  `operation=` where it is one fused step with no code of its own, which
+  was refused as an operation that could not be built; where it is of an
+  authority PROJ does not prefer for the CRSs, as ESRI's between two EPSG
+  CRSs, which the listing shows by default; and where PROJ writes a
+  vertical offset it applies run backwards with its sign changed, which was
+  refused as not the operation named.
+- A candidate with a ballpark fused into it, as in `Transformation from
+  Alicante height to EVRF2000 height (ballpark vertical transformation) +
+  ED50 to ETRS89 (14)`, is listed with `ballpark` True and `usable` False.
+  Only a name beginning with "Ballpark" was recognised.
+- A transformation reading a grid file with a space in its name is no
+  longer refused for a grid that is not installed (`my grid.tif` was looked
+  for as `my`), and its reported `result.pipeline` keeps the quotes so it
+  replays cleanly (both standalone and in composed horizontal+vertical
+  chains). A triangulation, which a `tinshift` step names with `file=`,
+  and a deformation model, which a `defmodel` step names with `model=`,
+  are each checked as a single literal path. A path PROJ opens as given,
+  absolute or from `./` or `../`, is looked for there and nowhere else, and
+  is missing where it is not there, whether or not PROJ may fetch grids.
+- `Transformation` from a bound CRS to a datum PROJ offers several
+  candidates for, with no operation named, raises `AmbiguousOperationError`
+  and no longer `TypeError`.
+- From a vertical CRS, the position given with a height is transposed for
+  PROJ only where the first step to read it swaps it. A swap PROJ leaves out
+  in the direction the pipeline runs was taken for that step, and a step
+  holding the height for one reading the position, so a geoid could be read
+  at the transposed point, or not where it should have been.
 
 ## 0.3.2 - 2026-12-01
 

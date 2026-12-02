@@ -799,7 +799,7 @@ def _emit_horizontal(
             f"{step.crossing.described} must change datum with the position, "
             f"but {op.label} could not be applied in three dimensions"
         )
-    raw = _pipeline_opt.parse_steps(core_t.definition)
+    raw = _pipeline_opt.parse_steps(_pipeline_opt.exported(core_t))
     if raw is None:
         raise CRSError(f"cannot flatten horizontal operation {op.label}")
     if step.inverse:

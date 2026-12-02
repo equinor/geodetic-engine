@@ -145,7 +145,7 @@ def test_an_inverted_datum_shift_refuses_to_export() -> None:
     inverted = [
         c
         for c in available_operations("EPSG:4326", "EPSG:4267")
-        if has_inverted_step(json.loads(c.projjson))
+        if c.projjson and has_inverted_step(json.loads(c.projjson))
     ]
     assert inverted, "expected PROJ to offer an inverted candidate for this pair"
 

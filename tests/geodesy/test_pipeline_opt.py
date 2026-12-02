@@ -12,6 +12,8 @@ from geodetic_engine.geodesy._pipeline_opt import (
     optimize_steps,
     parse_steps,
     preserves_z,
+    split_pipeline,
+    steps_as_built,
 )
 
 
@@ -91,6 +93,45 @@ def test_parse_and_format_preserve_windows_paths_and_proj_quoting() -> None:
         formatted == r'proj=pipeline step proj=hgridshift grids="@C:\my grids\a""b.gsb"'
     )
     assert Transformer.from_pipeline(formatted) is not None
+
+
+def test_the_parameters_of_a_pipeline_are_split_from_its_steps() -> None:
+    """They apply to every step, so such a pipeline has no steps to flatten."""
+    own = (
+        '+proj=pipeline +ellps=GRS80 +towgs84="0, 0, 0" '
+        "+step +proj=axisswap +order=2,1 +step +inv +proj=utm +zone=31"
+    )
+    steps = ["proj=axisswap order=2,1", "inv proj=utm zone=31"]
+
+    assert split_pipeline(own) == (["ellps=GRS80", 'towgs84="0, 0, 0"'], steps)
+    assert parse_steps(own) is None
+
+    plain = "proj=pipeline step proj=axisswap order=2,1 step inv proj=utm zone=31"
+    assert split_pipeline(plain) == ([], steps)
+    assert parse_steps(plain) == steps
+
+    assert split_pipeline("+proj=utm +zone=31") == ([], ["proj=utm zone=31"])
+    assert split_pipeline(None) is None
+    assert split_pipeline("  ") is None
+    assert split_pipeline('proj=pipeline step proj=hgridshift grids="a') is None
+
+
+def test_a_step_is_built_with_the_parameters_of_its_pipeline() -> None:
+    """After its own: a value of its own wins, and ``inv`` on both cancels out."""
+    pipeline = (
+        '+proj=pipeline +ellps=GRS80 +grids="shared grid.tif" +inv '
+        "+step +proj=hgridshift +grids=own.tif "
+        "+step +inv +proj=vgridshift "
+        "+step +proj=axisswap +order=2,1"
+    )
+
+    assert steps_as_built(pipeline) == [
+        "inv proj=hgridshift grids=own.tif ellps=GRS80",
+        'proj=vgridshift ellps=GRS80 grids="shared grid.tif"',
+        'inv proj=axisswap order=2,1 ellps=GRS80 grids="shared grid.tif"',
+    ]
+    assert steps_as_built("proj=pipeline step proj=utm zone=31") == ["proj=utm zone=31"]
+    assert steps_as_built(None) is None
 
 
 def test_map_projections_and_temporal_unitconvert_do_not_cancel() -> None:
