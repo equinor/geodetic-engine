@@ -2550,6 +2550,8 @@ class _FileRead:
 
     name: str
     required: bool
+    needed_to_build: bool
+    """Whether PROJ cannot build the pipeline without it, not just run it."""
 
 
 def _files_read(
@@ -2557,19 +2559,24 @@ def _files_read(
 ) -> tuple[_FileRead, ...]:
     """The files PROJ pipelines read, as PROJ names them, in the order read.
 
-    Each once, required where any step that reads it requires it. Read from
-    each step that runs as PROJ builds it, so a step's own parameter wins over
-    the one its pipeline states for every step, and only the methods reading
-    a parameter read its files.
+    Each once, required or needed to build where any step that reads it
+    needs it so. Read from each step that runs as PROJ builds it, so a step's
+    own parameter wins over the one its pipeline states for every step, and
+    only the methods reading a parameter read its files.
     """
-    found: dict[str, bool] = {}
+    found: dict[str, _FileRead] = {}
     for step in _steps_as_run(runs):
-        for name, required in _step_files(step):
-            found[name] = found.get(name, False) or required
-    return tuple(_FileRead(name, required) for name, required in found.items())
+        for read in _step_files(step):
+            seen = found.setdefault(read.name, read)
+            found[read.name] = _FileRead(
+                read.name,
+                required=seen.required or read.required,
+                needed_to_build=seen.needed_to_build or read.needed_to_build,
+            )
+    return tuple(found.values())
 
 
-def _step_files(step: str) -> Iterator[tuple[str, bool]]:
+def _step_files(step: str) -> Iterator[_FileRead]:
     """The files one PROJ step reads, and whether PROJ needs each to build it.
 
     In a list of grids a name with ``@`` before it is one PROJ does without,
@@ -2593,14 +2600,16 @@ def _step_files(step: str) -> Iterator[tuple[str, bool]]:
         if not value:
             continue
         if key not in _GRID_LISTS:
-            yield value, True
+            yield _FileRead(value, required=True, needed_to_build=True)
             if method == "defmodel":
-                yield from ((name, True) for name in _model_components(value))
+                for name in _model_components(value):
+                    yield _FileRead(name, required=True, needed_to_build=False)
             continue
         for listed in value.split(","):
             name = listed.removeprefix("@")
             if name and name != _NULL_GRID:
-                yield name, name == listed
+                required = name == listed
+                yield _FileRead(name, required=required, needed_to_build=required)
 
 
 def _model_components(model: str) -> tuple[str, ...]:
@@ -2662,10 +2671,13 @@ def _grids_read(
     pipeline compiled while a file was present still compiles once the file
     is gone, only to fail at the first coordinate. With PROJ's network access
     enabled a file PROJ looks for by name can be fetched on demand instead,
-    so one that is not on disk is taken as available where PROJ built the
-    pipeline, or PROJ says it can have the file. A path PROJ opens as given
-    it never fetches. A grid PROJ does without is reported where it is on
-    disk or PROJ can have it, and otherwise not, nor held against anything.
+    so one that is not on disk is taken as available where PROJ could not
+    have built the pipeline without it, or PROJ says it can have the file.
+    A path PROJ opens as given it never fetches. That PROJ built the
+    pipeline says nothing of a grid it does without, nor of a part of a
+    deformation model, which PROJ opens only at a point in it. A grid PROJ
+    does without is reported where it is on disk or PROJ can have it, and
+    otherwise not, nor held against anything.
 
     Args:
         runs: The PROJ pipelines applied, as PROJ exports them, each with the
@@ -2703,7 +2715,7 @@ def _grids_read(
             fetchable
             and _fixed_path(read.name) is None
             and (
-                (built and read.required)
+                (built and read.needed_to_build)
                 or (described is not None and described.available)
                 or download is not None
             )

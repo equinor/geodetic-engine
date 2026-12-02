@@ -1096,6 +1096,42 @@ def test_every_part_of_a_deformation_model_is_read(tmp_path: Path) -> None:
     ]
 
 
+def test_with_the_network_a_part_of_a_deformation_model_is_fetched_as_proj_db_says(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PROJ builds the model without its parts' grids, so that proves nothing.
+
+    Here no grid is on disk but the master file. A part is available where
+    proj.db names a download for it, and missing otherwise.
+    """
+    monkeypatch.setattr(
+        "geodetic_engine.geodesy.transformation._grid_directories", lambda: ()
+    )
+    master = tmp_path / "model.json"
+    master.write_text(
+        json.dumps(
+            {
+                "components": [
+                    {"spatial_model": {"filename": "us_noaa_conus.tif"}},
+                    {"spatial_model": {"filename": "no_such_part.tif"}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pipeline = f"proj=pipeline step proj=defmodel model={master}"
+
+    with _network(True):
+        grids = _grids_read(_forwards(pipeline), (), built=True)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        (str(master), True),
+        ("us_noaa_conus.tif", True),
+        ("no_such_part.tif", False),
+    ]
+    assert grids[1].url == "https://cdn.proj.org/us_noaa_conus.tif"
+
+
 def test_a_deformation_model_lists_its_parts_with_it() -> None:
     """New Zealand's, between NZGD2000 and ITRF2014."""
     candidates = available_operations("EPSG:4959", "EPSG:7789", allow_ballpark=False)

@@ -376,7 +376,9 @@ What the package does
   for by code or name, is refused the same way, naming the files its own
   pipeline would read. With PROJ's network access enabled a file PROJ looks
   for by name may be fetched on demand, so its absence is then not held
-  against a pipeline PROJ has built. A candidate PROJ reports it cannot build
+  against a pipeline PROJ could not have built without it. The part of a
+  deformation model, which PROJ opens only at a point in it, is held to a
+  download `grid_alternatives` gives. A candidate PROJ reports it cannot build
   though every file it reads is installed, as with a bound CRS carrying
   `EPSG:15851`, is built by the names of its files: asked for outright where
   it is the only one, otherwise with the operation of the bound CRS restated
