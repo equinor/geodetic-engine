@@ -3,6 +3,11 @@ name: Documentation
 # Built inside the devcontainer image for the same reason the tests are: every
 # executed example prints coordinates, and those depend on the pinned PROJ and
 # EPSG dataset. See tests.yml.
+#
+# The site serves main as dev/ and the latest release as stable/. A release's
+# documentation is built once, from its tag, when pypi_release.yml runs this
+# workflow on it, and is kept with the release as an asset; every deployment
+# of main then serves it as stable/.
 
 on:
   push:
@@ -18,15 +23,17 @@ permissions:
   contents: read
 
 env:
-  # DOCS_BRANCH labels the built site with the branch it came from. PROJ_DATA
-  # puts local/proj-data first, as the devcontainer does, so the executed
-  # examples read the database the OSDU install step below links there.
+  # DOCS_BRANCH labels the built site with the branch or release tag it came
+  # from. PROJ_DATA puts local/proj-data first, as the devcontainer does, so
+  # the executed examples read the database the OSDU install step below links
+  # there.
   DOCKER_RUN: >-
     docker run --rm --user root --env LC_ALL=C.UTF-8
     --env DOCS_BRANCH=${{ github.head_ref || github.ref_name }}
     --env PROJ_DATA=/workspace/local/proj-data:/usr/local/share/proj
     --volume ${{ github.workspace }}:/workspace --workdir /workspace
     geodetic-engine-devcontainer:ci
+  DOCS_ASSET: documentation-html.tar.gz
 
 jobs:
   build:
@@ -77,29 +84,61 @@ jobs:
         run: |
           $DOCKER_RUN uv run --no-sync sphinx-build -b linkcheck docs docs/_build/linkcheck
 
-      # The site is laid out versioned from the start, so adding stable/ and
-      # release builds later moves no page.
+      # The site is laid out versioned, so no page moves between dev/ and
+      # stable/. The root leads to stable/ once a release has documentation.
       - name: Assemble the site
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p site
           cp -r docs/_build/html site/dev
+          landing=dev
+          if tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName); then
+            kept=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
+              --jq "any(.assets[]; .name == \"$DOCS_ASSET\")")
+            if [[ "$kept" == true ]]; then
+              mkdir site/stable
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+                --pattern "$DOCS_ASSET" --output - | tar -xz -C site/stable
+              landing=stable
+            else
+              echo "::notice::release $tag has no $DOCS_ASSET, so the site has no stable/"
+            fi
+          else
+            echo "::notice::no release yet, so the site has no stable/"
+          fi
           cp docs/_static/switcher.json site/switcher.json
           mkdir -p site/schemas
           cp geodetic_engine/catalog/listing.schema.json site/schemas/catalog-listing-v1.schema.json
-          cat > site/index.html <<'EOF'
+          cat > site/index.html <<EOF
           <!DOCTYPE html>
           <meta charset="utf-8">
           <title>geodetic-engine documentation</title>
-          <meta http-equiv="refresh" content="0; url=dev/">
-          <link rel="canonical" href="dev/">
-          <a href="dev/">geodetic-engine documentation</a>
+          <meta http-equiv="refresh" content="0; url=$landing/">
+          <link rel="canonical" href="$landing/">
+          <a href="$landing/">geodetic-engine documentation</a>
           EOF
           touch site/.nojekyll
+
+      - name: Package the documentation of the release
+        if: startsWith(github.ref, 'refs/tags/')
+        run: tar -czf "$DOCS_ASSET" --exclude=./.doctrees -C docs/_build/html .
+
+      - name: Upload the documentation of the release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-documentation
+          path: ${{ env.DOCS_ASSET }}
+          retention-days: 1
 
       # The package index of the pyproj wheels pyproj-wheels.yml releases.
       # Pages serves one site, so the index is written with the docs rather
       # than deployed on its own, which would replace them.
       - name: Add the pyproj package index
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 scripts/build_wheel_index.py "${{ github.repository }}" site/simple
@@ -113,16 +152,39 @@ jobs:
           retention-days: 14
 
       - name: Upload the site for GitHub Pages
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
         uses: actions/upload-pages-artifact@v3
         with:
           path: site
 
+  # A run on a release tag keeps the documentation with the release, then has
+  # the default branch deployed again to serve it as stable/.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-documentation
+
+      - name: Attach the documentation to the release and redeploy the site
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          gh release upload "$GITHUB_REF_NAME" "$DOCS_ASSET" --clobber --repo "$GITHUB_REPOSITORY"
+          gh workflow run docs.yml --ref "$DEFAULT_BRANCH" --repo "$GITHUB_REPOSITORY"
+
   # A push to main publishes. A manual run (Actions > Documentation > Run
   # workflow) publishes the branch it is run on and replaces the live site, so
   # that branch must be allowed under Settings > Environments > github-pages.
+  # A run on a tag publishes nothing itself; see the release job.
   deploy:
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && !startsWith(github.ref, 'refs/tags/')
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -130,7 +192,7 @@ jobs:
       id-token: write
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}dev/
+      url: ${{ steps.deployment.outputs.page_url }}
     concurrency:
       group: pages
       cancel-in-progress: false

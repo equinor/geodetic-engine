@@ -153,7 +153,7 @@ If `sphinx-build` fails at startup with `unsupported locale setting`, set
 | `docs/getting-started/`, `docs/user-guide/`, `docs/background/` | Hand-written pages |
 | `docs/api/` | **Generated** on every build from each subpackage's `__all__`; gitignored |
 | `docs/examples/notebooks/` | **Copied** from `examples/` on every build; gitignored |
-| `docs/_static/switcher.json` | Entries of the version switcher, reserved for when a `stable` build exists |
+| `docs/_static/switcher.json` | The two versions the site serves, `stable` and `dev`, for a version switcher; Furo shows none, so the announcement bar links them |
 
 Pages with a `file_format: mystnb` header are notebooks written as Markdown.
 Their `{code-cell}` blocks run during the build, and the output is included in
@@ -224,11 +224,17 @@ the lint and test workflows:
 - **Pull requests**: build with warnings as errors, run the doctests, run the
   link check (reported, not blocking), and upload the HTML as an artifact to
   download and review.
-- **Push to `main`**: the same, then deploy to GitHub Pages under `/dev/`.
+- **Push to `main`**: the same, then deploy to GitHub Pages under `/dev/`,
+  with the latest release's documentation under `/stable/`.
+- **A release**: `pypi_release.yml` runs the workflow on the new `v<version>`
+  tag. That run builds the release's documentation, attaches it to the GitHub
+  release as `documentation-html.tar.gz`, and runs the workflow on `main`
+  again, which deploys it as `/stable/`. A prerelease is never `/stable/`.
 
-The site root redirects to `/dev/`. When the first release is tagged, add a
-`stable/` build and an entry per release to `docs/_static/switcher.json`. The
-URLs are already versioned, so no page moves.
+The site root redirects to `/stable/`, or to `/dev/` while no release has its
+documentation attached. A release's documentation is built once and kept, so
+`/stable/` does not change as `main` does. To rebuild it, run the workflow on
+the release's tag (Actions → Documentation → Run workflow).
 
 One-time repository setting: **Settings → Pages → Build and deployment →
 Source: GitHub Actions**.
