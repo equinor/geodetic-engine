@@ -25,6 +25,7 @@ from functools import cache, lru_cache
 
 import pytest
 from pyproj import Transformer
+from pyproj.enums import TransformDirection
 
 from geodetic_engine.geodesy import (
     OperationCandidate,
@@ -33,6 +34,7 @@ from geodetic_engine.geodesy import (
     transform,
 )
 from geodetic_engine.geodesy.operation import OperationRoute
+from geodetic_engine.geodesy.transformation import _Pipeline
 
 ED50 = "EPSG:4230"
 WGS84 = "EPSG:4326"
@@ -318,3 +320,67 @@ def test_a_vertical_source_pipeline_states_the_transposition_it_needed() -> None
     assert tuple(float(value) for value in replayed) == pytest.approx(
         result.coordinates[0], abs=1e-9
     )
+
+
+_GEOID = "+step +proj=vgridshift +grids=us_nga_egm08_25.tif +multiplier=1"
+_TO_RADIANS = "+step +proj=unitconvert +xy_in=deg +xy_out=rad"
+_TO_DEGREES = "+step +proj=unitconvert +xy_in=rad +xy_out=deg"
+_SWAP = "+step +proj=axisswap +order=2,1"
+_FEET = "+step +proj=unitconvert +z_in=ft +z_out=m"
+
+
+@pytest.mark.parametrize(
+    ("steps", "direction", "northing_first"),
+    [
+        pytest.param(
+            f"{_SWAP} {_TO_RADIANS} {_GEOID} {_TO_DEGREES}",
+            TransformDirection.FORWARD,
+            True,
+            id="a-swap-first",
+        ),
+        pytest.param(
+            f"{_FEET} {_SWAP} {_TO_RADIANS} {_GEOID} {_TO_DEGREES}",
+            TransformDirection.FORWARD,
+            True,
+            id="a-swap-after-a-step-that-passes-the-position-on",
+        ),
+        pytest.param(
+            f"{_TO_RADIANS} {_GEOID} {_TO_DEGREES} {_SWAP}",
+            TransformDirection.INVERSE,
+            True,
+            id="a-swap-last-run-backwards",
+        ),
+        pytest.param(
+            f"{_SWAP} {_TO_RADIANS} {_GEOID} {_TO_DEGREES}",
+            TransformDirection.INVERSE,
+            False,
+            id="a-swap-first-run-backwards",
+        ),
+        pytest.param(
+            f"{_TO_RADIANS} {_GEOID} {_TO_DEGREES}",
+            TransformDirection.FORWARD,
+            False,
+            id="no-swap",
+        ),
+    ],
+)
+def test_the_first_step_is_read_of_a_pipeline_with_parameters_of_its_own(
+    steps: str, direction: TransformDirection, northing_first: bool
+) -> None:
+    """PROJ workaround, see ``_order_horizontal_for_pipeline``.
+
+    A parameter given to a pipeline as a whole applies to each of its steps,
+    so the pipeline cannot be flattened into one with others, and has no
+    text to report. Its steps still say which runs first. PROJ exports them
+    as ``+step`` and ``+order=``, where they were looked for as ``step`` and
+    ``order=``: a swap was missed, and a geoid read at the transposed point.
+    """
+    transformer = Transformer.from_pipeline(f"+proj=pipeline +ellps=GRS80 {steps}")
+    pipeline = _Pipeline(
+        steps=((transformer, direction),),
+        core=transformer,
+        route=OperationRoute.CHAINED,
+    )
+
+    assert pipeline.text is None
+    assert pipeline.reads_declared_horizontal is northing_first

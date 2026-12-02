@@ -33,8 +33,8 @@ They are in PROJ's ranking order. Each is an
 | `accuracy` | Stated accuracy in metres, or None; a ballpark always has None |
 | `area_of_use` | Where the operation is valid, as an {class}`~geodetic_engine.geodesy.AreaOfUse` |
 | `usable` | Whether it could be applied here: PROJ builds it, it is not a ballpark, and every grid is installed |
-| `ballpark` | Whether it is a ballpark approximation |
-| `grids` | {class}`~geodetic_engine.geodesy.GridUsage` for each grid it reads |
+| `ballpark` | Whether it is a ballpark approximation, or applies one among its operations |
+| `grids` | {class}`~geodetic_engine.geodesy.GridUsage` for each grid file it reads, named as PROJ reads it |
 | `requires_epoch` | Whether it reads a coordinate epoch |
 | `steps`, `is_chained`, `references` | The individual operations, for a chain |
 
@@ -140,6 +140,9 @@ that is missing, under the name PROJ reads it by, which is the one to
 install. It has nothing to export until then:
 {meth}`~geodetic_engine.geodesy.OperationCandidate.to_wkt` and
 {meth}`~geodetic_engine.geodesy.OperationCandidate.to_json_dict` return None.
+Passed as `operation=` all the same, it is refused with a
+{class}`~geodetic_engine.geodesy.MissingGridError` that names the file
+({ref}`missing-grid-error`).
 
 ```{code-cell} python
 nad27_to_nad83 = available_operations("EPSG:4267", "EPSG:4269", allow_ballpark=False)

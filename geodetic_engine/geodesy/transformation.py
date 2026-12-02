@@ -129,6 +129,14 @@ _MISSING_FILE_MARKER = "File not found or invalid"
 # The grid PROJ makes up, shifting nothing anywhere. It is no file.
 _NULL_GRID = "null"
 
+# The parameters that name one file each: ``file=`` of a ``tinshift`` step and
+# ``model=`` of a ``defmodel`` step. ``grids=`` names a list.
+_FILE_KEYS = frozenset({"file", "model"})
+
+# How PROJ names the method of an operation it states as a pipeline: this, a
+# colon, and the pipeline.
+_PROJ_BASED_METHOD = "PROJ-based operation method"
+
 # Methods that restate axes rather than move coordinates. PROJ inserts these
 # when it normalises axis order, and they are not the method a caller means.
 _BOOKKEEPING_METHODS = frozenset(
@@ -267,28 +275,22 @@ class _Pipeline:
         return _compose_pipeline(self.executed)
 
     @property
-    def exported(self) -> str:
-        """Every transformer that runs, as PROJ exports its pipeline.
-
-        For telling which files the chain reads; see :func:`_exported`.
-        """
+    def exports(self) -> tuple[str, ...]:
+        """Each pipeline that runs, as PROJ exports it, to read its files from."""
         if self.compiled is not None:
-            return _exported(self.compiled)
-        return " ".join(_exported(transformer) for transformer, _ in self.executed)
+            return (_pipeline_opt.exported(self.compiled),)
+        return tuple(
+            _pipeline_opt.exported(transformer) for transformer, _ in self.executed
+        )
 
     @property
     def reads_declared_horizontal(self) -> bool:
         """Whether the pipeline consumes its horizontal pair northing-first."""
         steps = (
-            _pipeline_opt.parse_steps(self.pipeline_text)
+            _pipeline_opt.parse_steps(self.pipeline_text) or []
             if self.pipeline_text is not None
-            else _composed_steps(self.executed)
+            else _steps_as_run(self.executed)
         )
-        if steps is None:
-            if not self.executed:
-                return False
-            transformer, direction = self.executed[0]
-            return _swaps_horizontal(_entry_step(_exported(transformer), direction))
         entry = next((step for step in steps if not _passes_horizontal(step)), None)
         return entry is not None and _swaps_horizontal(entry)
 
@@ -480,10 +482,7 @@ class Transformation:
                 if tg_parts:
                     applied = replace(applied, parts=tg_parts)
 
-        exported = pipeline.exported
-        self._grids = _confirm_installed(
-            grid_usages(operations) or _pipeline_grids(exported), exported
-        )
+        self._grids = _grids_read(pipeline.exports, grid_usages(operations), built=True)
         _require_grids(self._grids, self._source, self._target)
 
         self._requires_epoch = applied.requires_epoch
@@ -508,7 +507,10 @@ class Transformation:
 
     @property
     def grids(self) -> tuple[GridUsage, ...]:
-        """Grid files this transformation depends on. All are installed."""
+        """Grid files this transformation reads, named as PROJ reads them.
+
+        All are available: a transformation missing one is refused.
+        """
         return self._grids
 
     @property
@@ -872,7 +874,7 @@ class Transformation:
             The target CRS's columns, and whether the horizontal pair was
             transposed for the pipeline.
         """
-        # PROJ workaround, see the note above _entry_step: remove this call
+        # PROJ workaround, see the note above _swaps_horizontal: remove this call
         # once PROJ no longer leaves a residual axisswap at a vertical end.
         ordered, swapped = _order_horizontal_for_pipeline(
             self._source, self._pipeline, columns
@@ -1267,19 +1269,23 @@ def available_operations(
         One candidate per operation PROJ offers, in the order PROJ ranks them,
         which weighs area of use and other criteria alongside accuracy: for
         ED50 to WGS 84 the first candidate is EPSG:1133 (10 m) ahead of
-        EPSG:1612 (1 m). Those PROJ reports it cannot build here follow the
-        others, ranked the same way, with ``usable`` False and nothing to
-        export: as a rule a grid they read is not installed. PROJ reports so
-        too over the name an authority published for a grid it ships, and
-        reads, under a name of its own. Such a candidate is judged on the
-        file PROJ would read, and where PROJ can build it with that file it
-        is described as built and is usable; otherwise it is not.
-        Filter on
+        EPSG:1612 (1 m). Filter on
         :attr:`~geodetic_engine.geodesy.operation.OperationCandidate.accuracy`
         or pass ``accuracy=`` rather than taking the first entry as the best.
-        Pass any entry's
+
+        The candidates PROJ reports it cannot build here follow the others,
+        ranked the same way. As a rule a grid file they read is not
+        installed: they are listed with ``usable`` False and nothing to
+        export. PROJ reports so too over the name an authority published for
+        a grid PROJ reads under a name of its own, as for a CRS bound by an
+        operation that states ``conus.las``. Such a candidate is built by
+        the name of the file, and is usable, where every file it reads is
+        installed.
+
+        Pass a usable candidate as ``Transformation``'s ``operation=``
+        argument, or its
         :attr:`~geodetic_engine.geodesy.operation.OperationCandidate.authority_code`
-        as ``Transformation``'s ``operation=`` argument.
+        where it has one.
 
     Example:
         >>> candidates = available_operations("EPSG:4230", "EPSG:4326")
@@ -1293,50 +1299,97 @@ def available_operations(
     """
     source = CoordinateReferenceSystem.from_user_input(source_crs)
     target = CoordinateReferenceSystem.from_user_input(target_crs)
+    search = _Search(
+        authority=authority,
+        accuracy=accuracy,
+        allow_ballpark=allow_ballpark,
+        allow_superseded=allow_superseded,
+    )
+    group = _offered(source, target, search)
+    candidates = [_describe_candidate(found) for found in group.transformers]
+    withheld = [_describe_unavailable(found) for found in group.unavailable_operations]
+    if any(_reads_only_installed_files(candidate) for candidate in withheld):
+        # Withheld over the name of a grid, then, not for want of the file.
+        built: dict[_StepKey, OperationCandidate] = {}
+        for transformer in _built_by_file_name(source, target, search):
+            described = _describe_candidate(transformer)
+            built.setdefault(_step_key(described), described)
+        withheld = [
+            _as_built(candidate, built.get(_step_key(candidate)))
+            for candidate in withheld
+        ]
+    return (*candidates, *withheld)
+
+
+@dataclass(frozen=True, slots=True)
+class _Search:
+    """Which candidates to ask PROJ for; see :func:`available_operations`.
+
+    The defaults are those a transformation is resolved with: the authorities
+    PROJ prefers for the CRSs, no ballpark, and superseded operations too,
+    since naming one is asking for it.
+    """
+
+    authority: str | None = None
+    accuracy: float | None = None
+    allow_ballpark: bool = False
+    allow_superseded: bool = True
+
+
+_AS_PROJ_PREFERS = _Search()
+_ANY_AUTHORITY = _Search(authority="any")
+
+
+def _offered(
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem,
+    search: _Search,
+    *,
+    restated: tuple[CRS, CRS] | None = None,
+) -> TransformerGroup:
+    """Every candidate PROJ offers for a CRS pair, whatever its grids or extent.
+
+    Extent filtering and grid filtering are both turned off, so that an
+    operation is not hidden merely because its grid is missing. A missing grid
+    is then reported as a missing grid rather than as a missing operation.
+
+    Args:
+        source: Source CRS.
+        target: Target CRS.
+        search: Which candidates to ask for.
+        restated: The two CRSs as :func:`_naming_proj_files` restates them,
+            to search with in place of their own definitions.
+
+    Raises:
+        OperationNotAvailableError: If PROJ has no notion of a path between
+            the CRSs at all.
+    """
+    start, end = restated or (source.crs, target.crs)
     with _proj_construction(source, target):
-        group = TransformerGroup(
-            source.crs,
-            target.crs,
+        return TransformerGroup(
+            start,
+            end,
             always_xy=True,
-            authority=authority,
-            accuracy=accuracy,
-            allow_ballpark=allow_ballpark,
-            allow_superseded=allow_superseded,
+            authority=search.authority,
+            accuracy=search.accuracy,
+            allow_ballpark=search.allow_ballpark,
+            allow_superseded=search.allow_superseded,
             crs_extent_use="none",
             grid_check="none",
         )
-    candidates = [_describe_candidate(found) for found in group.transformers]
-    withheld = [_describe_unavailable(found) for found in group.unavailable_operations]
-    if any(
-        candidate.grids and all(grid.available for grid in candidate.grids)
-        for candidate in withheld
-    ):
-        # Every file at least one reads is installed, so PROJ may build it yet.
-        recovered = _recover_withheld(
-            source,
-            target,
-            authority=authority,
-            accuracy=accuracy,
-            allow_ballpark=allow_ballpark,
-            allow_superseded=allow_superseded,
-        )
-        for index, candidate in enumerate(withheld):
-            found = recovered.get(_step_key(candidate.steps))
-            if found is not None:
-                withheld[index] = _keep_candidate_metadata(found, candidate)
-    return (*candidates, *withheld)
 
 
 def _describe_candidate(transformer: Transformer) -> OperationCandidate:
     """Describe one candidate transformer without applying or requesting it."""
     definition = transformer.to_json_dict()
     operations = _operations_of(transformer.operations, definition)
-    pipeline = _exported(transformer)
     return _candidate(
         definition,
         operations,
-        _confirm_installed(
-            grid_usages(operations) or _pipeline_grids(pipeline), pipeline
+        _grids_read(
+            (_pipeline_opt.exported(transformer),),
+            grid_usages(operations),
+            built=True,
         ),
         area=transformer.area_of_use,
         accuracy=transformer.accuracy,
@@ -1348,20 +1401,16 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
 def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
     """Describe a candidate PROJ reports it cannot build here.
 
-    Its grids are judged on the files its pipeline would read, as
-    :func:`_confirm_installed` judges them, not on the names it states. Its
-    definition is not exported: only a candidate PROJ builds is put into the
-    xy order of this package's values, and this one is in the order its CRSs
-    declare.
+    Its grids are the files its pipeline would read, not the names it states;
+    see :func:`_grids_read`. Its definition is not exported: only a candidate
+    PROJ builds is put into the xy order of this package's values, and this
+    one is in the order its CRSs declare.
     """
     definition = operation.to_json_dict()
-    pipeline = _operation_proj4(operation)
     return _candidate(
         definition,
         _operations_of(operation.operations, definition),
-        _confirm_installed(
-            grid_usages((operation,)) or _pipeline_grids(pipeline), pipeline
-        ),
+        _operation_grids(operation),
         area=operation.area_of_use,
         accuracy=operation.accuracy,
         description=operation.name,
@@ -1369,160 +1418,130 @@ def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
     )
 
 
-def _step_key(
-    steps: tuple[OperationStep, ...],
-) -> tuple[tuple[str | None, str | None, str], ...]:
-    """Identify a candidate's steps without method wording that rewriting alters."""
-    return tuple((step.auth_name, step.code, step.name) for step in steps)
+# The steps of a candidate, by authority, code and name.
+type _StepKey = tuple[tuple[str | None, str | None, str], ...]
 
 
-def _keep_candidate_metadata(
-    found: OperationCandidate, original: OperationCandidate
+def _step_key(candidate: OperationCandidate) -> _StepKey:
+    """Which operations a candidate applies, to tell it among the others.
+
+    Without the methods: restating an operation by the files PROJ reads, as
+    :func:`_naming_proj_files` does, changes its method and nothing else.
+    """
+    return tuple((step.auth_name, step.code, step.name) for step in candidate.steps)
+
+
+def _reads_only_installed_files(candidate: OperationCandidate) -> bool:
+    """Whether a candidate reads grid files, and every one is installed."""
+    return bool(candidate.grids) and all(grid.available for grid in candidate.grids)
+
+
+def _as_built(
+    stated: OperationCandidate, built: OperationCandidate | None
 ) -> OperationCandidate:
-    """Keep area, method and step labels from the original candidate if lost."""
-    method_name = (
-        original.method_name
-        if original.method_name
-        and (found.method_name or "").startswith("PROJ-based operation method")
-        else found.method_name
-    )
-    steps = (
-        original.steps
-        if len(original.steps) == len(found.steps)
-        and any(
-            (step.method_name or "").startswith("PROJ-based operation method")
-            for step in found.steps
-        )
-        else found.steps
-    )
+    """A candidate PROJ withheld, with what building it adds.
+
+    What PROJ stated of the candidate stands: built by the names of its
+    files, an operation is described by the pipeline PROJ runs for it, having
+    lost its method and its parameters. Building adds the files read, the
+    export, and that the candidate is usable.
+    """
+    if built is None:
+        return stated
     return replace(
-        found,
-        method_name=method_name,
-        accuracy=original.accuracy if found.accuracy is None else found.accuracy,
-        area_of_use=original.area_of_use or found.area_of_use,
-        steps=steps,
+        stated, grids=built.grids, usable=built.usable, projjson=built.projjson
     )
 
 
-def _recover_withheld(
+def _built_by_file_name(
     source: CoordinateReferenceSystem,
     target: CoordinateReferenceSystem,
-    *,
-    authority: str | None,
-    accuracy: float | None,
-    allow_ballpark: bool,
-    allow_superseded: bool,
-) -> dict[tuple[tuple[str | None, str | None, str], ...], OperationCandidate]:
-    """Build candidates PROJ withheld over published grid names that are installed."""
-    recovered: dict[
-        tuple[tuple[str | None, str | None, str], ...], OperationCandidate
-    ] = {}
-    built = _built_outright(source, target)
-    if built is not None:
-        described = _describe_candidate(built)
-        recovered[_step_key(described.steps)] = described
-    sub_source = _substitute_bound_grids(source.crs)
-    sub_target = _substitute_bound_grids(target.crs)
-    if sub_source == source.crs and sub_target == target.crs:
-        return recovered
+    search: _Search,
+) -> Iterator[Transformer]:
+    """What PROJ builds of the candidates it withholds over the name of a grid.
+
+    PROJ judges whether it can build a candidate on the grid names its
+    operations state, not on the files it would read for them. A bound CRS
+    states its operation itself, under the names the authority published: one
+    bound by EPSG:15851 states ``conus.las``, which PROJ does not ship, and
+    every candidate through it is withheld, though PROJ reads the installed
+    ``us_noaa_conus.tif`` for it.
+
+    Asked for the pair outright, PROJ builds its candidate where it has one
+    only. That one comes first, since it states the operation as the CRS
+    does. The candidates of the pair with each such operation restated by
+    the files PROJ reads follow; see :func:`_naming_proj_files`. Which
+    candidate each is, is for the caller to tell.
+    """
+    outright = _built_outright(source, target)
+    if outright is not None:
+        yield outright
+    start, end = source.crs, target.crs
+    restated = (_naming_proj_files(start), _naming_proj_files(end))
+    if restated[0] is start and restated[1] is end:
+        return
     try:
-        sub_group = TransformerGroup(
-            sub_source,
-            sub_target,
-            always_xy=True,
-            authority=authority,
-            accuracy=accuracy,
-            allow_ballpark=allow_ballpark,
-            allow_superseded=allow_superseded,
-            crs_extent_use="none",
-            grid_check="none",
-        )
-    except (ProjError, CRSError, IndexError):
-        return recovered
-    for transformer in sub_group.transformers:
-        described = _describe_candidate(transformer)
-        recovered.setdefault(_step_key(described.steps), described)
-    return recovered
+        group = _offered(source, target, search, restated=restated)
+    except OperationNotAvailableError:
+        return
+    yield from group.transformers
 
 
-def _substitute_bound_grids(crs: CRS) -> CRS:
-    """Rewrite a bound CRS whose published grid name PROJ ships under another.
+def _naming_proj_files(crs: CRS) -> CRS:
+    """Restate the operation of a bound CRS by the files PROJ reads for it.
 
-    PROJ checks the grid name embedded in a ``BoundCRS`` verbatim and withholds
-    every candidate using it, even when ``to_proj4()`` substitutes an installed
-    file via ``grid_alternatives``. Rewriting the embedded transformation to
-    that PROJ pipeline lets ``TransformerGroup`` build and normalize every
-    candidate whose files are present, leaving genuinely missing grids withheld.
+    A bound CRS states its operation with the grid names its authority
+    published. PROJ tests those names, reports an operation whose grid it
+    does not find under them as one it cannot build, and withholds every
+    candidate through it. The pipeline PROJ runs for the operation names
+    PROJ's own distribution of the grid, which may well be installed.
+    Restated, the operation keeps its name and its code and takes that
+    pipeline for its method, as PROJ itself writes an operation that has no
+    registered method. PROJ then builds the candidates through it.
+
+    Args:
+        crs: A CRS, bound or not, or a compound of such.
+
+    Returns:
+        The CRS restated, or the CRS itself where there is nothing to
+        restate: it is not bound, PROJ builds its operation as stated, or a
+        file the operation reads is not installed.
     """
     if crs.is_compound:
+        parts = crs.sub_crs_list
+        restated = [_naming_proj_files(part) for part in parts]
+        if all(new is old for new, old in zip(restated, parts, strict=True)):
+            return crs
         node = crs.to_json_dict()
-        components = node.get("components")
-        if not isinstance(components, list):
-            return crs
-        rewritten_parts = [_substitute_bound_grids(sub) for sub in crs.sub_crs_list]
-        if all(
-            new == old
-            for new, old in zip(rewritten_parts, crs.sub_crs_list, strict=True)
-        ):
-            return crs
-        node["components"] = [sub.to_json_dict() for sub in rewritten_parts]
-        try:
-            return CRS.from_json_dict(node)
-        except (CRSError, ProjError):
-            return crs
+        node["components"] = [part.to_json_dict() for part in restated]
+        return _crs_or(crs, node)
     if not crs.is_bound:
         return crs
-    node = crs.to_json_dict()
-    transformation = node.get("transformation")
-    source_node = node.get("source_crs")
-    target_node = node.get("target_crs")
-    if not (
-        isinstance(transformation, dict)
-        and isinstance(source_node, dict)
-        and isinstance(target_node, dict)
-    ):
-        return crs
-    operation_node = dict(transformation)
-    operation_node["type"] = "Transformation"
-    if source_node.get("type") == "ProjectedCRS" and isinstance(
-        source_node.get("base_crs"), dict
-    ):
-        operation_node["source_crs"] = source_node["base_crs"]
-    else:
-        operation_node["source_crs"] = source_node
-    operation_node["target_crs"] = target_node
-    try:
-        operation = CoordinateOperation.from_json_dict(operation_node)
-    except (CRSError, ProjError):
-        return crs
-    if operation.is_instantiable:
+    operation = crs.coordinate_operation
+    if operation is None or operation.is_instantiable:
         return crs
     pipeline = _operation_proj4(operation)
-    reads = _mandatory_pipeline_grids(pipeline)
-    if not reads or (
-        not is_network_enabled() and not all(_installed_grid(name) for name in reads)
-    ):
+    files = _pipeline_files(pipeline)
+    if not files or not all(_installed_grid(name) for name in files):
         return crs
-    rewritten = {
-        key: value
-        for key, value in transformation.items()
-        if key not in ("method", "parameters")
+    node = crs.to_json_dict()
+    stated = node.get("transformation")
+    if not isinstance(stated, dict):
+        return crs
+    node["transformation"] = {
+        **stated,
+        "method": {"name": f"{_PROJ_BASED_METHOD}: {pipeline}"},
+        "parameters": [],
     }
-    rewritten["method"] = {"name": f"PROJ-based operation method: {pipeline}"}
-    rewritten["parameters"] = []
-    node["transformation"] = rewritten
+    return _crs_or(crs, node)
+
+
+def _crs_or(crs: CRS, node: dict[str, Any]) -> CRS:
+    """The CRS a PROJJSON node states, or ``crs`` where PROJ refuses the node."""
     try:
         return CRS.from_json_dict(node)
     except (CRSError, ProjError):
         return crs
-
-
-def _operation_proj4(operation: CoordinateOperation) -> str:
-    """PROJ pipeline of an operation, or empty when PROJ cannot render one."""
-    try:
-        return operation.to_proj4() or ""
-    except (CRSError, ProjError):
-        return ""
 
 
 def _built_outright(
@@ -1530,10 +1549,10 @@ def _built_outright(
 ) -> Transformer | None:
     """What PROJ builds for the pair when asked for it outright.
 
-    The way to a candidate ``TransformerGroup`` withholds though PROJ runs
-    it; see :func:`_bound_transformer`. Asked outright, PROJ builds the
-    candidate it offers where it offers one, so the caller confirms that
-    what was built is the candidate it is after.
+    Without the candidate search, which withholds a candidate PROJ reports it
+    cannot build; see :func:`_built_by_file_name`. Asked outright, PROJ
+    builds the candidate it offers where it offers one, so the caller
+    confirms that what was built is the candidate it is after.
 
     Returns:
         The transformer, or None where PROJ builds none, or offers several
@@ -1736,12 +1755,12 @@ def _resolve(
         or not _heights_in_metres(halves)
         or any(h.bound_op is not None for h in halves)
     )
-    refusal: OperationNotAvailableError | None = None
+    refused: OperationNotAvailableError | None = None
     if halves is not None and compose_first:
         try:
             composed = _from_parts(source, target, halves, requests)
         except OperationNotAvailableError as error:
-            composed, refusal = None, error
+            composed, refused = None, error
         if composed is not None:
             return composed
 
@@ -1755,39 +1774,40 @@ def _resolve(
                 route=OperationRoute.TRANSFORMER_GROUP,
             )
 
-    if refusal is not None:
-        raise refusal
+    if refused is None:
+        if halves is not None and not compose_first:
+            composed = _from_parts(source, target, halves, requests)
+            if composed is not None:
+                return composed
 
-    if halves is not None and not compose_first:
-        composed = _from_parts(source, target, halves, requests)
-        if composed is not None:
-            return composed
+        if len(requests) == 1:
+            try:
+                return _from_operation(source, target, requests[0])
+            except OperationNotAvailableError as error:
+                refused = error
+        elif stated:
+            refused = OperationNotAvailableError(
+                f"{_asked(requests)} for {_label(source)} to {_label(target)}, "
+                "but an operation stated outright is applied on its own; it is "
+                "combined with another only between CRSs that decompose into a "
+                "horizontal part and a height"
+            )
+        else:
+            refused = OperationNotAvailableError(
+                f"{_asked(requests)} for {_label(source)} to {_label(target)}, "
+                "but no candidate PROJ offers for this CRS pair applies all of "
+                "them together, and they do not form a valid horizontal/vertical "
+                "chain for the CRSs"
+            )
 
-    if len(requests) == 1:
-        try:
-            return _from_operation(source, target, requests[0])
-        except OperationNotAvailableError as error:
-            refused = error
-    elif stated:
-        refused = OperationNotAvailableError(
-            f"{_asked(requests)} for {_label(source)} to {_label(target)}, but "
-            "an operation stated outright is applied on its own; it is "
-            "combined with another only between CRSs that decompose into a "
-            "horizontal part and a height"
-        )
-    else:
-        refused = OperationNotAvailableError(
-            f"{_asked(requests)} for {_label(source)} to {_label(target)}, but no "
-            "candidate PROJ offers for this CRS pair applies all of them together, "
-            "and they do not form a valid horizontal/vertical chain for the CRSs"
-        )
-    # Last, the candidate PROJ withholds over a grid name it would not read.
-    withheld = None if stated else _withheld_transformer(source, target, requests)
-    if withheld is None:
+    # Last, a candidate the search above leaves out, which for a stated
+    # operation there is none of.
+    found = None if stated else _otherwise_offered(source, target, requests)
+    if found is None:
         raise refused
     return _Pipeline(
-        steps=((withheld, TransformDirection.FORWARD),),
-        core=withheld,
+        steps=((found, TransformDirection.FORWARD),),
+        core=found,
         route=OperationRoute.TRANSFORMER_GROUP,
     )
 
@@ -1871,7 +1891,7 @@ def _from_parts(
                 raise
             return None
         ends = _operation_ends(core)
-        steps = _pipeline_steps(_exported(core))
+        steps = _pipeline_steps(_pipeline_opt.exported(core))
         if ends is None or steps is None:
             return None
         cores[key] = core
@@ -2063,18 +2083,24 @@ def _from_bound_crs(
     build the transformer by itself. A bound CRS with a projected base needs
     the map projection applied around the datum shift, and going through the
     group is what supplies those steps and keeps the applied operation
-    identifiable.
+    identifiable. Where the group withholds the candidate, over the name of a
+    grid the CRS states as its authority published it, it is found as
+    :func:`_otherwise_offered` finds one that was asked for.
 
     Returns:
-        The pipeline, or None if neither CRS is bound, in which case the datum
-        change really is ambiguous.
+        The pipeline, or None if neither CRS is bound, or PROJ offers no
+        candidate applying what they declare and nothing else, in which case
+        the datum change really is ambiguous.
+
+    Raises:
+        MissingGridError: If the candidate reads a file that is not installed.
     """
     requests = (*_bound_operations(source), *_bound_operations(target))
     if not requests:
         return None
     found = _from_transformer_group(source, target, requests)
     if found is None:
-        found = _bound_transformer(source, target, requests)
+        found = _otherwise_offered(source, target, requests)
     if found is None:
         return None
     return _Pipeline(
@@ -2083,41 +2109,6 @@ def _from_bound_crs(
         route=OperationRoute.BOUND,
         identified_by=requests,
     )
-
-
-def _bound_transformer(
-    source: CoordinateReferenceSystem,
-    target: CoordinateReferenceSystem,
-    requests: tuple[OperationRequest, ...],
-) -> Transformer | None:
-    """Chain the bound CRSs' own transformations without the candidate search.
-
-    ``TransformerGroup`` withholds a candidate PROJ reports as not
-    instantiable, and it judges that on the grid name the authority published
-    rather than on the one it would actually read: the NADCON pair binding
-    EPSG:1188 to EPSG:15851 is withheld over ``conus.las`` while PROJ builds it
-    perfectly well from the installed ``us_noaa_conus.tif``. Early binding is
-    then left with nothing to apply and the caller is told the datum change is
-    ambiguous, when both CRSs had in fact declared their operation.
-
-    Building the pair outright goes through the same early binding without that
-    filter. Ballpark remains refused, and the result is accepted only once
-    every declared operation is confirmed present in what PROJ built, so this
-    cannot quietly substitute a different one.
-    """
-    with _proj_construction(source, target):
-        transformer = Transformer.from_crs(
-            source.crs, target.crs, always_xy=True, allow_ballpark=False
-        )
-    if not transformer.to_json():
-        # Several candidates, chosen among by coordinate: none to confirm.
-        return None
-    definition = transformer.to_json_dict()
-    if all(
-        request.is_satisfied_by(definition) for request in requests
-    ) and fully_requested(definition, requests):
-        return transformer
-    return None
 
 
 def _bound_operations(
@@ -2158,61 +2149,62 @@ def _from_transformer_group(
 ) -> Transformer | None:
     """Find a candidate PROJ offers that satisfies every one of the requests.
 
-    Extent filtering and grid filtering are both turned off, so that an
-    operation is not hidden merely because its grid is missing. A missing grid
-    is then reported as a missing grid rather than as a missing operation.
+    Among those of the authorities PROJ prefers for the CRSs, and of those
+    PROJ builds here; :func:`_otherwise_offered` has the rest.
     """
-    with _proj_construction(source, target):
-        group = TransformerGroup(
-            source.crs,
-            target.crs,
-            always_xy=True,
-            allow_ballpark=False,
-            allow_superseded=True,
-            crs_extent_use="none",
-            grid_check="none",
-        )
+    group = _offered(source, target, _AS_PROJ_PREFERS)
     for transformer in group.transformers:
         if _answers(transformer.to_json_dict(), requests, source, target):
             return transformer
     return None
 
 
-def _withheld_transformer(
+def _otherwise_offered(
     source: CoordinateReferenceSystem,
     target: CoordinateReferenceSystem,
     requests: tuple[OperationRequest, ...],
 ) -> Transformer | None:
-    """The candidate PROJ withholds, where it is what was asked for and builds.
+    """Find a candidate satisfying the requests that the first search leaves out.
 
-    ``TransformerGroup`` withholds a candidate PROJ reports as not
-    instantiable, which PROJ judges on the grid names its operations state
-    rather than on the files it would read; :func:`_bound_transformer` has
-    the case. Built outright or with substituted bound grids instead, it is
-    held to the test of a candidate the group offers, so nothing else is let
-    through this way.
+    :func:`_from_transformer_group` leaves out two kinds, both of which
+    :func:`available_operations` lists. One is a candidate of an authority
+    PROJ does not prefer for the CRSs, as ESRI's between two EPSG CRSs. The
+    other is a candidate PROJ reports it cannot build here. Where a file it
+    would read is not installed, that is what is wrong, and is said. Where
+    every file is, PROJ judged it on the name an authority published for a
+    grid, and it is built by the names of the files instead; see
+    :func:`_built_by_file_name`.
+
+    Either is held to the test of a candidate of the first search, so nothing
+    else is let through this way.
+
+    Returns:
+        The transformer, or None where no such candidate satisfies the
+        requests, or PROJ still does not build the one that does.
+
+    Raises:
+        MissingGridError: If the candidate that satisfies the requests reads
+            a file that is not installed.
     """
-    built = _built_outright(source, target)
-    if built is not None and _answers(built.to_json_dict(), requests, source, target):
-        return built
-    sub_source = _substitute_bound_grids(source.crs)
-    sub_target = _substitute_bound_grids(target.crs)
-    if sub_source == source.crs and sub_target == target.crs:
-        return None
     try:
-        group = TransformerGroup(
-            sub_source,
-            sub_target,
-            always_xy=True,
-            authority="any",
-            allow_ballpark=False,
-            allow_superseded=True,
-            crs_extent_use="none",
-            grid_check="none",
-        )
-    except (ProjError, CRSError, IndexError):
+        group = _offered(source, target, _ANY_AUTHORITY)
+    except OperationNotAvailableError:
         return None
     for transformer in group.transformers:
+        if _answers(transformer.to_json_dict(), requests, source, target):
+            return transformer
+    withheld = next(
+        (
+            operation
+            for operation in group.unavailable_operations
+            if _answers(operation.to_json_dict(), requests, source, target)
+        ),
+        None,
+    )
+    if withheld is None:
+        return None
+    _require_grids(_operation_grids(withheld), source, target)
+    for transformer in _built_by_file_name(source, target, _ANY_AUTHORITY):
         if _answers(transformer.to_json_dict(), requests, source, target):
             return transformer
     return None
@@ -2272,10 +2264,10 @@ def _reads_positions_on_their_datum(
 
 
 def _grids_of(request: OperationRequest) -> tuple[GridUsage, ...]:
-    """Grids the requested operation declares, read from the registry.
+    """Grid files PROJ would read for the requested operation.
 
-    The registry answers even when the operation cannot be built, which is
-    what makes it usable for explaining that failure.
+    Told from the registry, which answers even when the operation cannot be
+    built, which is what makes it usable for explaining that failure.
 
     Args:
         request: The operation the caller asked for.
@@ -2290,7 +2282,7 @@ def _grids_of(request: OperationRequest) -> tuple[GridUsage, ...]:
         operation = CoordinateOperation.from_authority(request.auth_name, request.code)
     except (CRSError, ProjError):
         return ()
-    return grid_usages((operation,))
+    return _operation_grids(operation)
 
 
 def _from_operation(
@@ -2455,7 +2447,7 @@ def _stated_transformer(
         return Transformer.from_pipeline(definition.to_json(), always_xy=True)
     except (ProjError, CRSError) as error:
         if _MISSING_FILE_MARKER in str(error):
-            _require_grids(grid_usages((definition,)), source, target)
+            _require_grids(_operation_grids(definition), source, target)
         raise OperationNotAvailableError(
             f"{request} states an operation PROJ cannot run: {error}"
         ) from error
@@ -2513,166 +2505,141 @@ def _datum_names(crs: CRS) -> frozenset[str]:
     return frozenset(datum.name for datum in _datum.datums(crs))
 
 
-def _exported(transformer: Transformer) -> str:
-    """The pipeline of a transformer as PROJ exports it, to read its files from.
-
-    ``Transformer.definition`` is PROJ's description of what it built, with
-    the quotes of a value gone: a grid named ``my grid.tif`` reads there as a
-    grid ``my`` and a parameter ``grid.tif``. The export keeps them.
-    """
-    return transformer.to_proj4() or transformer.definition
-
-
-def _mandatory_pipeline_grids(text: str | None) -> set[str]:
-    """Grid files a PROJ pipeline must read, under PROJ's own filenames.
+def _pipeline_files(text: str | None) -> tuple[str, ...]:
+    """Files a PROJ pipeline must read, as PROJ names them, in the order read.
 
     Read as PROJ reads the pipeline: a name holding a space is in double
     quotes, and a parameter is written with or without ``+`` before it. For
     ``grids=``, a name prefixed with ``@`` is optional and ``null`` is no
-    file. ``tinshift`` takes ``file=`` as one literal path, with none of
-    those rules.
+    file. ``tinshift`` takes ``file=``, and ``defmodel`` ``model=``, as one
+    literal path, with none of those rules.
     """
-    found: set[str] = set()
-    for token in _pipeline_opt.split_tokens(text or ""):
+    try:
+        tokens = _pipeline_opt.split_tokens(text or "")
+    except ValueError:
+        return ()
+    found: dict[str, None] = {}
+    for token in tokens:
         key, _, value = token.partition("=")
         if key == "grids":
             found.update(
-                name
+                (name, None)
                 for name in value.split(",")
                 if name and not name.startswith("@") and name != _NULL_GRID
             )
-        elif key == "file" and value:
-            found.add(value)
-    return found
+        elif key in _FILE_KEYS and value:
+            found[value] = None
+    return tuple(found)
 
 
-def _pipeline_grids(text: str | None) -> tuple[GridUsage, ...]:
-    """The grids a PROJ pipeline must read, described by PROJ.
-
-    For when none of the operations PROJ handed over names a grid. A candidate
-    that is one fused step, as between two compound CRSs on projected CRSs,
-    has no steps for pyproj to list, and the operation read back from its
-    PROJJSON has lost the grids its pipeline reads.
-    """
-    reads = _mandatory_pipeline_grids(text)
-    if not reads:
-        return ()
-    try:
-        compiled = CoordinateOperation.from_string(text or "")
-    except CRSError:
-        # PROJ refuses a pipeline whose grid it can neither open nor fetch, so
-        # the names are all there is, and the disk says what is installed.
-        return tuple(_disk_grid_usage(name) for name in sorted(reads))
-    described = tuple(grid for grid in grid_usages((compiled,)) if grid.name in reads)
-    named = {grid.name for grid in described}
-    return (
-        *described,
-        *(_disk_grid_usage(name) for name in sorted(reads) if name not in named),
-    )
-
-
-def _disk_grid_usage(name: str) -> GridUsage:
-    """Minimal grid usage for a pipeline file checked directly on disk."""
-    path = _installed_grid_path(name)
-    return GridUsage(
-        name=name,
-        full_name="" if path is None else str(path),
-        package_name="",
-        url="",
-        available=path is not None,
-        open_license=False,
-        direct_download=False,
-    )
-
-
-def _confirm_installed(
-    grids: tuple[GridUsage, ...], pipeline: str | None
+def _grids_read(
+    pipelines: Sequence[str | None],
+    stated: tuple[GridUsage, ...],
+    *,
+    built: bool,
 ) -> tuple[GridUsage, ...]:
-    """Correct the registry's account of what is installed with the pipeline's.
+    """The grid files PROJ reads to apply operations, and whether each is here.
 
-    The registry names the grid the authority published; PROJ substitutes its
-    own distribution of it through proj.db's ``grid_alternatives``. EPSG:15851
-    cites ``conus.las`` and ``conus.los``, neither of which PROJ ships any
-    more: it reads the installed ``us_noaa_conus.tif`` instead, while the
-    registry still reports the published names as missing. Believing the
-    registry there refuses a transformation that demonstrably runs, which is
-    the same failure in the opposite direction to the one
-    :func:`_require_grids` exists to prevent.
+    The pipeline is the complete statement of what will be read, so its files
+    are what is reported, under the names PROJ reads them by. The operations'
+    own account can go by the name an authority published, which PROJ
+    replaces with that of its own distribution of the grid through proj.db's
+    ``grid_alternatives``: EPSG:15851 states ``conus.las`` and ``conus.los``,
+    neither of which PROJ ships any more, and reads ``us_noaa_conus.tif``.
+    Asked about the published names PROJ calls them missing, which would
+    refuse a transformation that demonstrably runs. And an operation PROJ
+    applies as one fused step states no grid at all.
 
-    The compiled pipeline is the complete statement of what will be read, so
-    it is the pipeline's files that are checked, and checked on disk: PROJ
-    keeps opened grids in memory, and a pipeline compiled while a file was
-    present still compiles once the file is gone, only to fail at the first
-    coordinate. A registry grid reported missing is taken as satisfied only
-    when every file the pipeline must read is installed. Where one is not,
-    what the pipeline must read is all that counts: published aliases the
-    pipeline does not read are dropped, and every mandatory file the pipeline
-    reads is reported with its actual availability on disk. With PROJ's
-    network access enabled a file can be fetched on demand, so its absence
-    proves nothing and the pipeline is trusted as compiled.
+    Each file is looked for on disk. That PROJ built the pipeline does not
+    show its files are there: PROJ keeps opened grids in memory, and a
+    pipeline compiled while a file was present still compiles once the file
+    is gone, only to fail at the first coordinate. With PROJ's network access
+    enabled a file can be fetched on demand instead, so one that is not on
+    disk is taken as available where PROJ built the pipeline, or says of a
+    pipeline it has not built that the file is.
 
     Args:
-        grids: What the registry says the applied operations depend on.
-        pipeline: The PROJ pipeline that was compiled from them, or that
-            would be.
+        pipelines: The PROJ pipelines applied, as PROJ exports them.
+        stated: What the operations applied say they depend on. An entry
+            describes a file of the pipelines, who distributes it and where
+            from, where it names the file, or gives the address of the file:
+            PROJ gives a grid stated under a published name the address of
+            its own distribution of it.
+        built: Whether PROJ built the pipelines here.
 
     Returns:
-        The same grids, every one available, where every file the pipeline
-        must read is installed (plus any unrepresented pipeline files when no
-        published alias stands in for them). Otherwise those of them the
-        pipeline reads, plus every other mandatory pipeline file, each with
-        its actual availability on disk.
+        One entry per file the pipelines must read, in the order read. Where
+        they name none, as when PROJ exports no pipeline for an operation,
+        ``stated`` as it is: there is nothing to correct it with.
     """
-    reads = _mandatory_pipeline_grids(pipeline)
-    if not reads:
-        return grids
-    if is_network_enabled():
-        # A grid PROJ substituted may be fetched on demand, so its absence
-        # proves nothing; a name the registry calls missing and the pipeline
-        # reads unchanged still says nothing new.
-        updated = tuple(
-            grid
-            if grid.available or grid.name in reads
-            else replace(grid, available=True)
-            for grid in grids
-        )
-        if all(grid.name in reads for grid in updated):
-            named = {grid.name for grid in updated}
-            return (
-                *updated,
-                *(
-                    replace(_disk_grid_usage(name), available=True)
-                    for name in sorted(reads)
-                    if name not in named
-                ),
-            )
-        return updated
-    absent = {name for name in reads if not _installed_grid(name)}
-    named = {grid.name for grid in grids}
-    if not absent:
-        confirmed = tuple(replace(grid, available=True) for grid in grids)
-        if all(grid.name in reads for grid in confirmed):
-            unrepresented = [name for name in sorted(reads) if name not in named]
-            if unrepresented:
-                from_pipeline = {grid.name: grid for grid in _pipeline_grids(pipeline)}
-                return (
-                    *confirmed,
-                    *(
-                        from_pipeline.get(name) or _disk_grid_usage(name)
-                        for name in unrepresented
-                    ),
-                )
-        return confirmed
-    # The pipeline is the complete list of what will be read: drop published
-    # aliases it does not read, and retain every mandatory file it reads.
-    return (
-        *(
-            replace(grid, available=grid.name not in absent)
-            for grid in grids
-            if grid.name in reads
-        ),
-        *(_disk_grid_usage(name) for name in sorted(reads) if name not in named),
+    files = tuple(
+        dict.fromkeys(name for text in pipelines for name in _pipeline_files(text))
     )
+    if not files:
+        return stated
+    known = {grid.name: grid for grid in stated}
+    for grid in stated:
+        if grid.url:
+            known.setdefault(grid.url.rpartition("/")[2], grid)
+    if any(name not in known for name in files):
+        for text in pipelines:
+            for grid in _described_by_proj(text):
+                known.setdefault(grid.name, grid)
+    fetchable = is_network_enabled()
+    found: list[GridUsage] = []
+    for name in files:
+        described = known.get(name)
+        path = _installed_grid_path(name)
+        available = path is not None or (
+            fetchable and (built or (described is not None and described.available))
+        )
+        found.append(
+            GridUsage(
+                name=name,
+                full_name=(
+                    str(path)
+                    if path is not None
+                    else described.full_name
+                    if described is not None and available
+                    else ""
+                ),
+                package_name="" if described is None else described.package_name,
+                url="" if described is None else described.url,
+                available=available,
+                open_license=described is not None and described.open_license,
+                direct_download=(described is not None and described.direct_download),
+            )
+        )
+    return tuple(found)
+
+
+def _described_by_proj(pipeline: str | None) -> tuple[GridUsage, ...]:
+    """PROJ's account of the files a pipeline reads: who distributes each.
+
+    Empty where PROJ refuses the pipeline, as it does one with a file it can
+    neither open nor fetch.
+    """
+    if not pipeline:
+        return ()
+    try:
+        return grid_usages((CoordinateOperation.from_string(pipeline),))
+    except (CRSError, ProjError):
+        return ()
+
+
+def _operation_grids(operation: CoordinateOperation) -> tuple[GridUsage, ...]:
+    """The grid files PROJ would read for an operation it has not built here."""
+    return _grids_read(
+        (_operation_proj4(operation),), grid_usages((operation,)), built=False
+    )
+
+
+def _operation_proj4(operation: CoordinateOperation) -> str:
+    """PROJ's pipeline for an operation, or empty where PROJ exports none."""
+    try:
+        return operation.to_proj4() or ""
+    except (CRSError, ProjError):
+        return ""
 
 
 def _installed_grid_path(name: str) -> Path | None:
@@ -3039,13 +3006,34 @@ def _composed_steps(
     """Flatten a sequence of transformers into PROJ step strings in execution order."""
     composed: list[str] = []
     for transformer, direction in steps:
-        flattened = _pipeline_steps(_exported(transformer))
+        flattened = _pipeline_steps(_pipeline_opt.exported(transformer))
         if flattened is None:
             return None
         if direction is TransformDirection.INVERSE:
             flattened = [_inverted_step(step) for step in reversed(flattened)]
         composed.extend(flattened)
     return composed
+
+
+def _steps_as_run(
+    steps: Sequence[tuple[Transformer, TransformDirection]],
+) -> list[str]:
+    """Every step of a sequence of transformers, in the order it runs.
+
+    Unlike :func:`_composed_steps`, this reads a pipeline that has parameters
+    of its own too. Those apply to each of its steps, so the pipeline cannot
+    be flattened into one with the others, but its steps still run in the
+    order written. The parameters are left out: this is for telling which
+    step runs first, not for running anything.
+    """
+    found: list[str] = []
+    for transformer, direction in steps:
+        parsed = _pipeline_opt.split_pipeline(_pipeline_opt.exported(transformer))
+        own = [] if parsed is None else parsed[1]
+        if direction is TransformDirection.INVERSE:
+            own = [_inverted_step(step) for step in reversed(own)]
+        found.extend(own)
+    return found
 
 
 def _pipeline_steps(definition: str) -> list[str] | None:
@@ -3102,7 +3090,7 @@ def _is_vertical(crs: CoordinateReferenceSystem) -> bool:
 # guarantee lon/lat, E/N in and out; it does not for a pipeline with a vertical
 # (or otherwise horizontal-axis-less) end, because there is no declared order
 # there for PROJ to normalise against, and the operation's own residual
-# ``axisswap`` survives. ``_entry_step``, ``_swaps_horizontal``,
+# ``axisswap`` survives. ``_steps_as_run``, ``_swaps_horizontal``,
 # ``reads_declared_horizontal`` and ``_order_horizontal_for_pipeline`` exist
 # only to detect and undo that residual swap on the way in.
 #
@@ -3114,19 +3102,6 @@ def _is_vertical(crs: CoordinateReferenceSystem) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _entry_step(definition: str, direction: TransformDirection) -> str:
-    """The step a PROJ pipeline applies first when run in ``direction``.
-
-    An inverted pipeline runs its steps back to front, so its entry step is the
-    last one written. ``axisswap`` is its own inverse, so the step reads the
-    same either way.
-    """
-    steps = definition.split(" step ")
-    if len(steps) == 1:
-        return definition
-    return steps[1] if direction is TransformDirection.FORWARD else steps[-1]
-
-
 def _swaps_horizontal(step: str) -> bool:
     """Whether a PROJ step exchanges the first two coordinate components."""
     return _horizontal_order(step) == ["2", "1"]
@@ -3134,7 +3109,7 @@ def _swaps_horizontal(step: str) -> bool:
 
 def _passes_horizontal(step: str) -> bool:
     """Whether a PROJ step hands the first two components on unchanged."""
-    tokens = step.split()
+    tokens = _pipeline_opt.split_tokens(step)
     if "proj=noop" in tokens:
         return True
     if "proj=unitconvert" in tokens:
@@ -3143,9 +3118,11 @@ def _passes_horizontal(step: str) -> bool:
 
 
 def _horizontal_order(step: str) -> list[str] | None:
-    if "proj=axisswap" not in step:
+    """The first two entries of an ``axisswap`` step's order, or None."""
+    tokens = _pipeline_opt.split_tokens(step)
+    if "proj=axisswap" not in tokens:
         return None
-    for token in step.split():
+    for token in tokens:
         if token.startswith("order="):
             return token.removeprefix("order=").split(",")[:2]
     return None
@@ -3279,7 +3256,7 @@ def _correct_engineering_axes(pipeline: _Pipeline) -> _Pipeline:
             built it in a shape this correction does not recognise.
     """
     nodes = _substantive_nodes(pipeline.definition)
-    steps = _pipeline_steps(_exported(pipeline.core))
+    steps = _pipeline_steps(_pipeline_opt.exported(pipeline.core))
     if not nodes or steps is None:
         return pipeline
     rewritten = list(steps)

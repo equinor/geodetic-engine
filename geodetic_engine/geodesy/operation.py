@@ -113,6 +113,14 @@ An annotation on how the operation is presented, not a different operation, so
 it is stripped wherever names are compared or reported.
 """
 
+# How PROJ names an operation it makes up for want of a published one:
+# "Ballpark geographic offset from X to Y" or "Ballpark geocentric translation
+# from X to Y" between two horizontal datums, and "Transformation from X to Y
+# (ballpark vertical transformation)" between two heights, where more may
+# follow the last word inside the brackets.
+_BALLPARK_PREFIX = "ballpark"
+_BALLPARK_VERTICAL = "(ballpark vertical transformation"
+
 _ESRI_TRANSFORMATION_KEYWORDS = ("GEOGTRAN", "VERTTRAN")
 """ESRI's transformation keywords, neither of which is standard WKT.
 
@@ -214,6 +222,10 @@ class OperationRoute(StrEnum):
 @dataclass(frozen=True, slots=True)
 class GridUsage:
     """A grid file a transformation depends on.
+
+    The file PROJ reads, which need not go by the name an authority published
+    for the grid: for EPSG's ``conus.las`` and ``conus.los`` PROJ reads
+    ``us_noaa_conus.tif``.
 
     Attributes:
         name: Short file name, for example ``"us_noaa_g2012bu0.tif"``.
@@ -522,11 +534,12 @@ class OperationCandidate:
         accuracy: Stated accuracy in metres, or None when PROJ reports none.
         area_of_use: The area the operation is valid for, with its bounding
             box, or None.
-        ballpark: Whether this candidate is a ballpark approximation.
+        ballpark: Whether this candidate is a ballpark approximation, or
+            applies one among its operations.
         requires_epoch: Whether applying it would need a coordinate epoch.
-        grids: Grid files it depends on. Not all need be installed: each is
-            judged on the file PROJ would read, which PROJ may ship under
-            another name than the one the authority published.
+        grids: The grid files PROJ reads to apply it, under the names PROJ
+            reads them by, which need not be those an authority published.
+            Not all need be installed.
         usable: Whether it could be applied right now: PROJ builds it here,
             it is not a ballpark, and every grid it depends on is installed.
         steps: The substantive operations this candidate applies, in pipeline
@@ -1583,21 +1596,14 @@ def fully_requested(
             ),
             None,
         )
-        if matched is None:
+        registered = None if matched is None else _requested_part(matched, part)
+        if registered is None:
             unrequested = _classify_unrequested_part(part, inverse)
             if unrequested is None:
                 return False
             classified.append(unrequested)
             continue
         try:
-            registered = (
-                CoordinateOperation.from_authority(matched.auth_name, matched.code)
-                if matched.auth_name and matched.code
-                else CoordinateOperation.from_name(
-                    _base_operation_name(part),
-                    coordinate_operation_type="TRANSFORMATION",
-                )
-            )
             raw = _pipeline_opt.parse_steps(registered.to_proj4())
         except (CRSError, ValueError):
             return False
@@ -1667,7 +1673,7 @@ def fully_requested(
             return False
 
     expected = _pipeline_opt.optimize_steps(expected_steps)
-    return [_step_tokens(s) for s in actual] == [_step_tokens(s) for s in expected]
+    return [_shift_tokens(s) for s in actual] == [_shift_tokens(s) for s in expected]
 
 
 _CRS_PARAM_PREFIXES = (
@@ -1684,6 +1690,25 @@ _CRS_PARAM_PREFIXES = (
     "vunits=",
     "vto_meter=",
 )
+
+
+def _requested_part(request: OperationRequest, part: str) -> CoordinateOperation | None:
+    """The registered transformation a request asks for as one part of a fused step.
+
+    None for a part that is no transformation. A request for the whole of a
+    fused step by its name, which is how a candidate given as the operation
+    asks for one PROJ built with no code of its own, names the conversions
+    around its transformations too. Those are not what was asked for, and are
+    held to the test of a part nobody named.
+    """
+    try:
+        if request.auth_name and request.code:
+            return CoordinateOperation.from_authority(request.auth_name, request.code)
+        return CoordinateOperation.from_name(
+            _base_operation_name(part), coordinate_operation_type="TRANSFORMATION"
+        )
+    except CRSError:
+        return None
 
 
 def _classify_unrequested_part(part: str, inverse: bool) -> tuple[str, Any] | None:
@@ -1884,6 +1909,46 @@ def _step_tokens(step: str) -> tuple[str, ...]:
     return tuple(sorted(_pipeline_opt.split_tokens(step)))
 
 
+_OFFSET_STEP = "proj=geogoffset"
+_OFFSET_KEYS = frozenset({"dlon", "dlat", "dh"})
+_INVERSE_FLAG = "inv"
+# Flags that leave a step out in one direction, which negating would not.
+_OMITTING_FLAGS = frozenset({"omit_fwd", "omit_inv"})
+
+
+def _shift_tokens(step: str) -> tuple[str, ...]:
+    """The tokens of a step, with an offset run backwards written as its negative.
+
+    PROJ writes the inverse of a plain offset either way, and both subtract
+    the same: where it inverts the inverse of a registered operation, the
+    step reads ``inv proj=geogoffset dh=0.486`` for what the register states
+    as ``proj=geogoffset dh=-0.486``.
+
+    Example:
+        >>> _shift_tokens("inv proj=geogoffset dh=0.486")
+        ('dh=-0.486', 'proj=geogoffset')
+        >>> _shift_tokens("proj=geogoffset dh=-0.486")
+        ('dh=-0.486', 'proj=geogoffset')
+    """
+    tokens = _pipeline_opt.split_tokens(step)
+    if _OFFSET_STEP not in tokens or _OMITTING_FLAGS.intersection(tokens):
+        return tuple(sorted(tokens))
+    sign = -1.0 if _INVERSE_FLAG in tokens else 1.0
+    shifted: list[str] = []
+    for token in tokens:
+        if token == _INVERSE_FLAG:
+            continue
+        key, _, value = token.partition("=")
+        if key in _OFFSET_KEYS:
+            try:
+                # Adding zero turns a negative zero into zero.
+                token = f"{key}={sign * float(value) + 0.0!r}"
+            except ValueError:
+                return tuple(sorted(tokens))
+        shifted.append(token)
+    return tuple(sorted(shifted))
+
+
 def datum_operation_count(definition: dict[str, Any]) -> int:
     """How many datum transformations an operation tree applies.
 
@@ -1917,20 +1982,39 @@ def datum_operation_count(definition: dict[str, Any]) -> int:
 def is_ballpark(definition: object) -> bool:
     """Whether any part of an operation tree is a ballpark approximation.
 
-    PROJ names such a step "Ballpark geographic offset from X to Y". It appears
-    where no datum shift is defined between two frames, and it silently assumes
-    the datums coincide.
+    PROJ names such a step "Ballpark geographic offset from X to Y", or
+    "Transformation from X to Y (ballpark vertical transformation)" between
+    two heights. It appears where no datum shift is defined between two
+    frames, and it silently assumes the datums coincide. Where PROJ fuses it
+    with other operations into one step, its name is one part of that step's.
 
     Args:
         definition: PROJJSON of the operation PROJ built.
 
     Returns:
         True if a ballpark step is present anywhere in the operation.
+
+    Example:
+        >>> is_ballpark({"type": "Transformation", "name": (
+        ...     "Transformation from Alicante height to EVRF2000 height "
+        ...     "(ballpark vertical transformation) + ED50 to ETRS89 (14)")})
+        True
+        >>> is_ballpark({"type": "Transformation", "name": "ED50 to ETRS89 (14)"})
+        False
     """
     return any(
-        str(node.get("name", "")).lower().startswith("ballpark")
+        _names_a_ballpark(str(node.get("name", "")))
         for node in operation_nodes(definition)
     )
+
+
+def _names_a_ballpark(name: str) -> bool:
+    """Whether an operation's name, or a part of a fused one, is a ballpark's."""
+    for part in name.split(_FUSED_NAME_SEPARATOR):
+        base = _base_operation_name(part).lower()
+        if base.startswith(_BALLPARK_PREFIX) or _BALLPARK_VERTICAL in base:
+            return True
+    return False
 
 
 def requires_epoch(

@@ -6,6 +6,10 @@ Private to the package.
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from pyproj import Transformer
 
 _INVERSE = "inv"
 _OMIT_SWAP = {"omit_fwd": "omit_inv", "omit_inv": "omit_fwd"}
@@ -59,6 +63,16 @@ _Z_INVARIANT_METHODS = _PURE_2D_PROJECTIONS | frozenset(
 _CANCELLABLE_BIJECTIONS = frozenset({_AXIS_SWAP, _UNIT_CONVERT})
 
 
+def exported(transformer: Transformer) -> str:
+    """The pipeline of a transformer as PROJ exports it, to read its steps from.
+
+    ``Transformer.definition`` is PROJ's description of what it built, with
+    the quotes of a value gone: a grid named ``my grid.tif`` reads there as a
+    grid ``my`` and a parameter ``grid.tif``. The export keeps them.
+    """
+    return transformer.to_proj4() or transformer.definition
+
+
 def split_tokens(text: str) -> list[str]:
     """Split a PROJ pipeline or step string using PROJ's quoting rules.
 
@@ -107,6 +121,19 @@ def parse_steps(definition: str | None) -> list[str] | None:
     Returns ``None`` if the definition is missing or empty, or has pipeline-level
     parameters before the first ``step`` (which cannot be merged safely).
     """
+    parsed = split_pipeline(definition)
+    if parsed is None or parsed[0]:
+        return None
+    return parsed[1]
+
+
+def split_pipeline(definition: str | None) -> tuple[list[str], list[str]] | None:
+    """Split a PROJ definition into its pipeline-level parameters and its steps.
+
+    The parameters are those before the first ``step``, which PROJ applies to
+    every step. A definition that is no pipeline is one step, with none.
+    Returns ``None`` if the definition is missing, empty or cannot be read.
+    """
     if not definition:
         return None
     try:
@@ -116,17 +143,18 @@ def parse_steps(definition: str | None) -> list[str] | None:
     if not tokens:
         return None
     if tokens[0] != "proj=pipeline":
-        return [_format_step(tokens)]
+        return [], [_format_step(tokens)]
 
+    parameters: list[str] = []
     steps: list[list[str]] = []
     for token in tokens[1:]:
         if token == "step":
             steps.append([])
-        elif not steps:
-            return None
-        else:
+        elif steps:
             steps[-1].append(token)
-    return [_format_step(step) for step in steps if step]
+        else:
+            parameters.append(_format_token(token))
+    return parameters, [_format_step(step) for step in steps if step]
 
 
 def format_pipeline(steps: Sequence[str]) -> str:
