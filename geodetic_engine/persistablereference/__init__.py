@@ -40,6 +40,10 @@ several methods that differ from a supported one only by a convention or a
 term, so translating a near miss would give coordinates that look right and are
 metres out.
 
+Payloads in the legacy format OSDU data still carries, ``Type`` ``LBCRS`` and
+its kin, are read wherever a payload is, as the current-format payload stating
+the same thing. :func:`to_persistable_reference` writes the current format.
+
 Example:
     >>> from geodetic_engine.persistablereference import parse_persistable_reference
     >>> reference = parse_persistable_reference(payload)  # doctest: +SKIP

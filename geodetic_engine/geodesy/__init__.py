@@ -6,6 +6,8 @@ Public entry points:
 * :class:`Transformation` -- resolve once, transform many times.
 * :func:`available_operations` -- list every coordinate operation PROJ
   offers between two CRSs, to choose an operation from.
+* :func:`combined` -- give a horizontal and a vertical operation together
+  where they are not codes to join with ``+``.
 * :class:`CoordinateReferenceSystem` -- resolve a CRS and read the axis roles
   and units the EPSG dataset declares for it.
 * :class:`TransformationResult` -- coordinates with the provenance that
@@ -63,12 +65,14 @@ from geodetic_engine.geodesy.factors import ProjectionFactors, projection_factor
 from geodetic_engine.geodesy.operation import (
     AppliedOperation,
     AreaOfUse,
+    CombinedOperation,
     GridUsage,
     OperationCandidate,
     OperationRequest,
     OperationRoute,
     OperationStep,
     StatedOperation,
+    combined,
 )
 from geodetic_engine.geodesy.result import (
     ArrayTransformationResult,
@@ -88,6 +92,7 @@ __all__ = [
     "ArrayTransformationResult",
     "AxisSpec",
     "BallparkTransformationError",
+    "CombinedOperation",
     "CoordinateOutOfRangeError",
     "CoordinateReferenceSystem",
     "Coordinates",
@@ -112,6 +117,7 @@ __all__ = [
     "UnresolvableCRSError",
     "UnsupportedCRSError",
     "available_operations",
+    "combined",
     "projection_factors",
     "transform",
 ]

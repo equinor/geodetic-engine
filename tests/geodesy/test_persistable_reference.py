@@ -18,8 +18,17 @@ import pytest
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
     CoordinateReferenceSystem,
+    Transformation,
     UnresolvableCRSError,
     transform,
+)
+from tests.persistablereference.utils.legacy_vectors import (
+    Conversion,
+    conversions,
+    current_of,
+    decoded,
+    encoded,
+    reference,
 )
 
 _PAYLOADS = Path(__file__).parents[1] / "persistablereference" / "payloads.jsonl"
@@ -182,3 +191,83 @@ def test_a_pyproj_crs_still_resolves() -> None:
     assert CoordinateReferenceSystem.from_user_input(bound).crs.is_bound
     assert CoordinateReferenceSystem.from_user_input(CRS.from_epsg(4326).to_json())
     assert transform(bound, "EPSG:4326", [(500000.0, 6600000.0)]).coordinates
+
+
+# Legacy (v1) payloads, as the OSDU CRS conversion service's own tests state
+# them beside their current-format twins: see legacy_vectors.json.
+
+
+@pytest.mark.parametrize(
+    "name", ["LB_DGN95_UTM48N", "LB_DGN95", "EB_PSAD56_1209", "EB_TRINIDAD_10085"]
+)
+def test_a_legacy_payload_resolves_as_the_crs_its_twin_states(name: str) -> None:
+    """Both constructors read the legacy format, and read it as the current one."""
+    twin = reference(name)
+    legacy = CoordinateReferenceSystem.from_user_input(twin.legacy)
+    assert legacy is CoordinateReferenceSystem.from_persistable_reference(twin.legacy)
+    assert legacy.definition == twin.legacy
+    current = CoordinateReferenceSystem.from_persistable_reference(twin.current)
+    assert legacy.crs == current.crs
+    assert legacy.crs.is_bound is current.crs.is_bound
+    assert legacy.name == current.name
+
+
+@pytest.mark.parametrize("case", conversions(), ids=lambda case: case.info)
+def test_the_service_acceptance_points_convert_as_from_current_payloads(
+    case: Conversion,
+) -> None:
+    """Legacy payloads at both ends put every point where their twins put it.
+
+    And where the service's acceptance tests expect it: a conversion within
+    one datum, and a datum change through the transformation each bound CRS
+    carries.
+    """
+    points = list(case.points)
+    legacy = transform(case.source, case.target, points)
+    current = transform(current_of(case.source), current_of(case.target), points)
+    assert legacy.coordinates == current.coordinates
+    assert legacy.operation.name == current.operation.name
+    assert legacy.operation.route == current.operation.route
+    # A tenth of a millimetre, in degrees and in Clarke's links.
+    tolerance = 1e-9 if legacy.target_crs.is_geographic else 5e-4
+    assert len(legacy.coordinates) == len(case.expected)
+    for converted, expected in zip(legacy.coordinates, case.expected, strict=True):
+        assert converted == pytest.approx(expected, abs=tolerance)
+
+
+def test_every_argument_of_a_transformation_may_be_a_legacy_payload() -> None:
+    """The CRSs and the operation between them, as three separate payloads."""
+    bound = reference("EB_PSAD56_1209")
+    source, target = reference("LB_PSAD56_4248"), reference("LB_WGS84")
+    point = (-62.08836183531027, 9.833132824482965)
+    legacy = Transformation(
+        source.legacy,
+        target.legacy,
+        operation=encoded(decoded(bound.legacy)["TRF"]),
+    ).transform(point)
+    current = Transformation(
+        source.current,
+        target.current,
+        operation=json.dumps(json.loads(bound.current)["singleCT"]),
+    ).transform(point)
+    assert legacy.coordinates == current.coordinates
+    assert legacy.operation.name == "PSAD_1956_To_WGS_1984_9"
+    # The bound CRS states the same operation in one payload.
+    carried = transform(bound.legacy, target.legacy, point)
+    assert carried.coordinates[0] == pytest.approx(legacy.coordinates[0], abs=1e-12)
+
+
+def test_a_legacy_transformation_is_not_a_crs() -> None:
+    with pytest.raises(UnresolvableCRSError, match="not a CRS"):
+        CoordinateReferenceSystem.from_user_input(reference("STRF_Egy_WGS84").legacy)
+
+
+def test_a_broken_legacy_payload_fails_as_a_crs_would() -> None:
+    """Claimed as a payload, so the failure says what is wrong with it."""
+    data = decoded(reference("EB_PSAD56_1209").legacy)
+    data["LB_CRS"]["Type"] = "NOPE"
+    with pytest.raises(UnresolvableCRSError, match="states Type 'NOPE'"):
+        CoordinateReferenceSystem.from_user_input(encoded(data))
+    data["LB_CRS"] = "%7Bnot%20json"
+    with pytest.raises(UnresolvableCRSError, match="states LB_CRS as text"):
+        transform(encoded(data), "EPSG:4326", (-62.0, 9.8))

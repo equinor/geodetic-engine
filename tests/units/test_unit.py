@@ -13,9 +13,13 @@ from pyproj import CRS
 from geodetic_engine.errors import GeodeticEngineError
 from geodetic_engine.persistablereference import to_persistable_reference
 from geodetic_engine.units import Unit, UnitError, angle_unit, length_unit
+from tests.persistablereference.utils.legacy_vectors import units as legacy_units
 
 US_FOOT = 1200 / 3937
 DEGREE = math.pi / 180
+# The OSDU CRS conversion service's legacy (v1) unit payloads, each beside the
+# current-format payload its own tests pair it with.
+LEGACY = {twin.name: twin for twin in legacy_units()}
 # The OSDU CRS conversion service's own payload for metres, CRSConverter.METER.
 SERVICE_METRE = (
     '{"scaleOffset":{"scale":1.0,"offset":0.0},"symbol":"m",'
@@ -167,6 +171,36 @@ def test_an_angle_payload_is_read(payload: str) -> None:
 
 def test_the_catalogue_degree_is_a_degree() -> None:
     assert angle_unit(CATALOGUE_DEGREE).scale == pytest.approx(DEGREE, rel=1e-15)
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("UNIT_M", Unit("m", "length", 1.0)),
+        ("UNIT_FT", Unit("ft", "length", 0.3048)),
+        ("UNIT_FT_US", Unit("ftUS", "length", 0.3048006096012192)),
+        ("UNIT_FT_US_E", Unit("ft[US]", "length", US_FOOT)),
+        ("UNIT_RAD", Unit("rad", "angle", 1.0)),
+        ("UNIT_GRAD", Unit("grad", "angle", 0.015707963267949)),
+        ("UNIT_DEGA", Unit("dega", "angle", 3.14159265358979 / 180.0)),
+    ],
+)
+def test_a_legacy_payload_is_read_as_its_current_twin_and_kept(
+    name: str, expected: Unit
+) -> None:
+    """Scale and offset or ABCD, with its measurement as URL-encoded text."""
+    twin = LEGACY[name]
+    reader = length_unit if expected.quantity == "length" else angle_unit
+    unit = reader(twin.legacy)
+    assert unit == expected == reader(twin.current)
+    assert unit.payload == twin.legacy
+
+
+def test_a_legacy_length_is_not_an_angle() -> None:
+    with pytest.raises(UnitError, match="angle unit"):
+        angle_unit(LEGACY["UNIT_FT"].legacy)
+    with pytest.raises(UnitError, match="length unit"):
+        length_unit(LEGACY["UNIT_DEGA"].legacy)
 
 
 @pytest.mark.parametrize(

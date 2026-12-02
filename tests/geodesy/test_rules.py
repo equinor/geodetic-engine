@@ -233,10 +233,10 @@ def test_two_operations_fused_into_one_step_can_both_be_named() -> None:
     PROJ fuses the two into one unidentified step, joining their names with
     " + ", since the compound target only needs each to touch part of it.
     Naming only one would leave the other chosen without being asked for, so
-    ``operation=`` accepts a sequence naming every operation involved.
+    ``operation=`` names both, joined with ``+``.
     """
     transformation = Transformation(
-        "EPSG:4979", "EPSG:6172", operation=["EPSG:11028", "EPSG:11559"]
+        "EPSG:4979", "EPSG:6172", operation="EPSG:11028+EPSG:11559"
     )
     assert transformation.operation.requested == "EPSG:11028 + EPSG:11559"
 
@@ -250,7 +250,7 @@ def test_two_operations_fused_into_one_step_can_both_be_named() -> None:
 
 def test_two_operations_fused_into_one_step_round_trip_in_reverse() -> None:
     transformation = Transformation(
-        "EPSG:6172", "EPSG:4979", operation=["EPSG:11028", "EPSG:11559"]
+        "EPSG:6172", "EPSG:4979", operation="EPSG:11028+EPSG:11559"
     )
     lon, lat, height = transformation.transform(
         (605606.253, 7052523.904, 61.742)
@@ -487,7 +487,7 @@ def test_grids_are_reported_when_present() -> None:
 
 # ED50 / UTM zone 31N + Alicante height to ETRS89 / UTM zone 31N + EVRF2000
 # height, by ED50 to ETRS89 (14), an NTv2 grid, and an offset with slopes.
-FUSED = ("EPSG:23031+5782", "EPSG:25831+5730", ["EPSG:5661", "EPSG:5429"])
+FUSED = ("EPSG:23031+5782", "EPSG:25831+5730", "EPSG:5661+EPSG:5429")
 
 
 def test_the_grid_of_a_candidate_of_one_fused_step_is_reported() -> None:

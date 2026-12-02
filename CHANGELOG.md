@@ -5,6 +5,33 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `operation=` joins a horizontal and a vertical operation with `+`,
+  horizontal first, as a compound CRS code joins its two CRSs:
+  `"EPSG:5661+EPSG:5429"`, or `"EPSG:5661+5429"` with the authority given
+  once. Everything after the first `+` is vertical, and a side may chain
+  operations of its kind in brackets, as in
+  `"[EPSG:1133,EPSG:1149]+EPSG:3858"`. Which side is which is checked: a
+  vertical operation left of `+`, a horizontal one right of it, or one
+  between a compound CRS and another on either side, is refused with a
+  `ValueError` saying so. Only codes, URNs and OSDU ids are split at `+`,
+  never an operation name, which PROJ joins with `" + "` itself, nor WKT, a
+  PROJ string or a payload.
+- `combined(horizontal, vertical)` gives a horizontal and a vertical
+  operation together where they are not codes: a `CoordinateOperation`, an
+  OSDU persistableReference payload, an operation name or an
+  `OperationCandidate`. Either side may be a list.
+
+### Changed
+
+- A list given as `operation=` chains operations of one kind, as
+  `["EPSG:1147", "EPSG:1146"]` does the two Helmerts of `EPSG:8047`. A list
+  mixing a horizontal and a vertical operation, such as
+  `["EPSG:11509", "EPSG:11879"]` documented in 0.3.2, is now refused with a
+  `ValueError` that gives the `+` spelling, `"EPSG:11509+EPSG:11879"`, or
+  `combined()` for operations that are not codes.
+
 ### Fixed
 
 - `Transformation.grids`, and the grids of a result, list the grid a
@@ -40,6 +67,25 @@ All notable changes to this project are documented here. The format follows
   replacements, OSDU record ids and grid availability beside them, in an
   envelope described by `listing_schema()`. Deprecated operations, which PROJ
   never offers, can now be listed.
+- `geodetic_engine.persistablereference` reads the legacy (v1) format of an
+  OSDU persistableReference, which OSDU data still carries and the OSDU CRS
+  conversion service still accepts (#40): `Type` `LBCRS`, `EBCRS`, `STRF` or
+  `CTRF`, with `Name`, `EngineVersion`, `AuthorityCode` and `WKT`, and with
+  `LB_CRS`, `TRF` and each of the `CartographicTransforms` URL-encoded again
+  inside the URL-encoded payload. `parse_persistable_reference()`,
+  `looks_like_reference()`, `CoordinateReferenceSystem.from_user_input()` and
+  `from_persistable_reference()`, and `transform()` and `Transformation`, for
+  a CRS and for `operation=`, take a legacy payload wherever they take a
+  payload, and read it as the current-format payload stating the same thing.
+  `raw` keeps the payload as received, `version` is its `EngineVersion` and
+  `authority_code` its `AuthorityCode`. A legacy payload stating an unknown
+  `Type`, or a nested member that does not decode, is a
+  `MalformedReferenceError`. `pretty_persistable_reference()` lays a legacy
+  payload out under its own member names, with its nested members decoded,
+  and `geodetic-osdudb` records one a catalogue publishes. Legacy unit
+  payloads, which were already read, are now tested against the service's
+  own. Writing is unchanged: `to_persistable_reference()` writes the current
+  format.
 - Horizontal and vertical operations can be combined in one transformation
   (#42) between compound CRSs (including compound CRSs with a `BoundCRS`
   horizontal part), 3D geographic/projected CRSs, and geocentric CRSs, whether

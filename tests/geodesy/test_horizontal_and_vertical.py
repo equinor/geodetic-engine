@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from typing import Any
 
 import numpy as np
 import pytest
@@ -16,9 +18,11 @@ from geodetic_engine.geodesy import (
     OperationNotAvailableError,
     OperationRoute,
     Transformation,
+    combined,
     transform,
 )
 from geodetic_engine.geodesy._crs_tools import compound
+from geodetic_engine.geodesy.operation import parse_operations
 
 
 def _compound(horizontal: str | CRS, vertical: str | CRS) -> CoordinateReferenceSystem:
@@ -39,7 +43,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
     return CRS.from_json_dict(node)
 
 
-# --- Acceptance table from issue #42 (forward, reverse, order-invariant, replay) ---
+# --- Acceptance table from issue #42 (forward, reverse, both spellings, replay) ---
 
 
 @pytest.mark.parametrize(
@@ -48,7 +52,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
         pytest.param(
             _compound("EPSG:23031", "EPSG:5782"),
             _compound("EPSG:25831", "EPSG:5730"),
-            ["EPSG:5661", "EPSG:5429"],
+            "EPSG:5661+EPSG:5429",
             (430600.0, 4582300.0, 12.0),
             (430505.8869, 4582095.6520, 11.5272),
             1e-4,
@@ -57,7 +61,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
         pytest.param(
             "EPSG:4979",
             _compound("EPSG:23031", "EPSG:3855"),
-            ["EPSG:1133", "EPSG:3858"],
+            "EPSG:1133+EPSG:3858",
             (2.0, 59.5, 70.0),
             (443477.2022, 6596370.4707, 24.0745),
             1e-4,
@@ -66,7 +70,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
         pytest.param(
             "EPSG:7405",
             "EPSG:4937",
-            ["EPSG:11509", "EPSG:11879"],
+            "EPSG:11509+EPSG:11879",
             (530000.0, 180000.0, 20.0),
             (-0.12832889, 51.50399216, 65.5444),
             1e-4,
@@ -75,7 +79,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
         pytest.param(
             "EPSG:7415",
             "EPSG:4937",
-            ["EPSG:11481", "EPSG:11482"],
+            "EPSG:11481+EPSG:11482",
             (155000.0, 463000.0, 10.0),
             (5.38720365, 52.15517289, 53.2772),
             1e-4,
@@ -86,7 +90,7 @@ def _with_vertical_unit(epsg: int, factor: float, name: str) -> CRS:
 def test_issue_42_acceptance_cases(
     source: str | CoordinateReferenceSystem,
     target: str | CoordinateReferenceSystem,
-    operations: list[str],
+    operations: str,
     point: tuple[float, float, float],
     expected: tuple[float, float, float],
     tol: float,
@@ -99,9 +103,14 @@ def test_issue_42_acceptance_cases(
         fwd.coordinates[0], abs=1e-9
     )
 
-    # Reversing operation input order must give identical results.
-    swapped = transform(source, target, point, operation=list(reversed(operations)))
-    assert swapped.coordinates[0] == pytest.approx(fwd.coordinates[0], abs=1e-12)
+    # The short form and combined() name the same two operations.
+    horizontal, vertical = operations.split("+")
+    short = transform(
+        source, target, point, operation=f"{horizontal}+{vertical.split(':')[1]}"
+    )
+    assert short.coordinates[0] == pytest.approx(fwd.coordinates[0], abs=1e-12)
+    joined = transform(source, target, point, operation=combined(horizontal, vertical))
+    assert joined.coordinates[0] == pytest.approx(fwd.coordinates[0], abs=1e-12)
 
     # Reversing source/target CRSs must invert the transformation.
     rev = transform(target, source, fwd.coordinates[0], operation=operations)
@@ -124,13 +133,13 @@ def test_single_vertical_op_between_compound_crss() -> None:
 def test_stated_geoid_combined_matches_proj_fused_pipeline() -> None:
     tgt = _compound("EPSG:23031", "EPSG:3855")
     named = transform(
-        "EPSG:4979", tgt, (2.0, 59.5, 70.0), operation=["EPSG:1133", "EPSG:3858"]
+        "EPSG:4979", tgt, (2.0, 59.5, 70.0), operation="EPSG:1133+EPSG:3858"
     )
     stated = transform(
         "EPSG:4979",
         tgt,
         (2.0, 59.5, 70.0),
-        operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+        operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
     )
     assert stated.operation.route is OperationRoute.CHAINED
     assert stated.coordinates[0] == pytest.approx(named.coordinates[0], abs=1e-9)
@@ -145,7 +154,7 @@ def test_stated_geoid_combined_matches_proj_fused_pipeline() -> None:
 
 def test_deprecated_and_non_default_operations_compile_minimally() -> None:
     tgt = _compound("EPSG:32632", "EPSG:5941")
-    tfm = Transformation("EPSG:4937", tgt, operation=["EPSG:1149", "EPSG:9485"])
+    tfm = Transformation("EPSG:4937", tgt, operation="EPSG:1149+EPSG:9485")
     res = tfm.transform((10.65894583, 60.93562145, 62.458))
     assert res.operation.route is OperationRoute.CHAINED
     assert res.coordinates[0] == pytest.approx(
@@ -196,7 +205,7 @@ def test_hub_datum_third_datum_chain_works_both_ways() -> None:
     # ED50/UTM31 + EGM2008 -> ETRS89 3D via WGS 84 hub datum:
     # ED50 --(EPSG:1133)--> WGS 84 --(EPSG:3858 inv)--> EGM2008->ellip --(EPSG:1149 inv)--> ETRS89
     src = _compound("EPSG:23031", "EPSG:3855")
-    ops = ["EPSG:1133", "EPSG:3858", "EPSG:1149"]
+    ops = "[EPSG:1133,EPSG:1149]+EPSG:3858"
     pt = (443477.2022, 6596370.4707, 24.0745)
 
     fwd = transform(src, "EPSG:4937", pt, operation=ops)
@@ -220,12 +229,12 @@ def test_geocentric_crs_to_compound_crs_named_and_stated() -> None:
     # Forward from WGS 84 3D -> WGS 84 Geocentric (X, Y, Z)
     xyz = transform("EPSG:4979", "EPSG:4978", (2.0, 59.5, 70.0)).coordinates[0]
 
-    named = transform("EPSG:4978", tgt, xyz, operation=["EPSG:1133", "EPSG:3858"])
+    named = transform("EPSG:4978", tgt, xyz, operation="EPSG:1133+EPSG:3858")
     stated = transform(
         "EPSG:4978",
         tgt,
         xyz,
-        operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+        operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
     )
     assert named.coordinates[0] == pytest.approx(
         (443477.2022, 6596370.4707, 24.0745), abs=1e-4
@@ -236,7 +245,7 @@ def test_geocentric_crs_to_compound_crs_named_and_stated() -> None:
         tgt,
         "EPSG:4978",
         stated.coordinates[0],
-        operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+        operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
     )
     assert back.coordinates[0] == pytest.approx(xyz, abs=1e-3)
 
@@ -392,16 +401,16 @@ def test_emit_steps_proj_error_is_wrapped_as_operation_not_available(
         Transformation(
             src,
             "EPSG:4979",
-            operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+            operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
         )
 
 
 def test_coupled_helmert_geoid_round_trips_accurately() -> None:
     tgt = _compound("EPSG:10639", "EPSG:10642")
     pt = (-63.24, 17.63, 100.0)
-    there = transform("EPSG:4979", tgt, pt, operation=["EPSG:10648", "EPSG:10675"])
+    there = transform("EPSG:4979", tgt, pt, operation="EPSG:10648+EPSG:10675")
     back = transform(
-        tgt, "EPSG:4979", there.coordinates[0], operation=["EPSG:10648", "EPSG:10675"]
+        tgt, "EPSG:4979", there.coordinates[0], operation="EPSG:10648+EPSG:10675"
     )
     assert back.coordinates[0] == pytest.approx(pt, abs=1e-7)
 
@@ -412,12 +421,14 @@ def test_duplicate_requests_are_deduplicated() -> None:
         "EPSG:4979",
         tgt,
         (2.0, 59.5, 70.0),
-        operation=[
+        operation=combined(
             "EPSG:1133",
-            "EPSG:3858",
-            CoordinateOperation.from_epsg(3858),
-            "WGS 84 to EGM2008 height (1)",
-        ],
+            [
+                "EPSG:3858",
+                CoordinateOperation.from_epsg(3858),
+                "WGS 84 to EGM2008 height (1)",
+            ],
+        ),
     )
     assert res.coordinates[0] == pytest.approx(
         (443477.2022, 6596370.4707, 24.0745), abs=1e-4
@@ -430,7 +441,7 @@ def test_parts_serialize_to_json() -> None:
         "EPSG:7415",
         "EPSG:4937",
         (155000.0, 463000.0, 10.0),
-        operation=["EPSG:11481", "EPSG:11482"],
+        operation="EPSG:11481+EPSG:11482",
     )
     payload = json.loads(json.dumps(res.to_json_dict()))["operation"]
     assert [p["applied"] for p in payload["parts"]] == ["EPSG:11481", "EPSG:11482"]
@@ -444,7 +455,7 @@ def test_arrays_and_batches_match_single_point() -> None:
     tfm = Transformation(
         "EPSG:4979",
         _compound("EPSG:23031", "EPSG:3855"),
-        operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)],
+        operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
     )
     pts = np.array([[2.0, 59.5, 70.0], [2.5, 60.0, 120.0]])
     arr = tfm.transform_arrays(pts).to_numpy()
@@ -466,13 +477,13 @@ def test_missing_horizontal_or_vertical_operation_is_refused() -> None:
 def test_unbridged_third_datum_vertical_op_is_refused() -> None:
     src = _compound("EPSG:23031", "EPSG:3855")
     with pytest.raises(OperationNotAvailableError):
-        Transformation(src, "EPSG:4937", operation=["EPSG:5661", "EPSG:3858"])
+        Transformation(src, "EPSG:4937", operation="EPSG:5661+EPSG:3858")
 
 
 def test_hub_chain_with_position_free_vertical_op_reverses_unambiguously() -> None:
     src = _compound("EPSG:23031", "EPSG:5782")
     tgt = _compound("EPSG:25831", "EPSG:5730")
-    ops = ["EPSG:1133", "EPSG:1149", "EPSG:5429"]
+    ops = "[EPSG:1133,EPSG:1149]+EPSG:5429"
     pt = (430600.0, 4582300.0, 12.0)
 
     fwd = transform(src, tgt, pt, operation=ops)
@@ -553,7 +564,9 @@ def test_promoted_3d_horizontal_part_records_3d_definition() -> None:
     ed50_3d = CRS.from_epsg(4230).to_3d()
     wgs_egm = _compound("EPSG:4326", "EPSG:3855")
     tfm = Transformation(
-        ed50_3d, wgs_egm, operation=["EPSG:1133", CoordinateOperation.from_epsg(3858)]
+        ed50_3d,
+        wgs_egm,
+        operation=combined("EPSG:1133", CoordinateOperation.from_epsg(3858)),
     )
     part_def = json.loads(tfm.operation.parts[0].projjson)
     assert len(CRS.from_json_dict(part_def["source_crs"]).axis_info) == 3
@@ -603,7 +616,7 @@ def test_intermediate_hub_allows_ensemble_geoid_at_realisation_both_ways() -> No
     op_r_to_wgs.pop("id", None)
     op_r_to_wgs["name"] = "ETRS89-GBR to WGS 84"
     h2 = CoordinateOperation.from_json_dict(op_r_to_wgs)
-    ops = ["EPSG:11509", CoordinateOperation.from_epsg(7711), h2]
+    ops = combined(["EPSG:11509", h2], CoordinateOperation.from_epsg(7711))
     pt = (530000.0, 180000.0, 20.0)
 
     fwd = transform("EPSG:7405", "EPSG:4979", pt, operation=ops)
@@ -612,3 +625,86 @@ def test_intermediate_hub_allows_ensemble_geoid_at_realisation_both_ways() -> No
     )
     rev = transform("EPSG:4979", "EPSG:7405", fwd.coordinates[0], operation=ops)
     assert rev.coordinates[0] == pytest.approx(pt, abs=1e-4)
+
+
+# --- '+' joins a horizontal and a vertical operation; a list chains one kind ---
+
+SPAIN = (_compound("EPSG:23031", "EPSG:5782"), _compound("EPSG:25831", "EPSG:5730"))
+SPAIN_POINT = (430600.0, 4582300.0, 12.0)
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "EPSG:5661+EPSG:5429",
+        "EPSG:5661+5429",
+        " EPSG:5661 + EPSG:5429 ",
+        "urn:ogc:def:coordinateOperation:EPSG::5661+EPSG:5429",
+        "[EPSG:5661]+[EPSG:5429]",
+        ["EPSG:5661+EPSG:5429"],
+        combined("EPSG:5661", "EPSG:5429"),
+        combined([5661], CoordinateOperation.from_epsg(5429)),
+    ],
+)
+def test_every_spelling_of_a_horizontal_and_a_vertical_operation_agrees(
+    operation: Any,
+) -> None:
+    res = transform(*SPAIN, SPAIN_POINT, operation=operation)
+    assert res.coordinates[0] == pytest.approx(
+        (430505.8869, 4582095.6520, 11.5272), abs=1e-4
+    )
+
+
+def test_everything_after_the_first_plus_is_vertical() -> None:
+    """NZGD49 + Auckland 1946 height to NZGD2000, via NZVD2016 height."""
+    src = _compound("EPSG:4272", "EPSG:5759")
+    pt = (174.76, -36.85, 10.0)
+
+    there = transform(src, "EPSG:4959", pt, operation="EPSG:1568+EPSG:9312+EPSG:7840")
+    assert [p.authority_code for p in there.operation.parts] == [
+        "EPSG:1568",
+        "EPSG:9312",
+        "EPSG:7840",
+    ]
+    chained = transform(src, "EPSG:4959", pt, operation="EPSG:1568+[9312,7840]")
+    assert chained.coordinates[0] == pytest.approx(there.coordinates[0], abs=1e-12)
+    back = transform("EPSG:4959", src, there.coordinates[0], operation="1568+9312+7840")
+    assert back.coordinates[0] == pytest.approx(pt, abs=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("operation", "message"),
+    [
+        (
+            "EPSG:5429+EPSG:5661",
+            "EPSG:5429 is a vertical operation, given as the horizontal one",
+        ),
+        (
+            combined("EPSG:5661", ["EPSG:5429", "EPSG:1133"]),
+            "EPSG:1133 is a horizontal operation, given as the vertical one",
+        ),
+        (["EPSG:5661", "EPSG:5429"], "as in 'EPSG:5661+EPSG:5429', or with combined()"),
+        ("[EPSG:5661,EPSG:5429]", "a list chains operations of one kind"),
+        (["EPSG:5661+EPSG:5429", "EPSG:1133"], "on their own, not in a list"),
+        (combined("EPSG:5661", "EPSG:5429+EPSG:1133"), "cannot be one side"),
+        ("EPSG:5661+", "leaves an operation out"),
+        ("EPSG:5661+EPSG:15670", "the horizontal position and the height at once"),
+    ],
+)
+def test_a_horizontal_and_a_vertical_operation_given_wrongly_are_refused(
+    operation: Any, message: str
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(message)):
+        Transformation(*SPAIN, operation=operation)
+
+
+def test_an_operation_name_holding_a_plus_is_one_reference() -> None:
+    """PROJ joins the names of the steps it fuses with ' + '."""
+    name = "ED50 to ETRS89 (14) + Alicante height to EVRF2000 height (1)"
+    (request,) = parse_operations(name)
+    assert request.name == name
+
+
+def test_combined_refuses_an_empty_side() -> None:
+    with pytest.raises(ValueError, match="no vertical operation"):
+        combined("EPSG:5661", [])
