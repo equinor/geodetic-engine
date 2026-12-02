@@ -158,7 +158,8 @@ jobs:
         run: |
           awk -v version="$VERSION" '/^## / { section = ($2 == version); next } section' CHANGELOG.md > notes.md
           prerelease=()
-          if [[ "$VERSION" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then
+          # A pre-release or development segment anywhere, as in 0.3.4rc1.post1.
+          if [[ "$VERSION" =~ (a|b|rc)[0-9]+|\.dev[0-9]+ ]]; then
             prerelease=(--prerelease)
           fi
           gh release create "v$VERSION" "${prerelease[@]}" --repo "$GITHUB_REPOSITORY" \

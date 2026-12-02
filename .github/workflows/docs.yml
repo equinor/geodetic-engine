@@ -85,7 +85,9 @@ jobs:
           $DOCKER_RUN uv run --no-sync sphinx-build -b linkcheck docs docs/_build/linkcheck
 
       # The site is laid out versioned, so no page moves between dev/ and
-      # stable/. The root leads to stable/ once a release has documentation.
+      # stable/. stable/ is the highest release with its documentation
+      # attached, so a release whose build is pending or failed leaves the one
+      # before it in place. The root leads to stable/ once there is one.
       - name: Assemble the site
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         shell: bash
@@ -95,19 +97,18 @@ jobs:
           mkdir -p site
           cp -r docs/_build/html site/dev
           landing=dev
-          if tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName); then
-            kept=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets \
-              --jq "any(.assets[]; .name == \"$DOCS_ASSET\")")
-            if [[ "$kept" == true ]]; then
-              mkdir site/stable
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
-                --pattern "$DOCS_ASSET" --output - | tar -xz -C site/stable
-              landing=stable
-            else
-              echo "::notice::release $tag has no $DOCS_ASSET, so the site has no stable/"
-            fi
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq "
+            .[] | select((.draft or .prerelease) | not)
+            | select(any(.assets[]; .name == \"$DOCS_ASSET\")) | .tag_name" \
+            | sort -V | tail -n 1)
+          if [[ -n "$tag" ]]; then
+            mkdir site/stable
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+              --pattern "$DOCS_ASSET" --output - | tar -xz -C site/stable
+            landing=stable
+            echo "stable/ documents $tag" >> "$GITHUB_STEP_SUMMARY"
           else
-            echo "::notice::no release yet, so the site has no stable/"
+            echo "::notice::no release has $DOCS_ASSET yet, so the site has no stable/"
           fi
           cp docs/_static/switcher.json site/switcher.json
           mkdir -p site/schemas

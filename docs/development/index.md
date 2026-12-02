@@ -232,9 +232,12 @@ the lint and test workflows:
   again, which deploys it as `/stable/`. A prerelease is never `/stable/`.
 
 The site root redirects to `/stable/`, or to `/dev/` while no release has its
-documentation attached. A release's documentation is built once and kept, so
-`/stable/` does not change as `main` does. To rebuild it, run the workflow on
-the release's tag (Actions → Documentation → Run workflow).
+documentation attached. `/stable/` is the highest release with its
+documentation attached, so a release whose documentation is still being built,
+or failed to build, leaves the one before it in place. A release's
+documentation is built once and kept, so `/stable/` does not change as `main`
+does. To rebuild it, run the workflow on the release's tag (Actions →
+Documentation → Run workflow).
 
 One-time repository setting: **Settings → Pages → Build and deployment →
 Source: GitHub Actions**.
