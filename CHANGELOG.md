@@ -13,6 +13,9 @@ All notable changes to this project are documented here. The format follows
   `EPSG:5661` and `EPSG:5429`, read `es_cat_icgc_100800401.tif` and listed
   no grid. A missing grid was refused already. So does such a candidate from
   `available_operations`, whose `usable` now takes its grid into account.
+- `available_operations` lists a candidate whose grid is not installed, as
+  its documentation said it did, after the others and with `usable` False.
+  PROJ cannot build such a candidate, so it was left out.
 
 ## 0.3.2 - 2026-12-01
 

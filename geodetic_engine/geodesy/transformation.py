@@ -1229,7 +1229,9 @@ def available_operations(
         One candidate per operation PROJ offers, in the order PROJ ranks them,
         which weighs area of use and other criteria alongside accuracy: for
         ED50 to WGS 84 the first candidate is EPSG:1133 (10 m) ahead of
-        EPSG:1612 (1 m). Filter on
+        EPSG:1612 (1 m). Those PROJ cannot build here because a grid they
+        need is not installed follow the others, ranked the same way, with
+        ``usable`` False. Filter on
         :attr:`~geodetic_engine.geodesy.operation.OperationCandidate.accuracy`
         or pass ``accuracy=`` rather than taking the first entry as the best.
         Pass any entry's
@@ -1260,19 +1262,63 @@ def available_operations(
             crs_extent_use="none",
             grid_check="none",
         )
-    return tuple(_describe_candidate(transformer) for transformer in group.transformers)
+    return (
+        *(_describe_candidate(transformer) for transformer in group.transformers),
+        *(_describe_unavailable(missing) for missing in group.unavailable_operations),
+    )
 
 
 def _describe_candidate(transformer: Transformer) -> OperationCandidate:
     """Describe one candidate transformer without applying or requesting it."""
     definition = transformer.to_json_dict()
-    operations = tuple(transformer.operations or ())
-    if not operations:
-        try:
-            operations = (CoordinateOperation.from_json_dict(definition),)
-        except CRSError:
-            operations = ()
+    operations = _operations_of(transformer.operations, definition)
+    return _candidate(
+        definition,
+        operations,
+        grid_usages(operations) or _pipeline_grids(transformer.definition),
+        area=transformer.area_of_use,
+        accuracy=transformer.accuracy,
+        description=transformer.description,
+        instantiable=True,
+    )
 
+
+def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
+    """Describe a candidate PROJ cannot instantiate here, for a grid it lacks."""
+    definition = operation.to_json_dict()
+    return _candidate(
+        definition,
+        _operations_of(operation.operations, definition),
+        grid_usages((operation,)),
+        area=operation.area_of_use,
+        accuracy=operation.accuracy,
+        description=operation.name,
+        instantiable=False,
+    )
+
+
+def _operations_of(
+    steps: Sequence[CoordinateOperation] | None, definition: dict[str, Any]
+) -> tuple[CoordinateOperation, ...]:
+    """The steps of a candidate, or the candidate itself where it has none."""
+    if steps:
+        return tuple(steps)
+    try:
+        return (CoordinateOperation.from_json_dict(definition),)
+    except CRSError:
+        return ()
+
+
+def _candidate(
+    definition: dict[str, Any],
+    operations: tuple[CoordinateOperation, ...],
+    grids: tuple[GridUsage, ...],
+    *,
+    area: Any,
+    accuracy: float | None,
+    description: str,
+    instantiable: bool,
+) -> OperationCandidate:
     steps = _substantive_steps(operations)
     # The whole candidate's own id, which a registered concatenated operation
     # such as EPSG:8047 carries even though it applies two Helmerts. Absent
@@ -1283,15 +1329,13 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
         if len(steps) == 1 and steps[0].auth_name and steps[0].code
         else None
     )
-    area = transformer.area_of_use
     ballpark = is_ballpark(definition)
-    grids = grid_usages(operations) or _pipeline_grids(transformer.definition)
     return OperationCandidate(
         auth_name=None if identifier is None else identifier[0],
         code=None if identifier is None else identifier[1],
-        name=_candidate_name(definition, steps, transformer),
+        name=_candidate_name(definition, steps, description),
         method_name=steps[0].method_name if len(steps) == 1 else None,
-        accuracy=transformer.accuracy if transformer.accuracy >= 0 else None,
+        accuracy=accuracy if accuracy is not None and accuracy >= 0 else None,
         area_of_use=(
             None
             if area is None
@@ -1308,14 +1352,14 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
         grids=grids,
         steps=steps,
         projjson=json.dumps(definition),
-        usable=not ballpark and all(grid.available for grid in grids),
+        usable=instantiable and not ballpark and all(grid.available for grid in grids),
     )
 
 
 def _candidate_name(
     definition: dict[str, Any],
     steps: tuple[OperationStep, ...],
-    transformer: Transformer,
+    description: str,
 ) -> str:
     """The candidate's name, without PROJ's axis-normalisation annotation.
 
@@ -1326,7 +1370,7 @@ def _candidate_name(
     """
     if len(steps) == 1:
         return steps[0].name
-    name = str(definition.get("name") or transformer.description)
+    name = str(definition.get("name") or description)
     return name.removesuffix(_VISUALIZATION_SUFFIX) or " + ".join(
         step.name for step in steps
     )
@@ -2185,7 +2229,20 @@ def _pipeline_grids(text: str | None) -> tuple[GridUsage, ...]:
     try:
         compiled = CoordinateOperation.from_string(text or "")
     except CRSError:
-        return ()
+        # PROJ refuses a pipeline whose grid it cannot open, so the names are
+        # all there is, and the disk says whether each is installed.
+        return tuple(
+            GridUsage(
+                name=name,
+                full_name="",
+                package_name="",
+                url="",
+                available=is_network_enabled() or _installed_grid(name),
+                open_license=False,
+                direct_download=False,
+            )
+            for name in sorted(reads)
+        )
     return tuple(grid for grid in grid_usages((compiled,)) if grid.name in reads)
 
 

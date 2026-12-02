@@ -45,6 +45,7 @@ from geodetic_engine.geodesy.operation import is_ballpark
 from geodetic_engine.geodesy.transformation import (
     _datum_names,
     _Pipeline,
+    _pipeline_grids,
     _require_in_range,
 )
 from tests.support import installed_proj_db
@@ -518,6 +519,24 @@ def test_the_grid_of_a_candidate_of_one_fused_step_is_listed_with_it() -> None:
     assert candidate.usable
 
 
+def test_a_pipeline_proj_cannot_open_still_names_its_grids() -> None:
+    """PROJ refuses a pipeline whose grid is missing; its names remain."""
+    pipeline = (
+        "proj=pipeline step proj=hgridshift grids=no_such_grid.tif "
+        "step proj=vgridshift grids=@optional_grid.tif multiplier=1"
+    )
+
+    with patch(
+        "geodetic_engine.geodesy.transformation.is_network_enabled",
+        return_value=False,
+    ):
+        grids = _pipeline_grids(pipeline)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        ("no_such_grid.tif", False)
+    ]
+
+
 def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
     tmp_path: Path,
 ) -> None:
@@ -532,17 +551,18 @@ def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
         "    MissingGridError, Transformation, available_operations)\n"
         "warnings.simplefilter('ignore')\n"
         "source, target, operations = json.loads(sys.argv[1])\n"
-        "grid = 'es_cat_icgc_100800401.tif'\n"
-        "usable = [c.name for c in available_operations(source, target)\n"
-        "          if c.usable and grid in (c.projjson or '')]\n"
-        "if usable:\n"
-        "    sys.exit(f'usable without the grid: {usable}')\n"
+        "candidates = [\n"
+        "    {'usable': c.usable,\n"
+        "     'grids': [(g.name, g.available) for g in c.grids]}\n"
+        "    for c in available_operations(source, target)\n"
+        "    if 'ED50 to ETRS89 (14) + Alicante height' in c.name]\n"
         "try:\n"
         "    Transformation(source, target, operation=operations)\n"
         "except MissingGridError as error:\n"
-        "    print(error)\n"
-        "    sys.exit(0)\n"
-        "sys.exit('not refused')\n"
+        "    refused = str(error)\n"
+        "else:\n"
+        "    refused = None\n"
+        "print(json.dumps({'candidates': candidates, 'refused': refused}))\n"
     )
     empty = tmp_path / "proj-no-grids"
     empty.mkdir()
@@ -568,7 +588,11 @@ def test_the_missing_grid_of_a_candidate_of_one_fused_step_is_refused(
     )
 
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "not installed" in result.stdout
+    found = json.loads(result.stdout)
+    assert found["candidates"] == [
+        {"usable": False, "grids": [["es_cat_icgc_100800401.tif", False]]}
+    ]
+    assert "not installed" in (found["refused"] or "")
 
 
 @pytest.fixture(scope="module")
