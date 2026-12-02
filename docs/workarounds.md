@@ -353,34 +353,40 @@ What the package does
 : Reads the `grids=` of the pipeline, the `file=` of a triangulation and the
   `model=` of a deformation model -- the complete statement of what will be
   read -- and checks each file on disk, across PROJ's search path and the
-  user-writable directory. The
-  pipeline is read from PROJ's export of it, which keeps a file name with a
-  space in its quotes; PROJ's description of what it built does not. Those
-  files are the grids reported, by a transformation, a result and a candidate
-  of {func}`~geodetic_engine.geodesy.available_operations` alike, under the
+  user-writable directory, or where PROJ opens a path as given, there. Each
+  step is read as PROJ builds it, with the parameters its pipeline states
+  for every step where it states none of its own, and only where it runs, in
+  the order it runs. A grid PROJ does without (`@`) is reported where it is
+  installed. The grids of each part of a deformation model are read from its
+  master file and required like it: PROJ opens one only at a point that
+  falls in it, and fails there. The pipeline is read from PROJ's export of
+  it, which keeps a file name with a space in its quotes; PROJ's description
+  of what it built does not. Those files are the grids reported, by a
+  transformation, a result and a candidate of
+  {func}`~geodetic_engine.geodesy.available_operations` alike, under the
   names PROJ reads them by. Any file absent: it is named in
   {class}`~geodetic_engine.geodesy.MissingGridError`, at construction. An
   operation PROJ cannot build for want of a file, stated outright or asked
   for by code or name, is refused the same way, naming the files its own
-  pipeline would read. With PROJ's network access enabled a file may be
-  fetched on demand, so its absence is then not held against a pipeline PROJ
-  has built. A candidate PROJ reports it cannot build though every file it
-  reads is installed, as with a bound CRS carrying `EPSG:15851`, is built by
-  the names of its files: asked for outright where it is the only one,
-  otherwise with the operation of the bound CRS restated as the pipeline
-  PROJ runs for it. It is then listed as usable and accepted as
-  `operation=`, and applied where both CRSs declare their operation. The
-  catalog does not ask PROJ about a registered operation
-  either: `OperationEntry.grids()` and the `grids_available` filter map each
-  name the database states to PROJ's file through `grid_alternatives`, and
-  look for that file on disk the same way.
+  pipeline would read. With PROJ's network access enabled a file PROJ looks
+  for by name may be fetched on demand, so its absence is then not held
+  against a pipeline PROJ has built. A candidate PROJ reports it cannot build
+  though every file it reads is installed, as with a bound CRS carrying
+  `EPSG:15851`, is built by the names of its files: asked for outright where
+  it is the only one, otherwise with the operation of the bound CRS restated
+  as the pipeline PROJ runs for it. It is then listed as usable and accepted
+  as `operation=`, and applied where both CRSs declare their operation. The
+  catalog does not ask PROJ about a registered operation either:
+  `OperationEntry.grids()` and the `grids_available` filter map each name the
+  database states to PROJ's file through `grid_alternatives`, and look for
+  that file on disk the same way.
 
 Code
-: `_grids_read`, `_pipeline_files`, `_installed_grid`, `_otherwise_offered`,
+: `_grids_read`, `_files_read`, `_installed_grid`, `_otherwise_offered`,
   `_built_by_file_name` and `_naming_proj_files` in
-  `geodetic_engine/geodesy/transformation.py`; `exported` in
-  `geodetic_engine/geodesy/_pipeline_opt.py`; `usages` and `availability`
-  in `geodetic_engine/catalog/_grids.py`.
+  `geodetic_engine/geodesy/transformation.py`; `exported` and
+  `steps_as_built` in `geodetic_engine/geodesy/_pipeline_opt.py`; `usages`
+  and `availability` in `geodetic_engine/catalog/_grids.py`.
 
 Upstream
 : None referenced.

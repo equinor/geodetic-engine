@@ -135,9 +135,26 @@ _MISSING_FILE_MARKER = "File not found or invalid"
 # The grid PROJ makes up, shifting nothing anywhere. It is no file.
 _NULL_GRID = "null"
 
-# The parameters that name one file each: ``file=`` of a ``tinshift`` step and
-# ``model=`` of a ``defmodel`` step. ``grids=`` names a list.
-_FILE_KEYS = frozenset({"file", "model"})
+# The parameters naming the files each PROJ method reads. A ``deformation``
+# step with ``grids=`` reads no other.
+_FILE_PARAMETERS = {
+    "hgridshift": ("grids",),
+    "vgridshift": ("grids",),
+    "gridshift": ("grids",),
+    "xyzgridshift": ("grids",),
+    "deformation": ("grids", "xy_grids", "z_grids"),
+    "tinshift": ("file",),
+    "defmodel": ("model",),
+}
+
+# Those of them naming a list of grids, where ``@`` marks one PROJ does without.
+_GRID_LISTS = frozenset({"grids", "xy_grids", "z_grids"})
+
+# The largest deformation model master file PROJ reads.
+_MODEL_SIZE_LIMIT = 10 * 1024 * 1024
+
+# What separates directories in a file name on this platform, as PROJ sees it.
+_SEPARATORS = tuple(filter(None, (os.sep, os.altsep)))
 
 # How PROJ names the method of an operation it states as a pipeline: this, a
 # colon, and the pipeline.
@@ -281,28 +298,21 @@ class _Pipeline:
         return _compose_pipeline(self.executed)
 
     @property
-    def exports(self) -> tuple[str, ...]:
-        """Each pipeline that runs, as PROJ exports it, to read its files from."""
+    def runs(self) -> tuple[tuple[str, TransformDirection], ...]:
+        """Each PROJ pipeline that runs, as PROJ exports it, and its direction."""
         if self.compiled is not None:
-            return (_pipeline_opt.exported(self.compiled),)
+            text = self.pipeline_text or _pipeline_opt.exported(self.compiled)
+            return ((text, TransformDirection.FORWARD),)
         return tuple(
-            _pipeline_opt.exported(transformer) for transformer, _ in self.executed
+            (_pipeline_opt.exported(transformer), direction)
+            for transformer, direction in self.executed
         )
 
     @property
     def reads_declared_horizontal(self) -> bool:
         """Whether the pipeline consumes its horizontal pair northing-first."""
-        steps = (
-            _pipeline_opt.parse_steps(self.pipeline_text) or []
-            if self.pipeline_text is not None
-            else _steps_as_run(self.executed)
-        )
         entry = next(
-            (
-                step
-                for step in steps
-                if _runs_forwards(step) and not _passes_horizontal(step)
-            ),
+            (step for step in _steps_as_run(self.runs) if not _passes_horizontal(step)),
             None,
         )
         return entry is not None and _swaps_horizontal(entry)
@@ -495,7 +505,7 @@ class Transformation:
                 if tg_parts:
                     applied = replace(applied, parts=tg_parts)
 
-        self._grids = _grids_read(pipeline.exports, grid_usages(operations), built=True)
+        self._grids = _grids_read(pipeline.runs, grid_usages(operations), built=True)
         _require_grids(self._grids, self._source, self._target)
 
         self._requires_epoch = applied.requires_epoch
@@ -1400,7 +1410,7 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
         definition,
         operations,
         _grids_read(
-            (_pipeline_opt.exported(transformer),),
+            ((_pipeline_opt.exported(transformer), TransformDirection.FORWARD),),
             grid_usages(operations),
             built=True,
         ),
@@ -1534,8 +1544,12 @@ def _naming_proj_files(crs: CRS) -> CRS:
     if operation is None or operation.is_instantiable:
         return crs
     pipeline = _operation_proj4(operation)
-    files = _pipeline_files(pipeline)
-    if not files or not all(_installed_grid(name) for name in files):
+    needed = [
+        read.name
+        for read in _files_read(((pipeline, TransformDirection.FORWARD),))
+        if read.required
+    ]
+    if not needed or not all(_installed_grid(name) for name in needed):
         return crs
     node = crs.to_json_dict()
     stated = node.get("transformation")
@@ -2518,35 +2532,96 @@ def _datum_names(crs: CRS) -> frozenset[str]:
     return frozenset(datum.name for datum in _datum.datums(crs))
 
 
-def _pipeline_files(text: str | None) -> tuple[str, ...]:
-    """Files a PROJ pipeline must read, as PROJ names them, in the order read.
+@dataclass(frozen=True, slots=True)
+class _FileRead:
+    """A file a PROJ pipeline reads, and whether PROJ needs it to run at all."""
 
-    Read as PROJ reads the pipeline: a name holding a space is in double
-    quotes, and a parameter is written with or without ``+`` before it. For
-    ``grids=``, a name prefixed with ``@`` is optional and ``null`` is no
-    file. ``tinshift`` takes ``file=``, and ``defmodel`` ``model=``, as one
-    literal path, with none of those rules.
+    name: str
+    required: bool
+
+
+def _files_read(
+    runs: Sequence[tuple[str | None, TransformDirection]],
+) -> tuple[_FileRead, ...]:
+    """The files PROJ pipelines read, as PROJ names them, in the order read.
+
+    Each once, required where any step that reads it requires it. Read from
+    each step that runs as PROJ builds it, so a step's own parameter wins over
+    the one its pipeline states for every step, and only the methods reading
+    a parameter read its files.
     """
-    try:
-        tokens = _pipeline_opt.split_tokens(text or "")
-    except ValueError:
-        return ()
-    found: dict[str, None] = {}
-    for token in tokens:
+    found: dict[str, bool] = {}
+    for step in _steps_as_run(runs):
+        for name, required in _step_files(step):
+            found[name] = found.get(name, False) or required
+    return tuple(_FileRead(name, required) for name, required in found.items())
+
+
+def _step_files(step: str) -> Iterator[tuple[str, bool]]:
+    """The files one PROJ step reads, and whether PROJ needs each to build it.
+
+    In a list of grids a name with ``@`` before it is one PROJ does without,
+    and ``null`` is no file. ``tinshift``'s ``file=`` and ``defmodel``'s
+    ``model=`` are one literal path each, with none of those rules.
+    """
+    values: dict[str, str] = {}
+    for token in _pipeline_opt.split_tokens(step):
         key, _, value = token.partition("=")
-        if key == "grids":
-            found.update(
-                (name, None)
-                for name in value.split(",")
-                if name and not name.startswith("@") and name != _NULL_GRID
-            )
-        elif key in _FILE_KEYS and value:
-            found[value] = None
-    return tuple(found)
+        values.setdefault(key, value)
+    method = values.get("proj", "")
+    keys = _FILE_PARAMETERS.get(method, ())
+    if method == "deformation" and values.get("grids"):
+        keys = ("grids",)
+    for key in keys:
+        value = values.get(key, "")
+        if not value:
+            continue
+        if key not in _GRID_LISTS:
+            yield value, True
+            if method == "defmodel":
+                yield from ((name, True) for name in _model_components(value))
+            continue
+        for listed in value.split(","):
+            name = listed.removeprefix("@")
+            if name and name != _NULL_GRID:
+                yield name, name == listed
+
+
+def _model_components(model: str) -> tuple[str, ...]:
+    """The grid files a deformation model's master file names for its parts.
+
+    PROJ opens a part's grid only once a point falls in that part's extent at
+    an epoch it applies to, and so fails at that point where the grid is not
+    installed. Which parts a transformation reads is not known until it
+    transforms, so every one is read here.
+
+    Returns:
+        The names, or none where the master file is not on disk or is not a
+        model PROJ would read.
+    """
+    path = _installed_grid_path(model)
+    if path is None:
+        return ()
+    try:
+        if path.stat().st_size > _MODEL_SIZE_LIMIT:
+            return ()
+        master = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    components = master.get("components") if isinstance(master, dict) else None
+    names: dict[str, None] = {}
+    for component in components if isinstance(components, list) else ():
+        spatial = (
+            component.get("spatial_model") if isinstance(component, dict) else None
+        )
+        name = spatial.get("filename") if isinstance(spatial, dict) else None
+        if isinstance(name, str) and name:
+            names[name] = None
+    return tuple(names)
 
 
 def _grids_read(
-    pipelines: Sequence[str | None],
+    runs: Sequence[tuple[str | None, TransformDirection]],
     stated: tuple[GridUsage, ...],
     *,
     built: bool,
@@ -2567,12 +2642,15 @@ def _grids_read(
     show its files are there: PROJ keeps opened grids in memory, and a
     pipeline compiled while a file was present still compiles once the file
     is gone, only to fail at the first coordinate. With PROJ's network access
-    enabled a file can be fetched on demand instead, so one that is not on
-    disk is taken as available where PROJ built the pipeline, or says of a
-    pipeline it has not built that the file is.
+    enabled a file PROJ looks for by name can be fetched on demand instead,
+    so one that is not on disk is taken as available where PROJ built the
+    pipeline, or says of a pipeline it has not built that the file is. A
+    path PROJ opens as given it never fetches. A grid PROJ does without is
+    reported where it is on disk, and otherwise not.
 
     Args:
-        pipelines: The PROJ pipelines applied, as PROJ exports them.
+        runs: The PROJ pipelines applied, as PROJ exports them, each with the
+            direction it runs in.
         stated: What the operations applied say they depend on. An entry
             describes a file of the pipelines, who distributes it and where
             from, where it names the file, or gives the address of the file:
@@ -2581,13 +2659,17 @@ def _grids_read(
         built: Whether PROJ built the pipelines here.
 
     Returns:
-        One entry per file the pipelines must read, in the order read. Where
-        they name none, as when PROJ exports no pipeline for an operation,
-        ``stated`` as it is: there is nothing to correct it with.
+        One entry per file the pipelines read, in the order read. Where they
+        read none for sure, as when PROJ exports no pipeline for an
+        operation, ``stated`` as it is: there is nothing to correct it with.
     """
-    files = tuple(
-        dict.fromkeys(name for text in pipelines for name in _pipeline_files(text))
-    )
+    found_on_disk: dict[str, Path | None] = {}
+    files: list[str] = []
+    for read in _files_read(runs):
+        path = _installed_grid_path(read.name)
+        if read.required or path is not None:
+            found_on_disk[read.name] = path
+            files.append(read.name)
     if not files:
         return stated
     known = {grid.name: grid for grid in stated}
@@ -2595,16 +2677,18 @@ def _grids_read(
         if grid.url:
             known.setdefault(grid.url.rpartition("/")[2], grid)
     if any(name not in known for name in files):
-        for text in pipelines:
+        for text, _ in runs:
             for grid in _described_by_proj(text):
                 known.setdefault(grid.name, grid)
     fetchable = is_network_enabled()
     found: list[GridUsage] = []
     for name in files:
         described = known.get(name)
-        path = _installed_grid_path(name)
+        path = found_on_disk[name]
         available = path is not None or (
-            fetchable and (built or (described is not None and described.available))
+            fetchable
+            and _fixed_path(name) is None
+            and (built or (described is not None and described.available))
         )
         found.append(
             GridUsage(
@@ -2643,7 +2727,9 @@ def _described_by_proj(pipeline: str | None) -> tuple[GridUsage, ...]:
 def _operation_grids(operation: CoordinateOperation) -> tuple[GridUsage, ...]:
     """The grid files PROJ would read for an operation it has not built here."""
     return _grids_read(
-        (_operation_proj4(operation),), grid_usages((operation,)), built=False
+        ((_operation_proj4(operation), TransformDirection.FORWARD),),
+        grid_usages((operation,)),
+        built=False,
     )
 
 
@@ -2656,14 +2742,32 @@ def _operation_proj4(operation: CoordinateOperation) -> str:
 
 
 def _installed_grid_path(name: str) -> Path | None:
-    """Where PROJ will find a grid file on disk under the name it uses."""
-    path = Path(name)
-    if path.is_absolute():
-        return path if path.is_file() else None
+    """Where PROJ finds a grid file on disk under the name it uses, if it does."""
+    fixed = _fixed_path(name)
+    if fixed is not None:
+        return fixed.absolute() if fixed.is_file() else None
     for directory in _grid_directories():
         candidate = Path(directory) / name
         if candidate.is_file():
             return candidate
+    return None
+
+
+def _fixed_path(name: str) -> Path | None:
+    """The path a file name is, where PROJ opens it as given, or None.
+
+    PROJ opens a name beginning with a directory separator, ``./``, ``../``,
+    ``~/`` or a drive as it is, and neither looks for it on its search path
+    nor fetches it over the network.
+    """
+    if name.startswith(tuple(f"~{separator}" for separator in _SEPARATORS)):
+        return Path(name).expanduser()
+    relative = tuple(
+        f"{dots}{separator}" for dots in (".", "..") for separator in _SEPARATORS
+    )
+    drive = len(name) > 2 and name[1] == ":" and name[2] in _SEPARATORS
+    if name.startswith((*_SEPARATORS, *relative)) or drive:
+        return Path(name)
     return None
 
 
@@ -3029,23 +3133,23 @@ def _composed_steps(
 
 
 def _steps_as_run(
-    steps: Sequence[tuple[Transformer, TransformDirection]],
+    runs: Sequence[tuple[str | None, TransformDirection]],
 ) -> list[str]:
-    """Every step of a sequence of transformers, in the order it runs.
+    """Every step of PROJ pipelines that runs, in the order it runs.
 
-    Unlike :func:`_composed_steps`, this reads a pipeline that has parameters
-    of its own too. Those apply to each of its steps, so the pipeline cannot
-    be flattened into one with the others, but its steps still run in the
-    order written. The parameters are left out: this is for telling which
-    step runs first, not for running anything.
+    Each as PROJ builds it, with the parameters its pipeline states for all of
+    them, and written inverted where it runs backwards. A step PROJ leaves out
+    in the direction it runs is left out. Unlike :func:`_composed_steps`, this
+    reads a pipeline with parameters of its own too, which cannot be
+    flattened into one with others: it is for telling what runs, not for
+    running it.
     """
     found: list[str] = []
-    for transformer, direction in steps:
-        parsed = _pipeline_opt.split_pipeline(_pipeline_opt.exported(transformer))
-        own = [] if parsed is None else parsed[1]
+    for text, direction in runs:
+        steps = _pipeline_opt.steps_as_built(text) or []
         if direction is TransformDirection.INVERSE:
-            own = [_inverted_step(step) for step in reversed(own)]
-        found.extend(own)
+            steps = [_inverted_step(step) for step in reversed(steps)]
+        found.extend(step for step in steps if _runs_forwards(step))
     return found
 
 

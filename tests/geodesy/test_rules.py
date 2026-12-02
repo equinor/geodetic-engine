@@ -47,9 +47,9 @@ from geodetic_engine.geodesy import (
 from geodetic_engine.geodesy.operation import is_ballpark
 from geodetic_engine.geodesy.transformation import (
     _datum_names,
+    _files_read,
     _grids_read,
     _Pipeline,
-    _pipeline_files,
     _require_in_range,
 )
 from tests.support import installed_proj_db
@@ -637,6 +637,13 @@ def _stated(name: str, *, available: bool = False, url: str = "") -> GridUsage:
     )
 
 
+def _forwards(
+    *pipelines: str | None,
+) -> tuple[tuple[str | None, TransformDirection], ...]:
+    """Pipelines as they run when run forwards."""
+    return tuple((pipeline, TransformDirection.FORWARD) for pipeline in pipelines)
+
+
 def test_a_pipeline_proj_cannot_open_still_names_its_grids() -> None:
     """PROJ refuses a pipeline whose grid is missing; its names remain."""
     pipeline = (
@@ -645,98 +652,187 @@ def test_a_pipeline_proj_cannot_open_still_names_its_grids() -> None:
     )
 
     with _network(False):
-        grids = _grids_read((pipeline,), (), built=False)
+        grids = _grids_read(_forwards(pipeline), (), built=False)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("no_such_grid.tif", False)
     ]
 
 
+_FORWARDS = TransformDirection.FORWARD
+_BACKWARDS = TransformDirection.INVERSE
+
+
 @pytest.mark.parametrize(
-    ("pipeline", "files"),
+    ("pipeline", "direction", "files"),
     [
         pytest.param(
             "proj=pipeline step proj=hgridshift grids=a.tif,@b.tif "
             "step proj=vgridshift grids=c.tif multiplier=1",
-            ("a.tif", "c.tif"),
+            _FORWARDS,
+            (("a.tif", True), ("b.tif", False), ("c.tif", True)),
             id="as-proj-describes-a-transformer",
         ),
         pytest.param(
             "+proj=pipeline +step +proj=hgridshift +grids=a.tif "
             "+step +inv +proj=vgridshift +grids=c.tif +multiplier=1",
-            ("a.tif", "c.tif"),
+            _FORWARDS,
+            (("a.tif", True), ("c.tif", True)),
             id="as-proj-exports-an-operation",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=hgridshift grids=a.tif "
+            "step proj=vgridshift grids=c.tif multiplier=1",
+            _BACKWARDS,
+            (("c.tif", True), ("a.tif", True)),
+            id="in-the-order-read-run-backwards",
         ),
         pytest.param(
             "proj=pipeline step proj=vgridshift grids=c.tif multiplier=1 "
             "step proj=hgridshift grids=a.tif "
             "step inv proj=vgridshift grids=c.tif multiplier=1",
-            ("c.tif", "a.tif"),
+            _FORWARDS,
+            (("c.tif", True), ("a.tif", True)),
             id="in-the-order-read-and-each-once",
         ),
         pytest.param(
+            "proj=pipeline step proj=hgridshift grids=@a.tif "
+            "step proj=vgridshift grids=a.tif multiplier=1",
+            _FORWARDS,
+            (("a.tif", True),),
+            id="needed-where-any-step-needs-it",
+        ),
+        pytest.param(
+            "proj=pipeline step omit_fwd proj=hgridshift grids=a.tif "
+            "step omit_inv proj=vgridshift grids=c.tif multiplier=1",
+            _FORWARDS,
+            (("c.tif", True),),
+            id="a-step-left-out-forwards-reads-nothing",
+        ),
+        pytest.param(
+            "proj=pipeline step omit_fwd proj=hgridshift grids=a.tif "
+            "step omit_inv proj=vgridshift grids=c.tif multiplier=1",
+            _BACKWARDS,
+            (("a.tif", True),),
+            id="a-step-left-out-backwards-reads-nothing",
+        ),
+        pytest.param(
+            "proj=pipeline grids=unused.tif step proj=hgridshift grids=real.tif "
+            "step proj=unitconvert xy_in=rad xy_out=deg",
+            _FORWARDS,
+            (("real.tif", True),),
+            id="a-step-reads-its-own-grids-over-the-pipelines",
+        ),
+        pytest.param(
+            "proj=pipeline grids=shared.tif step proj=hgridshift "
+            "step proj=unitconvert xy_in=rad xy_out=deg",
+            _FORWARDS,
+            (("shared.tif", True),),
+            id="a-step-reads-the-pipelines-grids-where-it-has-none",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=helmert x=1 grids=ignored.tif",
+            _FORWARDS,
+            (),
+            id="a-method-reading-no-grid-reads-none",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=deformation grids=v.tif xy_grids=h.gsb "
+            "z_grids=z.gtx t_epoch=2000",
+            _FORWARDS,
+            (("v.tif", True),),
+            id="deformation-reads-grids-over-xy-and-z-grids",
+        ),
+        pytest.param(
+            "proj=pipeline step proj=deformation xy_grids=h.gsb z_grids=z.gtx "
+            "t_epoch=2000",
+            _FORWARDS,
+            (("h.gsb", True), ("z.gtx", True)),
+            id="deformation-reads-xy-and-z-grids-without-grids",
+        ),
+        pytest.param(
             'proj=pipeline step proj=hgridshift grids="A66 National (13.09.01).gsb"',
-            ("A66 National (13.09.01).gsb",),
+            _FORWARDS,
+            (("A66 National (13.09.01).gsb", True),),
             id="a-name-with-spaces-is-quoted",
         ),
         pytest.param(
             'proj=pipeline step proj=hgridshift grids="@not needed.gsb,is needed.gsb"',
-            ("is needed.gsb",),
+            _FORWARDS,
+            (("not needed.gsb", False), ("is needed.gsb", True)),
             id="a-quoted-optional-grid-stays-optional",
         ),
         pytest.param(
             "proj=pipeline step proj=tinshift file=fi_nls_ykj_etrs35fin.json",
-            ("fi_nls_ykj_etrs35fin.json",),
+            _FORWARDS,
+            (("fi_nls_ykj_etrs35fin.json", True),),
             id="tinshift-takes-its-file-from-file",
         ),
         pytest.param(
             "proj=pipeline step proj=tinshift file=regional,2026.json",
-            ("regional,2026.json",),
+            _FORWARDS,
+            (("regional,2026.json", True),),
             id="tinshift-file-is-one-literal-path-not-a-comma-list",
         ),
         pytest.param(
             "proj=pipeline step proj=tinshift file=@leading.json",
-            ("@leading.json",),
+            _FORWARDS,
+            (("@leading.json", True),),
             id="tinshift-file-with-leading-at-is-still-required",
         ),
         pytest.param(
             "proj=pipeline step proj=tinshift file=null",
-            ("null",),
+            _FORWARDS,
+            (("null", True),),
             id="tinshift-file-named-null-is-still-a-path",
         ),
         pytest.param(
             'proj=pipeline step proj=tinshift file="my region, 2026.json"',
-            ("my region, 2026.json",),
+            _FORWARDS,
+            (("my region, 2026.json", True),),
             id="tinshift-quoted-file-keeps-spaces-and-commas",
         ),
         pytest.param(
             "proj=pipeline step proj=hgridshift grids=a.tif "
-            "step proj=defmodel model=nz_linz_nzgd2000-20180701.json",
-            ("a.tif", "nz_linz_nzgd2000-20180701.json"),
+            "step proj=defmodel model=no_such_model.json",
+            _FORWARDS,
+            (("a.tif", True), ("no_such_model.json", True)),
             id="defmodel-takes-its-file-from-model",
         ),
         pytest.param(
             "proj=pipeline step proj=hgridshift grids=a.tif,null",
-            ("a.tif",),
+            _FORWARDS,
+            (("a.tif", True),),
             id="the-null-grid-is-no-file",
         ),
         pytest.param(
             "proj=pipeline step proj=helmert x=1 step proj=utm zone=31",
+            _FORWARDS,
             (),
             id="no-grid",
         ),
         pytest.param(
             'proj=pipeline step proj=hgridshift grids="a.tif',
+            _FORWARDS,
             (),
             id="a-quote-left-open-is-no-pipeline-to-read",
         ),
-        pytest.param(None, (), id="no-pipeline"),
+        pytest.param(None, _FORWARDS, (), id="no-pipeline"),
     ],
 )
 def test_the_files_of_a_pipeline_are_read_as_proj_reads_it(
-    pipeline: str | None, files: tuple[str, ...]
+    pipeline: str | None,
+    direction: TransformDirection,
+    files: tuple[tuple[str, bool], ...],
 ) -> None:
-    assert _pipeline_files(pipeline) == files
+    """Each step as PROJ builds it, in the order the steps run.
+
+    PROJ gives every step the parameters stated before the first one, after
+    its own, and reads the first value of each: a step's own grids win.
+    """
+    found = _files_read(((pipeline, direction),))
+
+    assert tuple((read.name, read.required) for read in found) == files
 
 
 def test_a_missing_triangulation_is_missing_like_a_grid() -> None:
@@ -744,7 +840,7 @@ def test_a_missing_triangulation_is_missing_like_a_grid() -> None:
     pipeline = "proj=pipeline step proj=tinshift file=no_such_triangulation.json"
 
     with _network(False):
-        grids = _grids_read((pipeline,), (), built=True)
+        grids = _grids_read(_forwards(pipeline), (), built=True)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("no_such_triangulation.json", False)
@@ -773,7 +869,7 @@ def test_the_grids_reported_are_the_files_the_pipeline_reads() -> None:
     )
 
     with _network(False):
-        grids = _grids_read((pipeline,), stated, built=True)
+        grids = _grids_read(_forwards(pipeline), stated, built=True)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("us_noaa_conus.tif", True),
@@ -801,7 +897,7 @@ def test_a_file_no_operation_states_is_reported_beside_a_renamed_one(
     )
 
     with _network(network):
-        grids = _grids_read((pipeline,), stated, built=True)
+        grids = _grids_read(_forwards(pipeline), stated, built=True)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("us_noaa_conus.tif", True),
@@ -810,6 +906,48 @@ def test_a_file_no_operation_states_is_reported_beside_a_renamed_one(
     for grid in grids:
         assert Path(grid.full_name).name == grid.name
         assert grid.url.endswith(grid.name)
+
+
+def test_the_grids_of_a_transformer_run_backwards_are_in_the_order_read() -> None:
+    """A transformer run backwards reads its last step's grid first."""
+    transformer = Transformer.from_pipeline(
+        "+proj=pipeline +step +proj=hgridshift +grids=us_noaa_conus.tif "
+        "+step +proj=vgridshift +grids=us_nga_egm08_25.tif +multiplier=1"
+    )
+    pipeline = _Pipeline(
+        steps=((transformer, TransformDirection.INVERSE),),
+        core=transformer,
+        route=OperationRoute.CHAINED,
+    )
+
+    with _network(False):
+        grids = _grids_read(pipeline.runs, (), built=True)
+
+    assert [grid.name for grid in grids] == ["us_nga_egm08_25.tif", "us_noaa_conus.tif"]
+
+
+@pytest.mark.parametrize("network", [False, True])
+def test_a_grid_proj_does_without_is_reported_where_it_is_installed(
+    network: bool,
+) -> None:
+    """It supplies the shift where it covers a point, so it was read.
+
+    One that is not installed is not reported, nor held against the
+    transformation: PROJ runs without it.
+    """
+    pipeline = (
+        "+proj=pipeline +step +proj=hgridshift "
+        "+grids=@no_such_regional_grid.tif,@us_noaa_conus.tif "
+        "+step +proj=vgridshift +grids=us_nga_egm08_25.tif +multiplier=1"
+    )
+
+    with _network(network):
+        grids = _grids_read(_forwards(pipeline), (), built=True)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        ("us_noaa_conus.tif", True),
+        ("us_nga_egm08_25.tif", True),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -841,11 +979,90 @@ def test_with_the_network_a_file_not_on_disk_may_be_fetched(
     pipeline = "proj=pipeline step proj=hgridshift grids=no_such_grid.tif"
 
     with _network(True):
-        grids = _grids_read((pipeline,), stated, built=built)
+        grids = _grids_read(_forwards(pipeline), stated, built=built)
 
     assert [(grid.name, grid.available) for grid in grids] == [
         ("no_such_grid.tif", available)
     ]
+
+
+@pytest.mark.parametrize("network", [False, True])
+def test_a_path_proj_opens_as_given_is_looked_for_there_and_never_fetched(
+    network: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PROJ opens a path, absolute or from ``./`` or ``../``, as it is.
+
+    It looks for it nowhere else, so a file there is found, wherever PROJ's
+    data directories are; and it does not fetch it, so one that is not there
+    is missing whether or not PROJ has built the pipeline.
+    """
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "here.json").write_text("{}", encoding="utf-8")
+    pipeline = (
+        "proj=pipeline step proj=tinshift file=./here.json "
+        f"step proj=tinshift file={tmp_path / 'gone.json'} "
+        "step proj=tinshift file=../nowhere.json"
+    )
+
+    with _network(network):
+        grids = _grids_read(_forwards(pipeline), (), built=True)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        ("./here.json", True),
+        (str(tmp_path / "gone.json"), False),
+        ("../nowhere.json", False),
+    ]
+    assert grids[0].full_name == str(tmp_path / "here.json")
+
+
+def test_every_part_of_a_deformation_model_is_read(tmp_path: Path) -> None:
+    """PROJ opens a part's grid only once a point falls in it, too late.
+
+    So every grid the master file names is reported with it, and one that
+    is not installed is missing before any coordinate is given.
+    """
+    master = tmp_path / "model.json"
+    master.write_text(
+        json.dumps(
+            {
+                "components": [
+                    {"spatial_model": {"filename": "us_noaa_conus.tif"}},
+                    {"spatial_model": {"filename": "no_such_part.tif"}},
+                    {"spatial_model": {"filename": "us_noaa_conus.tif"}},
+                    {"time_function": {"type": "constant"}},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pipeline = f"proj=pipeline step proj=defmodel model={master}"
+
+    with _network(False):
+        grids = _grids_read(_forwards(pipeline), (), built=True)
+
+    assert [(grid.name, grid.available) for grid in grids] == [
+        (str(master), True),
+        ("us_noaa_conus.tif", True),
+        ("no_such_part.tif", False),
+    ]
+
+
+def test_a_deformation_model_lists_its_parts_with_it() -> None:
+    """New Zealand's, between NZGD2000 and ITRF2014."""
+    candidates = available_operations("EPSG:4959", "EPSG:7789", allow_ballpark=False)
+    model = next(
+        candidate
+        for candidate in candidates
+        if any(grid.name.endswith(".json") for grid in candidate.grids)
+    )
+    master = Path(model.grids[0].full_name)
+    parts = json.loads(master.read_text(encoding="utf-8"))["components"]
+
+    assert [grid.name for grid in model.grids] == [
+        master.name,
+        *dict.fromkeys(part["spatial_model"]["filename"] for part in parts),
+    ]
+    assert model.usable == all(grid.available for grid in model.grids)
 
 
 @pytest.mark.parametrize(
@@ -864,7 +1081,7 @@ def test_where_the_pipeline_names_no_file_what_the_operations_state_stands(
     stated = (_stated("published.gsb"),)
 
     with _network(False):
-        assert _grids_read((pipeline,), stated, built=False) == stated
+        assert _grids_read(_forwards(pipeline), stated, built=False) == stated
 
 
 def _run_without_grids(

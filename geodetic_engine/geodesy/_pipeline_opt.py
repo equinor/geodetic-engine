@@ -157,6 +157,32 @@ def split_pipeline(definition: str | None) -> tuple[list[str], list[str]] | None
     return parameters, [_format_step(step) for step in steps if step]
 
 
+def steps_as_built(definition: str | None) -> list[str] | None:
+    """The steps of a PROJ definition, each with the parameters PROJ builds it with.
+
+    PROJ gives every step the parameters stated before the first ``step`` too,
+    after its own: a value the step states itself is the one read, and ``inv``
+    stated on both cancels out. Returns ``None`` if the definition is missing,
+    empty or cannot be read.
+    """
+    parsed = split_pipeline(definition)
+    if parsed is None:
+        return None
+    shared = [token for parameter in parsed[0] for token in _tokens(parameter)]
+    if not shared:
+        return parsed[1]
+    return [_with_shared(step, shared) for step in parsed[1]]
+
+
+def _with_shared(step: str, shared: list[str]) -> str:
+    own = _tokens(step)
+    stated = {token.partition("=")[0] for token in own}
+    inherited = [token for token in shared if token.partition("=")[0] not in stated]
+    inverted = (own.count(_INVERSE) + shared.count(_INVERSE)) % 2 == 1
+    tokens = [token for token in (*own, *inherited) if token != _INVERSE]
+    return _format_step([_INVERSE, *tokens] if inverted else tokens)
+
+
 def format_pipeline(steps: Sequence[str]) -> str:
     """Format PROJ step strings into one runnable ``proj=pipeline`` string."""
     kept = [step for step in steps if _NOOP not in _tokens(step)]

@@ -39,7 +39,11 @@ All notable changes to this project are documented here. The format follows
   `us_noaa_conus.tif` that is read, and left out a file read beside it.
   `MissingGridError` names the file to install the same way:
   `us_nga_egm08_25.tif` for `EPSG:3858`, where it could say
-  `Und_min2.5x2.5_egm2008_isw=82_WGS84_TideFree`.
+  `Und_min2.5x2.5_egm2008_isw=82_WGS84_TideFree`. A grid PROJ does without
+  (`@` before its name) is listed where it is installed, and the grids of
+  each part of a deformation model are listed with its master file and
+  required like it, since PROJ opens them only at a point that falls in
+  them.
 
 ### Fixed
 
@@ -82,7 +86,9 @@ All notable changes to this project are documented here. The format follows
   replays cleanly (both standalone and in composed horizontal+vertical
   chains). A triangulation, which a `tinshift` step names with `file=`,
   and a deformation model, which a `defmodel` step names with `model=`,
-  are each checked as a single literal path.
+  are each checked as a single literal path. A path PROJ opens as given,
+  absolute or from `./` or `../`, is looked for there and nowhere else, and
+  is missing where it is not there, whether or not PROJ may fetch grids.
 - `Transformation` from a bound CRS to a datum PROJ offers several
   candidates for, with no operation named, raises `AmbiguousOperationError`
   and no longer `TypeError`.

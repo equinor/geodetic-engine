@@ -13,6 +13,7 @@ from geodetic_engine.geodesy._pipeline_opt import (
     parse_steps,
     preserves_z,
     split_pipeline,
+    steps_as_built,
 )
 
 
@@ -113,6 +114,24 @@ def test_the_parameters_of_a_pipeline_are_split_from_its_steps() -> None:
     assert split_pipeline(None) is None
     assert split_pipeline("  ") is None
     assert split_pipeline('proj=pipeline step proj=hgridshift grids="a') is None
+
+
+def test_a_step_is_built_with_the_parameters_of_its_pipeline() -> None:
+    """After its own: a value of its own wins, and ``inv`` on both cancels out."""
+    pipeline = (
+        '+proj=pipeline +ellps=GRS80 +grids="shared grid.tif" +inv '
+        "+step +proj=hgridshift +grids=own.tif "
+        "+step +inv +proj=vgridshift "
+        "+step +proj=axisswap +order=2,1"
+    )
+
+    assert steps_as_built(pipeline) == [
+        "inv proj=hgridshift grids=own.tif ellps=GRS80",
+        'proj=vgridshift ellps=GRS80 grids="shared grid.tif"',
+        'inv proj=axisswap order=2,1 ellps=GRS80 grids="shared grid.tif"',
+    ]
+    assert steps_as_built("proj=pipeline step proj=utm zone=31") == ["proj=utm zone=31"]
+    assert steps_as_built(None) is None
 
 
 def test_map_projections_and_temporal_unitconvert_do_not_cancel() -> None:
