@@ -37,6 +37,7 @@ from geodetic_engine.geodesy import (
     Transformation,
     TransformationResult,
 )
+from geodetic_engine.geodesy._datum import datums, namesakes
 
 logger = logging.getLogger(__name__)
 
@@ -108,12 +109,16 @@ class BinGridResult:
         return self.crs.axes[self.crs.value_axis_order[0]].unit_name
 
     def applied_operations(self) -> tuple[str, ...]:
-        """What was done to the corners, one sentence per step, in order."""
+        """What was done to the corners, one sentence per step, in order.
+
+        A conversion step whose applied operation reads the coordinate epoch
+        names it as ``at coordinate epoch <epoch>``.
+        """
         steps = []
         if self.conversion is not None:
             steps.append(
                 f"Converted the corners from {self.source_crs.name} to "
-                f"{self.crs.name} using {_label(self.conversion.operation)}"
+                f"{self.crs.name} using {_applied_step(self.conversion)}"
             )
         mislocation = self.max_mislocation
         steps.append(
@@ -124,7 +129,7 @@ class BinGridResult:
         if self.wgs84_conversion is not None:
             steps.append(
                 "Computed WGS 84 coordinates of the squared corners from "
-                f"{self.crs.name} using {_label(self.wgs84_conversion.operation)}"
+                f"{self.crs.name} using {_applied_step(self.wgs84_conversion)}"
             )
         return tuple(steps)
 
@@ -166,6 +171,7 @@ def convert_bin_grid(
     crs: Any,
     *,
     target_crs: Any = None,
+    transformation: Any = None,
     operation: Any = None,
     scale_factor: float | None = None,
     increment_i: int = 1,
@@ -187,6 +193,16 @@ def convert_bin_grid(
             grid is squared up where it is; a bound ``target_crs`` then names
             the operation to WGS 84, an unbound one leaves the grid's own CRS
             in place.
+        transformation: Single coordinate operation for callers that accept one
+            datum transformation rather than ``operation`` and
+            ``wgs84_operation`` separately (mutually exclusive with both).
+            Routed by datum: squaring in place or converting between map grids
+            on one non-WGS 84 datum applies it to the WGS 84 step; converting
+            between two different datums applies it to ``crs -> target_crs``,
+            and also to the WGS 84 step when ``crs`` is on WGS 84 and
+            ``wgs84=True``. Converting between two different non-WGS 84 datums
+            with ``wgs84=True`` and an unbound ``target_crs`` cannot be stated
+            by one transformation and raises :class:`ValueError`.
         operation: Coordinate operation for the conversion to ``target_crs``,
             as :class:`~geodetic_engine.geodesy.Transformation` takes it.
             Needed when the conversion changes datum and neither CRS is bound.
@@ -217,11 +233,18 @@ def convert_bin_grid(
             ``scale_factor`` is omitted and cannot be derived: the projection
             is not conformal at the grid, or its geographic CRS states its
             axes in different units.
-        ValueError: If ``operation`` is given without a conversion to apply it
-            to, or ``wgs84_operation`` with ``wgs84=False``.
+        ValueError: If ``transformation`` is combined with ``operation`` or
+            ``wgs84_operation``, if ``transformation`` has no datum change to
+            apply to or cannot state two distinct datum changes, if
+            ``operation`` is given without a conversion to apply it to, or if
+            ``wgs84_operation`` is given with ``wgs84=False``.
         geodetic_engine.geodesy.GeodesyError: If a conversion cannot be resolved
             or applied, for example a datum change that names no operation.
     """
+    if transformation is not None and (
+        operation is not None or wgs84_operation is not None
+    ):
+        raise ValueError("give transformation or operation/wgs84_operation, not both")
     labelled = (
         corners
         if isinstance(corners, BinGridCorners)
@@ -235,6 +258,10 @@ def convert_bin_grid(
         # what was asked for, else the grid's own CRS stays, bound or not.
         working = target if target.crs.is_bound else source
         target = None
+    if transformation is not None:
+        operation, wgs84_operation = _route_transformation(
+            source, target, working, wgs84=wgs84, transformation=transformation
+        )
     if operation is not None and target is None:
         raise ValueError(
             "an operation was given, but no target_crs on another map grid than "
@@ -442,6 +469,80 @@ def _points(axis: AxisSpec, direction: str, abbreviation: str) -> bool:
     # A polar CRS's easting and northing both point "south" (along different
     # meridians), so its axes are known from their abbreviations instead.
     return axis.direction.lower() == direction or axis.abbrev.upper() == abbreviation
+
+
+def _route_transformation(
+    source: CoordinateReferenceSystem,
+    target: CoordinateReferenceSystem | None,
+    working: CoordinateReferenceSystem,
+    *,
+    wgs84: bool,
+    transformation: Any,
+) -> tuple[Any, Any]:
+    """Route one ``transformation`` to ``operation`` and/or ``wgs84_operation``."""
+    if target is None or _same_datum(source.crs, target.crs):
+        if not wgs84:
+            if target is None:
+                raise ValueError(
+                    "a transformation was given, but there is no target_crs on "
+                    "another map grid and wgs84=False asks for no WGS 84 "
+                    "coordinates to apply it to"
+                )
+            raise ValueError(
+                f"a transformation was given, but converting from {source.name} "
+                f"to {target.name} does not change datum and wgs84=False asks for "
+                "no WGS 84 coordinates"
+            )
+        if _on_wgs84(working.crs):
+            if target is None:
+                raise ValueError(
+                    f"a transformation was given, but {working.name} is already "
+                    "on WGS 84, so no datum change is needed"
+                )
+            raise ValueError(
+                f"a transformation was given, but {source.name} and {target.name} "
+                "are both on WGS 84, so no datum change is needed"
+            )
+        return None, transformation
+
+    if not wgs84 or _on_wgs84(target.crs):
+        return transformation, None
+    if _on_wgs84(source.crs):
+        return transformation, transformation
+    if _bound_to_wgs84(target):
+        return transformation, None
+    raise ValueError(
+        f"converting from {source.name} to {target.name} and then to WGS 84 "
+        "involves two datum changes, which one transformation cannot state; "
+        "give a bound target_crs, pass operation and wgs84_operation separately, "
+        "or set wgs84=False"
+    )
+
+
+def _same_datum(first: CRS, second: CRS) -> bool:
+    mine, theirs = datums(first), datums(second)
+    return not namesakes(mine, theirs) and {datum.name for datum in mine} == {
+        datum.name for datum in theirs
+    }
+
+
+def _on_wgs84(crs: CRS) -> bool:
+    return _same_datum(crs, CoordinateReferenceSystem.from_user_input(WGS84).crs)
+
+
+def _bound_to_wgs84(crs: CoordinateReferenceSystem) -> bool:
+    return (
+        crs.crs.is_bound
+        and crs.crs.target_crs is not None
+        and _on_wgs84(crs.crs.target_crs)
+    )
+
+
+def _applied_step(result: TransformationResult) -> str:
+    label = _label(result.operation)
+    if result.operation.requires_epoch and result.coordinate_epoch is not None:
+        return f"{label} at coordinate epoch {result.coordinate_epoch}"
+    return label
 
 
 def _label(operation: AppliedOperation) -> str:

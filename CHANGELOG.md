@@ -5,6 +5,23 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `convert_bin_grid` now accepts a single `transformation=` parameter
+  (mutually exclusive with `operation=` and `wgs84_operation=`) that routes
+  the datum operation by datum: to the WGS 84 step when squaring in place or
+  converting between map grids on one non-WGS 84 datum, to `crs -> target_crs`
+  when changing datum (and also to the WGS 84 step when `crs` is on WGS 84 and
+  `wgs84=True`), and raising `ValueError` when no step changes datum or when
+  converting between two different non-WGS 84 datums with an unbound
+  `target_crs` and `wgs84=True` (#57).
+
+### Changed
+
+- `BinGridResult.applied_operations()` appends
+  `at coordinate epoch <epoch>` to a conversion step whose applied operation
+  reads the coordinate epoch (#57).
+
 ### Fixed
 
 - `OGC:CRS84` to or from a bound geographic CRS, such as
