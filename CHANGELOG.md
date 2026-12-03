@@ -3,6 +3,15 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Changed
+
+- Starting with `0.3.4`, the documentation of the latest release is published
+  under <https://equinor.github.io/geodetic-engine/stable/>, where the site's
+  root now leads, and the README and the package's metadata link it. `dev/`
+  still documents `main`.
+
 ## 0.3.3 - 2026-12-02
 
 ### Added
@@ -49,10 +58,6 @@ All notable changes to this project are documented here. The format follows
   displaces nothing is skipped, as PROJ skips it. A file is found under the
   other name proj.db gives it, as PROJ finds it: `conus` is
   `us_noaa_conus.tif`.
-- The documentation of the latest release is published under
-  <https://equinor.github.io/geodetic-engine/stable/>, where the site's root
-  now leads, and the README and the package's metadata link it. `dev/` still
-  documents `main`.
 
 ### Fixed
 
