@@ -6,7 +6,8 @@ name: pypi_release
 # import name is still geodetic_engine. Trusted publishing: each index
 # trusts this workflow file and the environment named after it, so no token is
 # stored. A PyPI release is then tagged v<version> on the commit it was built
-# from, with a GitHub release carrying its CHANGELOG.md section.
+# from, with a GitHub release carrying its CHANGELOG.md section, and docs.yml
+# is run on the tag to publish its documentation as stable/.
 #
 # The package is pure Python. pyproj with the pinned PROJ comes from the index
 # pyproj-wheels.yml publishes, not from here. The wheel ships the official OSDU
@@ -136,13 +137,15 @@ jobs:
           repository-url: ${{ inputs.target == 'pypi' && 'https://upload.pypi.org/legacy/' || 'https://test.pypi.org/legacy/' }}
 
   # A job of its own, so only it can write to the repository, and only once
-  # PyPI has accepted the upload.
+  # PyPI has accepted the upload. A tag pushed with the workflow's token
+  # starts no workflow, so the documentation build is asked for outright.
   tag:
     needs: [build, publish]
     if: inputs.target == 'pypi'
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -155,8 +158,13 @@ jobs:
         run: |
           awk -v version="$VERSION" '/^## / { section = ($2 == version); next } section' CHANGELOG.md > notes.md
           prerelease=()
-          if [[ "$VERSION" =~ (a|b|rc|\.dev)[0-9]+$ ]]; then
+          # A pre-release or development segment anywhere, as in 0.3.4rc1.post1.
+          if [[ "$VERSION" =~ (a|b|rc)[0-9]+|\.dev[0-9]+ ]]; then
             prerelease=(--prerelease)
           fi
           gh release create "v$VERSION" "${prerelease[@]}" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "pygeodetic-engine $VERSION" --notes-file notes.md
+          # A prerelease is never the latest release, which stable/ documents.
+          if (( ${#prerelease[@]} == 0 )); then
+            gh workflow run docs.yml --ref "v$VERSION" --repo "$GITHUB_REPOSITORY"
+          fi

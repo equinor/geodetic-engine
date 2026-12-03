@@ -76,6 +76,7 @@ geodetic-osdudb = "geodetic_engine.osdudb.__main__:main"
 
 [project.urls]
 Repository = "https://github.com/equinor/geodetic-engine"
+Documentation = "https://equinor.github.io/geodetic-engine/stable/"
 
 [tool.uv]
 no-binary-package = ["pyproj"]

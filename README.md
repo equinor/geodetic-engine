@@ -116,7 +116,7 @@ call before the import, or a `PROJ_DATA` (or `PROJ_LIB`) directory holding a
 `proj.db`. `GEODETIC_ENGINE_OSDU_DB=0` turns the shipped database off, and
 `geodetic_engine.osdudb.active_database()` reports which database PROJ reads
 and why. `geodetic-osdudb build` still builds a newer or custom catalogue. See
-[Installation](https://equinor.github.io/geodetic-engine/dev/getting-started/installation.html#the-osdu-database-the-wheel-ships).
+[Installation](https://equinor.github.io/geodetic-engine/stable/getting-started/installation.html#the-osdu-database-the-wheel-ships).
 
 For development, open the repository in VS Code and choose *Reopen in
 Container*. By hand:
@@ -127,19 +127,23 @@ PROJ_DIR=/usr/local PROJ_WHEEL=false uv sync --extra dev # pyproj from source
 uv run pytest tests/test_environment.py                  # verify
 ```
 
-See [Installation](https://equinor.github.io/geodetic-engine/dev/getting-started/installation.html)
+See [Installation](https://equinor.github.io/geodetic-engine/stable/getting-started/installation.html)
 for details.
 
 ## Documentation
 
+The links below document the latest release. The
+[development documentation](https://equinor.github.io/geodetic-engine/dev/)
+documents `main`.
+
 | | |
 |---|---|
-| [Getting started](https://equinor.github.io/geodetic-engine/dev/getting-started/index.html) | Installation, quickstart, core concepts |
-| [User guide](https://equinor.github.io/geodetic-engine/dev/user-guide/index.html) | Transformations, the catalog, OSDU payloads, the Georepository client, custom `proj.db` builds, seismic bin grids |
-| [Examples](https://equinor.github.io/geodetic-engine/dev/examples/index.html) | Executed notebooks |
-| [API reference](https://equinor.github.io/geodetic-engine/dev/api/index.html) | Every public class and function |
-| [Command-line tools](https://equinor.github.io/geodetic-engine/dev/cli/index.html) | `geodetic-projdb`, `geodetic-osdudb` |
-| [Known issues and workarounds](https://equinor.github.io/geodetic-engine/dev/workarounds.html) | What is worked around in PROJ, EPSG data, and the APIs, and when each can be removed |
+| [Getting started](https://equinor.github.io/geodetic-engine/stable/getting-started/index.html) | Installation, quickstart, core concepts |
+| [User guide](https://equinor.github.io/geodetic-engine/stable/user-guide/index.html) | Transformations, the catalog, OSDU payloads, the Georepository client, custom `proj.db` builds, seismic bin grids |
+| [Examples](https://equinor.github.io/geodetic-engine/stable/examples/index.html) | Executed notebooks |
+| [API reference](https://equinor.github.io/geodetic-engine/stable/api/index.html) | Every public class and function |
+| [Command-line tools](https://equinor.github.io/geodetic-engine/stable/cli/index.html) | `geodetic-projdb`, `geodetic-osdudb` |
+| [Known issues and workarounds](https://equinor.github.io/geodetic-engine/stable/workarounds.html) | What is worked around in PROJ, EPSG data, and the APIs, and when each can be removed |
 
 To build the documentation locally:
 

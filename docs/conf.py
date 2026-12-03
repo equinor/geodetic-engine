@@ -25,8 +25,11 @@ release = version
 
 REPOSITORY = "https://github.com/equinor/geodetic-engine"
 PAGES = "https://equinor.github.io/geodetic-engine"
-# CI sets DOCS_BRANCH to the branch being built; a local build reads as main.
+# CI sets DOCS_BRANCH to the branch or release tag being built, and
+# DOCS_REF_TYPE to 'tag' on tag runs; a local build reads as main.
 BRANCH = os.environ.get("DOCS_BRANCH", "main")
+RELEASED = os.environ.get("DOCS_REF_TYPE") == "tag" and f"v{version}" == BRANCH
+HAS_STABLE = os.environ.get("DOCS_HAS_STABLE", "1") != "0"
 
 extensions = [
     "sphinx.ext.autodoc",
@@ -141,9 +144,20 @@ html_theme_options = {
     "source_branch": quote(BRANCH, safe="/"),
     "source_directory": "docs/",
     "announcement": (
-        f"Development documentation, built from <code>{escape(BRANCH)}</code> against "
-        f"PROJ {pyproj.proj_version_str}. Every example on this site was executed "
-        "during the build."
+        (
+            f"Documentation of release {escape(version)}, built"
+            if RELEASED
+            else f"Development documentation, built from <code>{escape(BRANCH)}</code>"
+        )
+        + f" against PROJ {pyproj.proj_version_str}. Every example on this site "
+        "was executed during the build."
+        + (
+            f' <a href="{PAGES}/dev/">Development documentation</a>'
+            if RELEASED
+            else f' <a href="{PAGES}/stable/">Latest release</a>'
+            if HAS_STABLE
+            else ""
+        )
     ),
     "light_css_variables": {
         "color-brand-primary": "#0b6b86",

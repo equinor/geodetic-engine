@@ -1,8 +1,13 @@
 [
   {
+    "name": "stable (latest release)",
+    "version": "stable",
+    "url": "https://equinor.github.io/geodetic-engine/stable/",
+    "preferred": true
+  },
+  {
     "name": "dev (main)",
     "version": "dev",
-    "url": "https://equinor.github.io/geodetic-engine/dev/",
-    "preferred": true
+    "url": "https://equinor.github.io/geodetic-engine/dev/"
   }
 ]
