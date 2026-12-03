@@ -24,12 +24,16 @@ permissions:
 
 env:
   # DOCS_BRANCH labels the built site with the branch or release tag it came
-  # from. PROJ_DATA puts local/proj-data first, as the devcontainer does, so
-  # the executed examples read the database the OSDU install step below links
-  # there.
+  # from. DOCS_REF_TYPE distinguishes a release tag from a branch of the same
+  # name, and DOCS_HAS_STABLE tells conf.py whether a release already has
+  # documentation to link as stable/. PROJ_DATA puts local/proj-data first, as
+  # the devcontainer does, so the executed examples read the database the OSDU
+  # install step below links there.
   DOCKER_RUN: >-
     docker run --rm --user root --env LC_ALL=C.UTF-8
     --env DOCS_BRANCH=${{ github.head_ref || github.ref_name }}
+    --env DOCS_REF_TYPE=${{ github.ref_type }}
+    --env DOCS_HAS_STABLE
     --env PROJ_DATA=/workspace/local/proj-data:/usr/local/share/proj
     --volume ${{ github.workspace }}:/workspace --workdir /workspace
     geodetic-engine-devcontainer:ci
@@ -73,23 +77,10 @@ jobs:
         run: |
           $DOCKER_RUN uv run --no-sync pytest --doctest-modules geodetic_engine -o addopts="" -q
 
-      # -W: a broken cross-reference or a failing example fails the build.
-      - name: Build the HTML
-        run: |
-          $DOCKER_RUN uv run --no-sync sphinx-build -W --keep-going -b html docs docs/_build/html
-
-      # External sites come and go; a dead link is reported, not a build failure.
-      - name: Check links
-        continue-on-error: true
-        run: |
-          $DOCKER_RUN uv run --no-sync sphinx-build -b linkcheck docs docs/_build/linkcheck
-
-      # The site is laid out versioned, so no page moves between dev/ and
-      # stable/. stable/ is the highest final release, by PEP 440, with its
-      # documentation attached, so a release whose build is pending or failed
-      # leaves the one before it in place. The root leads to stable/ once there
-      # is one.
-      - name: Assemble the site
+      # Discover the highest final release carrying DOCS_ASSET before building
+      # HTML so the dev banner does not link to stable/ until a release exists.
+      - name: Find the latest documented release
+        id: stable
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         shell: bash
         env:
@@ -109,10 +100,7 @@ jobs:
                     finals[version] = tag
             print(finals[max(finals)] if finals else "")
         run: |
-          mkdir -p site
-          cp -r docs/_build/html site/dev
-          landing=dev
-          documented=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate --jq "
+          documented=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --jq "
             .[] | select((.draft or .prerelease) | not)
             | select(any(.assets[]; .name == \"$DOCS_ASSET\")) | .tag_name")
           tag=""
@@ -120,12 +108,44 @@ jobs:
             mapfile -t tags <<< "$documented"
             tag=$($DOCKER_RUN uv run --no-sync python -c "$HIGHEST_RELEASE" "${tags[@]}")
           fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
           if [[ -n "$tag" ]]; then
+            echo "DOCS_HAS_STABLE=1" >> "$GITHUB_ENV"
+          else
+            echo "DOCS_HAS_STABLE=0" >> "$GITHUB_ENV"
+          fi
+
+      # -W: a broken cross-reference or a failing example fails the build.
+      - name: Build the HTML
+        run: |
+          $DOCKER_RUN uv run --no-sync sphinx-build -W --keep-going -b html docs docs/_build/html
+
+      # External sites come and go; a dead link is reported, not a build failure.
+      - name: Check links
+        continue-on-error: true
+        run: |
+          $DOCKER_RUN uv run --no-sync sphinx-build -b linkcheck docs docs/_build/linkcheck
+
+      # The site is laid out versioned, so no page moves between dev/ and
+      # stable/. stable/ is the highest final release, by PEP 440, with its
+      # documentation attached, so a release whose build is pending or failed
+      # leaves the one before it in place. The root leads to stable/ once there
+      # is one.
+      - name: Assemble the site
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STABLE_TAG: ${{ steps.stable.outputs.tag }}
+        run: |
+          mkdir -p site
+          cp -r docs/_build/html site/dev
+          landing=dev
+          if [[ -n "$STABLE_TAG" ]]; then
             mkdir site/stable
-            gh release download "$tag" --repo "$GITHUB_REPOSITORY" \
+            gh release download "$STABLE_TAG" --repo "$GITHUB_REPOSITORY" \
               --pattern "$DOCS_ASSET" --output - | tar -xz -C site/stable
             landing=stable
-            echo "stable/ documents $tag" >> "$GITHUB_STEP_SUMMARY"
+            echo "stable/ documents $STABLE_TAG" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "::notice::no release has $DOCS_ASSET yet, so the site has no stable/"
           fi
@@ -143,11 +163,11 @@ jobs:
           touch site/.nojekyll
 
       - name: Package the documentation of the release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         run: tar -czf "$DOCS_ASSET" --exclude=./.doctrees -C docs/_build/html .
 
       - name: Upload the documentation of the release
-        if: startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
           name: release-documentation
@@ -180,7 +200,7 @@ jobs:
   # A run on a release tag keeps the documentation with the release, then has
   # the default branch deployed again to serve it as stable/.
   release:
-    if: startsWith(github.ref, 'refs/tags/')
+    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
     permissions:

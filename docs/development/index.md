@@ -226,18 +226,18 @@ the lint and test workflows:
   download and review.
 - **Push to `main`**: the same, then deploy to GitHub Pages under `/dev/`,
   with the latest release's documentation under `/stable/`.
-- **A release**: `pypi_release.yml` runs the workflow on the new `v<version>`
-  tag. That run builds the release's documentation, attaches it to the GitHub
-  release as `documentation-html.tar.gz`, and runs the workflow on `main`
-  again, which deploys it as `/stable/`. A prerelease is never `/stable/`.
+- **A release (`0.3.4` onward)**: `pypi_release.yml` runs the workflow on the
+  new `v<version>` tag. That run builds the release's documentation, attaches it
+  to the GitHub release as `documentation-html.tar.gz`, and runs the workflow on
+  `main` again, which deploys it as `/stable/`. A prerelease is never `/stable/`.
 
 The site root redirects to `/stable/`, or to `/dev/` while no release has its
-documentation attached. `/stable/` is the highest release with its
-documentation attached, so a release whose documentation is still being built,
-or failed to build, leaves the one before it in place. A release's
-documentation is built once and kept, so `/stable/` does not change as `main`
-does. To rebuild it, run the workflow on the release's tag (Actions →
-Documentation → Run workflow).
+documentation attached (and the `dev/` banner omits the `Latest release` link
+until then). `/stable/` is the highest final release with its documentation
+attached, so a release whose documentation is still being built, or failed to
+build, leaves the one before it in place. A release's documentation is built
+once and kept, so `/stable/` does not change as `main` does. To rebuild it, run
+the workflow on the release's tag (Actions → Documentation → Run workflow).
 
 One-time repository setting: **Settings → Pages → Build and deployment →
 Source: GitHub Actions**.
