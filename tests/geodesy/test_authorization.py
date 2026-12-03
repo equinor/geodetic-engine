@@ -144,6 +144,36 @@ def test_pyproj_group_index_error_is_wrapped() -> None:
         Transformation("EPSG:2985", "EPSG:3031", operation="EPSG:1921")
 
 
+@pytest.mark.parametrize(
+    ("target", "offset", "authorized"),
+    [(4230, 0.0, True), (4326, 0.0, False), (4230, 1.0, False)],
+)
+def test_only_a_null_offset_within_one_datum_needs_no_request(
+    target: int, offset: float, authorized: bool
+) -> None:
+    """A zero offset between two datums assumes they coincide: a datum change."""
+    node = {
+        "type": "Transformation",
+        "name": "Null geographic offset",
+        "source_crs": CRS(4230).to_json_dict(),
+        "target_crs": CRS(target).to_json_dict(),
+        "method": {
+            "name": "Geographic2D offsets",
+            "id": {"authority": "EPSG", "code": 9619},
+        },
+        "parameters": [
+            {
+                "name": name,
+                "value": offset,
+                "unit": "degree",
+                "id": {"authority": "EPSG", "code": code},
+            }
+            for name, code in (("Latitude offset", 8601), ("Longitude offset", 8602))
+        ],
+    }
+    assert fully_requested(node, ()) is authorized
+
+
 def test_modified_fused_pipeline_is_not_authorized() -> None:
     transformation = Transformation("EPSG:4937", "EPSG:6172", operation="EPSG:11559")
     node = __import__("json").loads(transformation.operation.projjson)

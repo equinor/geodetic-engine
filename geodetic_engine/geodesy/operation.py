@@ -1569,7 +1569,9 @@ def fully_requested(
         return False
     method = str((definition.get("method") or {}).get("name", ""))
     if not method.startswith("PROJ-based operation method"):
-        return any(request.find_in(definition) is definition for request in requests)
+        return any(
+            request.find_in(definition) is definition for request in requests
+        ) or _changes_nothing(definition)
 
     parts = str(definition.get("name", "")).split(_FUSED_NAME_SEPARATOR)
     classified: list[tuple[str, Any]] = []
@@ -1674,6 +1676,26 @@ def fully_requested(
 
     expected = _pipeline_opt.optimize_steps(expected_steps)
     return [_shift_tokens(s) for s in actual] == [_shift_tokens(s) for s in expected]
+
+
+def _changes_nothing(definition: dict[str, Any]) -> bool:
+    """Whether a transformation goes from a datum to itself and computes nothing.
+
+    PROJ inserts one, such as "Null geographic offset from ED50 to ED50", where
+    the CRS converted from and the base of a bound CRS state one datum in two
+    axis orders. It changes neither datum nor coordinate, so it needs no request.
+    """
+    source = _node_datums(definition, "source_crs")
+    target = _node_datums(definition, "target_crs")
+    if len(source) != 1 or len(target) != 1 or not source[0].equals(target[0]):
+        return False
+    try:
+        raw = _pipeline_opt.parse_steps(
+            CoordinateOperation.from_json_dict(definition).to_proj4()
+        )
+    except CRSError:
+        return False
+    return raw is not None and not _pipeline_opt.optimize_steps(raw)
 
 
 _CRS_PARAM_PREFIXES = (
@@ -1954,8 +1976,9 @@ def datum_operation_count(definition: dict[str, Any]) -> int:
 
     Counts only steps that move between reference frames, so a map projection
     or an axis-order reversal -- both conversions, and both part of expressing
-    a CRS rather than changing its datum -- are excluded. The tree's own root
-    is excluded too, since a concatenated wrapper is not itself a step.
+    a CRS rather than changing its datum -- are excluded, as is a null
+    transformation from a datum to itself. The tree's own root is excluded
+    too, since a concatenated wrapper is not itself a step.
 
     Args:
         definition: PROJJSON of the operation PROJ built.
@@ -1976,6 +1999,7 @@ def datum_operation_count(definition: dict[str, Any]) -> int:
         for node in operation_nodes(definition)
         if node is not definition
         and node.get("type") in ("Transformation", "PointMotionOperation")
+        and not _changes_nothing(node)
     )
 
 

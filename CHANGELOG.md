@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- `OGC:CRS84` to or from a bound geographic CRS, such as
+  `BoundGeographic2D:EPSG::4230_EPSG::1133`, no longer raises
+  `AmbiguousOperationError`, and so neither does converting plain GeoJSON to
+  one. PROJ adds a null geographic offset from the base datum to itself there,
+  which is no datum operation; the result is that of `EPSG:4326` and names the
+  bound CRS's operation (#53).
+
 ## 0.3.4 - 2026-12-03
 
 ### Changed
