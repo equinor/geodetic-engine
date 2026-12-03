@@ -175,6 +175,23 @@ def test_projected_bound_crs_as_target_resolves_its_own_operation() -> None:
     assert back.coordinates[0] == pytest.approx(point, abs=1e-3)
 
 
+@pytest.mark.parametrize("crs84_first", [True, False])
+def test_crs84_and_a_bound_geographic_crs_apply_only_its_operation(
+    crs84_first: bool,
+) -> None:
+    """PROJ adds a null offset from ED50 to ED50 there, which changes nothing (#53)."""
+    bound = _bound(CoordinateOperation.from_authority(*ED50_TO_WGS84))
+    pair = ("OGC:CRS84", bound) if crs84_first else (bound, "OGC:CRS84")
+    named = ("OGC:CRS84", "EPSG:4230") if crs84_first else ("EPSG:4230", "OGC:CRS84")
+
+    transformation = Transformation(*pair)
+
+    assert transformation.operation.route is OperationRoute.BOUND
+    assert transformation.operation.authority_code == "EPSG:1133"
+    expected = Transformation(*named, operation="EPSG:1133").transform([OSLO_XY])
+    assert transformation.transform([OSLO_XY]).coordinates == expected.coordinates
+
+
 def test_a_single_bound_crs_lists_its_operation_as_bound() -> None:
     """The one declared operation is both the applied code and the bound one."""
     transformation = Transformation(
