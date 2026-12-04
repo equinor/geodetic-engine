@@ -393,6 +393,7 @@ class Transformation:
         "_grids",
         "_pipeline",
         "_pipeline_text",
+        "_radians",
         "_requests",
         "_requires_epoch",
         "_source",
@@ -524,6 +525,7 @@ class Transformation:
         self._applied = applied
         self._pipeline = pipeline
         self._pipeline_text = pipeline.text
+        self._radians = (_in_radians(self._source), _in_radians(self._target))
 
     @property
     def source_crs(self) -> CoordinateReferenceSystem:
@@ -924,6 +926,14 @@ class Transformation:
                 "epoch; supply a finite observation year explicitly"
             )
 
+        # pyproj workaround, see _in_radians: hand pyproj degrees where it
+        # expects them at a radian source, and undo its conversion at a radian
+        # target. Values meet PROJ, and leave, in each CRS's own unit.
+        source_in_radians, target_in_radians = self._radians
+        if source_in_radians and len(columns) >= 2:
+            np.degrees(columns[0], out=columns[0])
+            np.degrees(columns[1], out=columns[1])
+
         try:
             produced = self._pipeline.run(columns, coordinate_epoch, errcheck=errcheck)
         except ProjError as error:
@@ -931,6 +941,10 @@ class Transformation:
                 f"PROJ could not transform from {_label(self._source)} to "
                 f"{_label(self._target)}: {error}"
             ) from error
+
+        if target_in_radians and len(produced) >= 2:
+            np.radians(produced[0], out=produced[0])
+            np.radians(produced[1], out=produced[1])
 
         indices = _output_indices(self._target, len(produced))
         return tuple(produced[index] for index in indices), swapped
@@ -3828,6 +3842,27 @@ def _range_checks(
             limit = (2 * math.pi) / axis.unit_conversion_factor
             checks.append((value_index, axis, limit))
     return checks
+
+
+def _in_radians(crs: CoordinateReferenceSystem) -> bool:
+    """Whether a CRS gives longitude and latitude in radians.
+
+    pyproj converts between degrees and radians at each end of a pipeline
+    that reads or writes radians, unless told the values are already in
+    radians. A geographic CRS in degrees or grads meets PROJ through a
+    ``unitconvert`` step and is left alone. One in radians needs no such
+    step, so pyproj would read its values as degrees and write them back
+    in degrees. :meth:`Transformation._execute` undoes that. See
+    ``docs/workarounds.md``.
+
+    The tolerance is the one PROJ uses to tell that a unit is the radian.
+    """
+    if not crs.is_geographic or crs.dimension < 2:
+        return False
+    return all(
+        math.isclose(crs.axes[index].unit_conversion_factor, 1.0, rel_tol=1e-10)
+        for index in crs.value_axis_order[:2]
+    )
 
 
 def _require_finite(
