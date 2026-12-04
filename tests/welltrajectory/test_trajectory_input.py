@@ -890,25 +890,26 @@ def test_stations_given_by_their_offsets() -> None:
 
 
 @pytest.mark.parametrize(
-    ("crs", "reference", "unit_z", "across_per_z"),
+    ("crs", "reference", "units", "across_per_z"),
     [
-        ("EPSG:32631", (500000.0, 6600000.0), "m", 1.0),
-        ("EPSG:32631", (500000.0, 6600000.0), "ft", 0.3048),
-        ("EPSG:2277", (2296583.333, 10000000.0), "m", 3937 / 1200),
-        ("EPSG:4326", (4.0, 58.0), "ft", 1.0),
+        ("EPSG:32631", (500000.0, 6600000.0), {"unitZ": "m"}, 1.0),
+        ("EPSG:32631", (500000.0, 6600000.0), {"unitZ": "ft"}, 0.3048),
+        ("EPSG:32631", (500000.0, 6600000.0), {"unitZ": "m", "unitMD": "ft"}, 1.0),
+        ("EPSG:2277", (2296583.333, 10000000.0), {"unitZ": "m"}, 3937 / 1200),
+        ("EPSG:4326", (4.0, 58.0), {"unitZ": "ft"}, 1.0),
     ],
-    ids=["metres", "depths-in-feet", "us-survey-feet-grid", "geographic"],
+    ids=["metres", "depths-in-feet", "md-in-feet", "us-survey-feet-grid", "geographic"],
 )
 def test_offsets_give_back_the_trajectory_they_came_from(
-    crs: str, reference: tuple[float, float], unit_z: str, across_per_z: float
+    crs: str, reference: tuple[float, float], units: dict[str, str], across_per_z: float
 ) -> None:
     """``dx`` and ``dy`` are in the CRS's own unit, or ``unitZ`` in a
-    geographic CRS, and ``dz`` is in ``unitZ``; anything else is ignored."""
+    geographic CRS, ``dz`` is in ``unitZ`` and the MD found in ``unitMD``;
+    anything else is ignored."""
     body = request(EXAMPLES / "02_deviated_well_build.json")
-    body |= {
+    body |= units | {
         "trajectoryCRS": crs,
         "azimuthReference": "TN",
-        "unitZ": unit_z,
         "referencePoint": {"x": reference[0], "y": reference[1], "z": 50.0},
     }
     surveyed = TrajectoryInput.from_osdu_payload(body).compute()
