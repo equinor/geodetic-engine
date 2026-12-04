@@ -157,10 +157,17 @@ far off that may be, in `z_unit`:
 
 - `radius`, how far that hole reaches from below the wellhead by the last
   station. No hole with these inclinations reaches further, whichever way it
-  turns, so every station is within `radius` of where it is placed.
+  turns, so every station's offsets `east` and `north`, given as zero, are
+  within `radius` of the hole's.
 - `tvd_correction`, its length less its TVD at the last station. Turning
   between stations only steepens the arcs, so for a hole that stays at or
   below horizontal this is the most the inclinations can take off the depth.
+
+Both bound the offsets that minimum curvature gives, in the flat frame at the
+wellhead. Placing offsets in the CRS adds what the
+{doc}`georeferencing method <georeferencing>` adds to any survey's: with
+`ENU` or `LMP`, a station at reach $d$ and depth $T$ lands up to $dT/R$
+further out, 1.4 m at 3 km and 3 km.
 
 The OSDU `convertTrajectory` service places such surveys the same way, and
 reports the two as `max_horizontal_error` and `TVD_correction applied`.

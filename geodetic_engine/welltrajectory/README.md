@@ -198,6 +198,8 @@ held at one azimuth throughout, with NaN azimuths. `horizontal_uncertainty`
 gives that hole's reach from below the wellhead by the last station, which
 no turning hole with the same inclinations exceeds, and its length less its
 TVD there: the OSDU service's `max_horizontal_error` and `TVD_correction`.
+Both bound the offsets minimum curvature gives; placing them in the CRS adds
+what the method adds to any survey's, up to $dT/R$ with `ENU` or `LMP`.
 
 ## Minimum curvature
 

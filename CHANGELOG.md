@@ -31,8 +31,9 @@ All notable changes to this project are documented here. The format follows
   `HorizontalUncertainty`, gives how far that hole reaches from below the
   wellhead, which no turning hole exceeds, and its length less its TVD at the
   last station, as the OSDU service's `max_horizontal_error` and
-  `TVD_correction applied`. Without azimuths, no north reference is refused
-  for want of a grid (#59).
+  `TVD_correction applied`. Both bound the offsets minimum curvature gives,
+  before the placement method adds its own. Without azimuths, no north
+  reference is refused for want of a grid (#59).
 - `WellTrajectory.to_geographic` gives the operation each station's
   elevation, in metres, as its height, and returns three values per point.
   A datum shift that rotates or scales moves a station 3 km deep by

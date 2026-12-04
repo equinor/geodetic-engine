@@ -33,17 +33,24 @@ _FOOT = 0.3048
 
 @dataclass(frozen=True, slots=True)
 class HorizontalUncertainty:
-    """How far an inclination-only survey may be from where it is placed.
+    """How far an inclination-only survey's offsets may be from those it is given.
 
-    With no azimuths the stations are placed below the wellhead, at the true
-    vertical depth of a hole held at one azimuth throughout. No hole with
-    these inclinations reaches further from below the wellhead, whichever way
-    it turns; and none that stays at or below horizontal ends shallower.
+    With no azimuths the stations are given offsets of zero east and north,
+    so placed below the wellhead, and the true vertical depth of a hole held
+    at one azimuth throughout. No hole with these inclinations reaches
+    further from below the wellhead, whichever way it turns; and none that
+    stays at or below horizontal ends shallower.
+
+    Both bounds are on the offsets minimum curvature gives, in the flat frame
+    at the wellhead, as the OSDU service's are. Placing offsets in the CRS
+    then adds what the method adds to any survey's: up to ``d T / R`` further
+    out at reach ``d`` and depth ``T`` with ``ENU`` or ``LMP``, so 1.4 m at
+    3 km and 3 km.
 
     Attributes:
         radius: How far that hole reaches from below the wellhead by the last
-            station, and so the furthest any station may be from where it is
-            placed.
+            station, as ``hypot(east, north)``: the furthest any station's
+            offsets east and north may be from zero.
         tvd_correction: Its length from the first station less its true
             vertical depth, at the last station: how much shorter the
             inclinations make the depth than the hole.
