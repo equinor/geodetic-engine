@@ -214,6 +214,30 @@ In a geographic CRS, the stations are already in the CRS once they are
 longitude and latitude on its datum, so `ENU` and `LMP` run and list no
 conversion to it.
 
+The pipelines read the offsets in metres, as the methods do, whatever
+`z_unit` the trajectory reports them in: replaying them takes `east`, `north`
+and, for `ENU`'s up, `-tvd`, each times
+{func}`length_factor(z_unit) <geodetic_engine.welltrajectory.length_factor>`.
+For a trajectory in feet:
+
+```{code-cell} python
+from pyproj import Transformer
+
+from geodetic_engine.welltrajectory import length_factor
+
+in_feet = compute_trajectory(
+    survey, (666000.0, 6660000.0, 82.0), "EPSG:32631", method="ENU", z_unit="ft"
+)
+metres = length_factor(in_feet.z_unit)
+to_geographic, to_crs = (Transformer.from_pipeline(text) for text in in_feet.pipelines)
+
+longitude, latitude, _ = to_geographic.transform(
+    in_feet.east * metres, in_feet.north * metres, -in_feet.tvd * metres
+)
+x, y = to_crs.transform(longitude, latitude)
+print(f"furthest from x, y: {np.hypot(x - in_feet.x, y - in_feet.y).max():.1e}")
+```
+
 ```{code-cell} python
 for method, placed in by_method.items():
     print(method, *placed.pipelines, sep="\n  ")

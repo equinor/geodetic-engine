@@ -25,6 +25,7 @@ from geodetic_engine.welltrajectory import (
     Method,
     Survey,
     compute_trajectory,
+    length_factor,
 )
 from geodetic_engine.welltrajectory.methods import PLACEMENTS, MethodName
 
@@ -249,25 +250,30 @@ def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
 def test_the_pipelines_replay_the_placement(
     method: Method, crs: str, wellhead: tuple[float, float], projected: bool
 ) -> None:
-    """Each pipeline reads what the one before it wrote, and the last writes
-    the CRS's own unit; a geographic CRS needs no conversion from itself, so
+    """Each pipeline reads what the one before it wrote, the first the offsets
+    in metres and the last writing the CRS's own unit, whatever the
+    trajectory's z_unit; a geographic CRS needs no conversion from itself, so
     states none."""
     if method is Method.GRID_NORTH_LOCAL and not projected:
         pytest.skip("grid north local needs a projected CRS")
     if method is Method.AZIMUTHAL_EQUIDISTANT and crs is IN_RADIANS:
-        pytest.skip("geodesy.Transformation writes radians as degrees")
+        pytest.skip("geodesy.Transformation writes radians as degrees (#60)")
     survey = Survey([0, 1000, 3000], [0, 40, 80], [0, 60, 90])
-    trajectory = compute_trajectory(survey, wellhead, crs, north="TN", method=method)
+    trajectory = compute_trajectory(
+        survey, wellhead, crs, north="TN", method=method, z_unit="ft"
+    )
     runs = [Transformer.from_pipeline(text) for text in trajectory.pipelines]
     xy = np.column_stack([trajectory.x, trajectory.y])
+    east, north, down = np.array(
+        [trajectory.east, trajectory.north, trajectory.tvd]
+    ) * length_factor(trajectory.z_unit)
 
     if method is Method.AZIMUTHAL_EQUIDISTANT:
         assert len(runs) == 1
-        replayed = np.column_stack(runs[0].transform(trajectory.east, trajectory.north))
+        replayed = np.column_stack(runs[0].transform(east, north))
     elif method is Method.ENU:
         assert len(runs) == 1 + projected
-        down = (trajectory.east, trajectory.north, -trajectory.tvd)
-        replayed = np.column_stack(runs[0].transform(*down)[:2])
+        replayed = np.column_stack(runs[0].transform(east, north, -down)[:2])
         if projected:
             replayed = np.column_stack(runs[1].transform(*replayed.T))
     else:

@@ -280,7 +280,9 @@ The offsets $(E, N, \mathrm{TVD})$ are metres against true north at the
 wellhead. Each method is a different model of how that local frame sits on the
 curved earth; all four stay on the CRS's own ellipsoid. `pipelines` holds the
 PROJ pipeline of each coordinate operation a method runs, in order: none for
-`GridNorthLocal`, and no conversion from a geographic CRS to itself.
+`GridNorthLocal`, and no conversion from a geographic CRS to itself. They read
+the offsets in metres, so a trajectory in feet replays them with `east`,
+`north` and `-tvd` times `length_factor(z_unit)`.
 
 **`AzimuthalEquidistant`** (default). An azimuthal equidistant projection
 centred on the wellhead keeps every distance and azimuth *from the wellhead*

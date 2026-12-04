@@ -106,7 +106,9 @@ class WellTrajectory:
             writes them: from the local CRS to :attr:`crs`, or from the
             datum's geographic CRS to it, after the topocentric frame's for
             ``ENU``. Empty where nothing was converted, as with
-            ``GridNorthLocal``.
+            ``GridNorthLocal``. They read the offsets in metres: :attr:`east`,
+            :attr:`north` and, as ``ENU``'s up, ``-tvd``, each times
+            ``length_factor(z_unit)``.
         horizontal_uncertainty: For an inclination-only survey, placed below
             the wellhead, how far it may be from there; None for a survey with
             azimuths.
