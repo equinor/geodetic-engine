@@ -346,7 +346,10 @@ amounts that follow from their geometry, which the tests pin:
 
 Moving a result to another datum is `to_geographic()`, which goes through
 `Transformation` and so needs the operation named, or a bound trajectory CRS.
-Bindings in the horizontal component of a compound CRS are preserved too.
+Bindings in the horizontal component of a compound CRS are preserved too. It
+gives the operation each station's elevation, in metres, as its height, which a
+datum shift that rotates needs at depth (`heights=False` leaves it out), and
+takes the `coordinate_epoch` a time-dependent operation reads.
 
 ## Example data
 
@@ -359,4 +362,4 @@ Licence. The synthetic survey is generated example data, not an observed well.
 Survey error models and uncertainty (ISCWSA), anti-collision, magnetic
 declination, a convergence that varies across the well for grid azimuths, and
 vertical datums beyond the stated assumption that the wellhead elevation stands
-in for its ellipsoidal height in `ENU` and `LMP`.
+in for its ellipsoidal height in `ENU`, `LMP` and `to_geographic()`.

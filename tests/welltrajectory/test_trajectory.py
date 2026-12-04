@@ -11,6 +11,7 @@ from pyproj.crs import BoundCRS, CompoundCRS, CoordinateOperation
 
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
+    MissingCoordinateEpochError,
     TransformationFailedError,
     UnsupportedCRSError,
 )
@@ -327,6 +328,50 @@ def test_moving_to_wgs84_needs_the_datum_shift_named() -> None:
     result = trajectory.to_geographic(operation="EPSG:1133")
     assert result.operation.authority_code == "EPSG:1133"
     assert result.count == 4
+
+
+def test_the_depth_counts_in_a_datum_shift_that_rotates() -> None:
+    """EPSG:1612 rotates and scales: 3 km down that moves a station by
+    centimetres, which the elevation, in metres, as its height accounts for."""
+    vertical = Survey([0, 3000], [0, 0], [0, 0])
+    trajectory = compute_trajectory(vertical, (500000.0, 6600000.0, 30.0), "EPSG:23031")
+    in_feet = compute_trajectory(
+        vertical, (500000.0, 6600000.0, 30.0 / 0.3048), "EPSG:23031", z_unit="ft"
+    )
+
+    with_heights = trajectory.to_geographic(operation="EPSG:1612")
+    flat = trajectory.to_geographic(operation="EPSG:1612", heights=False)
+
+    lonlat = with_heights.coordinates.to_numpy()
+    assert lonlat.shape == (2, 3)
+    assert lonlat[:, 2] == pytest.approx([30.0, -2970.0])
+    assert flat.coordinates.to_numpy().shape == (2, 2)
+    metres = np.radians(lonlat[:, :2] - flat.coordinates.to_numpy()) * 6.39e6
+    metres[:, 0] *= np.cos(np.radians(lonlat[:, 1]))
+    moved = np.hypot(metres[:, 0], metres[:, 1])
+    assert moved[0] < 1e-3
+    assert 0.01 < moved[1] < 0.1
+    assert in_feet.to_geographic(operation="EPSG:1612").coordinates.to_numpy() == (
+        pytest.approx(lonlat, abs=1e-9)
+    )
+
+
+def test_a_time_dependent_datum_shift_needs_the_coordinate_epoch() -> None:
+    trajectory = compute_trajectory(SURVEY, (500000.0, 7000000.0), "EPSG:7852")
+
+    with pytest.raises(MissingCoordinateEpochError):
+        trajectory.to_geographic("EPSG:9000", operation="EPSG:8049")
+
+    early = trajectory.to_geographic(
+        "EPSG:9000", operation="EPSG:8049", coordinate_epoch=2000.0
+    )
+    late = trajectory.to_geographic(
+        "EPSG:9000", operation="EPSG:8049", coordinate_epoch=2024.5
+    )
+    assert early.coordinate_epoch == 2000.0
+    # Australia moves about 7 cm a year: 1.7 m, some 1.5e-5 degrees, in 24.5 years.
+    drift = late.coordinates.to_numpy()[:, :2] - early.coordinates.to_numpy()[:, :2]
+    assert np.hypot(drift[:, 0], drift[:, 1]) == pytest.approx(1.5e-5, rel=0.2)
 
 
 @pytest.mark.parametrize("compound", [False, True])

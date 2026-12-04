@@ -185,16 +185,52 @@ class WellTrajectory:
         return projection_factors(self.crs, np.column_stack([self.x, self.y]))
 
     def to_geographic(
-        self, target: Any = "EPSG:4326", operation: Any = None
+        self,
+        target: Any = "EPSG:4326",
+        operation: Any = None,
+        *,
+        coordinate_epoch: float | None = None,
+        heights: bool = True,
     ) -> TransformationResult:
-        """Horizontal positions in another CRS, usually a geographic one.
+        """Positions in another CRS, usually a geographic one.
 
         A datum change needs ``operation`` named, or a bound trajectory CRS,
         exactly as for :class:`~geodetic_engine.geodesy.Transformation`.
+
+        Args:
+            target: The CRS to give the positions in, WGS 84 by default.
+            operation: The coordinate operation to apply, named as
+                :class:`~geodetic_engine.geodesy.Transformation` takes it.
+            coordinate_epoch: Decimal year the positions were observed at,
+                such as ``2024.5``. Required when the operation reads it, as a
+                time-dependent datum transformation does.
+            heights: Give the operation each point's elevation :attr:`z`, in
+                metres, as its height. A datum transformation through
+                geocentric coordinates that rotates or scales moves a station
+                3 km deep by centimetres more than one at the surface, which
+                is left out without its height. The elevation stands in for
+                the ellipsoidal height, which leaves out only the geoid
+                height: well under a millimetre. With False, only ``x`` and
+                ``y`` are transformed.
+
+        Returns:
+            The positions and their provenance. With ``heights``, each point
+            has a third value: its height, as the operation gives it back.
+
+        Raises:
+            AmbiguousOperationError: If the CRSs are on different datums and
+                no operation is named or bound.
+            MissingCoordinateEpochError: If the operation reads a coordinate
+                epoch and none was given.
         """
         source = self.crs.crs.to_2d()
         transformation = Transformation(source, target, operation=operation)
-        return transformation.transform(np.column_stack([self.x, self.y]))
+        columns = [self.x, self.y]
+        if heights:
+            columns.append(self.z * length_factor(self.z_unit))
+        return transformation.transform(
+            np.column_stack(columns), coordinate_epoch=coordinate_epoch
+        )
 
     def to_dataframe(self) -> pd.DataFrame:
         """One row per point, with the dogleg severity at its default length."""

@@ -19,6 +19,8 @@ All notable changes to this project are documented here. The format follows
 - `WellTrajectory.pipelines`: the PROJ pipeline of each coordinate operation
   the placement ran, in order, as `TransformationResult.pipeline` writes
   them (#59).
+- `WellTrajectory.to_geographic` takes `coordinate_epoch`, for a
+  time-dependent operation, and `heights` (#59).
 
 ### Changed
 
@@ -31,6 +33,11 @@ All notable changes to this project are documented here. The format follows
   last station, as the OSDU service's `max_horizontal_error` and
   `TVD_correction applied`. Without azimuths, no north reference is refused
   for want of a grid (#59).
+- `WellTrajectory.to_geographic` gives the operation each station's
+  elevation, in metres, as its height, and returns three values per point.
+  A datum shift that rotates or scales moves a station 3 km deep by
+  centimetres more than one at the surface. `heights=False` restores the
+  two-dimensional result (#59).
 
 ### Fixed
 

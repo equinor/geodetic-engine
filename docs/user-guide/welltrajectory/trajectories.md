@@ -238,9 +238,11 @@ compute_trajectory(survey, (4.0, 58.0, 25.0), "EPSG:4326", north="GN")
 ## Moving to another CRS
 
 {meth}`~geodetic_engine.welltrajectory.WellTrajectory.to_geographic` gives the
-horizontal positions in another CRS, WGS 84 by default, as a
+positions in another CRS, WGS 84 by default, as a
 {class}`~geodetic_engine.geodesy.TransformationResult` with its provenance.
-From WGS 84 / UTM zone 31N that needs no datum change:
+Each point's elevation `z`, in metres, goes with it as its height, and comes
+back, as the operation leaves it, as a third value. From WGS 84 / UTM zone
+31N that needs no datum change:
 
 ```{code-cell} python
 trajectory.to_geographic().coordinates.to_numpy()
@@ -260,6 +262,39 @@ ed50.to_geographic()
 wgs84 = ed50.to_geographic(operation="EPSG:1133")
 print(wgs84.operation.name)
 wgs84.coordinates.to_numpy()
+```
+
+A datum transformation through geocentric coordinates that rotates or
+scales moves a point by an amount that grows with its height, so the height
+matters at depth. `heights=False` transforms `x` and `y` alone, as if every
+station were on the ellipsoid; with a Helmert that rotates, that misplaces
+the stations more than a kilometre down by more than a centimetre:
+
+```{code-cell} python
+import numpy as np
+
+rotating = ed50.to_geographic(operation="EPSG:1612").coordinates.to_numpy()
+on_the_ellipsoid = ed50.to_geographic(operation="EPSG:1612", heights=False)
+
+apart = np.radians(rotating[:, :2] - on_the_ellipsoid.coordinates.to_numpy()) * 6.39e6
+apart[:, 0] *= np.cos(np.radians(rotating[:, 1]))
+pd.DataFrame({"z [m]": ed50.z, "apart [mm]": np.hypot(*apart.T) * 1000})
+```
+
+The elevation stands in for the ellipsoidal height, which it is not. That
+leaves out only the geoid height, some tens of metres, which moves a point
+by well under a millimetre.
+
+A time-dependent transformation reads the epoch the positions were observed
+at, given as `coordinate_epoch` in decimal years, and refuses to run without
+it:
+
+```{code-cell} python
+gda2020 = compute_trajectory(survey, (500000.0, 7000000.0, 25.0), "EPSG:7852")
+itrf2014 = gda2020.to_geographic(
+    "EPSG:9000", operation="EPSG:8049", coordinate_epoch=2024.5
+)
+print(itrf2014.operation.name, itrf2014.coordinate_epoch)
 ```
 
 A {term}`bound CRS` names its own datum shift, so a trajectory computed in one
