@@ -634,6 +634,302 @@ def test_a_time_dependent_conversion_needs_the_coordinate_epoch() -> None:
     assert 0.1 < shift < 1.0  # a few cm per year of plate motion
 
 
+def test_applied_operations_names_the_coordinate_epoch_only_when_used() -> None:
+    static = convert_bin_grid(
+        ACCEPTANCE, "EPSG:32615", target_crs=BLM_14N, coordinate_epoch=2015.5
+    )
+    assert all("coordinate epoch" not in step for step in static.applied_operations())
+
+    itrf = ProjectedCRS(
+        name="ITRF2014 / UTM zone 32N",
+        conversion=UTMConversion(32),
+        geodetic_crs=CRS.from_epsg(9000),
+    )
+    etrf = ProjectedCRS(
+        name="ETRF2014 / UTM zone 32N",
+        conversion=UTMConversion(32),
+        geodetic_crs=CRS.from_epsg(9069),
+    )
+    grid = P6Parameters(
+        origin_i=1, origin_j=1, origin_easting=500000.0, origin_northing=6650000.0,
+        bin_width_i=25.0, bin_width_j=25.0, bearing_j=20.0, handedness=Handedness.RIGHT,
+    )  # fmt: skip
+    corners = corners_from_p6(grid, inline_range=(1, 401), crossline_range=(1, 401))
+
+    conversion_only = convert_bin_grid(
+        corners,
+        itrf,
+        target_crs=etrf,
+        transformation="EPSG:8366",
+        wgs84=False,
+        coordinate_epoch=2020.0,
+    )
+    assert conversion_only.applied_operations()[0].endswith(
+        "[EPSG:8366] at coordinate epoch 2020.0"
+    )
+    assert conversion_only.to_json_dict()["applied_operations"] == list(
+        conversion_only.applied_operations()
+    )
+
+    wgs84_only = convert_bin_grid(
+        corners,
+        etrf,
+        transformation=["EPSG:8871", "ESRI:108280"],
+        coordinate_epoch=2020.5,
+    )
+    wgs84_steps = wgs84_only.applied_operations()
+    assert len(wgs84_steps) == 2
+    assert "coordinate epoch" not in wgs84_steps[0]
+    assert wgs84_steps[1].endswith("at coordinate epoch 2020.5")
+
+    both = convert_bin_grid(
+        corners,
+        itrf,
+        target_crs=etrf,
+        operation="EPSG:8366",
+        wgs84_operation=["EPSG:8871", "ESRI:108280"],
+        coordinate_epoch=2020.5,
+    )
+    both_steps = both.applied_operations()
+    assert both_steps[0].endswith("[EPSG:8366] at coordinate epoch 2020.5")
+    assert "coordinate epoch" not in both_steps[1]
+    assert both_steps[2].endswith("at coordinate epoch 2020.5")
+
+    mixed = convert_bin_grid(
+        corners,
+        itrf,
+        target_crs="EPSG:25832",
+        operation="EPSG:8366",
+        wgs84_operation="EPSG:1149",
+        coordinate_epoch=2020.5,
+    )
+    mixed_steps = mixed.applied_operations()
+    assert mixed_steps[0].endswith("[EPSG:8366] at coordinate epoch 2020.5")
+    assert "coordinate epoch" not in mixed_steps[2]
+
+
+def _north_sea_grid() -> BinGridCorners:
+    grid = P6Parameters(
+        origin_i=1, origin_j=1, origin_easting=500000.0, origin_northing=6650000.0,
+        bin_width_i=25.0, bin_width_j=25.0, bearing_j=0.0, handedness=Handedness.RIGHT,
+    )  # fmt: skip
+    return corners_from_p6(grid, inline_range=(1, 401), crossline_range=(1, 401))
+
+
+def test_transformation_cannot_be_combined_with_operation_parameters() -> None:
+    with pytest.raises(ValueError, match="not both"):
+        convert_bin_grid(
+            ACCEPTANCE,
+            "EPSG:32615",
+            target_crs="EPSG:26715",
+            transformation="EPSG:15851",
+            operation="EPSG:15851",
+        )
+    with pytest.raises(ValueError, match="not both"):
+        convert_bin_grid(
+            ACCEPTANCE,
+            "EPSG:26715",
+            transformation="EPSG:15851",
+            wgs84_operation="EPSG:15851",
+        )
+
+
+def test_transformation_routes_to_wgs84_for_same_non_wgs84_datum() -> None:
+    in_place = convert_bin_grid(ACCEPTANCE, "EPSG:26715", transformation="EPSG:15851")
+    explicit_in_place = convert_bin_grid(
+        ACCEPTANCE, "EPSG:26715", wgs84_operation="EPSG:15851"
+    )
+    assert not in_place.converted
+    assert in_place.wgs84_conversion is not None
+    assert in_place.wgs84_conversion.operation.authority_code == "EPSG:15851"
+    assert in_place.wgs84_corners == explicit_in_place.wgs84_corners
+
+    overridden_same_grid = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:26715",
+        target_crs=NAD27_UTM_15N_BOUND,
+        transformation="EPSG:1173",
+    )
+    assert not overridden_same_grid.converted
+    assert overridden_same_grid.wgs84_conversion is not None
+    assert overridden_same_grid.wgs84_conversion.operation.authority_code == "EPSG:1173"
+
+    across_grids = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:26715",
+        target_crs="EPSG:32064",
+        transformation="EPSG:15851",
+    )
+    explicit_across = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:26715",
+        target_crs="EPSG:32064",
+        wgs84_operation="EPSG:15851",
+    )
+    assert across_grids.converted
+    assert across_grids.wgs84_conversion is not None
+    assert across_grids.wgs84_conversion.operation.authority_code == "EPSG:15851"
+    assert across_grids.wgs84_corners == explicit_across.wgs84_corners
+    np.testing.assert_allclose(
+        across_grids.squared_corners.coordinates,
+        explicit_across.squared_corners.coordinates,
+        rtol=0,
+        atol=0,
+    )
+
+
+def test_transformation_routes_across_wgs84_and_another_datum() -> None:
+    to_nad27 = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs="EPSG:32064",
+        transformation="EPSG:15851",
+    )
+    explicit_to_nad27 = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs="EPSG:32064",
+        operation="EPSG:15851",
+        wgs84_operation="EPSG:15851",
+    )
+    assert to_nad27.conversion is not None
+    assert to_nad27.conversion.operation.authority_code == "EPSG:15851"
+    assert to_nad27.wgs84_conversion is not None
+    assert to_nad27.wgs84_conversion.operation.authority_code == "EPSG:15851"
+    assert to_nad27.wgs84_corners == explicit_to_nad27.wgs84_corners
+
+    # Both steps apply the one transformation, so a one-shot iterable must work.
+    from_iterator = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs="EPSG:32064",
+        transformation=iter(["EPSG:15851"]),
+    )
+    assert from_iterator.wgs84_conversion is not None
+    assert from_iterator.wgs84_conversion.operation.authority_code == "EPSG:15851"
+    assert from_iterator.wgs84_corners == to_nad27.wgs84_corners
+
+    no_wgs84 = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs="EPSG:32064",
+        transformation="EPSG:15851",
+        wgs84=False,
+    )
+    assert no_wgs84.conversion is not None
+    assert no_wgs84.conversion.operation.authority_code == "EPSG:15851"
+    assert no_wgs84.wgs84_conversion is None
+
+    # Explicit transformation overrides a bound target consistently in both steps.
+    override_bound = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs=BLM_14N,
+        transformation="EPSG:1173",
+    )
+    assert override_bound.conversion is not None
+    assert override_bound.conversion.operation.authority_code == "EPSG:1173"
+    assert override_bound.wgs84_conversion is not None
+    assert override_bound.wgs84_conversion.operation.authority_code == "EPSG:1173"
+
+    to_wgs84 = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:26715",
+        target_crs="EPSG:32615",
+        transformation="EPSG:15851",
+    )
+    assert to_wgs84.conversion is not None
+    assert to_wgs84.conversion.operation.authority_code == "EPSG:15851"
+    assert to_wgs84.wgs84_conversion is not None
+    assert to_wgs84.wgs84_conversion.operation.route is OperationRoute.PROJ_DEFAULT
+
+
+def test_transformation_between_two_non_wgs84_datums() -> None:
+    corners = _north_sea_grid()
+    etrs89_bound = BoundCRS(
+        CRS.from_epsg(25831),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 1149),
+    )
+
+    with_bound_target = convert_bin_grid(
+        corners,
+        "EPSG:23031",
+        target_crs=etrs89_bound,
+        transformation="EPSG:1588",
+    )
+    assert with_bound_target.conversion is not None
+    assert with_bound_target.conversion.operation.authority_code == "EPSG:1588"
+    assert with_bound_target.wgs84_conversion is not None
+    assert with_bound_target.wgs84_conversion.operation.route is OperationRoute.BOUND
+    assert with_bound_target.wgs84_conversion.operation.authority_code == "EPSG:1149"
+
+    without_wgs84 = convert_bin_grid(
+        corners,
+        "EPSG:23031",
+        target_crs="EPSG:25831",
+        transformation="EPSG:1588",
+        wgs84=False,
+    )
+    assert without_wgs84.conversion is not None
+    assert without_wgs84.conversion.operation.authority_code == "EPSG:1588"
+    assert without_wgs84.wgs84_conversion is None
+
+    with pytest.raises(ValueError, match="two datum changes"):
+        convert_bin_grid(
+            corners,
+            "EPSG:23031",
+            target_crs="EPSG:25831",
+            transformation="EPSG:1588",
+        )
+
+    # A target bound to another non-WGS 84 datum still cannot state the WGS 84 step.
+    etrs89_bound_to_ed50 = BoundCRS(
+        CRS.from_epsg(25831),
+        CRS.from_epsg(4230),
+        CoordinateOperation.from_authority("EPSG", 1588),
+    )
+    with pytest.raises(ValueError, match="two datum changes"):
+        convert_bin_grid(
+            corners,
+            "EPSG:23031",
+            target_crs=etrs89_bound_to_ed50,
+            transformation="EPSG:1588",
+        )
+
+
+@pytest.mark.parametrize(
+    ("crs", "kwargs", "pattern"),
+    [
+        pytest.param("EPSG:32615", {}, "already on WGS 84", id="wgs84-in-place"),
+        pytest.param("EPSG:26715", {"wgs84": False}, "wgs84=False", id="no-steps"),
+        pytest.param(
+            "EPSG:32615",
+            {"target_crs": "EPSG:32616"},
+            "both on WGS 84",
+            id="wgs84-across-zones",
+        ),
+        pytest.param(
+            "EPSG:32615",
+            {"target_crs": "EPSG:32616", "wgs84": False},
+            "wgs84=False",
+            id="wgs84-across-zones-no-wgs84",
+        ),
+        pytest.param(
+            "EPSG:23031",
+            {"target_crs": "EPSG:23032", "wgs84": False},
+            "does not change datum",
+            id="same-non-wgs84-datum-no-wgs84",
+        ),
+    ],
+)
+def test_transformation_without_a_datum_change_is_a_mistake(
+    crs: str, kwargs: dict[str, Any], pattern: str
+) -> None:
+    with pytest.raises(ValueError, match=pattern):
+        convert_bin_grid(ACCEPTANCE, crs, transformation="EPSG:15851", **kwargs)
+
+
 @pytest.mark.parametrize("crs", ["EPSG:2065"], ids=["krovak-south-west"])
 def test_a_projected_crs_without_easting_and_northing_axes_is_refused(crs: str) -> None:
     with pytest.raises(UnsupportedCRSError, match="east"):

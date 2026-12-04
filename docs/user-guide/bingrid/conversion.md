@@ -34,8 +34,7 @@ result = convert_bin_grid(
     corners,
     "EPSG:32615",                  # WGS 84 / UTM zone 15N
     target_crs="EPSG:32064",       # NAD27 / BLM 14N (ftUS)
-    operation="EPSG:15851",        # NAD27 to WGS 84 (79): the datum change, named
-    wgs84_operation="EPSG:15851",
+    transformation="EPSG:15851",   # NAD27 to WGS 84 (79): the datum change, named
 )
 result.max_mislocation.dj_bins     # the corners are bent off a rectangle
 ```
@@ -67,15 +66,23 @@ result.applied_operations()        # what was done, step by step, with EPSG code
 The conversion goes through {class}`~geodetic_engine.geodesy.Transformation`,
 so it follows the same rules: a datum change needs a named operation or a
 bound CRS, ballpark results and missing grids are refused, an operation that
-reads the coordinate epoch needs `coordinate_epoch`, and both conversions are
+reads the coordinate epoch needs `coordinate_epoch` (which
+`applied_operations()` then reports on that step), and both conversions are
 kept on the result as {class}`~geodetic_engine.geodesy.TransformationResult`
-objects. A target CRS on the grid's own map grid -- the same datum, projection
-and linear unit, whatever its axis order and whether or not it is bound to WGS
-84 -- means no conversion; a bound target then names the operation the WGS 84
-step applies, which is how an OSDU `BoundProjected` reference of the grid's CRS
-is meant to be used. An EPSG CRS that declares northing first and its ESRI WKT,
-which declares easting first, are one map grid: values are in `xy` order
-whichever is given.
+objects. When one datum transformation covers the request, pass it as
+`transformation=`: squaring in place or converting between map grids on one
+non-WGS 84 datum routes it to the WGS 84 step, and converting between two
+different datums routes it to `crs -> target_crs` (and to the WGS 84 step too
+when `crs` is on WGS 84). Converting between two different non-WGS 84 datums
+with an unbound `target_crs` and `wgs84=True` needs two datum operations, so
+pass `operation=` and `wgs84_operation=` separately, give a bound
+`target_crs`, or pass `wgs84=False`. A target CRS on the grid's own map grid --
+the same datum, projection and linear unit, whatever its axis order and whether
+or not it is bound to WGS 84 -- means no conversion; a bound target then names
+the operation the WGS 84 step applies, which is how an OSDU `BoundProjected`
+reference of the grid's CRS is meant to be used. An EPSG CRS that declares
+northing first and its ESRI WKT, which declares easting first, are one map
+grid: values are in `xy` order whichever is given.
 
 `result.wgs84_outline` visits the corners in the order of `result.outline`,
 each edge the short way round in longitude. For a grid across the antimeridian
