@@ -18,6 +18,7 @@ from geodetic_engine.persistablereference import to_persistable_reference
 from geodetic_engine.welltrajectory import (
     InvalidInputError,
     Method,
+    MinimumCurvature,
     NorthReference,
     Survey,
     TrajectoryInput,
@@ -167,10 +168,83 @@ def test_a_derived_trajectory_keeps_how_its_model_was_made() -> None:
     twice = trajectory.resample(50).interpolate([700.0])
 
     steps = twice.operations
-    assert "the survey states no azimuth; taken as 0 throughout" in steps
+    assert (
+        "the survey states no azimuth: placed below the wellhead, at the TVD of a "
+        "hole held at one azimuth"
+    ) in steps
     assert "minimum curvature over 4 survey stations" in steps
     assert "interpolated 1 points on the minimum curvature arcs" in steps
     assert not any(step.startswith("resampled") for step in steps)
+    assert twice.horizontal_uncertainty == trajectory.horizontal_uncertainty
+
+
+@pytest.mark.parametrize("method", list(Method))
+def test_an_inclination_only_survey_is_placed_below_the_wellhead(
+    method: Method,
+) -> None:
+    held = compute_trajectory(
+        Survey(SURVEY.md, SURVEY.inclination, np.zeros(4)),
+        OFF_CENTRAL_MERIDIAN,
+        UTM31N,
+        north="TN",
+    )
+
+    trajectory = compute_trajectory(
+        Survey(SURVEY.md, SURVEY.inclination),
+        OFF_CENTRAL_MERIDIAN,
+        UTM31N,
+        north="GN",
+        method=method,
+        md_step=500,
+    )
+
+    surveyed = trajectory.is_survey_station
+    assert trajectory.x == pytest.approx(666000.0, abs=1e-6)
+    assert trajectory.y == pytest.approx(6660000.0, abs=1e-6)
+    assert np.all(trajectory.east == 0.0) and np.all(trajectory.north == 0.0)
+    assert trajectory.tvd[surveyed] == pytest.approx(held.tvd, abs=1e-9)
+    assert np.isnan(trajectory.azimuth_true).all()
+    assert np.isnan(trajectory.azimuth_grid).all()
+    assert held.horizontal_uncertainty is None
+    uncertainty = trajectory.horizontal_uncertainty
+    assert uncertainty is not None
+    assert uncertainty.radius == pytest.approx(np.hypot(held.east[-1], held.north[-1]))
+    assert uncertainty.tvd_correction == pytest.approx(2500.0 - held.tvd[-1])
+    queried = trajectory.interpolate([700.0])
+    assert (queried.x[0], queried.y[0]) == pytest.approx((666000.0, 6660000.0))
+
+
+def test_no_azimuths_take_the_hole_further_than_one_held_throughout() -> None:
+    """The radius bounds every station, and with inclinations at or below
+    horizontal the depth is the least any azimuths give."""
+    md, inclination = SURVEY.md, np.radians(SURVEY.inclination)
+    placed = compute_trajectory(
+        Survey(SURVEY.md, SURVEY.inclination), OFF_CENTRAL_MERIDIAN, UTM31N
+    )
+    in_feet = compute_trajectory(
+        Survey(SURVEY.md, SURVEY.inclination), OFF_CENTRAL_MERIDIAN, UTM31N, z_unit="ft"
+    )
+    bound = placed.horizontal_uncertainty
+    in_feet_bound = in_feet.horizontal_uncertainty
+    assert bound is not None and in_feet_bound is not None
+    assert in_feet_bound.radius == pytest.approx(bound.radius / 0.3048)
+    assert in_feet_bound.tvd_correction == pytest.approx(bound.tvd_correction / 0.3048)
+
+    rng = np.random.default_rng(59)
+    for _ in range(500):
+        turned = MinimumCurvature(md, inclination, rng.uniform(0, 2 * np.pi, 4))
+        stations = turned.stations
+        assert np.hypot(stations.east, stations.north).max() <= bound.radius + 1e-9
+        assert stations.tvd[-1] >= placed.tvd[-1] - 1e-9
+
+
+def test_an_inclination_only_survey_needs_no_grid() -> None:
+    trajectory = compute_trajectory(
+        Survey(SURVEY.md, SURVEY.inclination), (4.0, 58.0), "EPSG:4326", north="GN"
+    )
+
+    assert trajectory.x == pytest.approx(4.0, abs=1e-12)
+    assert not any("azimuths against" in step for step in trajectory.operations)
 
 
 @pytest.mark.parametrize("method", list(Method))
@@ -182,6 +256,17 @@ def test_nothing_on_a_central_meridian_reads_minus_zero(method: Method) -> None:
     text = " | ".join(trajectory.operations)
     assert "grid convergence 0.000000000 deg" in text
     assert re.search(r"-0\.0+(?!\d)", text) is None
+
+
+def test_a_vertical_inclination_only_survey_takes_nothing_off_the_depth() -> None:
+    """Its TVD sums to a rounding error more than its length, never shown."""
+    vertical = Survey([4.2, 254.16, 490.5, 563.08, 826.14, 844.66], [0] * 6)
+
+    trajectory = compute_trajectory(vertical, (500000.0, 6600000.0), UTM31N)
+
+    assert trajectory.horizontal_uncertainty is not None
+    assert trajectory.horizontal_uncertainty.tvd_correction == 0.0
+    assert "TVD correction 0.000 m" in " | ".join(trajectory.operations)
 
 
 def test_method_and_north_reference_names_are_read_in_any_case() -> None:

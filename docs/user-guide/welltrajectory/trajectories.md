@@ -76,7 +76,7 @@ One array entry per point, surveyed or interpolated:
 | Attribute | Content |
 |---|---|
 | `md` | Measured depth, in `md_unit`. |
-| `inclination`, `azimuth_true`, `azimuth_grid` | The hole's direction, in degrees. `azimuth_grid` equals `azimuth_true` in a geographic CRS, and is NaN in a projected one that does not preserve angles at the wellhead. |
+| `inclination`, `azimuth_true`, `azimuth_grid` | The hole's direction, in degrees. `azimuth_grid` equals `azimuth_true` in a geographic CRS, and is NaN in a projected one that does not preserve angles at the wellhead. Both azimuths are NaN for an inclination-only survey, which is placed below the wellhead; see {doc}`surveys`. |
 | `east`, `north`, `tvd` | Offsets from the wellhead against true north, TVD positive down, in `z_unit`. |
 | `x`, `y` | Position in the CRS, in its own units. |
 | `z` | Elevation, the wellhead's `z` less `tvd`, in `z_unit`. |
@@ -92,6 +92,7 @@ print("method         :", trajectory.method)
 print("north_reference:", trajectory.north_reference)
 print("units          :", trajectory.md_unit, trajectory.z_unit)
 print("local_crs      :", trajectory.local_crs.name)
+print("uncertainty    :", trajectory.horizontal_uncertainty)
 print()
 print(*trajectory.operations, sep="\n")
 print()
@@ -107,6 +108,8 @@ PROJ pipeline of each coordinate operation the placement ran, in order, as a
 {class}`~geodetic_engine.geodesy.TransformationResult` gives its
 `pipeline`: here the one from the local projection to the CRS; see
 {doc}`georeferencing` for each method's.
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.horizontal_uncertainty`
+is None unless the survey has no azimuths; see {doc}`surveys`.
 
 ## Units of the results
 

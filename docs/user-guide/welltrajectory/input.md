@@ -77,7 +77,8 @@ well.compute().to_dataframe()
 ```
 
 Lists work as well as numpy arrays. Leave `azimuth` out for an
-inclination-only survey, which is then taken to head north throughout.
+inclination-only survey, which is then placed below the wellhead; see
+{doc}`surveys`.
 
 ## From rows
 

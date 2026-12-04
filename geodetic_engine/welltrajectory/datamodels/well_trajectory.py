@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -31,6 +31,30 @@ type FloatArray = NDArray[np.float64]
 _FOOT = 0.3048
 
 
+@dataclass(frozen=True, slots=True)
+class HorizontalUncertainty:
+    """How far an inclination-only survey may be from where it is placed.
+
+    With no azimuths the stations are placed below the wellhead, at the true
+    vertical depth of a hole held at one azimuth throughout. No hole with
+    these inclinations reaches further from below the wellhead, whichever way
+    it turns; and none that stays at or below horizontal ends shallower.
+
+    Attributes:
+        radius: How far that hole reaches from below the wellhead by the last
+            station, and so the furthest any station may be from where it is
+            placed.
+        tvd_correction: Its length from the first station less its true
+            vertical depth, at the last station: how much shorter the
+            inclinations make the depth than the hole.
+
+    Both are in the trajectory's :attr:`~WellTrajectory.z_unit`.
+    """
+
+    radius: float
+    tvd_correction: float
+
+
 @dataclass(frozen=True, slots=True, eq=False)
 class WellTrajectory:
     """Positions along a wellbore, with how they were arrived at.
@@ -45,7 +69,8 @@ class WellTrajectory:
         z_unit: Unit of :attr:`z`, :attr:`tvd` and the offsets.
         md: Measured depth.
         inclination: Inclination from vertical, in degrees.
-        azimuth_true: Azimuth from true north, in degrees.
+        azimuth_true: Azimuth from true north, in degrees; NaN for an
+            inclination-only survey.
         azimuth_grid: Azimuth from grid north, in degrees: :attr:`azimuth_true`
             turned by the grid convergence at the wellhead, with every method,
             so that azimuths given against grid north come back as given.
@@ -75,6 +100,9 @@ class WellTrajectory:
             datum's geographic CRS to it, after the topocentric frame's for
             ``ENU``. Empty where nothing was converted, as with
             ``GridNorthLocal``.
+        horizontal_uncertainty: For an inclination-only survey, placed below
+            the wellhead, how far it may be from there; None for a survey with
+            azimuths.
     """
 
     crs: CoordinateReferenceSystem
@@ -100,6 +128,7 @@ class WellTrajectory:
     operations: tuple[str, ...]
     name: str | None = None
     pipelines: tuple[str, ...] = ()
+    horizontal_uncertainty: HorizontalUncertainty | None = None
 
     @property
     def factors(self) -> ProjectionFactors:
@@ -208,6 +237,7 @@ class WellTrajectory:
             z_unit=self.z_unit,
             operations=(*source, note),
             name=self.name,
+            horizontal_uncertainty=self.horizontal_uncertainty,
         )
 
 
@@ -222,21 +252,30 @@ def _georeferenced(
     z_unit: str,
     operations: tuple[str, ...],
     name: str | None,
+    horizontal_uncertainty: HorizontalUncertainty | None = None,
 ) -> WellTrajectory:
-    """Georeference stations with ``method`` and state them in the caller's units."""
+    """Georeference stations with ``method`` and state them in the caller's units.
+
+    With a ``horizontal_uncertainty``, the survey has no azimuths, and every
+    station is placed below the wellhead.
+    """
+    survey = model.stations
+    if horizontal_uncertainty is not None:
+        stations, survey = _below_wellhead(stations), _below_wellhead(survey)
     placement = (
-        lmp.interpolate(stations, model.stations, frame)
+        lmp.interpolate(stations, survey, frame)
         if method is Method.LMP
         else PLACEMENTS[method](stations.offsets, frame)
     )
     z_factor = length_factor(z_unit)
     azimuth = np.degrees(stations.azimuth)
     factors = frame.factors
-    grid = (
-        factors.to_grid_azimuth(azimuth)
-        if factors.conformal
-        else np.full_like(azimuth, np.nan)
-    )
+    if horizontal_uncertainty is not None or not factors.conformal:
+        grid = np.full_like(azimuth, np.nan)
+    else:
+        grid = factors.to_grid_azimuth(azimuth)
+    if horizontal_uncertainty is not None:
+        azimuth = np.full_like(azimuth, np.nan)
     return WellTrajectory(
         crs=frame.crs,
         method=method,
@@ -261,14 +300,23 @@ def _georeferenced(
         operations=(*operations, *placement.operations),
         name=name,
         pipelines=placement.pipelines,
+        horizontal_uncertainty=horizontal_uncertainty,
     )
+
+
+def _below_wellhead(stations: Stations) -> Stations:
+    offsets = stations.offsets.copy()
+    offsets[:, :2] = 0.0
+    return replace(stations, offsets=offsets)
 
 
 def _model_step(model: MinimumCurvature) -> str:
     return f"minimum curvature over {len(model.stations.md)} survey stations"
 
 
-def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[str, ...]:
+def _describe(
+    frame: LocalFrame, north: NorthReference, z_unit: str, *, azimuths: bool = True
+) -> tuple[str, ...]:
     """Provenance shared by a trajectory and everything interpolated from it."""
     x, y = frame.wellhead
     height = frame.height / length_factor(z_unit)
@@ -287,9 +335,11 @@ def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[st
             "the wellhead: the projection does not preserve angles, so no grid "
             "azimuths are given"
         )
-    described.append(
-        "azimuths against grid north, turned onto true north by the grid convergence"
-        if north is NorthReference.GRID
-        else "azimuths against true north"
-    )
+    if azimuths:
+        described.append(
+            "azimuths against grid north, turned onto true north by the grid "
+            "convergence"
+            if north is NorthReference.GRID
+            else "azimuths against true north"
+        )
     return tuple(described)

@@ -34,6 +34,7 @@ Example:
 """
 
 from geodetic_engine.welltrajectory.datamodels import (
+    HorizontalUncertainty,
     TrajectoryInput,
     TrajectoryOptions,
     WellTrajectory,
@@ -59,6 +60,7 @@ from geodetic_engine.welltrajectory.trajectory import compute_trajectory
 
 __all__ = [
     "DegenerateSurveyError",
+    "HorizontalUncertainty",
     "InvalidInputError",
     "InvalidSurveyError",
     "LocalFrame",

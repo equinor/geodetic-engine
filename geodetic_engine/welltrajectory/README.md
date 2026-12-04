@@ -146,7 +146,8 @@ md,inclination,azimuth
   ...) in any case, or named with `md_column`, `inclination_column` and
   `azimuth_column`.
   Other columns are ignored; without an azimuth column the survey is
-  inclination-only. A unit in brackets, `MD (ft)`, is the column's unit, as
+  inclination-only, and placed below the wellhead (see Conventions). A unit
+  in brackets, `MD (ft)`, is the column's unit, as
   is one in a line of units below the names, such as `m RKB  deg  deg`. Then
   one line per station, plain numbers with `.` as the decimal point. Blank
   lines are skipped.
@@ -190,6 +191,12 @@ CRS are refused, since there is no grid. `azimuth_grid` is turned back by the
 same wellhead convergence with every method, `LMP` included, so grid azimuths
 come back as given; the OSDU service turned `LMP` stations by the
 convergence at each station instead.
+
+A survey without azimuths is placed below the wellhead, at the TVD of a hole
+held at one azimuth throughout, with NaN azimuths. `horizontal_uncertainty`
+gives that hole's reach from below the wellhead by the last station, which
+no turning hole with the same inclinations exceeds, and its length less its
+TVD there: the OSDU service's `max_horizontal_error` and `TVD_correction`.
 
 ## Minimum curvature
 

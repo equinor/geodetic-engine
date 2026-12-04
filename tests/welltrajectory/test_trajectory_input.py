@@ -830,4 +830,7 @@ def test_an_inclination_only_payload_gives_no_azimuths() -> None:
     trajectory = TrajectoryInput.from_osdu_payload(body).compute()
 
     assert trajectory.east == pytest.approx(0.0, abs=1e-9)
-    assert np.all(trajectory.north >= 0)
+    assert trajectory.north == pytest.approx(0.0, abs=1e-9)
+    assert trajectory.x == pytest.approx(body["referencePoint"]["x"], abs=1e-6)
+    assert np.isnan(trajectory.azimuth_true).all()
+    assert trajectory.horizontal_uncertainty is not None

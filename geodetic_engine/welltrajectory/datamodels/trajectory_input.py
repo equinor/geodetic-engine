@@ -225,7 +225,7 @@ class TrajectoryInput:
             inclination: Inclination of each station, from vertical.
             azimuth: Azimuth of each station, clockwise from
                 ``north_reference``; None for an inclination-only survey,
-                which is then taken to head north throughout.
+                which is then placed below the wellhead.
             wellhead: ``(x, y)`` or ``(x, y, z)`` in the CRS, or a
                 :class:`Wellhead`.
             crs: The trajectory CRS; see :attr:`crs`.

@@ -11,6 +11,18 @@ All notable changes to this project are documented here. The format follows
   the placement ran, in order, as `TransformationResult.pipeline` writes
   them (#59).
 
+### Changed
+
+- `welltrajectory`: an inclination-only survey is placed below the wellhead,
+  at the TVD of a hole held at one azimuth, rather than heading north, which
+  put it tens of metres off in an arbitrary direction. Its azimuths are NaN,
+  and the new `WellTrajectory.horizontal_uncertainty`, a
+  `HorizontalUncertainty`, gives how far that hole reaches from below the
+  wellhead, which no turning hole exceeds, and its length less its TVD at the
+  last station, as the OSDU service's `max_horizontal_error` and
+  `TVD_correction applied`. Without azimuths, no north reference is refused
+  for want of a grid (#59).
+
 ### Fixed
 
 - `welltrajectory`: in a geographic CRS, `ENU` and `LMP` no longer state,
