@@ -31,6 +31,7 @@ Each issue links to its full entry below.
 | [PROJJSON drops nested identifiers and unit codes](#projjson-drops-nested-identifiers-and-unit-codes) | Reads the codes from pyproj's sub-objects instead |
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
+| [pyproj gives degrees from a pipeline that ends in radians](#pyproj-gives-degrees-from-a-pipeline-that-ends-in-radians) | Writes radians as their size, which pyproj leaves alone |
 | [Build configuration](#build-configuration) | Builds PROJ and pyproj from source so the pinned database is used |
 
 **PROJ data**
@@ -506,6 +507,40 @@ Upstream
 
 Remove when
 : Permanent; PROJ returns one row per usage by design.
+
+### pyproj gives degrees from a pipeline that ends in radians
+
+Symptom
+: A pipeline whose result is in radians, one ending in `+inv +proj=cart` or
+  in `+proj=unitconvert +xy_out=rad`, gives degrees through
+  {meth}`pyproj.Transformer.transform`, so a well trajectory
+  placed by ENU in a geographic CRS in radians would get degrees, and a
+  pipeline recorded in
+  {attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines` would not
+  replay to what the next one reads.
+
+Cause
+: With its default `radians=False`, pyproj turns every output PROJ marks as
+  radians into degrees. It goes by the units PROJ reports, not by the
+  pipeline: `xy_out=rad` is marked as radians, while a unit given as a number
+  is not. With `radians=True` it turns an output in degrees into radians
+  instead.
+
+What the package does
+: The ENU placement converts its result to the geographic CRS's own unit
+  inside the pipeline. Degrees and grads are written by name; any other unit,
+  radians included, as its size in radians (`xy_out=1.0` for radians), which
+  pyproj passes through either way.
+
+Code
+: `geodetic_engine/welltrajectory/methods/enu.py` (`_NAMED_UNITS`, `_unit`).
+
+Upstream
+: None referenced.
+
+Remove when
+: Permanent; pyproj converts angular output by design. A pipeline ending in
+  `xy_out=rad` still gives degrees.
 
 ### Build configuration
 
