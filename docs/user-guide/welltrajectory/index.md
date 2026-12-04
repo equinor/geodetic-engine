@@ -94,7 +94,7 @@ flowchart LR
    the PROJ pipelines of its placement in
    {attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines`.
 7. **No direction is made up.** A survey without azimuths is placed below the
-   wellhead, with how far off that may be in
+   wellhead, with how far its offsets may be off in
    {attr}`~geodetic_engine.welltrajectory.WellTrajectory.horizontal_uncertainty`.
 
 ## Pages in this section

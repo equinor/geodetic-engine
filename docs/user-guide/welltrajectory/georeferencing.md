@@ -214,10 +214,10 @@ In a geographic CRS, the stations are already in the CRS once they are
 longitude and latitude on its datum, so `ENU` and `LMP` run and list no
 conversion to it.
 
-The pipelines read the offsets in metres, as the methods do, whatever
-`z_unit` the trajectory reports them in: replaying them takes `east`, `north`
-and, for `ENU`'s up, `-tvd`, each times
-{func}`length_factor(z_unit) <geodetic_engine.welltrajectory.length_factor>`.
+The first pipeline of `AzimuthalEquidistant` and of `ENU` reads the offsets
+in metres, as the methods do, whatever `z_unit` the trajectory reports them
+in: replaying it takes `east`, `north` and, for `ENU`'s up, `-tvd`, each
+times {func}`length_factor(z_unit) <geodetic_engine.welltrajectory.length_factor>`.
 For a trajectory in feet:
 
 ```{code-cell} python
@@ -236,6 +236,23 @@ longitude, latitude, _ = to_geographic.transform(
 )
 x, y = to_crs.transform(longitude, latitude)
 print(f"furthest from x, y: {np.hypot(x - in_feet.x, y - in_feet.y).max():.1e}")
+```
+
+`LMP`'s one pipeline reads something else: the longitude and latitude its
+integration gives, on the datum and in its geographic CRS's own unit, which
+the trajectory does not keep. Offsets fed to it land nowhere. Run backwards on
+`x` and `y`, it gives those longitudes and latitudes back, starting at the
+wellhead:
+
+```{code-cell} python
+from pyproj.enums import TransformDirection
+
+lmp = compute_trajectory(survey, (666000.0, 6660000.0, 25.0), "EPSG:32631", method="LMP")
+(integrated,) = (Transformer.from_pipeline(text) for text in lmp.pipelines)
+longitude, latitude = integrated.transform(lmp.x, lmp.y, direction=TransformDirection.INVERSE)
+
+print("integrated:", longitude.round(6), latitude.round(6))
+print("wellhead  :", round(lmp.frame.longitude, 6), round(lmp.frame.latitude, 6))
 ```
 
 ```{code-cell} python
