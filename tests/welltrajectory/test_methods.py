@@ -198,7 +198,9 @@ def test_a_geographic_crs_gets_degrees_not_metres() -> None:
         assert latitude - 58.0 == pytest.approx(np.degrees(1000 / 6.36e6), rel=0.01)
 
 
-@pytest.mark.parametrize("method", [Method.ENU, Method.LMP])
+@pytest.mark.parametrize(
+    "method", [Method.AZIMUTHAL_EQUIDISTANT, Method.ENU, Method.LMP]
+)
 def test_a_geographic_crs_in_radians_gets_radians(method: Method) -> None:
     survey = Survey([0, 1000, 2000], [0, 30, 60], [45, 45, 45])
 
@@ -266,16 +268,16 @@ def test_the_pipelines_replay_the_placement(
     """Each pipeline reads what the one before it wrote, the first the offsets
     in metres and the last writing the CRS's own unit, whatever the
     trajectory's z_unit; a geographic CRS needs no conversion from itself, so
-    states none."""
+    states none. In radians they replay with ``radians=True``, as no end of
+    any is in degrees."""
     if method is Method.GRID_NORTH_LOCAL and not projected:
         pytest.skip("grid north local needs a projected CRS")
-    if method is Method.AZIMUTHAL_EQUIDISTANT and crs is IN_RADIANS:
-        pytest.skip("geodesy.Transformation writes radians as degrees (#60)")
     survey = Survey([0, 1000, 3000], [0, 40, 80], [0, 60, 90])
     trajectory = compute_trajectory(
         survey, wellhead, crs, north="TN", method=method, z_unit="ft"
     )
     runs = [Transformer.from_pipeline(text) for text in trajectory.pipelines]
+    radians = crs is IN_RADIANS
     xy = np.column_stack([trajectory.x, trajectory.y])
     east, north, down = np.array(
         [trajectory.east, trajectory.north, trajectory.tvd]
@@ -283,10 +285,12 @@ def test_the_pipelines_replay_the_placement(
 
     if method is Method.AZIMUTHAL_EQUIDISTANT:
         assert len(runs) == 1
-        replayed = np.column_stack(runs[0].transform(east, north))
+        replayed = np.column_stack(runs[0].transform(east, north, radians=radians))
     elif method is Method.ENU:
         assert len(runs) == 1 + projected
-        replayed = np.column_stack(runs[0].transform(east, north, -down)[:2])
+        replayed = np.column_stack(
+            runs[0].transform(east, north, -down, radians=radians)[:2]
+        )
         if projected:
             replayed = np.column_stack(runs[1].transform(*replayed.T))
     else:

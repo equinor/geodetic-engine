@@ -112,7 +112,13 @@ class WellTrajectory:
             up, ``-tvd``, each times ``length_factor(z_unit)``. ``LMP``'s
             reads the longitude and latitude its integration gives, in the
             geographic CRS's own unit, which the trajectory does not keep;
-            run backwards on :attr:`x` and :attr:`y`, it gives them back.
+            run backwards on :attr:`x` and :attr:`y`, it gives them back. In
+            a geographic CRS in radians, replay them with ``radians=True``:
+            pyproj otherwise gives degrees where ``AzimuthalEquidistant``'s
+            writes radians, as
+            :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            explains. ``ENU``'s writes them as a number, which pyproj leaves
+            alone either way.
         horizontal_uncertainty: For an inclination-only survey, placed below
             the wellhead, how far its offsets east and north may be from the
             zero it is given; None for a survey with azimuths.

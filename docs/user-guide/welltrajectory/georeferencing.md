@@ -212,7 +212,12 @@ to report alongside the positions or to replay:
 
 In a geographic CRS, the stations are already in the CRS once they are
 longitude and latitude on its datum, so `ENU` and `LMP` run and list no
-conversion to it.
+conversion to it. In one in radians, replay the pipelines with
+`radians=True`: pyproj otherwise gives degrees where `AzimuthalEquidistant`'s
+writes radians, as
+{attr}`TransformationResult.pipeline <geodetic_engine.geodesy.TransformationResult.pipeline>`
+explains. `ENU`'s writes them as a number, which pyproj leaves alone either
+way.
 
 The first pipeline of `AzimuthalEquidistant` and of `ENU` reads the offsets
 in metres, as the methods do, whatever `z_unit` the trajectory reports them

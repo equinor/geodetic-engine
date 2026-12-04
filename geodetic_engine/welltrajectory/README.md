@@ -285,7 +285,9 @@ of `AzimuthalEquidistant` and of `ENU` reads the offsets in metres, so a
 trajectory in feet replays it with `east`, `north` and `-tvd` times
 `length_factor(z_unit)`. `LMP`'s reads the longitude and latitude its
 integration gives, in the geographic CRS's own unit, which the trajectory does
-not keep; run backwards on `x` and `y`, it gives them back.
+not keep; run backwards on `x` and `y`, it gives them back. In a geographic CRS
+in radians, replay them with `radians=True`, or pyproj gives degrees where
+`AzimuthalEquidistant`'s writes radians.
 
 **`AzimuthalEquidistant`** (default). An azimuthal equidistant projection
 centred on the wellhead keeps every distance and azimuth *from the wellhead*
