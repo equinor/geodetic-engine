@@ -930,9 +930,10 @@ def _survey_from_offsets(
             [[row["dx"], row["dy"], row["dz"]] for row in rows], dtype=np.float64
         )
     except (TypeError, ValueError):
-        raise InvalidInputError(
-            "inputStations must give dx, dy and dz as numbers"
-        ) from None
+        offsets = np.empty((0, 0, 0))
+    # Nested values would otherwise be read as extra stations.
+    if rows and offsets.ndim != 2:
+        raise InvalidInputError("inputStations must give dx, dy and dz as numbers")
     model = MinimumCurvature.from_offsets(
         offsets.reshape(-1, 3) * np.array([across, across, to_metres])
     )

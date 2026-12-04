@@ -750,6 +750,14 @@ def test_interpolate_and_an_md_interval_give_both_spacings() -> None:
             "numbers",
         ),
         (
+            {
+                "inputKind": "dX_dY_dZ",
+                "inputStations": [{"dx": [0, 0], "dy": [0, 0], "dz": [0, 100]}],
+            },
+            InvalidInputError,
+            "numbers",
+        ),
+        (
             {"inputKind": "dX_dY_dZ", "inputStations": [_OFFSET | {"dx": 1}, _OFFSET]},
             InvalidSurveyError,
             r"\(0, 0, 0\)",
@@ -782,6 +790,7 @@ def test_interpolate_and_an_md_interval_give_both_spacings() -> None:
         "unknown-input-kind",
         "offsets-not-given",
         "offset-not-a-number",
+        "offsets-nested-in-one-station",
         "first-offset-not-at-the-reference-point",
         "offsets-at-the-same-place",
         "empty-md-unit",
