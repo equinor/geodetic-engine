@@ -354,6 +354,8 @@ def test_the_depth_counts_in_a_datum_shift_that_rotates() -> None:
     assert in_feet.to_geographic(operation="EPSG:1612").coordinates.to_numpy() == (
         pytest.approx(lonlat, abs=1e-9)
     )
+    none = trajectory.interpolate([]).to_geographic(operation="EPSG:1612")
+    assert none.coordinates.to_numpy().shape == (0, 3)
 
 
 def test_a_time_dependent_datum_shift_needs_the_coordinate_epoch() -> None:
