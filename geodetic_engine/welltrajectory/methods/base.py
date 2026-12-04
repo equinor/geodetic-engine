@@ -147,6 +147,12 @@ def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
     return () if result.pipeline is None else (result.pipeline,)
 
 
+def fixed(value: float, digits: int) -> str:
+    """``value`` to ``digits`` decimals, unsigned where it rounds to zero."""
+    text = f"{value:.{digits}f}"
+    return text.removeprefix("-") if float(text) == 0 else text
+
+
 type Place = Callable[[FloatArray, LocalFrame], Placement]
 """A placement method: ``(offsets, frame) -> Placement``.
 

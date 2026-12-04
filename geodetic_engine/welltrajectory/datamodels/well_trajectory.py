@@ -17,6 +17,7 @@ from geodetic_engine.geodesy import (
     projection_factors,
 )
 from geodetic_engine.welltrajectory.methods import PLACEMENTS, LocalFrame, Method, lmp
+from geodetic_engine.welltrajectory.methods.base import fixed
 from geodetic_engine.welltrajectory.minimum_curvature import (
     MinimumCurvature,
     Stations,
@@ -45,10 +46,12 @@ class WellTrajectory:
         md: Measured depth.
         inclination: Inclination from vertical, in degrees.
         azimuth_true: Azimuth from true north, in degrees.
-        azimuth_grid: Azimuth from grid north, in degrees; equal to
-            :attr:`azimuth_true` in a geographic CRS, and NaN in a projected
-            one that does not preserve angles at the wellhead, where no one
-            convergence turns azimuths onto the grid.
+        azimuth_grid: Azimuth from grid north, in degrees: :attr:`azimuth_true`
+            turned by the grid convergence at the wellhead, with every method,
+            so that azimuths given against grid north come back as given.
+            Equal to :attr:`azimuth_true` in a geographic CRS, and NaN in a
+            projected one that does not preserve angles at the wellhead, where
+            no one convergence turns azimuths onto the grid.
         east: Offset east of the wellhead, against true north.
         north: Offset north of the wellhead, against true north.
         tvd: True vertical depth below the wellhead.
@@ -275,8 +278,8 @@ def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[st
     ]
     if frame.factors.projected and frame.factors.conformal:
         described.append(
-            f"grid convergence {frame.factors.grid_convergence[0]:.9f} deg and "
-            f"scale factor {frame.factors.scale_factor[0]:.9f} at the wellhead"
+            f"grid convergence {fixed(frame.factors.grid_convergence[0], 9)} deg "
+            f"and scale factor {frame.factors.scale_factor[0]:.9f} at the wellhead"
         )
     elif frame.factors.projected:
         described.append(

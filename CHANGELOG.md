@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
 - `welltrajectory`: in a geographic CRS, `ENU` and `LMP` no longer state,
   nor run, a conversion from the CRS to itself, such as
   `converted from ED50 to ED50` (#59).
+- `welltrajectory`: on a central meridian the provenance no longer reads
+  `grid convergence -0.000000000 deg`, nor any other value rounded to zero
+  as `-0` (#59).
 - `OGC:CRS84` to or from a bound geographic CRS, such as
   `BoundGeographic2D:EPSG::4230_EPSG::1133`, no longer raises
   `AmbiguousOperationError`, and so neither does converting plain GeoJSON to

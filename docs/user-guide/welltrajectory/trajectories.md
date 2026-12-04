@@ -198,6 +198,11 @@ pd.DataFrame(
 ```
 
 The convergence is taken at the wellhead and held for the whole well.
+`azimuth_grid` is `azimuth_true` turned back by that same convergence, with
+every method, so that azimuths given against grid north come back as given.
+`LMP` lays each step against the meridian where it was drilled, but its
+grid azimuths are still turned at the wellhead; the OSDU service turned
+them by the convergence at each station instead.
 This calculation needs a projection that preserves angles at the wellhead;
 otherwise azimuths against grid north raise
 {class}`~geodetic_engine.geodesy.UnsupportedCRSError`, while azimuths against

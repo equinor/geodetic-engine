@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import numpy as np
 import pytest
 from pyproj import CRS
@@ -169,6 +171,17 @@ def test_a_derived_trajectory_keeps_how_its_model_was_made() -> None:
     assert "minimum curvature over 4 survey stations" in steps
     assert "interpolated 1 points on the minimum curvature arcs" in steps
     assert not any(step.startswith("resampled") for step in steps)
+
+
+@pytest.mark.parametrize("method", list(Method))
+def test_nothing_on_a_central_meridian_reads_minus_zero(method: Method) -> None:
+    trajectory = compute_trajectory(
+        SURVEY, (500000.0, 6600000.0), UTM31N, north="GN", method=method
+    )
+
+    text = " | ".join(trajectory.operations)
+    assert "grid convergence 0.000000000 deg" in text
+    assert re.search(r"-0\.0+(?!\d)", text) is None
 
 
 def test_method_and_north_reference_names_are_read_in_any_case() -> None:

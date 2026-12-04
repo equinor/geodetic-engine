@@ -21,6 +21,7 @@ from geodetic_engine.welltrajectory.methods.base import (
     FloatArray,
     LocalFrame,
     Placement,
+    fixed,
 )
 
 
@@ -50,8 +51,8 @@ def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
     return Placement(
         xy=frame.wellhead + grid / units,
         operations=(
-            f"turned offsets onto grid north by {np.degrees(gamma):.6f} deg and "
-            f"scaled by {scale:.9f}, both taken at the wellhead",
+            f"turned offsets onto grid north by {fixed(np.degrees(gamma), 6)} deg "
+            f"and scaled by {scale:.9f}, both taken at the wellhead",
         ),
     )
 

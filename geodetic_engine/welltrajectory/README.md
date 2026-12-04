@@ -186,7 +186,10 @@ so they assume it does not change across the well. They need a projection that
 preserves angles at the wellhead, since grid convergence alone is not enough
 when it distorts them: there, azimuths against true north are placed, but not
 by `GridNorthLocal`, and `azimuth_grid` is NaN. Grid azimuths in a geographic
-CRS are refused, since there is no grid.
+CRS are refused, since there is no grid. `azimuth_grid` is turned back by the
+same wellhead convergence with every method, `LMP` included, so grid azimuths
+come back as given; the OSDU service turned `LMP` stations by the
+convergence at each station instead.
 
 ## Minimum curvature
 

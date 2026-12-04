@@ -22,6 +22,7 @@ from geodetic_engine.welltrajectory.methods.base import (
     FloatArray,
     LocalFrame,
     Placement,
+    fixed,
     pipelines_of,
 )
 
@@ -64,7 +65,7 @@ def local_crs(frame: LocalFrame) -> ProjectedCRS:
         conversion=conversion,
         name=(
             f"{frame.geographic_crs.name} / Azimuthal Equidistant "
-            f"Lat={frame.latitude:.8f} Lon={frame.longitude:.8f}"
+            f"Lat={fixed(frame.latitude, 8)} Lon={fixed(frame.longitude, 8)}"
         ),
         geodetic_crs=frame.geographic_crs.crs,
     )
