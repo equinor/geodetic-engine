@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import numpy as np
 import pyproj
 import pytest
 from pyproj import CRS, Transformer
@@ -436,6 +437,95 @@ def test_the_longitude_limit_comes_from_the_axis_unit_too() -> None:
 
     with pytest.raises(CoordinateOutOfRangeError, match=r"\[-400, 400\]"):
         _require_in_range(ntf_paris, ((405.0,), (50.0,)))
+
+
+_IN_RADIANS = " in radians"
+
+
+def _radian_axes(crs: str) -> str:
+    """WKT for ``"<code> in radians"``: that CRS with its axes in radians.
+
+    A CRS named without the suffix is returned as it is.
+    """
+    if not crs.endswith(_IN_RADIANS):
+        return crs
+    return (
+        CRS(crs.removesuffix(_IN_RADIANS))
+        .to_wkt()
+        .replace('ANGLEUNIT["degree",0.0174532925199433]', 'ANGLEUNIT["radian",1]')
+    )
+
+
+def _as_given_in(crs: str, values: tuple[float, ...]) -> tuple[float, ...]:
+    """Values in degrees, or ``crs``'s values if :func:`_radian_axes` makes radians."""
+    if not crs.endswith(_IN_RADIANS):
+        return values
+    return tuple(float(value) for value in np.radians(values))
+
+
+@pytest.mark.parametrize(
+    ("source", "target", "operation", "point"),
+    [
+        ("EPSG:4326", "EPSG:4326 in radians", None, (2.0, 60.0)),
+        ("EPSG:4326 in radians", "EPSG:4326", None, (2.0, 60.0)),
+        ("EPSG:4326 in radians", "EPSG:32631", None, (2.0, 60.0)),
+        ("EPSG:32631", "EPSG:4326 in radians", None, (444223.7332, 6651832.7354)),
+        ("EPSG:4230 in radians", "EPSG:4326 in radians", "EPSG:1133", (2.0, 60.0)),
+    ],
+)
+def test_a_geographic_crs_in_radians_reads_and_writes_radians(
+    source: str, target: str, operation: str | None, point: tuple[float, float]
+) -> None:
+    """Values are in each CRS's own unit, the radian included.
+
+    pyproj converts between degrees and radians wherever PROJ reads or writes
+    radians. A CRS in degrees or grads meets PROJ through a ``unitconvert``
+    step, so nothing is converted. A CRS in radians needs no such step, so
+    its values were read as degrees and returned in degrees.
+    """
+    in_degrees = Transformation(
+        source.removesuffix(_IN_RADIANS),
+        target.removesuffix(_IN_RADIANS),
+        operation=operation,
+    )
+    expected = _as_given_in(target, in_degrees.transform(point).coordinates[0])
+    given = _as_given_in(source, point)
+
+    tfm = Transformation(
+        _radian_axes(source), _radian_axes(target), operation=operation
+    )
+
+    assert tfm.transform(given).coordinates[0] == pytest.approx(expected, rel=1e-12)
+    columns = tfm.transform_arrays([given]).columns
+    assert tuple(float(column[0]) for column in columns) == pytest.approx(
+        expected, rel=1e-12
+    )
+
+
+@pytest.mark.parametrize("compiled", [True, False], ids=["compiled", "leg by leg"])
+def test_a_chain_into_a_crs_in_radians_writes_radians(
+    compiled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """EPSG:11509 is defined between geographic CRSs, so it is chained into a
+    projected one. The chain runs as one compiled pipeline, or leg by leg where
+    it cannot be compiled, and only its ends are in radians either way."""
+    if not compiled:
+        monkeypatch.setattr(
+            "geodetic_engine.geodesy.transformation._compile_pipeline",
+            lambda pipeline: pipeline,
+        )
+    grid = (530000.0, 180000.0)
+    etrs89 = "EPSG:4258 in radians"
+    in_degrees = Transformation("EPSG:27700", "EPSG:4258", operation="EPSG:11509")
+    expected = _as_given_in(etrs89, in_degrees.transform(grid).coordinates[0])
+
+    there = Transformation("EPSG:27700", _radian_axes(etrs89), operation="EPSG:11509")
+    back = Transformation(_radian_axes(etrs89), "EPSG:27700", operation="EPSG:11509")
+
+    assert (there._pipeline.compiled is not None) is compiled
+    lonlat = there.transform(grid).coordinates[0]
+    assert lonlat == pytest.approx(expected, rel=1e-12)
+    assert back.transform(lonlat).coordinates[0] == pytest.approx(grid, abs=1e-6)
 
 
 def test_time_dependent_operation_requires_an_epoch() -> None:

@@ -276,9 +276,12 @@ class TransformationResult:
             it cannot be written as a single pipeline. It reads the values the
             caller gave, in this package's ``xy`` order, and writes the values
             returned in :attr:`coordinates`, so replaying it reproduces the
-            result -- with one exception: at a vertical *target* it writes
+            result -- with two exceptions. At a vertical *target* it writes
             PROJ's own three components, of which :attr:`coordinates` keeps
-            only the height.
+            only the height. At a geographic CRS in radians, pyproj converts
+            the values to or from degrees unless told not to: replay with
+            ``radians=True`` where no end of the pipeline is in degrees, and
+            otherwise convert the radian end by hand.
         database_fingerprints: Paths and SHA-256 hashes of databases present
             when the transformation was resolved, retained across later calls.
 

@@ -73,6 +73,17 @@ All notable changes to this project are documented here. The format follows
   one. PROJ adds a null geographic offset from the base datum to itself there,
   which is no datum operation; the result is that of `EPSG:4326` and names the
   bound CRS's operation (#53).
+- A geographic CRS whose axes are in radians gets radians from
+  `Transformation`, and is read in radians. pyproj converted its values to
+  and from degrees, so they came back in degrees and radians given as input
+  were read as degrees, with no error raised: off by a factor of 180/π, and
+  thousands of kilometres off once projected. This reached `transform`,
+  `transform_arrays`, `transform_batches` and `transform_geometry`, and what
+  is built on them, such as the `AzimuthalEquidistant` method of
+  `welltrajectory`. Degrees and grads were not affected. The reported
+  `pipeline` is unchanged; replaying one with a radian end through pyproj
+  needs `radians=True`, or the radian end converted by hand where the other
+  end is in degrees (#60).
 
 ## 0.3.4 - 2026-12-03
 
