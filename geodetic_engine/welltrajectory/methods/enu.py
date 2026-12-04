@@ -30,7 +30,8 @@ from geodetic_engine.welltrajectory.methods.base import (
 
 # The angular units PROJ's unitconvert writes by name, by radians per unit. Any
 # other is written as its size in radians, as PROJ writes it: pyproj turns a
-# pipeline ending in "rad" back into degrees, but leaves a number alone.
+# pipeline ending in "rad" back into degrees, but leaves a number alone. See
+# docs/workarounds.md.
 _NAMED_UNITS = {"deg": math.pi / 180, "grad": math.pi / 200}
 
 

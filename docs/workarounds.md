@@ -21,7 +21,7 @@ Each issue links to its full entry below.
 | [`always_xy` leaves an axis swap at a vertical end](#always_xy-leaves-an-axis-swap-at-a-vertical-end) | Detects the leftover swap and transposes the values first |
 | [`always_xy` leaves an engineering CRS in declared order](#always_xy-leaves-an-engineering-crs-in-declared-order) | Adds the missing axis swap to the pipeline |
 | [PROJ reads a Similarity transformation's ordinates in declared axis order](#proj-reads-a-similarity-transformations-ordinates-in-declared-axis-order) | Picks the reading that lands inside the area of use |
-| [pyproj reads and writes radians as degrees](#pyproj-reads-and-writes-radians-as-degrees) | Scales a radian end's values so that pyproj's conversion cancels |
+| [pyproj reads and writes radians as degrees](#pyproj-reads-and-writes-radians-as-degrees) | Scales a radian end's values so that pyproj's conversion cancels; `ENU` writes radians as a number |
 | [A bound CRS looked up by code comes back unbound](#a-bound-crs-looked-up-by-code-comes-back-unbound) | Rebuilds the bound CRS from its stored definition |
 | [A bound CRS cannot carry a concatenated operation](#a-bound-crs-cannot-carry-a-concatenated-operation) | Collapses a chain of Helmert steps into one, checked to 1 mm |
 | [A parts-per-billion scale is exported unconverted in a bound CRS](#a-parts-per-billion-scale-is-exported-unconverted-in-a-bound-crs) | Restates every scale in ppm before embedding |
@@ -32,7 +32,6 @@ Each issue links to its full entry below.
 | [PROJJSON drops nested identifiers and unit codes](#projjson-drops-nested-identifiers-and-unit-codes) | Reads the codes from pyproj's sub-objects instead |
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
-| [pyproj gives degrees from a pipeline that ends in radians](#pyproj-gives-degrees-from-a-pipeline-that-ends-in-radians) | Writes radians as their size, which pyproj leaves alone |
 | [Build configuration](#build-configuration) | Builds PROJ and pyproj from source so the pinned database is used |
 
 **PROJ data**
@@ -201,7 +200,8 @@ Symptom
   were read as degrees: `(0.0349066, 1.0471976)` in it, transformed to
   `EPSG:32631`, landed at `(169965.8, 115903.1)` rather than
   `(444223.7, 6651832.7)`. Nothing was raised, and the reported pipeline was
-  correct.
+  correct. A well trajectory placed by `ENU`, which runs a pipeline of its
+  own, would likewise get degrees in such a CRS.
 
 Cause
 : Unless it is told the values are in radians, pyproj's
@@ -210,7 +210,10 @@ Cause
   writes them. A geographic CRS in degrees or grads meets PROJ through a
   `unitconvert` step, so neither applies. A geographic CRS in radians needs no
   `unitconvert`, so its values are converted. Passing `radians=True` instead
-  converts an end in degrees, so neither setting suits every pair.
+  converts an end in degrees, so neither setting suits every pair. pyproj goes
+  by the unit PROJ reports for each end, not by the pipeline's text: one
+  ending in `+inv +proj=cart` or `xy_out=rad` reports radians, one ending in
+  an `xy_out` given as a number does not.
 
 What the package does
 : {class}`~geodetic_engine.geodesy.Transformation` reads from each CRS's
@@ -224,11 +227,18 @@ What the package does
   `pipeline` is left as PROJ builds it, so replaying it through pyproj meets
   the same conversion. Pass `radians=True` where no end of the pipeline is in
   degrees. Where one is, keep the default and convert the values at the
-  radian end by hand.
+  radian end by hand. The `ENU` placement of `welltrajectory` runs its own
+  pipeline from the topocentric frame and converts its result to the
+  geographic CRS's own unit inside it: degrees and grads by name, any other
+  unit, radians included, as its size in radians (`xy_out=1.0`), which pyproj
+  passes through either way. So that pipeline, recorded in
+  {attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines`, gives what
+  the next one reads.
 
 Code
 : `_in_radians` and `Transformation._execute` in
-  `geodetic_engine/geodesy/transformation.py`.
+  `geodetic_engine/geodesy/transformation.py`; `_NAMED_UNITS` and `_unit` in
+  `geodetic_engine/welltrajectory/methods/enu.py`.
 
 Upstream
 : None referenced. pyproj documents the conversion: `radians` defaults to
@@ -236,10 +246,15 @@ Upstream
 
 Remove when
 : pyproj can transform without converting either end. The scaling in
-  `_execute` and `_in_radians` can then be deleted.
+  `_execute` and `_in_radians` can then be deleted, and `ENU` can write
+  radians by name.
   `test_a_geographic_crs_in_radians_reads_and_writes_radians` and
   `test_a_chain_into_a_crs_in_radians_writes_radians` in
-  `tests/geodesy/test_rules.py` cover the behaviour. pyproj still converts.
+  `tests/geodesy/test_rules.py` cover the behaviour, and
+  `test_a_geographic_crs_in_radians_gets_radians` and
+  `test_the_pipelines_replay_the_placement` in
+  `tests/welltrajectory/test_methods.py` the placement's. pyproj still
+  converts.
 
 ### A bound CRS looked up by code comes back unbound
 
@@ -557,40 +572,6 @@ Upstream
 
 Remove when
 : Permanent; PROJ returns one row per usage by design.
-
-### pyproj gives degrees from a pipeline that ends in radians
-
-Symptom
-: A pipeline whose result is in radians, one ending in `+inv +proj=cart` or
-  in `+proj=unitconvert +xy_out=rad`, gives degrees through
-  {meth}`pyproj.Transformer.transform`, so a well trajectory
-  placed by ENU in a geographic CRS in radians would get degrees, and a
-  pipeline recorded in
-  {attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines` would not
-  replay to what the next one reads.
-
-Cause
-: With its default `radians=False`, pyproj turns every output PROJ marks as
-  radians into degrees. It goes by the units PROJ reports, not by the
-  pipeline: `xy_out=rad` is marked as radians, while a unit given as a number
-  is not. With `radians=True` it turns an output in degrees into radians
-  instead.
-
-What the package does
-: The ENU placement converts its result to the geographic CRS's own unit
-  inside the pipeline. Degrees and grads are written by name; any other unit,
-  radians included, as its size in radians (`xy_out=1.0` for radians), which
-  pyproj passes through either way.
-
-Code
-: `geodetic_engine/welltrajectory/methods/enu.py` (`_NAMED_UNITS`, `_unit`).
-
-Upstream
-: None referenced.
-
-Remove when
-: Permanent; pyproj converts angular output by design. A pipeline ending in
-  `xy_out=rad` still gives degrees.
 
 ### Build configuration
 
