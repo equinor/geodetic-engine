@@ -100,6 +100,11 @@ from pyproj import Transformer
 Transformer.from_pipeline(result.pipeline).transform(2.5, 63.5)
 ```
 
+pyproj converts angles between degrees and radians unless told the values are
+already in radians. For a geographic CRS whose axes are in radians, replay with
+`radians=True` where no end of the pipeline is in degrees, and otherwise convert
+the values at the radian end by hand. See {doc}`/workarounds`.
+
 Use the pipeline, not the operation's WKT, to reproduce a result.
 {meth}`~geodetic_engine.geodesy.AppliedOperation.to_wkt` gives the WKT2 of the
 applied operation, but returns None when WKT2 cannot state it faithfully, for
