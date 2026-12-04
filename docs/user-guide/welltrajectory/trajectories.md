@@ -241,8 +241,9 @@ compute_trajectory(survey, (4.0, 58.0, 25.0), "EPSG:4326", north="GN")
 positions in another CRS, WGS 84 by default, as a
 {class}`~geodetic_engine.geodesy.TransformationResult` with its provenance.
 Each point's elevation `z`, in metres, goes with it as its height, and comes
-back, as the operation leaves it, as a third value. From WGS 84 / UTM zone
-31N that needs no datum change:
+back as a third value, as the operation leaves it; see below for what that
+does and does not mean. From WGS 84 / UTM zone 31N that needs no datum
+change:
 
 ```{code-cell} python
 trajectory.to_geographic().coordinates.to_numpy()
@@ -278,12 +279,26 @@ on_the_ellipsoid = ed50.to_geographic(operation="EPSG:1612", heights=False)
 
 apart = np.radians(rotating[:, :2] - on_the_ellipsoid.coordinates.to_numpy()) * 6.39e6
 apart[:, 0] *= np.cos(np.radians(rotating[:, 1]))
-pd.DataFrame({"z [m]": ed50.z, "apart [mm]": np.hypot(*apart.T) * 1000})
+pd.DataFrame(
+    {
+        "z [m]": ed50.z,
+        "apart [mm]": np.hypot(*apart.T) * 1000,
+        "third value [m]": rotating[:, 2],
+    }
+)
 ```
 
-The elevation stands in for the ellipsoidal height, which it is not. That
-leaves out only the geoid height, some tens of metres, which moves a point
-by well under a millimetre.
+The elevation is not the ellipsoidal height the operation takes it for: it
+leaves out the geoid height, tens of metres. How far that moves a point
+horizontally depends on the operation. For 40 m, about the geoid height in
+the North Sea, it is 0.4 mm with EPSG:1612 and 0.7 mm with EPSG:1133, and
+more with a larger geoid height or a larger shift.
+
+Nor is the third value a height on the target datum. A datum shift between
+two 2D CRSs, as here, carries the elevation through unchanged, as the last
+column shows; an operation that does change it, such as a time-dependent
+one, changes it as if it were an ellipsoidal height. Read it as the
+elevation.
 
 A time-dependent transformation reads the epoch the positions were observed
 at, given as `coordinate_epoch` in decimal years, and refuses to run without

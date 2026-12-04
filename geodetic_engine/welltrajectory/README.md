@@ -353,7 +353,9 @@ Moving a result to another datum is `to_geographic()`, which goes through
 Bindings in the horizontal component of a compound CRS are preserved too. It
 gives the operation each station's elevation, in metres, as its height, which a
 datum shift that rotates needs at depth (`heights=False` leaves it out), and
-takes the `coordinate_epoch` a time-dependent operation reads.
+takes the `coordinate_epoch` a time-dependent operation reads. The third value
+it returns is that elevation as the operation leaves it, not a height on the
+target datum: a shift between 2D CRSs such as EPSG:1612 carries it unchanged.
 
 ## Example data
 

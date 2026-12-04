@@ -215,16 +215,25 @@ class WellTrajectory:
                 time-dependent datum transformation does.
             heights: Give the operation each point's elevation :attr:`z`, in
                 metres, as its height. A datum transformation through
-                geocentric coordinates that rotates or scales moves a station
-                3 km deep by centimetres more than one at the surface, which
-                is left out without its height. The elevation stands in for
-                the ellipsoidal height, which leaves out only the geoid
-                height: well under a millimetre. With False, only ``x`` and
-                ``y`` are transformed.
+                geocentric coordinates moves a point by an amount that grows
+                with its height: with EPSG:1612, which rotates, a station 3 km
+                deep by centimetres more than one at the surface, which is
+                left out without its height. The elevation is not the
+                ellipsoidal height the operation takes it for: it leaves out
+                the geoid height, tens of metres. How far that moves a point
+                horizontally depends on the operation: for 40 m, 0.4 mm with
+                EPSG:1612 and 0.7 mm with EPSG:1133, and more with a larger
+                geoid height or shift. With False, only ``x`` and ``y`` are
+                transformed.
 
         Returns:
             The positions and their provenance. With ``heights``, each point
-            has a third value: its height, as the operation gives it back.
+            has a third value: the elevation as the operation leaves it, which
+            is no ellipsoidal height on the target datum. A datum shift
+            between two 2D CRSs, such as EPSG:1612, carries it through
+            unchanged; an operation that does change it, such as a
+            time-dependent one, changes it as if it were an ellipsoidal
+            height.
 
         Raises:
             AmbiguousOperationError: If the CRSs are on different datums and

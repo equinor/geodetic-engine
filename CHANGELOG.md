@@ -48,8 +48,10 @@ All notable changes to this project are documented here. The format follows
 - `WellTrajectory.to_geographic` gives the operation each station's
   elevation, in metres, as its height, and returns three values per point.
   A datum shift that rotates or scales moves a station 3 km deep by
-  centimetres more than one at the surface. `heights=False` restores the
-  two-dimensional result (#59).
+  centimetres more than one at the surface. The third value is the elevation
+  as the operation leaves it, carried unchanged by a shift between 2D CRSs
+  such as EPSG:1612, and no height on the target datum. `heights=False`
+  restores the two-dimensional result (#59).
 
 ### Fixed
 
