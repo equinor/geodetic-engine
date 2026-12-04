@@ -34,6 +34,19 @@ OFF_CENTRAL_MERIDIAN = (666000.0, 6660000.0)
 EARTH_RADIUS = 6.39e6  # prime vertical radius near 60 N, good to 0.5 %
 
 
+def _wgs84_in(unit: str) -> str:
+    """WGS 84 with its angles in another unit, given as a WKT ``ANGLEUNIT``."""
+    return (
+        CRS("EPSG:4326")
+        .to_wkt()
+        .replace('ANGLEUNIT["degree",0.0174532925199433]', unit)
+    )
+
+
+IN_RADIANS = _wgs84_in('ANGLEUNIT["radian",1]')
+IN_ARC_SECONDS = _wgs84_in('ANGLEUNIT["arc-second",4.84813681109536E-06]')
+
+
 def test_the_names_editors_offer_are_the_methods() -> None:
     assert get_args(MethodName.__value__) == tuple(method.value for method in Method)
     assert set(PLACEMENTS) == set(Method)
@@ -185,17 +198,11 @@ def test_a_geographic_crs_gets_degrees_not_metres() -> None:
 
 @pytest.mark.parametrize("method", [Method.ENU, Method.LMP])
 def test_a_geographic_crs_in_radians_gets_radians(method: Method) -> None:
-    in_radians = (
-        CRS("EPSG:4326")
-        .to_wkt()
-        .replace('ANGLEUNIT["degree",0.0174532925199433]', 'ANGLEUNIT["radian",1]')
-    )
     survey = Survey([0, 1000, 2000], [0, 30, 60], [45, 45, 45])
 
     degrees = _xy(survey, (2.0, 60.0), method, crs="EPSG:4326")
-    radians = _xy(survey, tuple(np.radians([2.0, 60.0])), method, crs=in_radians)
+    radians = _xy(survey, tuple(np.radians([2.0, 60.0])), method, crs=IN_RADIANS)
 
-    assert "radian" in in_radians
     assert np.degrees(radians) == pytest.approx(degrees, abs=1e-11)
 
 
@@ -233,17 +240,22 @@ def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
         (UTM31N, OFF_CENTRAL_MERIDIAN, True),
         ("EPSG:27572", (600000.0, 2200000.0), True),  # NTF (Paris), in grads
         ("EPSG:4230", (9.0, 60.0), False),
+        (IN_ARC_SECONDS, (9.0 * 3600, 60.0 * 3600), False),
+        (IN_RADIANS, tuple(np.radians([9.0, 60.0])), False),
     ],
-    ids=["projected", "grads", "geographic"],
+    ids=["projected", "grads", "geographic", "arc-seconds", "radians"],
 )
 @pytest.mark.parametrize("method", list(Method))
 def test_the_pipelines_replay_the_placement(
     method: Method, crs: str, wellhead: tuple[float, float], projected: bool
 ) -> None:
-    """Each pipeline reads what the one before it wrote; a geographic CRS needs
-    no conversion from itself, so states none."""
+    """Each pipeline reads what the one before it wrote, and the last writes
+    the CRS's own unit; a geographic CRS needs no conversion from itself, so
+    states none."""
     if method is Method.GRID_NORTH_LOCAL and not projected:
         pytest.skip("grid north local needs a projected CRS")
+    if method is Method.AZIMUTHAL_EQUIDISTANT and crs is IN_RADIANS:
+        pytest.skip("geodesy.Transformation writes radians as degrees")
     survey = Survey([0, 1000, 3000], [0, 40, 80], [0, 60, 90])
     trajectory = compute_trajectory(survey, wellhead, crs, north="TN", method=method)
     runs = [Transformer.from_pipeline(text) for text in trajectory.pipelines]

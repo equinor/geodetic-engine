@@ -28,8 +28,10 @@ from geodetic_engine.welltrajectory.methods.base import (
     from_geographic,
 )
 
-# The angular units PROJ's unitconvert writes, by radians per unit.
-_ANGULAR_UNITS = {"deg": math.pi / 180, "grad": math.pi / 200, "rad": 1.0}
+# The angular units PROJ's unitconvert writes by name, by radians per unit. Any
+# other is written as its size in radians, as PROJ writes it: pyproj turns a
+# pipeline ending in "rad" back into degrees, but leaves a number alone.
+_NAMED_UNITS = {"deg": math.pi / 180, "grad": math.pi / 200}
 
 
 def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
@@ -37,27 +39,19 @@ def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
     semi_major, semi_minor = frame.semi_axes
     ellipsoid = f"+a={semi_major!r} +b={semi_minor!r}"
     # Written in the geographic CRS's own unit, the pipeline gives what the
-    # conversion to the CRS reads.
-    unit = _unit_name(frame)
+    # conversion to the CRS reads, so each recorded pipeline replays the next.
     pipeline = Transformer.from_pipeline(
         "+proj=pipeline "
         f"+step +inv +proj=topocentric +lat_0={frame.latitude!r} "
         f"+lon_0={frame.longitude!r} +h_0={frame.height!r} {ellipsoid} "
         f"+step +inv +proj=cart {ellipsoid} "
-        f"+step +proj=unitconvert +xy_in=rad +xy_out={unit or 'deg'}"
+        f"+step +proj=unitconvert +xy_in=rad +xy_out={_unit(frame)}"
     )
-    # pyproj turns radians it is given back into degrees unless told not to.
     longitude, latitude, _ = pipeline.transform(
-        offsets[:, 0],
-        offsets[:, 1],
-        -offsets[:, 2],
-        errcheck=True,
-        radians=unit == "rad",
+        offsets[:, 0], offsets[:, 1], -offsets[:, 2], errcheck=True
     )
     return from_geographic(
-        np.column_stack([longitude, latitude])
-        if unit
-        else frame.geographic(longitude, latitude),
+        np.column_stack([longitude, latitude]),
         frame,
         operations=(
             "read offsets in the topocentric frame at the wellhead, on "
@@ -68,17 +62,20 @@ def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
     )
 
 
-def _unit_name(frame: LocalFrame) -> str | None:
-    """PROJ's name for the angular unit of the frame's geographic CRS, if any."""
+def _unit(frame: LocalFrame) -> str:
+    """The angular unit of the frame's geographic CRS, as unitconvert reads it.
+
+    The unit of its first axis, as for
+    :attr:`~.base.LocalFrame.horizontal_unit`: PROJ converts both horizontal
+    values alike.
+    """
     crs = frame.geographic_crs
-    factors = {
-        crs.axes[index].unit_conversion_factor for index in crs.value_axis_order[:2]
-    }
+    radians = crs.axes[crs.value_axis_order[0]].unit_conversion_factor
     return next(
         (
             name
-            for name, radians in _ANGULAR_UNITS.items()
-            if all(math.isclose(factor, radians, rel_tol=1e-12) for factor in factors)
+            for name, size in _NAMED_UNITS.items()
+            if math.isclose(radians, size, rel_tol=1e-12)
         ),
-        None,
+        repr(radians),
     )
