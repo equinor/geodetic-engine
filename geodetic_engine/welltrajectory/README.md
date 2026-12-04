@@ -252,7 +252,9 @@ angles leaves the arcs and does not have this property.
 
 The offsets $(E, N, \mathrm{TVD})$ are metres against true north at the
 wellhead. Each method is a different model of how that local frame sits on the
-curved earth; all four stay on the CRS's own ellipsoid.
+curved earth; all four stay on the CRS's own ellipsoid. `pipelines` holds the
+PROJ pipeline of each coordinate operation a method runs, in order: none for
+`GridNorthLocal`, and no conversion from a geographic CRS to itself.
 
 **`AzimuthalEquidistant`** (default). An azimuthal equidistant projection
 centred on the wellhead keeps every distance and azimuth *from the wellhead*

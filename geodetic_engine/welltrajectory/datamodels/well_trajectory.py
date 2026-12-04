@@ -65,6 +65,13 @@ class WellTrajectory:
         operations: What was done, in order.
         name: The well's name, if the input gave one; plots use it as the
             label.
+        pipelines: The PROJ pipeline of each coordinate operation the
+            placement ran, in order, as
+            :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            writes them: from the local CRS to :attr:`crs`, or from the
+            datum's geographic CRS to it, after the topocentric frame's for
+            ``ENU``. Empty where nothing was converted, as with
+            ``GridNorthLocal``.
     """
 
     crs: CoordinateReferenceSystem
@@ -89,6 +96,7 @@ class WellTrajectory:
     local_crs: CoordinateReferenceSystem | None
     operations: tuple[str, ...]
     name: str | None = None
+    pipelines: tuple[str, ...] = ()
 
     @property
     def factors(self) -> ProjectionFactors:
@@ -249,6 +257,7 @@ def _georeferenced(
         local_crs=placement.local_crs,
         operations=(*operations, *placement.operations),
         name=name,
+        pipelines=placement.pipelines,
     )
 
 

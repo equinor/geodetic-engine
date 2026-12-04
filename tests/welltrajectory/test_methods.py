@@ -13,6 +13,7 @@ from typing import get_args
 
 import numpy as np
 import pytest
+from pyproj import CRS, Transformer
 
 from geodetic_engine.geodesy import UnsupportedCRSError, projection_factors
 from geodetic_engine.welltrajectory import (
@@ -178,6 +179,22 @@ def test_a_geographic_crs_gets_degrees_not_metres() -> None:
         assert latitude - 58.0 == pytest.approx(np.degrees(1000 / 6.36e6), rel=0.01)
 
 
+@pytest.mark.parametrize("method", [Method.ENU, Method.LMP])
+def test_a_geographic_crs_in_radians_gets_radians(method: Method) -> None:
+    in_radians = (
+        CRS("EPSG:4326")
+        .to_wkt()
+        .replace('ANGLEUNIT["degree",0.0174532925199433]', 'ANGLEUNIT["radian",1]')
+    )
+    survey = Survey([0, 1000, 2000], [0, 30, 60], [45, 45, 45])
+
+    degrees = _xy(survey, (2.0, 60.0), method, crs="EPSG:4326")
+    radians = _xy(survey, tuple(np.radians([2.0, 60.0])), method, crs=in_radians)
+
+    assert "radian" in in_radians
+    assert np.degrees(radians) == pytest.approx(degrees, abs=1e-11)
+
+
 def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
     survey = Survey([0, 1000], [0, 30], [0, 0])
 
@@ -188,6 +205,44 @@ def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
     assert trajectory.local_crs is not None
     assert trajectory.local_crs.crs.datum == trajectory.frame.geographic_crs.crs.datum
     assert "Azimuthal Equidistant" in trajectory.local_crs.name
+
+
+@pytest.mark.parametrize(
+    ("crs", "wellhead", "projected"),
+    [
+        (UTM31N, OFF_CENTRAL_MERIDIAN, True),
+        ("EPSG:27572", (600000.0, 2200000.0), True),  # NTF (Paris), in grads
+        ("EPSG:4230", (9.0, 60.0), False),
+    ],
+    ids=["projected", "grads", "geographic"],
+)
+@pytest.mark.parametrize("method", list(Method))
+def test_the_pipelines_replay_the_placement(
+    method: Method, crs: str, wellhead: tuple[float, float], projected: bool
+) -> None:
+    """Each pipeline reads what the one before it wrote; a geographic CRS needs
+    no conversion from itself, so states none."""
+    if method is Method.GRID_NORTH_LOCAL and not projected:
+        pytest.skip("grid north local needs a projected CRS")
+    survey = Survey([0, 1000, 3000], [0, 40, 80], [0, 60, 90])
+    trajectory = compute_trajectory(survey, wellhead, crs, north="TN", method=method)
+    runs = [Transformer.from_pipeline(text) for text in trajectory.pipelines]
+    xy = np.column_stack([trajectory.x, trajectory.y])
+
+    if method is Method.AZIMUTHAL_EQUIDISTANT:
+        assert len(runs) == 1
+        replayed = np.column_stack(runs[0].transform(trajectory.east, trajectory.north))
+    elif method is Method.ENU:
+        assert len(runs) == 1 + projected
+        down = (trajectory.east, trajectory.north, -trajectory.tvd)
+        replayed = np.column_stack(runs[0].transform(*down)[:2])
+        if projected:
+            replayed = np.column_stack(runs[1].transform(*replayed.T))
+    else:
+        assert len(runs) == int(projected and method is Method.LMP)
+        replayed = xy
+    assert replayed == pytest.approx(xy, abs=1e-9)
+    assert "converted from ED50 to ED50" not in trajectory.operations
 
 
 @pytest.mark.parametrize(

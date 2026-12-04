@@ -5,8 +5,17 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `WellTrajectory.pipelines`: the PROJ pipeline of each coordinate operation
+  the placement ran, in order, as `TransformationResult.pipeline` writes
+  them (#59).
+
 ### Fixed
 
+- `welltrajectory`: in a geographic CRS, `ENU` and `LMP` no longer state,
+  nor run, a conversion from the CRS to itself, such as
+  `converted from ED50 to ED50` (#59).
 - `OGC:CRS84` to or from a bound geographic CRS, such as
   `BoundGeographic2D:EPSG::4230_EPSG::1133`, no longer raises
   `AmbiguousOperationError`, and so neither does converting plain GeoJSON to

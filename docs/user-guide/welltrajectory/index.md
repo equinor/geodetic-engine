@@ -90,7 +90,9 @@ flowchart LR
    {class}`~geodetic_engine.welltrajectory.InvalidInputError`, as soon as it
    is made.
 6. **Every trajectory says how it was computed**, in
-   {attr}`~geodetic_engine.welltrajectory.WellTrajectory.operations`.
+   {attr}`~geodetic_engine.welltrajectory.WellTrajectory.operations`, with
+   the PROJ pipelines of its placement in
+   {attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines`.
 
 ## Pages in this section
 

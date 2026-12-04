@@ -196,6 +196,29 @@ pd.DataFrame(
 on the parallel while the geodesic bends towards the equator, so it ends north
 of it. `GridNorthLocal` agrees with the projection on the central meridian.
 
+## The PROJ pipelines
+
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines` lists the
+PROJ pipeline of each coordinate operation a method runs, in order, as a
+{class}`~geodetic_engine.geodesy.TransformationResult` gives its `pipeline`,
+to report alongside the positions or to replay:
+
+| Method | Pipelines |
+|---|---|
+| `AzimuthalEquidistant` | The local projection at the wellhead to the CRS, reading east and north. |
+| `GridNorthLocal` | None: turning and scaling is arithmetic. |
+| `ENU` | The topocentric frame at the wellhead to longitude, latitude and height, reading east, north and up; then longitude and latitude to the CRS. The first writes the angles in the unit the second reads, the geographic CRS's own: degrees, or grads for NTF (Paris). |
+| `LMP` | Longitude and latitude, as its integration gives them, to the CRS. |
+
+In a geographic CRS, the stations are already in the CRS once they are
+longitude and latitude on its datum, so `ENU` and `LMP` run and list no
+conversion to it.
+
+```{code-cell} python
+for method, placed in by_method.items():
+    print(method, *placed.pipelines, sep="\n  ")
+```
+
 ## Which to use
 
 - **`AzimuthalEquidistant`** unless there is a reason not to. It is exact for

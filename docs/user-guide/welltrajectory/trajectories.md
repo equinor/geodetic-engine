@@ -94,12 +94,19 @@ print("units          :", trajectory.md_unit, trajectory.z_unit)
 print("local_crs      :", trajectory.local_crs.name)
 print()
 print(*trajectory.operations, sep="\n")
+print()
+print(*trajectory.pipelines, sep="\n")
 ```
 
 {attr}`~geodetic_engine.welltrajectory.WellTrajectory.operations` says what
 was done, in order. `local_crs` is the CRS the offsets were read in, here the
 azimuthal equidistant projection centred on the wellhead; methods that read
 the offsets in no CRS of their own leave it None.
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines` holds the
+PROJ pipeline of each coordinate operation the placement ran, in order, as a
+{class}`~geodetic_engine.geodesy.TransformationResult` gives its
+`pipeline`: here the one from the local projection to the CRS; see
+{doc}`georeferencing` for each method's.
 
 ## Units of the results
 

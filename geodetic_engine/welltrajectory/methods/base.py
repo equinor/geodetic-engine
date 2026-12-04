@@ -12,6 +12,7 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     ProjectionFactors,
     Transformation,
+    TransformationResult,
     projection_factors,
 )
 
@@ -79,15 +80,17 @@ class LocalFrame:
 
     def to_crs(self, longitude: ArrayLike, latitude: ArrayLike) -> FloatArray:
         """Geographic degrees on the frame's datum, as ``(n, 2)`` CRS values."""
+        return from_geographic(self.geographic(longitude, latitude), self).xy
+
+    def geographic(self, longitude: ArrayLike, latitude: ArrayLike) -> FloatArray:
+        """Degrees on the frame's datum, as ``(n, 2)`` values of its geographic CRS."""
         to_degrees = _degrees_per_unit(self.geographic_crs)
-        values = np.column_stack(
+        return np.column_stack(
             [
                 np.asarray(longitude, dtype=np.float64) / to_degrees[0],
                 np.asarray(latitude, dtype=np.float64) / to_degrees[1],
             ]
         )
-        conversion = Transformation(self.geographic_crs, self.horizontal_crs)
-        return conversion.transform(values).coordinates.to_numpy()
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -100,11 +103,48 @@ class Placement:
         operations: What was done, in order, for provenance.
         local_crs: The local CRS the offsets were read in, if the method used
             one.
+        pipelines: The PROJ pipeline of each coordinate operation run, in
+            order, as :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            writes them; empty for a method that runs none.
     """
 
     xy: FloatArray
     operations: tuple[str, ...]
     local_crs: CoordinateReferenceSystem | None = None
+    pipelines: tuple[str, ...] = ()
+
+
+def from_geographic(
+    values: FloatArray,
+    frame: LocalFrame,
+    *,
+    operations: tuple[str, ...] = (),
+    pipelines: tuple[str, ...] = (),
+) -> Placement:
+    """Stations at ``(n, 2)`` values of the frame's geographic CRS, in its CRS.
+
+    The conversion to the CRS follows ``operations`` and ``pipelines``, unless
+    the CRS is that geographic CRS, which leaves nothing to convert.
+    """
+    if not frame.factors.projected:
+        return Placement(xy=values, operations=operations, pipelines=pipelines)
+    result = Transformation(frame.geographic_crs, frame.horizontal_crs).transform(
+        values
+    )
+    return Placement(
+        xy=result.coordinates.to_numpy(),
+        operations=(
+            *operations,
+            f"converted from {frame.geographic_crs.name} to "
+            f"{frame.horizontal_crs.name}",
+        ),
+        pipelines=(*pipelines, *pipelines_of(result)),
+    )
+
+
+def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
+    """The pipeline a transformation ran, if PROJ can write it as one."""
+    return () if result.pipeline is None else (result.pipeline,)
 
 
 type Place = Callable[[FloatArray, LocalFrame], Placement]
