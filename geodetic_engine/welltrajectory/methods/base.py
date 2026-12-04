@@ -14,6 +14,7 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     ProjectionFactors,
     Transformation,
+    TransformationFailedError,
     TransformationResult,
     projection_factors,
 )
@@ -130,6 +131,7 @@ def from_geographic(
     are then held to the range that conversion would hold them to.
 
     Raises:
+        TransformationFailedError: If a value is not finite.
         CoordinateOutOfRangeError: If a station is past a pole, or more than a
             full turn of longitude from the prime meridian.
     """
@@ -158,10 +160,18 @@ def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
 def _require_in_range(values: FloatArray, crs: CoordinateReferenceSystem) -> None:
     """Refuse values of a geographic CRS that are no position on the globe.
 
-    The limits are those :class:`~geodetic_engine.geodesy.Transformation`
-    holds a geographic CRS's values to: a quarter turn of latitude and a full
+    As :class:`~geodetic_engine.geodesy.Transformation` refuses them: a value
+    that is not finite, and one beyond a quarter turn of latitude or a full
     turn of longitude, in each axis's own unit.
     """
+    finite = np.isfinite(values).all(axis=1)
+    if not finite.all():
+        point = int(np.argmin(finite))
+        raise TransformationFailedError(
+            f"has no finite representation in {crs.name}: "
+            f"{tuple(values[point].tolist())}",
+            point=point,
+        )
     longitude, latitude = (crs.axes[index] for index in crs.value_axis_order[:2])
     for column, axis, turn in ((1, latitude, math.pi / 2), (0, longitude, 2 * math.pi)):
         limit = turn / axis.unit_conversion_factor

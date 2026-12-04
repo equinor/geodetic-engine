@@ -17,6 +17,7 @@ from pyproj import CRS, Transformer
 
 from geodetic_engine.geodesy import (
     CoordinateOutOfRangeError,
+    TransformationFailedError,
     UnsupportedCRSError,
     projection_factors,
 )
@@ -221,6 +222,18 @@ def test_a_station_past_a_pole_is_refused_in_a_geographic_crs() -> None:
         due_north, (0.0, 89.99), "EPSG:4326", north="TN", method="LMP"
     )
     assert len(short_of_it.interpolate([])) == 0
+
+
+@pytest.mark.parametrize("value", [(float("nan"), 58.0), (4.0, float("nan"))])
+def test_a_value_that_is_not_finite_is_refused_in_a_geographic_crs(
+    value: tuple[float, float],
+) -> None:
+    """As the conversion to the CRS refused it, where one runs."""
+    for crs, wellhead in (("EPSG:4326", (4.0, 58.0)), (UTM31N, (500000.0, 6600000.0))):
+        frame = LocalFrame.at(crs, *wellhead, height=0.0)
+
+        with pytest.raises(TransformationFailedError, match="finite"):
+            frame.to_crs([value[0]], [value[1]])
 
 
 def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
