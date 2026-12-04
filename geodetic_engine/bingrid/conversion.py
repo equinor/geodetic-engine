@@ -38,6 +38,7 @@ from geodetic_engine.geodesy import (
     TransformationResult,
 )
 from geodetic_engine.geodesy._datum import datums, namesakes
+from geodetic_engine.geodesy.operation import operation_references
 
 logger = logging.getLogger(__name__)
 
@@ -508,7 +509,9 @@ def _route_transformation(
     if not wgs84 or _on_wgs84(target.crs):
         return transformation, None
     if _on_wgs84(source.crs):
-        return transformation, transformation
+        # Both steps parse it, so a one-shot iterable is read once here.
+        shared = operation_references(transformation)
+        return shared, shared
     if _bound_to_wgs84(target):
         return transformation, None
     raise ValueError(

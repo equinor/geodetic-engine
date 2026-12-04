@@ -798,6 +798,17 @@ def test_transformation_routes_across_wgs84_and_another_datum() -> None:
     assert to_nad27.wgs84_conversion.operation.authority_code == "EPSG:15851"
     assert to_nad27.wgs84_corners == explicit_to_nad27.wgs84_corners
 
+    # Both steps apply the one transformation, so a one-shot iterable must work.
+    from_iterator = convert_bin_grid(
+        ACCEPTANCE,
+        "EPSG:32615",
+        target_crs="EPSG:32064",
+        transformation=iter(["EPSG:15851"]),
+    )
+    assert from_iterator.wgs84_conversion is not None
+    assert from_iterator.wgs84_conversion.operation.authority_code == "EPSG:15851"
+    assert from_iterator.wgs84_corners == to_nad27.wgs84_corners
+
     no_wgs84 = convert_bin_grid(
         ACCEPTANCE,
         "EPSG:32615",
