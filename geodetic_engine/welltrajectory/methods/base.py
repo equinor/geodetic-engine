@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,6 +10,7 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from geodetic_engine.geodesy import (
+    CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
     ProjectionFactors,
     Transformation,
@@ -124,9 +126,15 @@ def from_geographic(
     """Stations at ``(n, 2)`` values of the frame's geographic CRS, in its CRS.
 
     The conversion to the CRS follows ``operations`` and ``pipelines``, unless
-    the CRS is that geographic CRS, which leaves nothing to convert.
+    the CRS is that geographic CRS, which leaves nothing to convert. The values
+    are then held to the range that conversion would hold them to.
+
+    Raises:
+        CoordinateOutOfRangeError: If a station is past a pole, or more than a
+            full turn of longitude from the prime meridian.
     """
     if not frame.factors.projected:
+        _require_in_range(values, frame.geographic_crs)
         return Placement(xy=values, operations=operations, pipelines=pipelines)
     result = Transformation(frame.geographic_crs, frame.horizontal_crs).transform(
         values
@@ -145,6 +153,27 @@ def from_geographic(
 def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
     """The pipeline a transformation ran, if PROJ can write it as one."""
     return () if result.pipeline is None else (result.pipeline,)
+
+
+def _require_in_range(values: FloatArray, crs: CoordinateReferenceSystem) -> None:
+    """Refuse values of a geographic CRS that are no position on the globe.
+
+    The limits are those :class:`~geodetic_engine.geodesy.Transformation`
+    holds a geographic CRS's values to: a quarter turn of latitude and a full
+    turn of longitude, in each axis's own unit.
+    """
+    longitude, latitude = (crs.axes[index] for index in crs.value_axis_order[:2])
+    for column, axis, turn in ((1, latitude, math.pi / 2), (0, longitude, 2 * math.pi)):
+        limit = turn / axis.unit_conversion_factor
+        beyond = np.abs(values[:, column]) > limit
+        if np.any(beyond):
+            point = int(np.argmax(beyond))
+            raise CoordinateOutOfRangeError(
+                f"is at {axis.name.lower()} {values[point, column]:.9g} "
+                f"{axis.unit_name}, outside the valid range [-{limit:g}, "
+                f"{limit:g}] for {crs.name}",
+                point=point,
+            )
 
 
 def fixed(value: float, digits: int) -> str:

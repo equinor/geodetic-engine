@@ -15,7 +15,11 @@ import numpy as np
 import pytest
 from pyproj import CRS, Transformer
 
-from geodetic_engine.geodesy import UnsupportedCRSError, projection_factors
+from geodetic_engine.geodesy import (
+    CoordinateOutOfRangeError,
+    UnsupportedCRSError,
+    projection_factors,
+)
 from geodetic_engine.welltrajectory import (
     LocalFrame,
     Method,
@@ -193,6 +197,22 @@ def test_a_geographic_crs_in_radians_gets_radians(method: Method) -> None:
 
     assert "radian" in in_radians
     assert np.degrees(radians) == pytest.approx(degrees, abs=1e-11)
+
+
+def test_a_station_past_a_pole_is_refused_in_a_geographic_crs() -> None:
+    """No conversion to the CRS runs there to hold the values to its range, so
+    they are held to it anyway; no points at all are none past it."""
+    due_north = Survey([0, 1000], [90, 90], [0, 0])
+
+    with pytest.raises(CoordinateOutOfRangeError, match=r"latitude 90\.00795"):
+        compute_trajectory(
+            due_north, (0.0, 89.999), "EPSG:4326", north="TN", method="LMP"
+        )
+
+    short_of_it = compute_trajectory(
+        due_north, (0.0, 89.99), "EPSG:4326", north="TN", method="LMP"
+    )
+    assert len(short_of_it.interpolate([])) == 0
 
 
 def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
