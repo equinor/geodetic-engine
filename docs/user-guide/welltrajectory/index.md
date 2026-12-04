@@ -47,7 +47,7 @@ flowchart LR
 | Read positions, angles, depths and dogleg severity | {class}`~geodetic_engine.welltrajectory.WellTrajectory` |
 | Get points between the stations, on the arcs | {meth}`WellTrajectory.interpolate <geodetic_engine.welltrajectory.WellTrajectory.interpolate>`, {meth}`WellTrajectory.resample <geodetic_engine.welltrajectory.WellTrajectory.resample>` |
 | Move the positions to another CRS, such as WGS 84 | {meth}`WellTrajectory.to_geographic <geodetic_engine.welltrajectory.WellTrajectory.to_geographic>` |
-| Run minimum curvature without a CRS | {class}`~geodetic_engine.welltrajectory.MinimumCurvature` |
+| Run minimum curvature without a CRS, or backwards from positions to a survey | {class}`~geodetic_engine.welltrajectory.MinimumCurvature`, {meth}`MinimumCurvature.from_offsets <geodetic_engine.welltrajectory.MinimumCurvature.from_offsets>` |
 | Choose how the offsets are georeferenced in the CRS | {class}`~geodetic_engine.welltrajectory.Method` |
 | Look at the wells in 3D | {func}`~geodetic_engine.welltrajectory.plot_trajectory`, {func}`~geodetic_engine.welltrajectory.open_in_browser` |
 | Convert a unit name into metres or radians | {func}`~geodetic_engine.welltrajectory.length_factor`, {func}`~geodetic_engine.welltrajectory.angle_factor`, or {func}`~geodetic_engine.units.length_unit` and {func}`~geodetic_engine.units.angle_unit` for the whole unit |

@@ -37,6 +37,7 @@ EXAMPLES = DATA / "requests"
 EXAMPLE_FILE = (
     files("geodetic_engine.welltrajectory") / "example_data/synthetic_well.csv"
 )
+_OFFSET = {"dx": 0, "dy": 0, "dz": 0}
 MD = [0.0, 500.0, 1500.0, 2500.0]
 INCLINATION = [0.0, 20.0, 60.0, 70.0]
 AZIMUTH = [10.0, 30.0, 45.0, 50.0]
@@ -739,6 +740,25 @@ def test_interpolate_and_an_md_interval_give_both_spacings() -> None:
         ({"interpolate": "false"}, InvalidInputError, "interpolate"),
         ({"MD_i": {"md_i": 10.0}}, InvalidInputError, "md_i"),
         ({"inputKind": "MD_Incl_Azi"}, InvalidInputError, "inputKind"),
+        ({"inputKind": "dX_dY_dZ"}, InvalidInputError, "dx, dy, dz"),
+        (
+            {
+                "inputKind": "dX_dY_dZ",
+                "inputStations": [_OFFSET, _OFFSET | {"dx": "e"}],
+            },
+            InvalidInputError,
+            "numbers",
+        ),
+        (
+            {"inputKind": "dX_dY_dZ", "inputStations": [_OFFSET | {"dx": 1}, _OFFSET]},
+            InvalidSurveyError,
+            r"\(0, 0, 0\)",
+        ),
+        (
+            {"inputKind": "dX_dY_dZ", "inputStations": [_OFFSET, _OFFSET]},
+            InvalidSurveyError,
+            "same place",
+        ),
         ({"unitMD": ""}, UnitError, "length unit"),
         ({"unitMD": None}, UnitError, "length unit"),
         ({"unitXY": ""}, UnitError, "unitXY"),
@@ -760,6 +780,10 @@ def test_interpolate_and_an_md_interval_give_both_spacings() -> None:
         "interpolate-not-a-boolean",
         "md-i-not-a-list",
         "unknown-input-kind",
+        "offsets-not-given",
+        "offset-not-a-number",
+        "first-offset-not-at-the-reference-point",
+        "offsets-at-the-same-place",
         "empty-md-unit",
         "null-md-unit",
         "empty-xy-unit",
@@ -834,3 +858,65 @@ def test_an_inclination_only_payload_gives_no_azimuths() -> None:
     assert trajectory.x == pytest.approx(body["referencePoint"]["x"], abs=1e-6)
     assert np.isnan(trajectory.azimuth_true).all()
     assert trajectory.horizontal_uncertainty is not None
+
+
+def test_stations_given_by_their_offsets() -> None:
+    """The issue's example: 100 m straight down from the reference point."""
+    body = {
+        "trajectoryCRS": "EPSG:32631",
+        "azimuthReference": "TN",
+        "unitZ": "m",
+        "interpolate": False,
+        "referencePoint": {"x": 500000.0, "y": 6600000.0, "z": 0.0},
+        "inputKind": "dX_dY_dZ",
+        "inputStations": [{"dx": 0, "dy": 0, "dz": 0}, {"dx": 0, "dy": 0, "dz": 100}],
+    }
+
+    trajectory = TrajectoryInput.from_osdu_payload(body).compute()
+
+    assert trajectory.md.tolist() == [0.0, 100.0]
+    assert trajectory.tvd == pytest.approx([0.0, 100.0])
+    assert trajectory.x == pytest.approx([500000.0, 500000.0])
+    assert trajectory.y == pytest.approx([6600000.0, 6600000.0])
+
+
+@pytest.mark.parametrize(
+    ("crs", "reference", "unit_z", "across_per_z"),
+    [
+        ("EPSG:32631", (500000.0, 6600000.0), "m", 1.0),
+        ("EPSG:32631", (500000.0, 6600000.0), "ft", 0.3048),
+        ("EPSG:2277", (2296583.333, 10000000.0), "m", 3937 / 1200),
+        ("EPSG:4326", (4.0, 58.0), "ft", 1.0),
+    ],
+    ids=["metres", "depths-in-feet", "us-survey-feet-grid", "geographic"],
+)
+def test_offsets_give_back_the_trajectory_they_came_from(
+    crs: str, reference: tuple[float, float], unit_z: str, across_per_z: float
+) -> None:
+    """``dx`` and ``dy`` are in the CRS's own unit, or ``unitZ`` in a
+    geographic CRS, and ``dz`` is in ``unitZ``; anything else is ignored."""
+    body = request(EXAMPLES / "02_deviated_well_build.json")
+    body |= {
+        "trajectoryCRS": crs,
+        "azimuthReference": "TN",
+        "unitZ": unit_z,
+        "referencePoint": {"x": reference[0], "y": reference[1], "z": 50.0},
+    }
+    surveyed = TrajectoryInput.from_osdu_payload(body).compute()
+    stations = [
+        {"md": 0, "inclination": 0, "azimuth": 0}
+        | {"dx": east * across_per_z, "dy": north * across_per_z, "dz": down}
+        for east, north, down in zip(
+            surveyed.east, surveyed.north, surveyed.tvd, strict=True
+        )
+    ]
+
+    found = TrajectoryInput.from_osdu_payload(
+        body | {"inputKind": "dX_dY_dZ", "inputStations": stations}
+    ).compute()
+
+    assert found.md == pytest.approx(surveyed.md, abs=1e-9)
+    assert found.inclination == pytest.approx(surveyed.inclination, abs=1e-9)
+    assert found.x == pytest.approx(surveyed.x, rel=1e-12)
+    assert found.y == pytest.approx(surveyed.y, rel=1e-12)
+    assert found.z == pytest.approx(surveyed.z, abs=1e-9)

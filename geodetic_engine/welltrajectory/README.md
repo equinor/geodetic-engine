@@ -61,7 +61,8 @@ TrajectoryInput.from_csv(example).compute()
 
 `compute_trajectory()` does the same from a `Survey`, a `Wellhead` and a CRS
 given separately. `MinimumCurvature` works on its own, without a CRS, for
-offsets, dogleg severity and interpolation.
+offsets, dogleg severity and interpolation, and `MinimumCurvature.from_offsets`
+runs it backwards, from offsets to a survey.
 
 Plotting needs the `plot` extra, which brings plotly and kaleido:
 
@@ -257,6 +258,19 @@ $\cos I = t_{down}$ and $\tan\alpha = t_{east} / t_{north}$. Because every point
 on the arcs, a survey resampled this way and fed back through the method lands
 on the same positions, to $10^{-9}$ m. Linear interpolation of positions or
 angles leaves the arcs and does not have this property.
+
+### From positions back to a survey
+
+`MinimumCurvature.from_offsets` runs the method backwards. The hole leaves the
+first station, at $(0, 0, 0)$, vertically. Each arc leaves a station in the
+hole's direction $t_1$ there and passes through the next; with $c$ the unit
+chord, it arrives in the direction $t_2 = 2\,(t_1 \cdot c)\,c - t_1$, turns
+through $\beta$ with $\cos(\beta/2) = t_1 \cdot c$, and is
+$\Delta MD = \lVert\Delta p\rVert\,(\beta/2) / \sin(\beta/2)$ long. Two
+stations at the same place, or one not ahead of the hole's direction
+($t_1 \cdot c \le 0$), are refused. Fed back through the method, the survey
+lands on the offsets to $10^{-11}$ m. OSDU request bodies with `inputKind`
+`dX_dY_dZ` are read this way.
 
 ## Placing the offsets in a CRS
 

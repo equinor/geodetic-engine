@@ -188,6 +188,53 @@ def test_near_reversal_arcs_have_finite_radius_and_chord(gap: float) -> None:
     assert np.all(np.isfinite(model.interpolate([length / 2]).offsets))
 
 
+def test_offsets_give_back_the_survey_that_made_them() -> None:
+    """Kick-off, build, a turn, a near-straight step, horizontal, then a drop."""
+    md = np.array([0, 300, 800, 1500, 1500.5, 2200, 2900, 3500])
+    inclination = np.array([0, 0, 25, 60, 60.0001, 92, 92, 40]) * DEGREE
+    azimuth = np.array([0, 0, 40, 75, 75, 130, 130, 300]) * DEGREE
+    surveyed = MinimumCurvature(md, inclination, azimuth).stations
+
+    found = MinimumCurvature.from_offsets(surveyed.offsets).stations
+
+    assert found.md == pytest.approx(md, abs=1e-9)
+    assert found.inclination == pytest.approx(inclination, abs=1e-12)
+    assert found.azimuth == pytest.approx(azimuth, abs=1e-12)
+    assert found.offsets == pytest.approx(surveyed.offsets, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("offsets", "error", "match"),
+    [
+        ([[0, 0, 0]], InvalidSurveyError, "two or more rows"),
+        ([[0, 0], [0, 1]], InvalidSurveyError, "two or more rows"),
+        ([[0, 0, 0], ["east", 0, 1]], InvalidSurveyError, "two or more rows"),
+        ([[0, 0, 0], [0, 0, np.nan]], InvalidSurveyError, "finite"),
+        ([[1, 0, 0], [1, 0, 100]], InvalidSurveyError, r"\(0, 0, 0\)"),
+        ([[0, 0, 0], [0, 0, 100], [0, 0, 100]], InvalidSurveyError, "same place"),
+        ([[0, 0, 0], [100, 0, 0]], InvalidSurveyError, "not ahead"),
+        ([[0, 0, 0], [0, 0, 100], [0, 10, 50]], InvalidSurveyError, "not ahead"),
+        ([[0, 0, 0], [100, 0, 1e-9]], DegenerateSurveyError, "reverses"),
+    ],
+    ids=[
+        "one-station",
+        "two-values",
+        "not-numbers",
+        "not-finite",
+        "first-not-at-origin",
+        "same-place",
+        "level-from-vertical",
+        "behind",
+        "nearly-a-u-turn",
+    ],
+)
+def test_offsets_no_survey_reaches_are_refused(
+    offsets: list[list[object]], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+        MinimumCurvature.from_offsets(offsets)
+
+
 _EXPECTED = legacy("expected_interpolated_trajectory")["rows"]
 
 

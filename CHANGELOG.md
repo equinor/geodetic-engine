@@ -7,6 +7,15 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `welltrajectory`: inverse minimum curvature.
+  `MinimumCurvature.from_offsets` finds the survey whose minimum curvature
+  lands on given offsets (east, north, down from the first station), leaving
+  the first station vertically; fed back, the survey lands on them to
+  1e-11 m. `TrajectoryInput.from_osdu_payload` reads `inputKind: "dX_dY_dZ"`
+  with it: `dx` and `dy` in a projected CRS's own unit, or `unitZ` in a
+  geographic one, and `dz` in `unitZ`. Offsets that do not start at the
+  reference point, two stations at the same place, and a station not ahead
+  of the hole's direction are refused (#59).
 - `WellTrajectory.pipelines`: the PROJ pipeline of each coordinate operation
   the placement ran, in order, as `TransformationResult.pipeline` writes
   them (#59).
