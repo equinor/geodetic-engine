@@ -147,21 +147,46 @@ in_feet.md_metres
 
 ## Surveys without azimuths
 
-An inclination-only survey leaves `azimuth` out. The hole is then taken to head
-north throughout, and the trajectory records that it was:
+An inclination-only survey leaves `azimuth` out. With no azimuth, the hole
+could have gone any way, so its stations are placed below the wellhead, at the
+true vertical depth of a hole held at one azimuth throughout, and the azimuths
+are reported as NaN.
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.horizontal_uncertainty`,
+a {class}`~geodetic_engine.welltrajectory.HorizontalUncertainty`, says how
+far off that may be, in `z_unit`:
+
+- `radius`, how far that hole reaches from below the wellhead by the last
+  station. No hole with these inclinations reaches further, whichever way it
+  turns, so every station's offsets `east` and `north`, given as zero, are
+  within `radius` of the hole's.
+- `tvd_correction`, its length less its TVD at the last station. Turning
+  between stations only steepens the arcs, so for a hole that stays at or
+  below horizontal this is the most the inclinations can take off the depth.
+
+Both bound the offsets that minimum curvature gives, in the flat frame at the
+wellhead. Placing offsets in the CRS adds what the
+{doc}`georeferencing method <georeferencing>` adds to any survey's: with
+`ENU` or `LMP`, a station at reach $d$ and depth $T$ lands up to $dT/R$
+further out, 1.4 m at 3 km and 3 km.
+
+The OSDU `convertTrajectory` service places such surveys the same way, and
+reports the two as `max_horizontal_error` and `TVD_correction applied`.
 
 ```{code-cell} python
 from geodetic_engine.welltrajectory import compute_trajectory
 
 inclination_only = Survey([0, 500, 1000], [0, 5, 10])
-print("azimuth          :", inclination_only.azimuth)
-print("azimuth_degrees  :", inclination_only.azimuth_degrees)
-
 trajectory = compute_trajectory(
     inclination_only, (500000.0, 6600000.0), "EPSG:32631", north="TN"
 )
+print(trajectory.horizontal_uncertainty)
 print(*trajectory.operations, sep="\n")
+trajectory.to_dataframe()[["md", "inclination", "azimuth_true", "north", "tvd", "x", "y"]]
 ```
+
+Without azimuths there is nothing to turn by the grid convergence, so an
+inclination-only survey is placed whatever north it names, even in a
+geographic CRS.
 
 ## The wellhead
 

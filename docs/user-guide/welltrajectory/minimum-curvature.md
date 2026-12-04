@@ -155,6 +155,44 @@ print(f"{len(resampled)} points every 10 m")
 print(f"largest change on re-running: {np.abs(again.stations.offsets - resampled.offsets).max():.1e} m")
 ```
 
+## From positions to a survey
+
+{meth}`MinimumCurvature.from_offsets <geodetic_engine.welltrajectory.MinimumCurvature.from_offsets>`
+runs the method backwards. Given each station's offsets from the first, as
+`(east, north, down)`, it finds the survey whose minimum curvature lands on
+them. The hole leaves the first station vertically, and between two stations
+follows the circular arc that leaves the first in the hole's direction $t_1$
+and passes through the second. The chord bisects the two tangents, so with
+$c$ the unit chord the hole arrives in the direction of $t_1$ reflected about
+it,
+
+$$t_2 = 2\,(t_1 \cdot c)\,c - t_1, \qquad \cos\frac{\beta}{2} = t_1 \cdot c,$$
+
+and the arc's length follows from the chord's,
+$\lVert\Delta p\rVert = \Delta MD\,\sin(\beta/2) / (\beta/2)$, as above:
+
+$$\Delta MD = \lVert\Delta p\rVert\,\frac{\beta/2}{\sin(\beta/2)}.$$
+
+Each interval starts in the direction the one before ended in, so this runs
+station by station. The offsets of the survey above give it back:
+
+```{code-cell} python
+found = MinimumCurvature.from_offsets(survey.stations.offsets).stations
+
+print("md          :", found.md.round(9))
+print("inclination :", np.degrees(found.inclination).round(9))
+print("azimuth     :", np.degrees(found.azimuth).round(9))
+print(f"back on the offsets to {np.abs(found.offsets - survey.stations.offsets).max():.1e} m")
+```
+
+All but the first azimuth: the hole is vertical there, where azimuth means
+nothing. MD comes back in the unit of the offsets, and the angles in radians;
+{class}`~geodetic_engine.welltrajectory.Survey` takes them as they are with
+`angle_unit="rad"`. The offsets must start at `(0, 0, 0)`, and each station
+must lie ahead of the hole's direction at the one before: one level with it or
+behind it, $t_1 \cdot c \le 0$, is reached by no arc turning less than
+180°.
+
 ## What is refused
 
 Two stations pointing in opposite directions:
@@ -180,4 +218,13 @@ A depth outside the surveyed interval:
 :tags: [raises-exception]
 
 model.interpolate([1200.0])
+```
+
+A station that the hole, leaving the first vertically, would have to turn
+through 180° or more to reach:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+MinimumCurvature.from_offsets([[0, 0, 0], [100, 0, 0]])
 ```

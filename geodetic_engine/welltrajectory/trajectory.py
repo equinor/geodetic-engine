@@ -23,12 +23,14 @@ from numpy.typing import ArrayLike
 
 from geodetic_engine.geodesy import UnsupportedCRSError
 from geodetic_engine.welltrajectory.datamodels.well_trajectory import (
+    HorizontalUncertainty,
     WellTrajectory,
     _describe,
     _georeferenced,
     _model_step,
 )
 from geodetic_engine.welltrajectory.methods import LocalFrame, Method, MethodName
+from geodetic_engine.welltrajectory.methods.base import fixed
 from geodetic_engine.welltrajectory.minimum_curvature import MinimumCurvature
 from geodetic_engine.welltrajectory.survey import (
     NorthReference,
@@ -55,7 +57,9 @@ def compute_trajectory(
     :meth:`TrajectoryInput.compute` calls this with everything an input holds.
 
     Args:
-        survey: The survey stations.
+        survey: The survey stations. One with no azimuths is placed below the
+            wellhead, as :attr:`WellTrajectory.horizontal_uncertainty`
+            describes.
         wellhead: The position of the first station, which TVD and the
             offsets count from: ``(x, y)`` or ``(x, y, z)`` in ``crs``, with
             ``z`` its elevation in ``z_unit``.
@@ -102,12 +106,13 @@ def compute_trajectory(
     north = NorthReference(north)
     method = Method(method)
     frame = LocalFrame.at(crs, point.x, point.y, point.z * length_factor(z_unit))
-    if north is NorthReference.GRID and not frame.factors.projected:
+    azimuths = survey.azimuth is not None
+    if azimuths and north is NorthReference.GRID and not frame.factors.projected:
         raise UnsupportedCRSError(
             f"azimuths are given against grid north, but {frame.crs.name} is "
             "geographic and has no grid; give them against true north"
         )
-    if north is NorthReference.GRID and not frame.factors.conformal:
+    if azimuths and north is NorthReference.GRID and not frame.factors.conformal:
         raise UnsupportedCRSError(
             f"azimuths are given against grid north, but {frame.horizontal_crs.name} "
             "does not preserve angles at the wellhead, so no grid convergence "
@@ -115,15 +120,23 @@ def compute_trajectory(
         )
 
     azimuth = survey.azimuth_degrees
-    if north is NorthReference.GRID:
+    if azimuths and north is NorthReference.GRID:
         azimuth = frame.factors.to_true_azimuth(azimuth)
     model = MinimumCurvature(
         survey.md_metres, survey.inclination_radians, np.radians(azimuth)
     )
 
-    operations = [*_describe(frame, north, z_unit)]
-    if survey.azimuth is None:
-        operations.append("the survey states no azimuth; taken as 0 throughout")
+    operations = [*_describe(frame, north, z_unit, azimuths=azimuths)]
+    uncertainty = None if azimuths else _horizontal_uncertainty(model, z_unit)
+    if uncertainty is not None:
+        operations += [
+            "the survey states no azimuth: placed below the wellhead, at the TVD "
+            "of a hole held at one azimuth",
+            f"horizontal uncertainty {fixed(uncertainty.radius, 3)} {z_unit}: how "
+            "far that hole reaches from below the wellhead",
+            f"TVD correction {fixed(uncertainty.tvd_correction, 3)} {z_unit}: its "
+            "length less its TVD at the last station",
+        ]
     if survey.md[0] != 0:
         operations.append(
             f"the first station, at MD {survey.md[0]:g} {survey.md_unit}, is the "
@@ -154,4 +167,20 @@ def compute_trajectory(
         z_unit=z_unit,
         operations=tuple(operations),
         name=name,
+        horizontal_uncertainty=uncertainty,
+    )
+
+
+def _horizontal_uncertainty(
+    model: MinimumCurvature, z_unit: str
+) -> HorizontalUncertainty:
+    """How far the model's one-azimuth hole reaches, and what it takes off TVD."""
+    stations = model.stations
+    to_unit = length_factor(z_unit)
+    # No hole is shorter than its TVD; the running sum of steps can leave it
+    # a rounding error longer.
+    length_less_tvd = stations.md[-1] - stations.md[0] - stations.tvd[-1]
+    return HorizontalUncertainty(
+        radius=float(np.hypot(stations.east[-1], stations.north[-1])) / to_unit,
+        tvd_correction=max(0.0, float(length_less_tvd)) / to_unit,
     )

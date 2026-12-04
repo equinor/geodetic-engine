@@ -11,7 +11,8 @@ Public entry points:
 * :func:`compute_trajectory` -- the same computation from a :class:`Survey`,
   a wellhead and a CRS given separately.
 * :class:`MinimumCurvature` -- the minimum curvature method on its own, free of
-  any CRS, for offsets, dogleg severity and interpolation along the arcs.
+  any CRS, for offsets, dogleg severity and interpolation along the arcs, and
+  backwards, from offsets to a survey, with :meth:`MinimumCurvature.from_offsets`.
 * :class:`Method` -- how offsets are georeferenced in the CRS.
 * :func:`plot_trajectory` and :func:`open_in_browser` -- a 3D view to rotate,
   pan and zoom, in a notebook or a browser; needs the ``plot`` extra.
@@ -34,6 +35,7 @@ Example:
 """
 
 from geodetic_engine.welltrajectory.datamodels import (
+    HorizontalUncertainty,
     TrajectoryInput,
     TrajectoryOptions,
     WellTrajectory,
@@ -59,6 +61,7 @@ from geodetic_engine.welltrajectory.trajectory import compute_trajectory
 
 __all__ = [
     "DegenerateSurveyError",
+    "HorizontalUncertainty",
     "InvalidInputError",
     "InvalidSurveyError",
     "LocalFrame",

@@ -19,6 +19,11 @@ the spherical interpolation of t1 and t2, and the position is the minimum
 curvature step from station 1 over the partial arc. So a survey resampled
 this way, and fed back through the method, lands on the same positions.
 
+The method also runs backwards, from positions to a survey:
+:meth:`MinimumCurvature.from_offsets` leaves the first station vertically and
+finds, interval by interval, the arc from each station's direction through
+the next station.
+
 Units are whatever the caller gives: offsets come back in the unit of ``md``.
 """
 
@@ -156,6 +161,95 @@ class MinimumCurvature:
         """Angle turned over each interval, in radians; one fewer than stations."""
         return self._dogleg
 
+    @classmethod
+    def from_offsets(cls, offsets: ArrayLike) -> MinimumCurvature:
+        """The survey minimum curvature takes to the given positions.
+
+        Inverse minimum curvature. The hole leaves the first station
+        vertically, and between two stations follows the circular arc that
+        leaves the first in the hole's direction there and passes through the
+        second. With ``t1`` that direction and ``c`` the unit chord, the arc
+        turns through ``beta``, where ``cos(beta / 2) = t1 . c``; it arrives in
+        the direction of ``t1`` reflected about the chord, ``2 (t1 . c) c - t1``,
+        and its length is ``|chord| (beta / 2) / sin(beta / 2)``. Fed back
+        through the method, the survey lands on the given positions.
+
+        Args:
+            offsets: ``(n, 3)`` positions as (east, north, true vertical depth
+                down) from the first station, which is at ``(0, 0, 0)``, in
+                any length unit.
+
+        Returns:
+            The model of that survey, with MD from 0 in the unit of the
+            offsets, and its angles in radians.
+
+        Raises:
+            InvalidSurveyError: If the offsets are not at least two rows of
+                three finite numbers, the first is not ``(0, 0, 0)``, two
+                consecutive stations are at the same place, or a station is
+                not ahead of the hole's direction at the one before, where no
+                arc turning less than 180 degrees reaches it.
+            DegenerateSurveyError: If an arc turns so nearly 180 degrees that
+                the method cannot tell its plane.
+
+        Example:
+            A quarter circle of radius 1000 m, from vertical to horizontal:
+
+            >>> model = MinimumCurvature.from_offsets([[0, 0, 0], [0, 1000, 1000]])
+            >>> model.stations.md.round(3).tolist()
+            [0.0, 1570.796]
+            >>> np.degrees(model.stations.inclination).round(9).tolist()
+            [0.0, 90.0]
+        """
+        try:
+            points = np.asarray(offsets, dtype=np.float64)
+        except (TypeError, ValueError):
+            points = np.empty((0, 0))
+        if points.ndim != 2 or points.shape[1:] != (3,) or len(points) < 2:
+            raise InvalidSurveyError(
+                "offsets must be two or more rows of three numbers, (east, north, down)"
+            )
+        if not np.all(np.isfinite(points)):
+            raise InvalidSurveyError("offsets must be finite")
+        if np.any(points[0] != 0):
+            raise InvalidSurveyError(
+                "the first station is where the offsets count from, so must be at "
+                f"(0, 0, 0), not {tuple(points[0].tolist())}"
+            )
+
+        count = len(points)
+        md = np.zeros(count)
+        inclination = np.zeros(count)
+        azimuth = np.zeros(count)
+        tangent = np.array([0.0, 0.0, 1.0])
+        for index in range(1, count):
+            chord = points[index] - points[index - 1]
+            length = float(np.linalg.norm(chord))
+            if length == 0:
+                raise InvalidSurveyError(
+                    f"rows {index - 1} and {index} of the offsets are at the same place"
+                )
+            unit = chord / length
+            along = float(tangent @ unit)
+            if along <= 0:
+                raise InvalidSurveyError(
+                    f"row {index} of the offsets is not ahead of the hole's "
+                    f"direction at row {index - 1}: no arc turning less than "
+                    "180 degrees joins them"
+                )
+            half = float(np.arctan2(np.linalg.norm(np.cross(tangent, unit)), along))
+            md[index] = md[index - 1] + length * _arc_over_chord(half)
+            tangent = 2.0 * along * unit - tangent
+            tangent /= np.linalg.norm(tangent)
+            horizontal = float(np.hypot(tangent[0], tangent[1]))
+            inclination[index] = np.arctan2(horizontal, tangent[2])
+            azimuth[index] = (
+                np.mod(np.arctan2(tangent[0], tangent[1]), 2 * np.pi)
+                if horizontal > 1e-12
+                else azimuth[index - 1]
+            )
+        return cls(md, inclination, azimuth)
+
     def interpolate(self, md: ArrayLike) -> Stations:
         """Points on the surveyed arcs at the given measured depths.
 
@@ -288,6 +382,13 @@ def _ratio_factor(beta: FloatArray) -> FloatArray:
     safe = np.where(small, 1.0, beta)
     series = 1.0 + beta**2 / 12.0 + beta**4 / 120.0
     return np.where(small, series, 2.0 / safe * np.tan(safe / 2.0))
+
+
+def _arc_over_chord(half: float) -> float:
+    """Length of an arc over its chord, for half its turn ``half``."""
+    if half < _SMALL_DOGLEG:
+        return 1.0 + half**2 / 6.0 + 7.0 * half**4 / 360.0
+    return half / float(np.sin(half))
 
 
 def _chord(

@@ -77,7 +77,8 @@ class Survey:
         inclination: Inclination from vertical, in :attr:`angle_unit`.
         azimuth: Azimuth of the hole's direction, clockwise from north, in
             :attr:`angle_unit`; None for an inclination-only survey, which is
-            then taken to head north throughout.
+            then placed below the wellhead; see
+            :attr:`WellTrajectory.horizontal_uncertainty`.
         md_unit: Unit of :attr:`md`: a symbol such as ``"m"`` or ``"ft"``, an
             OSDU unit id, or an OSDU unit persistableReference.
         angle_unit: Unit of the angles, ``"degree"`` unless stated.

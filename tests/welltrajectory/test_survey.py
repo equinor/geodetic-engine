@@ -105,7 +105,7 @@ def test_a_survey_converts_once_to_metres_and_radians() -> None:
     assert survey.azimuth_degrees.tolist() == [0.0, 45.0]
 
 
-def test_an_inclination_only_survey_heads_north() -> None:
+def test_an_inclination_only_survey_states_no_azimuth() -> None:
     survey = Survey([0, 1000], [0, 10])
 
     assert survey.azimuth is None

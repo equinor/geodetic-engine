@@ -217,6 +217,19 @@ def test_empty_numpy_export_preserves_width(
     assert result.coordinates.to_numpy().shape == (0, width)
 
 
+def test_no_points_keep_a_carried_height_column() -> None:
+    """As one point or more do, whatever the target CRS declares."""
+    to_wgs84 = Transformation("EPSG:32631", "EPSG:4326")
+
+    none = to_wgs84.transform(np.empty((0, 3))).coordinates
+    one = to_wgs84.transform(np.array([[500000.0, 6600000.0, -100.0]])).coordinates
+
+    assert none.to_numpy().shape == (0, 3)
+    assert list(none.to_dataframe().columns) == list(one.to_dataframe().columns)
+    assert pickle.loads(pickle.dumps(none)).to_numpy().shape == (0, 3)
+    assert copy.deepcopy(none).to_numpy().shape == (0, 3)
+
+
 def test_equal_crss_are_unhashable() -> None:
     first = CoordinateReferenceSystem.from_user_input("EPSG:4326")
     second = CoordinateReferenceSystem.from_user_input(first.crs.to_wkt())

@@ -72,6 +72,7 @@ class ArrayTransformationResult:
                     for row in zip(*self.columns, strict=True)
                 ),
                 target_crs=self.target_crs,
+                width=len(self.columns),
             ),
             source_crs=self.source_crs,
             target_crs=self.target_crs,
@@ -105,20 +106,30 @@ class Coordinates(tuple[tuple[float, ...], ...]):
     """
 
     _target_crs: CoordinateReferenceSystem
+    _width: int | None
 
     def __new__(
         cls,
         rows: Iterable[Iterable[float]],
         target_crs: CoordinateReferenceSystem,
+        width: int | None = None,
     ) -> Coordinates:
+        """Wrap ``rows``, values in ``target_crs``.
+
+        ``width`` is how many values each point has, for exporting an empty
+        set at the width a transformation gave, such as with a carried
+        height; without it, an empty set has one value per axis the target
+        CRS declares.
+        """
         self = super().__new__(cls, (tuple(row) for row in rows))
         self._target_crs = target_crs
+        self._width = width
         return self
 
     def __getnewargs__(self) -> tuple[Any, ...]:
         # tuple's own __getnewargs__ drops the target CRS, which __new__
         # requires, so pickle and deepcopy would both fail without this.
-        return (tuple(self), self._target_crs)
+        return (tuple(self), self._target_crs, self._width)
 
     def to_list(self) -> list[list[float]]:
         """Coordinates as plain nested Python lists, one list per point.
@@ -153,7 +164,7 @@ class Coordinates(tuple[tuple[float, ...], ...]):
             ... ).coordinates.to_numpy()
             array([[ 2.49818..., 63.49961...]])
         """
-        width = len(self[0]) if self else self._target_crs.dimension
+        width = len(self[0]) if self else self._empty_width(self._target_crs.dimension)
         return np.asarray(self, dtype=np.float64).reshape(len(self), width)
 
     def to_dataframe(self) -> pd.DataFrame:
@@ -185,7 +196,7 @@ class Coordinates(tuple[tuple[float, ...], ...]):
             0  2.49818...  63.49961...
         """
         axes = _distinct_axis_labels(self._target_crs)
-        width = len(self[0]) if self else len(axes)
+        width = len(self[0]) if self else self._empty_width(len(axes))
         columns = list(axes[:width])
         if width > len(columns):
             # _require_width allows at most one value beyond the declared
@@ -199,6 +210,10 @@ class Coordinates(tuple[tuple[float, ...], ...]):
                 suffix += 1
             columns.append(extra)
         return pd.DataFrame(self, columns=columns)
+
+    def _empty_width(self, declared: int) -> int:
+        """The width of a set with no points: as given, else as declared."""
+        return declared if self._width is None else self._width
 
 
 def _distinct_axis_labels(crs: CoordinateReferenceSystem) -> tuple[str, ...]:

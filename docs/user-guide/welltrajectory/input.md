@@ -77,7 +77,8 @@ well.compute().to_dataframe()
 ```
 
 Lists work as well as numpy arrays. Leave `azimuth` out for an
-inclination-only survey, which is then taken to head north throughout.
+inclination-only survey, which is then placed below the wellhead; see
+{doc}`surveys`.
 
 ## From rows
 
@@ -375,6 +376,7 @@ Its fields map onto the input one for one:
 | `referencePoint`, `{x, y, z}` | `wellhead` |
 | `inputStations`, `[{md, inclination, azimuth}, ...]` | `survey`, with angles in degrees |
 | `inputKind`, `"MD_Incl"` | An inclination-only survey, whose stations give no azimuth. |
+| `inputKind`, `"dX_dY_dZ"` | Stations given by their offsets from the reference point, `[{dx, dy, dz}, ...]`, the first at `(0, 0, 0)`: `dx` east and `dy` north, against the north `azimuthReference` names, in a projected CRS's own unit or in `unitZ` in a geographic one, and `dz` down, in `unitZ`. The survey is found by inverse minimum curvature; see {doc}`minimum-curvature`. |
 | `unitMD`, else `unitZ` | `md_unit` |
 | `unitZ` | `z_unit` |
 | `method`, where `"GNL"` is `GridNorthLocal` and `"LeesModifiedProposal"` is `LMP` | `method` |
@@ -407,6 +409,29 @@ from_body.compute().to_dataframe()[["md", "tvd", "z", "is_survey_station"]]
 The service returned the points `MD_i` asked for apart from the stations, as
 `stations_i`. Here they are among the stations, in MD order, with
 `is_survey_station` False.
+
+Stations given by their offsets, `"dX_dY_dZ"`, become the survey that
+minimum curvature takes to them, leaving the reference point vertically. Any
+`md`, `inclination` or `azimuth` they also give is ignored:
+
+```{code-cell} python
+by_offsets = {
+    "trajectoryCRS": "EPSG:32631",
+    "azimuthReference": "TN",
+    "unitZ": "m",
+    "referencePoint": {"x": 500000.0, "y": 6600000.0, "z": 25.0},
+    "inputKind": "dX_dY_dZ",
+    "inputStations": [
+        {"dx": 0, "dy": 0, "dz": 0},
+        {"dx": 0, "dy": 0, "dz": 500},
+        {"dx": 60, "dy": 100, "dz": 980},
+        {"dx": 400, "dy": 600, "dz": 1700},
+    ],
+    "interpolate": False,
+}
+from_offsets = TrajectoryInput.from_osdu_payload(by_offsets)
+from_offsets.to_dataframe()
+```
 
 ## Checked when it is made
 

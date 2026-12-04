@@ -22,6 +22,8 @@ from geodetic_engine.welltrajectory.methods.base import (
     FloatArray,
     LocalFrame,
     Placement,
+    fixed,
+    pipelines_of,
 )
 
 
@@ -29,14 +31,15 @@ def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
     """Read the offsets as a wellhead-centred azimuthal equidistant projection."""
     local = CoordinateReferenceSystem.from_user_input(local_crs(frame))
     conversion = Transformation(local, frame.horizontal_crs)
-    xy = conversion.transform(offsets[:, :2]).coordinates.to_numpy()
+    result = conversion.transform(offsets[:, :2])
     return Placement(
-        xy=xy,
+        xy=result.coordinates.to_numpy(),
         operations=(
             f"read offsets as {local.name}",
             f"converted from {local.name} to {frame.horizontal_crs.name}",
         ),
         local_crs=local,
+        pipelines=pipelines_of(result),
     )
 
 
@@ -62,7 +65,7 @@ def local_crs(frame: LocalFrame) -> ProjectedCRS:
         conversion=conversion,
         name=(
             f"{frame.geographic_crs.name} / Azimuthal Equidistant "
-            f"Lat={frame.latitude:.8f} Lon={frame.longitude:.8f}"
+            f"Lat={fixed(frame.latitude, 8)} Lon={fixed(frame.longitude, 8)}"
         ),
         geodetic_crs=frame.geographic_crs.crs,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -9,9 +10,12 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from geodetic_engine.geodesy import (
+    CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
     ProjectionFactors,
     Transformation,
+    TransformationFailedError,
+    TransformationResult,
     projection_factors,
 )
 
@@ -79,15 +83,17 @@ class LocalFrame:
 
     def to_crs(self, longitude: ArrayLike, latitude: ArrayLike) -> FloatArray:
         """Geographic degrees on the frame's datum, as ``(n, 2)`` CRS values."""
+        return from_geographic(self.geographic(longitude, latitude), self).xy
+
+    def geographic(self, longitude: ArrayLike, latitude: ArrayLike) -> FloatArray:
+        """Degrees on the frame's datum, as ``(n, 2)`` values of its geographic CRS."""
         to_degrees = _degrees_per_unit(self.geographic_crs)
-        values = np.column_stack(
+        return np.column_stack(
             [
                 np.asarray(longitude, dtype=np.float64) / to_degrees[0],
                 np.asarray(latitude, dtype=np.float64) / to_degrees[1],
             ]
         )
-        conversion = Transformation(self.geographic_crs, self.horizontal_crs)
-        return conversion.transform(values).coordinates.to_numpy()
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -100,11 +106,90 @@ class Placement:
         operations: What was done, in order, for provenance.
         local_crs: The local CRS the offsets were read in, if the method used
             one.
+        pipelines: The PROJ pipeline of each coordinate operation run, in
+            order, as :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            writes them; empty for a method that runs none.
     """
 
     xy: FloatArray
     operations: tuple[str, ...]
     local_crs: CoordinateReferenceSystem | None = None
+    pipelines: tuple[str, ...] = ()
+
+
+def from_geographic(
+    values: FloatArray,
+    frame: LocalFrame,
+    *,
+    operations: tuple[str, ...] = (),
+    pipelines: tuple[str, ...] = (),
+) -> Placement:
+    """Stations at ``(n, 2)`` values of the frame's geographic CRS, in its CRS.
+
+    The conversion to the CRS follows ``operations`` and ``pipelines``, unless
+    the CRS is that geographic CRS, which leaves nothing to convert. The values
+    are then held to the range that conversion would hold them to.
+
+    Raises:
+        TransformationFailedError: If a value is not finite.
+        CoordinateOutOfRangeError: If a station is past a pole, or more than a
+            full turn of longitude from the prime meridian.
+    """
+    if not frame.factors.projected:
+        _require_in_range(values, frame.geographic_crs)
+        return Placement(xy=values, operations=operations, pipelines=pipelines)
+    result = Transformation(frame.geographic_crs, frame.horizontal_crs).transform(
+        values
+    )
+    return Placement(
+        xy=result.coordinates.to_numpy(),
+        operations=(
+            *operations,
+            f"converted from {frame.geographic_crs.name} to "
+            f"{frame.horizontal_crs.name}",
+        ),
+        pipelines=(*pipelines, *pipelines_of(result)),
+    )
+
+
+def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
+    """The pipeline a transformation ran, if PROJ can write it as one."""
+    return () if result.pipeline is None else (result.pipeline,)
+
+
+def _require_in_range(values: FloatArray, crs: CoordinateReferenceSystem) -> None:
+    """Refuse values of a geographic CRS that are no position on the globe.
+
+    As :class:`~geodetic_engine.geodesy.Transformation` refuses them: a value
+    that is not finite, and one beyond a quarter turn of latitude or a full
+    turn of longitude, in each axis's own unit.
+    """
+    finite = np.isfinite(values).all(axis=1)
+    if not finite.all():
+        point = int(np.argmin(finite))
+        raise TransformationFailedError(
+            f"has no finite representation in {crs.name}: "
+            f"{tuple(values[point].tolist())}",
+            point=point,
+        )
+    longitude, latitude = (crs.axes[index] for index in crs.value_axis_order[:2])
+    for column, axis, turn in ((1, latitude, math.pi / 2), (0, longitude, 2 * math.pi)):
+        limit = turn / axis.unit_conversion_factor
+        beyond = np.abs(values[:, column]) > limit
+        if np.any(beyond):
+            point = int(np.argmax(beyond))
+            raise CoordinateOutOfRangeError(
+                f"is at {axis.name.lower()} {values[point, column]:.9g} "
+                f"{axis.unit_name}, outside the valid range [-{limit:g}, "
+                f"{limit:g}] for {crs.name}",
+                point=point,
+            )
+
+
+def fixed(value: float, digits: int) -> str:
+    """``value`` to ``digits`` decimals, unsigned where it rounds to zero."""
+    text = f"{value:.{digits}f}"
+    return text.removeprefix("-") if float(text) == 0 else text
 
 
 type Place = Callable[[FloatArray, LocalFrame], Placement]

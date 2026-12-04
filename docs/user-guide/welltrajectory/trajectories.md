@@ -76,7 +76,7 @@ One array entry per point, surveyed or interpolated:
 | Attribute | Content |
 |---|---|
 | `md` | Measured depth, in `md_unit`. |
-| `inclination`, `azimuth_true`, `azimuth_grid` | The hole's direction, in degrees. `azimuth_grid` equals `azimuth_true` in a geographic CRS, and is NaN in a projected one that does not preserve angles at the wellhead. |
+| `inclination`, `azimuth_true`, `azimuth_grid` | The hole's direction, in degrees. `azimuth_grid` equals `azimuth_true` in a geographic CRS, and is NaN in a projected one that does not preserve angles at the wellhead. Both azimuths are NaN for an inclination-only survey, which is placed below the wellhead; see {doc}`surveys`. |
 | `east`, `north`, `tvd` | Offsets from the wellhead against true north, TVD positive down, in `z_unit`. |
 | `x`, `y` | Position in the CRS, in its own units. |
 | `z` | Elevation, the wellhead's `z` less `tvd`, in `z_unit`. |
@@ -92,14 +92,24 @@ print("method         :", trajectory.method)
 print("north_reference:", trajectory.north_reference)
 print("units          :", trajectory.md_unit, trajectory.z_unit)
 print("local_crs      :", trajectory.local_crs.name)
+print("uncertainty    :", trajectory.horizontal_uncertainty)
 print()
 print(*trajectory.operations, sep="\n")
+print()
+print(*trajectory.pipelines, sep="\n")
 ```
 
 {attr}`~geodetic_engine.welltrajectory.WellTrajectory.operations` says what
 was done, in order. `local_crs` is the CRS the offsets were read in, here the
 azimuthal equidistant projection centred on the wellhead; methods that read
 the offsets in no CRS of their own leave it None.
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.pipelines` holds the
+PROJ pipeline of each coordinate operation the placement ran, in order, as a
+{class}`~geodetic_engine.geodesy.TransformationResult` gives its
+`pipeline`: here the one from the local projection to the CRS; see
+{doc}`georeferencing` for each method's.
+{attr}`~geodetic_engine.welltrajectory.WellTrajectory.horizontal_uncertainty`
+is None unless the survey has no azimuths; see {doc}`surveys`.
 
 ## Units of the results
 
@@ -191,6 +201,11 @@ pd.DataFrame(
 ```
 
 The convergence is taken at the wellhead and held for the whole well.
+`azimuth_grid` is `azimuth_true` turned back by that same convergence, with
+every method, so that azimuths given against grid north come back as given.
+`LMP` lays each step against the meridian where it was drilled, but its
+grid azimuths are still turned at the wellhead; the OSDU service turned
+them by the convergence at each station instead.
 This calculation needs a projection that preserves angles at the wellhead;
 otherwise azimuths against grid north raise
 {class}`~geodetic_engine.geodesy.UnsupportedCRSError`, while azimuths against
@@ -223,9 +238,12 @@ compute_trajectory(survey, (4.0, 58.0, 25.0), "EPSG:4326", north="GN")
 ## Moving to another CRS
 
 {meth}`~geodetic_engine.welltrajectory.WellTrajectory.to_geographic` gives the
-horizontal positions in another CRS, WGS 84 by default, as a
+positions in another CRS, WGS 84 by default, as a
 {class}`~geodetic_engine.geodesy.TransformationResult` with its provenance.
-From WGS 84 / UTM zone 31N that needs no datum change:
+Each point's elevation `z`, in metres, goes with it as its height, and comes
+back as a third value, as the operation leaves it; see below for what that
+does and does not mean. From WGS 84 / UTM zone 31N that needs no datum
+change:
 
 ```{code-cell} python
 trajectory.to_geographic().coordinates.to_numpy()
@@ -245,6 +263,53 @@ ed50.to_geographic()
 wgs84 = ed50.to_geographic(operation="EPSG:1133")
 print(wgs84.operation.name)
 wgs84.coordinates.to_numpy()
+```
+
+A datum transformation through geocentric coordinates that rotates or
+scales moves a point by an amount that grows with its height, so the height
+matters at depth. `heights=False` transforms `x` and `y` alone, as if every
+station were on the ellipsoid; with a Helmert that rotates, that misplaces
+the stations more than a kilometre down by more than a centimetre:
+
+```{code-cell} python
+import numpy as np
+
+rotating = ed50.to_geographic(operation="EPSG:1612").coordinates.to_numpy()
+on_the_ellipsoid = ed50.to_geographic(operation="EPSG:1612", heights=False)
+
+apart = np.radians(rotating[:, :2] - on_the_ellipsoid.coordinates.to_numpy()) * 6.39e6
+apart[:, 0] *= np.cos(np.radians(rotating[:, 1]))
+pd.DataFrame(
+    {
+        "z [m]": ed50.z,
+        "apart [mm]": np.hypot(*apart.T) * 1000,
+        "third value [m]": rotating[:, 2],
+    }
+)
+```
+
+The elevation is not the ellipsoidal height the operation takes it for: it
+leaves out the geoid height, tens of metres. How far that moves a point
+horizontally depends on the operation. For 40 m, about the geoid height in
+the North Sea, it is 0.4 mm with EPSG:1612 and 0.7 mm with EPSG:1133, and
+more with a larger geoid height or a larger shift.
+
+Nor is the third value a height on the target datum. A datum shift between
+two 2D CRSs, as here, carries the elevation through unchanged, as the last
+column shows; an operation that does change it, such as a time-dependent
+one, changes it as if it were an ellipsoidal height. Read it as the
+elevation.
+
+A time-dependent transformation reads the epoch the positions were observed
+at, given as `coordinate_epoch` in decimal years, and refuses to run without
+it:
+
+```{code-cell} python
+gda2020 = compute_trajectory(survey, (500000.0, 7000000.0, 25.0), "EPSG:7852")
+itrf2014 = gda2020.to_geographic(
+    "EPSG:9000", operation="EPSG:8049", coordinate_epoch=2024.5
+)
+print(itrf2014.operation.name, itrf2014.coordinate_epoch)
 ```
 
 A {term}`bound CRS` names its own datum shift, so a trajectory computed in one

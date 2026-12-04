@@ -33,7 +33,11 @@ from geodetic_engine.welltrajectory.errors import (
     UnitError,
 )
 from geodetic_engine.welltrajectory.methods import LocalFrame, Method, MethodName
-from geodetic_engine.welltrajectory.minimum_curvature import _MAX_POINTS, _validated
+from geodetic_engine.welltrajectory.minimum_curvature import (
+    _MAX_POINTS,
+    MinimumCurvature,
+    _validated,
+)
 from geodetic_engine.welltrajectory.survey import (
     NorthReference,
     Survey,
@@ -57,6 +61,12 @@ _OSDU_METHODS = {
     "enu": Method.ENU,
     "lmp": Method.LMP,
     "leesmodifiedproposal": Method.LMP,
+}
+# OSDU input kinds, casefolded, and the keys each of their stations gives.
+_OSDU_INPUT_KINDS = {
+    "md_incl_azim": ("md", "inclination", "azimuth"),
+    "md_incl": ("md", "inclination"),
+    "dx_dy_dz": ("dx", "dy", "dz"),
 }
 # The spacing "interpolate" asks for, in the MD unit: about as often as the
 # service adds stations.
@@ -225,7 +235,7 @@ class TrajectoryInput:
             inclination: Inclination of each station, from vertical.
             azimuth: Azimuth of each station, clockwise from
                 ``north_reference``; None for an inclination-only survey,
-                which is then taken to head north throughout.
+                which is then placed below the wellhead.
             wellhead: ``(x, y)`` or ``(x, y, z)`` in the CRS, or a
                 :class:`Wellhead`.
             crs: The trajectory CRS; see :attr:`crs`.
@@ -525,7 +535,15 @@ class TrajectoryInput:
         The body's fields map onto the input one for one:
 
         * ``inputStations`` onto the survey, with ``inputKind`` ``"MD_Incl"``
-          for an inclination-only one, whose stations give no azimuth;
+          for an inclination-only one, whose stations give no azimuth, and
+          ``"dX_dY_dZ"`` for stations given by their offsets from the
+          reference point, which is the first of them: ``dx`` east, ``dy``
+          north, against the north ``azimuthReference`` names, and ``dz``
+          down. The survey is the one :meth:`MinimumCurvature.from_offsets`
+          finds for them, leaving the reference point vertically. ``dx`` and
+          ``dy`` are in a projected CRS's own unit, the one ``unitXY`` names,
+          and in ``unitZ`` in a geographic CRS; ``dz`` is in ``unitZ``. Any
+          ``md``, ``inclination`` or ``azimuth`` they give is ignored;
         * ``referencePoint`` onto the wellhead, ``trajectoryCRS`` onto the CRS
           and ``azimuthReference`` onto the north reference, also read as
           ``"GRID_NORTH"`` or ``"TRUE_NORTH"``;
@@ -541,8 +559,9 @@ class TrajectoryInput:
           service expands it.
 
         ``unitXY`` is checked against the CRS and not stored: the wellhead is
-        read in the CRS's own unit, never rescaled. Checking it resolves the
-        CRS here, rather than in :meth:`compute`.
+        read in the CRS's own unit, never rescaled. Checking it, or reading
+        ``"dX_dY_dZ"`` stations, resolves the CRS here, rather than in
+        :meth:`compute`.
 
         The service returned the points ``MD_i`` asked for apart from the
         stations, as ``stations_i``. Here they are among the stations, in MD
@@ -554,20 +573,26 @@ class TrajectoryInput:
         Raises:
             InvalidInputError: If the payload is not a JSON object, a required
                 field is missing or has the wrong shape, ``inputKind`` is not
-                ``"MD_Incl_Azim"`` or ``"MD_Incl"``, an ``"MD_Incl"`` station
-                gives an azimuth, ``interpolate`` is not a boolean, ``method``
-                names no known method, ``MD_i`` gives both ``md_i`` and
-                ``md_interval``, or ``md_interval`` is not a positive length
-                or gives more than a million points.
-            InvalidSurveyError: If the stations cannot describe a wellbore.
+                ``"MD_Incl_Azim"``, ``"MD_Incl"`` or ``"dX_dY_dZ"``, an
+                ``"MD_Incl"`` station gives an azimuth, a ``"dX_dY_dZ"`` one
+                gives an offset that is not a number, ``interpolate`` is not a
+                boolean, ``method`` names no known method, ``MD_i`` gives both
+                ``md_i`` and ``md_interval``, or ``md_interval`` is not a
+                positive length or gives more than a million points.
+            InvalidSurveyError: If the stations cannot describe a wellbore,
+                or ``"dX_dY_dZ"`` offsets no survey reaches: the first not at
+                the reference point, two consecutive stations at the same
+                place, or a station not ahead of the hole's direction at the
+                one before.
             UnitError: If a unit is not recognised, or ``unitXY`` is not the
                 CRS's own unit.
-            UnresolvableCRSError: With ``unitXY``, if the CRS cannot be
-                resolved.
-            geodetic_engine.geodesy.UnsupportedCRSError: With ``unitXY``, if
-                the CRS has no geographic or projected horizontal part.
-            TransformationFailedError: With ``unitXY``, if the wellhead is
-                outside the CRS's range.
+            UnresolvableCRSError: With ``unitXY`` or ``"dX_dY_dZ"``, if the
+                CRS cannot be resolved.
+            geodetic_engine.geodesy.UnsupportedCRSError: With ``unitXY`` or
+                ``"dX_dY_dZ"``, if the CRS has no geographic or projected
+                horizontal part.
+            TransformationFailedError: With ``unitXY`` or ``"dX_dY_dZ"``, if
+                the wellhead is outside the CRS's range.
         """
         if isinstance(payload, str):
             try:
@@ -598,12 +623,13 @@ class TrajectoryInput:
             )
         rows = body["inputStations"]
         kind = str(body.get("inputKind", "MD_Incl_Azim"))
-        if kind.casefold() not in ("md_incl_azim", "md_incl"):
+        keys = _OSDU_INPUT_KINDS.get(kind.casefold())
+        if keys is None:
             raise InvalidInputError(
-                f"inputKind {kind!r} is not MD_Incl_Azim or MD_Incl"
+                f"inputKind {kind!r} is not MD_Incl_Azim, MD_Incl or dX_dY_dZ"
             )
         inclination_only = kind.casefold() == "md_incl"
-        keys = ["md", "inclination"] + ([] if inclination_only else ["azimuth"])
+        by_offsets = kind.casefold() == "dx_dy_dz"
         if not isinstance(rows, list) or not all(
             isinstance(row, Mapping) and set(keys) <= row.keys() for row in rows
         ):
@@ -627,25 +653,40 @@ class TrajectoryInput:
             raise InvalidInputError(f"MD_i.md_i must be a list, not {listed!r}")
         if listed and interval is not None:
             raise InvalidInputError("MD_i gives both md_i and md_interval; give one")
-        if "unitXY" in body:
-            _require_crs_unit(
-                body["trajectoryCRS"], (wellhead.x, wellhead.y), body["unitXY"]
-            )
+        frame = (
+            LocalFrame.at(body["trajectoryCRS"], wellhead.x, wellhead.y, 0.0)
+            if "unitXY" in body or by_offsets
+            else None
+        )
+        if frame is not None and "unitXY" in body:
+            _require_crs_unit(frame, body["unitXY"])
         interpolate = body.get("interpolate")
         if interpolate is not None and not isinstance(interpolate, bool):
             raise InvalidInputError(
                 f"interpolate must be true or false, not {interpolate!r}"
             )
         spacing = _step(interval, "MD_i.md_interval")
+        md_unit = body["unitMD"] if "unitMD" in body else body["unitZ"]
 
+        md: ArrayLike
+        inclination: ArrayLike
+        azimuth: ArrayLike | None
+        if frame is not None and by_offsets:
+            md, inclination, azimuth = _survey_from_offsets(
+                rows, frame, md_unit, body["unitZ"]
+            )
+        else:
+            md = [row["md"] for row in rows]
+            inclination = [row["inclination"] for row in rows]
+            azimuth = None if inclination_only else [row["azimuth"] for row in rows]
         well = cls.from_arrays(
-            [row["md"] for row in rows],
-            [row["inclination"] for row in rows],
-            None if inclination_only else [row["azimuth"] for row in rows],
+            md,
+            inclination,
+            azimuth,
             wellhead=wellhead,
             crs=body["trajectoryCRS"],
             north_reference=body["azimuthReference"],
-            md_unit=body["unitMD"] if "unitMD" in body else body["unitZ"],
+            md_unit=md_unit,
             method=_OSDU_METHODS[method.casefold()],
             z_unit=body["unitZ"],
             md_step=None if interpolate is False else _OSDU_STEP,
@@ -860,9 +901,8 @@ def _interval_depths(spacing: float, md: FloatArray) -> FloatArray:
     return np.union1d(np.minimum(depths, md[-1]), md[-1:])
 
 
-def _require_crs_unit(crs: Any, wellhead: Sequence[float], unit: str) -> None:
+def _require_crs_unit(frame: LocalFrame, unit: str) -> None:
     """Refuse a horizontal unit other than the CRS's, rather than rescale."""
-    frame = LocalFrame.at(crs, float(wellhead[0]), float(wellhead[1]), 0.0)
     factor = length_factor if frame.factors.projected else angle_factor
     try:
         same = math.isclose(factor(unit), frame.horizontal_unit, rel_tol=1e-9)
@@ -873,3 +913,33 @@ def _require_crs_unit(crs: Any, wellhead: Sequence[float], unit: str) -> None:
             f"unitXY {unit!r} is not the unit of {frame.crs.name}'s horizontal "
             "axes; the wellhead is read in the CRS's own unit"
         )
+
+
+def _survey_from_offsets(
+    rows: Sequence[Mapping[str, Any]], frame: LocalFrame, md_unit: str, z_unit: str
+) -> tuple[FloatArray, FloatArray, FloatArray]:
+    """MD, inclination and azimuth in degrees, of stations given by their offsets.
+
+    ``dx`` and ``dy`` are in a projected CRS's own unit, and in ``z_unit`` in a
+    geographic one; ``dz`` is in ``z_unit``.
+    """
+    to_metres = length_factor(z_unit)
+    across = frame.horizontal_unit if frame.factors.projected else to_metres
+    try:
+        offsets = np.array(
+            [[row["dx"], row["dy"], row["dz"]] for row in rows], dtype=np.float64
+        )
+    except (TypeError, ValueError):
+        offsets = np.empty((0, 0, 0))
+    # Nested values would otherwise be read as extra stations.
+    if rows and offsets.ndim != 2:
+        raise InvalidInputError("inputStations must give dx, dy and dz as numbers")
+    model = MinimumCurvature.from_offsets(
+        offsets.reshape(-1, 3) * np.array([across, across, to_metres])
+    )
+    stations = model.stations
+    return (
+        stations.md / length_factor(md_unit),
+        np.degrees(stations.inclination),
+        np.degrees(stations.azimuth),
+    )

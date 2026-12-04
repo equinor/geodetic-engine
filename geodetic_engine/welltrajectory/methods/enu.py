@@ -16,35 +16,67 @@ elevation stays ``wellhead z - TVD`` like every other method.
 
 from __future__ import annotations
 
+import math
+
+import numpy as np
 from pyproj import Transformer
 
 from geodetic_engine.welltrajectory.methods.base import (
     FloatArray,
     LocalFrame,
     Placement,
+    from_geographic,
 )
+
+# The angular units PROJ's unitconvert writes by name, by radians per unit. Any
+# other is written as its size in radians, as PROJ writes it: pyproj turns a
+# pipeline ending in "rad" back into degrees, but leaves a number alone. See
+# docs/workarounds.md.
+_NAMED_UNITS = {"deg": math.pi / 180, "grad": math.pi / 200}
 
 
 def place(offsets: FloatArray, frame: LocalFrame) -> Placement:
     """Read the offsets in the wellhead's topocentric frame."""
     semi_major, semi_minor = frame.semi_axes
     ellipsoid = f"+a={semi_major!r} +b={semi_minor!r}"
+    # Written in the geographic CRS's own unit, the pipeline gives what the
+    # conversion to the CRS reads, so each recorded pipeline replays the next.
     pipeline = Transformer.from_pipeline(
         "+proj=pipeline "
         f"+step +inv +proj=topocentric +lat_0={frame.latitude!r} "
         f"+lon_0={frame.longitude!r} +h_0={frame.height!r} {ellipsoid} "
-        f"+step +inv +proj=cart {ellipsoid}"
+        f"+step +inv +proj=cart {ellipsoid} "
+        f"+step +proj=unitconvert +xy_in=rad +xy_out={_unit(frame)}"
     )
     longitude, latitude, _ = pipeline.transform(
         offsets[:, 0], offsets[:, 1], -offsets[:, 2], errcheck=True
     )
-    return Placement(
-        xy=frame.to_crs(longitude, latitude),
+    return from_geographic(
+        np.column_stack([longitude, latitude]),
+        frame,
         operations=(
             "read offsets in the topocentric frame at the wellhead, on "
             f"{frame.geographic_crs.name}'s ellipsoid, through geocentric "
             "coordinates",
-            f"converted from {frame.geographic_crs.name} to "
-            f"{frame.horizontal_crs.name}",
         ),
+        pipelines=(pipeline.definition,),
+    )
+
+
+def _unit(frame: LocalFrame) -> str:
+    """The angular unit of the frame's geographic CRS, as unitconvert reads it.
+
+    The unit of its first axis, as for
+    :attr:`~.base.LocalFrame.horizontal_unit`: PROJ converts both horizontal
+    values alike.
+    """
+    crs = frame.geographic_crs
+    radians = crs.axes[crs.value_axis_order[0]].unit_conversion_factor
+    return next(
+        (
+            name
+            for name, size in _NAMED_UNITS.items()
+            if math.isclose(radians, size, rel_tol=1e-12)
+        ),
+        repr(radians),
     )

@@ -61,7 +61,8 @@ TrajectoryInput.from_csv(example).compute()
 
 `compute_trajectory()` does the same from a `Survey`, a `Wellhead` and a CRS
 given separately. `MinimumCurvature` works on its own, without a CRS, for
-offsets, dogleg severity and interpolation.
+offsets, dogleg severity and interpolation, and `MinimumCurvature.from_offsets`
+runs it backwards, from offsets to a survey.
 
 Plotting needs the `plot` extra, which brings plotly and kaleido:
 
@@ -146,7 +147,8 @@ md,inclination,azimuth
   ...) in any case, or named with `md_column`, `inclination_column` and
   `azimuth_column`.
   Other columns are ignored; without an azimuth column the survey is
-  inclination-only. A unit in brackets, `MD (ft)`, is the column's unit, as
+  inclination-only, and placed below the wellhead (see Conventions). A unit
+  in brackets, `MD (ft)`, is the column's unit, as
   is one in a line of units below the names, such as `m RKB  deg  deg`. Then
   one line per station, plain numbers with `.` as the decimal point. Blank
   lines are skipped.
@@ -186,7 +188,18 @@ so they assume it does not change across the well. They need a projection that
 preserves angles at the wellhead, since grid convergence alone is not enough
 when it distorts them: there, azimuths against true north are placed, but not
 by `GridNorthLocal`, and `azimuth_grid` is NaN. Grid azimuths in a geographic
-CRS are refused, since there is no grid.
+CRS are refused, since there is no grid. `azimuth_grid` is turned back by the
+same wellhead convergence with every method, `LMP` included, so grid azimuths
+come back as given; the OSDU service turned `LMP` stations by the
+convergence at each station instead.
+
+A survey without azimuths is placed below the wellhead, at the TVD of a hole
+held at one azimuth throughout, with NaN azimuths. `horizontal_uncertainty`
+gives that hole's reach from below the wellhead by the last station, which
+no turning hole with the same inclinations exceeds, and its length less its
+TVD there: the OSDU service's `max_horizontal_error` and `TVD_correction`.
+Both bound the offsets minimum curvature gives; placing them in the CRS adds
+what the method adds to any survey's, up to $dT/R$ with `ENU` or `LMP`.
 
 ## Minimum curvature
 
@@ -248,11 +261,33 @@ on the arcs, a survey resampled this way and fed back through the method lands
 on the same positions, to $10^{-9}$ m. Linear interpolation of positions or
 angles leaves the arcs and does not have this property.
 
+### From positions back to a survey
+
+`MinimumCurvature.from_offsets` runs the method backwards. The hole leaves the
+first station, at $(0, 0, 0)$, vertically. Each arc leaves a station in the
+hole's direction $t_1$ there and passes through the next; with $c$ the unit
+chord, it arrives in the direction $t_2 = 2\,(t_1 \cdot c)\,c - t_1$, turns
+through $\beta$ with $\cos(\beta/2) = t_1 \cdot c$, and is
+$\Delta MD = \lVert\Delta p\rVert\,(\beta/2) / \sin(\beta/2)$ long. Two
+stations at the same place, or one not ahead of the hole's direction
+($t_1 \cdot c \le 0$), are refused. Fed back through the method, the survey
+lands on the offsets to $10^{-11}$ m. OSDU request bodies with `inputKind`
+`dX_dY_dZ` are read this way.
+
 ## Placing the offsets in a CRS
 
 The offsets $(E, N, \mathrm{TVD})$ are metres against true north at the
 wellhead. Each method is a different model of how that local frame sits on the
-curved earth; all four stay on the CRS's own ellipsoid.
+curved earth; all four stay on the CRS's own ellipsoid. `pipelines` holds the
+PROJ pipeline of each coordinate operation a method runs, in order: none for
+`GridNorthLocal`, and no conversion from a geographic CRS to itself. The first
+of `AzimuthalEquidistant` and of `ENU` reads the offsets in metres, so a
+trajectory in feet replays it with `east`, `north` and `-tvd` times
+`length_factor(z_unit)`. `LMP`'s reads the longitude and latitude its
+integration gives, in the geographic CRS's own unit, which the trajectory does
+not keep; run backwards on `x` and `y`, it gives them back. In a geographic CRS
+in radians, replay them with `radians=True`, or pyproj gives degrees where
+`AzimuthalEquidistant`'s writes radians.
 
 **`AzimuthalEquidistant`** (default). An azimuthal equidistant projection
 centred on the wellhead keeps every distance and azimuth *from the wellhead*
@@ -320,7 +355,12 @@ amounts that follow from their geometry, which the tests pin:
 
 Moving a result to another datum is `to_geographic()`, which goes through
 `Transformation` and so needs the operation named, or a bound trajectory CRS.
-Bindings in the horizontal component of a compound CRS are preserved too.
+Bindings in the horizontal component of a compound CRS are preserved too. It
+gives the operation each station's elevation, in metres, as its height, which a
+datum shift that rotates needs at depth (`heights=False` leaves it out), and
+takes the `coordinate_epoch` a time-dependent operation reads. The third value
+it returns is that elevation as the operation leaves it, not a height on the
+target datum: a shift between 2D CRSs such as EPSG:1612 carries it unchanged.
 
 ## Example data
 
@@ -333,4 +373,4 @@ Licence. The synthetic survey is generated example data, not an observed well.
 Survey error models and uncertainty (ISCWSA), anti-collision, magnetic
 declination, a convergence that varies across the well for grid azimuths, and
 vertical datums beyond the stated assumption that the wellhead elevation stands
-in for its ellipsoidal height in `ENU` and `LMP`.
+in for its ellipsoidal height in `ENU`, `LMP` and `to_geographic()`.

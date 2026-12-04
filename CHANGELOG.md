@@ -15,15 +15,58 @@ All notable changes to this project are documented here. The format follows
   `wgs84=True`), and raising `ValueError` when no step changes datum or when
   converting between two different non-WGS 84 datums with an unbound
   `target_crs` and `wgs84=True` (#57).
+- `welltrajectory`: inverse minimum curvature.
+  `MinimumCurvature.from_offsets` finds the survey whose minimum curvature
+  lands on given offsets (east, north, down from the first station), leaving
+  the first station vertically; fed back, the survey lands on them to
+  1e-11 m. `TrajectoryInput.from_osdu_payload` reads `inputKind: "dX_dY_dZ"`
+  with it: `dx` and `dy` in a projected CRS's own unit, or `unitZ` in a
+  geographic one, and `dz` in `unitZ`. Offsets that do not start at the
+  reference point, two stations at the same place, and a station not ahead
+  of the hole's direction are refused (#59).
+- `WellTrajectory.pipelines`: the PROJ pipeline of each coordinate operation
+  the placement ran, in order, as `TransformationResult.pipeline` writes
+  them (#59).
+- `WellTrajectory.to_geographic` takes `coordinate_epoch`, for a
+  time-dependent operation, and `heights` (#59).
 
 ### Changed
 
 - `BinGridResult.applied_operations()` appends
   `at coordinate epoch <epoch>` to a conversion step whose applied operation
   reads the coordinate epoch (#57).
+- `welltrajectory`: an inclination-only survey is placed below the wellhead,
+  at the TVD of a hole held at one azimuth, rather than heading north, which
+  put it tens of metres off in an arbitrary direction. Its azimuths are NaN,
+  and the new `WellTrajectory.horizontal_uncertainty`, a
+  `HorizontalUncertainty`, gives how far that hole reaches from below the
+  wellhead, which no turning hole exceeds, and its length less its TVD at the
+  last station, as the OSDU service's `max_horizontal_error` and
+  `TVD_correction applied`. Both bound the offsets minimum curvature gives,
+  before the placement method adds its own. Without azimuths, no north
+  reference is refused for want of a grid (#59).
+- `WellTrajectory.to_geographic` gives the operation each station's
+  elevation, in metres, as its height, and returns three values per point.
+  A datum shift that rotates or scales moves a station 3 km deep by
+  centimetres more than one at the surface. The third value is the elevation
+  as the operation leaves it, carried unchanged by a shift between 2D CRSs
+  such as EPSG:1612, and no height on the target datum. `heights=False`
+  restores the two-dimensional result (#59).
 
 ### Fixed
 
+- `welltrajectory`: in a geographic CRS, `ENU` and `LMP` no longer state,
+  nor run, a conversion from the CRS to itself, such as
+  `converted from ED50 to ED50`. A station placed past a pole is still
+  refused with `CoordinateOutOfRangeError`, and a value that is not finite
+  with `TransformationFailedError`, as that conversion refused them (#59).
+- `welltrajectory`: on a central meridian the provenance no longer reads
+  `grid convergence -0.000000000 deg`, nor any other value rounded to zero
+  as `-0` (#59).
+- `TransformationResult.coordinates` of a transformation with no points keeps
+  the width it was transformed at: `to_numpy()` and `to_dataframe()` give a
+  height carried alongside a 2D CRS its column, as they do for one point or
+  more, rather than only the target CRS's own axes (#59).
 - `OGC:CRS84` to or from a bound geographic CRS, such as
   `BoundGeographic2D:EPSG::4230_EPSG::1133`, no longer raises
   `AmbiguousOperationError`, and so neither does converting plain GeoJSON to

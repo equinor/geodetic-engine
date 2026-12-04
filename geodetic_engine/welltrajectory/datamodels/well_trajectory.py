@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -17,6 +17,7 @@ from geodetic_engine.geodesy import (
     projection_factors,
 )
 from geodetic_engine.welltrajectory.methods import PLACEMENTS, LocalFrame, Method, lmp
+from geodetic_engine.welltrajectory.methods.base import fixed
 from geodetic_engine.welltrajectory.minimum_curvature import (
     MinimumCurvature,
     Stations,
@@ -28,6 +29,37 @@ type FloatArray = NDArray[np.float64]
 # Metres per foot, near enough to tell international and US survey feet apart
 # from every metric unit when choosing a dogleg severity length.
 _FOOT = 0.3048
+
+
+@dataclass(frozen=True, slots=True)
+class HorizontalUncertainty:
+    """How far an inclination-only survey's offsets may be from those it is given.
+
+    With no azimuths the stations are given offsets of zero east and north,
+    so placed below the wellhead, and the true vertical depth of a hole held
+    at one azimuth throughout. No hole with these inclinations reaches
+    further from below the wellhead, whichever way it turns; and none that
+    stays at or below horizontal ends shallower.
+
+    Both bounds are on the offsets minimum curvature gives, in the flat frame
+    at the wellhead, as the OSDU service's are. Placing offsets in the CRS
+    then adds what the method adds to any survey's: up to ``d T / R`` further
+    out at reach ``d`` and depth ``T`` with ``ENU`` or ``LMP``, so 1.4 m at
+    3 km and 3 km.
+
+    Attributes:
+        radius: How far that hole reaches from below the wellhead by the last
+            station, as ``hypot(east, north)``: the furthest any station's
+            offsets east and north may be from zero.
+        tvd_correction: Its length from the first station less its true
+            vertical depth, at the last station: how much shorter the
+            inclinations make the depth than the hole.
+
+    Both are in the trajectory's :attr:`~WellTrajectory.z_unit`.
+    """
+
+    radius: float
+    tvd_correction: float
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -44,11 +76,14 @@ class WellTrajectory:
         z_unit: Unit of :attr:`z`, :attr:`tvd` and the offsets.
         md: Measured depth.
         inclination: Inclination from vertical, in degrees.
-        azimuth_true: Azimuth from true north, in degrees.
-        azimuth_grid: Azimuth from grid north, in degrees; equal to
-            :attr:`azimuth_true` in a geographic CRS, and NaN in a projected
-            one that does not preserve angles at the wellhead, where no one
-            convergence turns azimuths onto the grid.
+        azimuth_true: Azimuth from true north, in degrees; NaN for an
+            inclination-only survey.
+        azimuth_grid: Azimuth from grid north, in degrees: :attr:`azimuth_true`
+            turned by the grid convergence at the wellhead, with every method,
+            so that azimuths given against grid north come back as given.
+            Equal to :attr:`azimuth_true` in a geographic CRS, and NaN in a
+            projected one that does not preserve angles at the wellhead, where
+            no one convergence turns azimuths onto the grid.
         east: Offset east of the wellhead, against true north.
         north: Offset north of the wellhead, against true north.
         tvd: True vertical depth below the wellhead.
@@ -65,6 +100,28 @@ class WellTrajectory:
         operations: What was done, in order.
         name: The well's name, if the input gave one; plots use it as the
             label.
+        pipelines: The PROJ pipeline of each coordinate operation the
+            placement ran, in order, as
+            :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            writes them: from the local CRS to :attr:`crs`, or from the
+            datum's geographic CRS to it, after the topocentric frame's for
+            ``ENU``. Empty where nothing was converted, as with
+            ``GridNorthLocal``. Each reads what the one before it wrote. The
+            first of ``AzimuthalEquidistant`` and of ``ENU`` reads the
+            offsets in metres: :attr:`east`, :attr:`north` and, as ``ENU``'s
+            up, ``-tvd``, each times ``length_factor(z_unit)``. ``LMP``'s
+            reads the longitude and latitude its integration gives, in the
+            geographic CRS's own unit, which the trajectory does not keep;
+            run backwards on :attr:`x` and :attr:`y`, it gives them back. In
+            a geographic CRS in radians, replay them with ``radians=True``:
+            pyproj otherwise gives degrees where ``AzimuthalEquidistant``'s
+            writes radians, as
+            :attr:`~geodetic_engine.geodesy.TransformationResult.pipeline`
+            explains. ``ENU``'s writes them as a number, which pyproj leaves
+            alone either way.
+        horizontal_uncertainty: For an inclination-only survey, placed below
+            the wellhead, how far its offsets east and north may be from the
+            zero it is given; None for a survey with azimuths.
     """
 
     crs: CoordinateReferenceSystem
@@ -89,6 +146,8 @@ class WellTrajectory:
     local_crs: CoordinateReferenceSystem | None
     operations: tuple[str, ...]
     name: str | None = None
+    pipelines: tuple[str, ...] = ()
+    horizontal_uncertainty: HorizontalUncertainty | None = None
 
     @property
     def factors(self) -> ProjectionFactors:
@@ -145,16 +204,61 @@ class WellTrajectory:
         return projection_factors(self.crs, np.column_stack([self.x, self.y]))
 
     def to_geographic(
-        self, target: Any = "EPSG:4326", operation: Any = None
+        self,
+        target: Any = "EPSG:4326",
+        operation: Any = None,
+        *,
+        coordinate_epoch: float | None = None,
+        heights: bool = True,
     ) -> TransformationResult:
-        """Horizontal positions in another CRS, usually a geographic one.
+        """Positions in another CRS, usually a geographic one.
 
         A datum change needs ``operation`` named, or a bound trajectory CRS,
         exactly as for :class:`~geodetic_engine.geodesy.Transformation`.
+
+        Args:
+            target: The CRS to give the positions in, WGS 84 by default.
+            operation: The coordinate operation to apply, named as
+                :class:`~geodetic_engine.geodesy.Transformation` takes it.
+            coordinate_epoch: Decimal year the positions were observed at,
+                such as ``2024.5``. Required when the operation reads it, as a
+                time-dependent datum transformation does.
+            heights: Give the operation each point's elevation :attr:`z`, in
+                metres, as its height. A datum transformation through
+                geocentric coordinates moves a point by an amount that grows
+                with its height: with EPSG:1612, which rotates, a station 3 km
+                deep by centimetres more than one at the surface, which is
+                left out without its height. The elevation is not the
+                ellipsoidal height the operation takes it for: it leaves out
+                the geoid height, tens of metres. How far that moves a point
+                horizontally depends on the operation: for 40 m, 0.4 mm with
+                EPSG:1612 and 0.7 mm with EPSG:1133, and more with a larger
+                geoid height or shift. With False, only ``x`` and ``y`` are
+                transformed.
+
+        Returns:
+            The positions and their provenance. With ``heights``, each point
+            has a third value: the elevation as the operation leaves it, which
+            is no ellipsoidal height on the target datum. A datum shift
+            between two 2D CRSs, such as EPSG:1612, carries it through
+            unchanged; an operation that does change it, such as a
+            time-dependent one, changes it as if it were an ellipsoidal
+            height.
+
+        Raises:
+            AmbiguousOperationError: If the CRSs are on different datums and
+                no operation is named or bound.
+            MissingCoordinateEpochError: If the operation reads a coordinate
+                epoch and none was given.
         """
         source = self.crs.crs.to_2d()
         transformation = Transformation(source, target, operation=operation)
-        return transformation.transform(np.column_stack([self.x, self.y]))
+        columns = [self.x, self.y]
+        if heights:
+            columns.append(self.z * length_factor(self.z_unit))
+        return transformation.transform(
+            np.column_stack(columns), coordinate_epoch=coordinate_epoch
+        )
 
     def to_dataframe(self) -> pd.DataFrame:
         """One row per point, with the dogleg severity at its default length."""
@@ -197,6 +301,7 @@ class WellTrajectory:
             z_unit=self.z_unit,
             operations=(*source, note),
             name=self.name,
+            horizontal_uncertainty=self.horizontal_uncertainty,
         )
 
 
@@ -211,21 +316,30 @@ def _georeferenced(
     z_unit: str,
     operations: tuple[str, ...],
     name: str | None,
+    horizontal_uncertainty: HorizontalUncertainty | None = None,
 ) -> WellTrajectory:
-    """Georeference stations with ``method`` and state them in the caller's units."""
+    """Georeference stations with ``method`` and state them in the caller's units.
+
+    With a ``horizontal_uncertainty``, the survey has no azimuths, and every
+    station is placed below the wellhead.
+    """
+    survey = model.stations
+    if horizontal_uncertainty is not None:
+        stations, survey = _below_wellhead(stations), _below_wellhead(survey)
     placement = (
-        lmp.interpolate(stations, model.stations, frame)
+        lmp.interpolate(stations, survey, frame)
         if method is Method.LMP
         else PLACEMENTS[method](stations.offsets, frame)
     )
     z_factor = length_factor(z_unit)
     azimuth = np.degrees(stations.azimuth)
     factors = frame.factors
-    grid = (
-        factors.to_grid_azimuth(azimuth)
-        if factors.conformal
-        else np.full_like(azimuth, np.nan)
-    )
+    if horizontal_uncertainty is not None or not factors.conformal:
+        grid = np.full_like(azimuth, np.nan)
+    else:
+        grid = factors.to_grid_azimuth(azimuth)
+    if horizontal_uncertainty is not None:
+        azimuth = np.full_like(azimuth, np.nan)
     return WellTrajectory(
         crs=frame.crs,
         method=method,
@@ -249,14 +363,24 @@ def _georeferenced(
         local_crs=placement.local_crs,
         operations=(*operations, *placement.operations),
         name=name,
+        pipelines=placement.pipelines,
+        horizontal_uncertainty=horizontal_uncertainty,
     )
+
+
+def _below_wellhead(stations: Stations) -> Stations:
+    offsets = stations.offsets.copy()
+    offsets[:, :2] = 0.0
+    return replace(stations, offsets=offsets)
 
 
 def _model_step(model: MinimumCurvature) -> str:
     return f"minimum curvature over {len(model.stations.md)} survey stations"
 
 
-def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[str, ...]:
+def _describe(
+    frame: LocalFrame, north: NorthReference, z_unit: str, *, azimuths: bool = True
+) -> tuple[str, ...]:
     """Provenance shared by a trajectory and everything interpolated from it."""
     x, y = frame.wellhead
     height = frame.height / length_factor(z_unit)
@@ -266,8 +390,8 @@ def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[st
     ]
     if frame.factors.projected and frame.factors.conformal:
         described.append(
-            f"grid convergence {frame.factors.grid_convergence[0]:.9f} deg and "
-            f"scale factor {frame.factors.scale_factor[0]:.9f} at the wellhead"
+            f"grid convergence {fixed(frame.factors.grid_convergence[0], 9)} deg "
+            f"and scale factor {frame.factors.scale_factor[0]:.9f} at the wellhead"
         )
     elif frame.factors.projected:
         described.append(
@@ -275,9 +399,11 @@ def _describe(frame: LocalFrame, north: NorthReference, z_unit: str) -> tuple[st
             "the wellhead: the projection does not preserve angles, so no grid "
             "azimuths are given"
         )
-    described.append(
-        "azimuths against grid north, turned onto true north by the grid convergence"
-        if north is NorthReference.GRID
-        else "azimuths against true north"
-    )
+    if azimuths:
+        described.append(
+            "azimuths against grid north, turned onto true north by the grid "
+            "convergence"
+            if north is NorthReference.GRID
+            else "azimuths against true north"
+        )
     return tuple(described)

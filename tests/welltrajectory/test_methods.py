@@ -13,13 +13,20 @@ from typing import get_args
 
 import numpy as np
 import pytest
+from pyproj import CRS, Transformer
 
-from geodetic_engine.geodesy import UnsupportedCRSError, projection_factors
+from geodetic_engine.geodesy import (
+    CoordinateOutOfRangeError,
+    TransformationFailedError,
+    UnsupportedCRSError,
+    projection_factors,
+)
 from geodetic_engine.welltrajectory import (
     LocalFrame,
     Method,
     Survey,
     compute_trajectory,
+    length_factor,
 )
 from geodetic_engine.welltrajectory.methods import PLACEMENTS, MethodName
 
@@ -27,6 +34,19 @@ UTM31N = "EPSG:32631"
 ON_CENTRAL_MERIDIAN = (500000.0, 6650000.0)  # 3 E, about 60 N
 OFF_CENTRAL_MERIDIAN = (666000.0, 6660000.0)
 EARTH_RADIUS = 6.39e6  # prime vertical radius near 60 N, good to 0.5 %
+
+
+def _wgs84_in(unit: str) -> str:
+    """WGS 84 with its angles in another unit, given as a WKT ``ANGLEUNIT``."""
+    return (
+        CRS("EPSG:4326")
+        .to_wkt()
+        .replace('ANGLEUNIT["degree",0.0174532925199433]', unit)
+    )
+
+
+IN_RADIANS = _wgs84_in('ANGLEUNIT["radian",1]')
+IN_ARC_SECONDS = _wgs84_in('ANGLEUNIT["arc-second",4.84813681109536E-06]')
 
 
 def test_the_names_editors_offer_are_the_methods() -> None:
@@ -178,6 +198,46 @@ def test_a_geographic_crs_gets_degrees_not_metres() -> None:
         assert latitude - 58.0 == pytest.approx(np.degrees(1000 / 6.36e6), rel=0.01)
 
 
+@pytest.mark.parametrize(
+    "method", [Method.AZIMUTHAL_EQUIDISTANT, Method.ENU, Method.LMP]
+)
+def test_a_geographic_crs_in_radians_gets_radians(method: Method) -> None:
+    survey = Survey([0, 1000, 2000], [0, 30, 60], [45, 45, 45])
+
+    degrees = _xy(survey, (2.0, 60.0), method, crs="EPSG:4326")
+    radians = _xy(survey, tuple(np.radians([2.0, 60.0])), method, crs=IN_RADIANS)
+
+    assert np.degrees(radians) == pytest.approx(degrees, abs=1e-11)
+
+
+def test_a_station_past_a_pole_is_refused_in_a_geographic_crs() -> None:
+    """No conversion to the CRS runs there to hold the values to its range, so
+    they are held to it anyway; no points at all are none past it."""
+    due_north = Survey([0, 1000], [90, 90], [0, 0])
+
+    with pytest.raises(CoordinateOutOfRangeError, match=r"latitude 90\.00795"):
+        compute_trajectory(
+            due_north, (0.0, 89.999), "EPSG:4326", north="TN", method="LMP"
+        )
+
+    short_of_it = compute_trajectory(
+        due_north, (0.0, 89.99), "EPSG:4326", north="TN", method="LMP"
+    )
+    assert len(short_of_it.interpolate([])) == 0
+
+
+@pytest.mark.parametrize("value", [(float("nan"), 58.0), (4.0, float("nan"))])
+def test_a_value_that_is_not_finite_is_refused_in_a_geographic_crs(
+    value: tuple[float, float],
+) -> None:
+    """As the conversion to the CRS refused it, where one runs."""
+    for crs, wellhead in (("EPSG:4326", (4.0, 58.0)), (UTM31N, (500000.0, 6600000.0))):
+        frame = LocalFrame.at(crs, *wellhead, height=0.0)
+
+        with pytest.raises(TransformationFailedError, match="finite"):
+            frame.to_crs([value[0]], [value[1]])
+
+
 def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
     survey = Survey([0, 1000], [0, 30], [0, 0])
 
@@ -188,6 +248,56 @@ def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
     assert trajectory.local_crs is not None
     assert trajectory.local_crs.crs.datum == trajectory.frame.geographic_crs.crs.datum
     assert "Azimuthal Equidistant" in trajectory.local_crs.name
+
+
+@pytest.mark.parametrize(
+    ("crs", "wellhead", "projected"),
+    [
+        (UTM31N, OFF_CENTRAL_MERIDIAN, True),
+        ("EPSG:27572", (600000.0, 2200000.0), True),  # NTF (Paris), in grads
+        ("EPSG:4230", (9.0, 60.0), False),
+        (IN_ARC_SECONDS, (9.0 * 3600, 60.0 * 3600), False),
+        (IN_RADIANS, tuple(np.radians([9.0, 60.0])), False),
+    ],
+    ids=["projected", "grads", "geographic", "arc-seconds", "radians"],
+)
+@pytest.mark.parametrize("method", list(Method))
+def test_the_pipelines_replay_the_placement(
+    method: Method, crs: str, wellhead: tuple[float, float], projected: bool
+) -> None:
+    """Each pipeline reads what the one before it wrote, the first the offsets
+    in metres and the last writing the CRS's own unit, whatever the
+    trajectory's z_unit; a geographic CRS needs no conversion from itself, so
+    states none. In radians they replay with ``radians=True``, as no end of
+    any is in degrees."""
+    if method is Method.GRID_NORTH_LOCAL and not projected:
+        pytest.skip("grid north local needs a projected CRS")
+    survey = Survey([0, 1000, 3000], [0, 40, 80], [0, 60, 90])
+    trajectory = compute_trajectory(
+        survey, wellhead, crs, north="TN", method=method, z_unit="ft"
+    )
+    runs = [Transformer.from_pipeline(text) for text in trajectory.pipelines]
+    radians = crs is IN_RADIANS
+    xy = np.column_stack([trajectory.x, trajectory.y])
+    east, north, down = np.array(
+        [trajectory.east, trajectory.north, trajectory.tvd]
+    ) * length_factor(trajectory.z_unit)
+
+    if method is Method.AZIMUTHAL_EQUIDISTANT:
+        assert len(runs) == 1
+        replayed = np.column_stack(runs[0].transform(east, north, radians=radians))
+    elif method is Method.ENU:
+        assert len(runs) == 1 + projected
+        replayed = np.column_stack(
+            runs[0].transform(east, north, -down, radians=radians)[:2]
+        )
+        if projected:
+            replayed = np.column_stack(runs[1].transform(*replayed.T))
+    else:
+        assert len(runs) == int(projected and method is Method.LMP)
+        replayed = xy
+    assert replayed == pytest.approx(xy, abs=1e-9)
+    assert "converted from ED50 to ED50" not in trajectory.operations
 
 
 @pytest.mark.parametrize(

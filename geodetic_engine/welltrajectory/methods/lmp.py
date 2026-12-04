@@ -28,6 +28,7 @@ from geodetic_engine.welltrajectory.methods.base import (
     FloatArray,
     LocalFrame,
     Placement,
+    from_geographic,
 )
 from geodetic_engine.welltrajectory.minimum_curvature import Stations
 
@@ -95,12 +96,11 @@ def _radii(
 def _placement(
     longitude: FloatArray, latitude: FloatArray, frame: LocalFrame
 ) -> Placement:
-    return Placement(
-        xy=frame.to_crs(np.degrees(longitude), np.degrees(latitude)).reshape(-1, 2),
+    return from_geographic(
+        frame.geographic(np.degrees(longitude), np.degrees(latitude)),
+        frame,
         operations=(
             "integrated offsets over "
             f"{frame.geographic_crs.name}'s ellipsoid at each step's elevation",
-            f"converted from {frame.geographic_crs.name} to "
-            f"{frame.horizontal_crs.name}",
         ),
     )
