@@ -54,6 +54,22 @@ on_etrf2000 = catalog.crs(authority="EPSG", datum="ETRF2000", kind="geographic_2
 [str(entry) for entry in on_etrf2000]
 ```
 
+Use `base_crs` to match a specific registered CRS rather than a datum. Pass
+one or more authority codes, exact names or aliases, or OSDU CRS record IDs:
+
+```{code-cell} python
+[str(entry) for entry in catalog.crs(
+    code=("EPSG:25832", "EPSG:32632"), base_crs="EPSG:4258"
+)]
+```
+
+The filter follows one link. A projected CRS uses its geodetic base, a
+derived projected CRS uses its immediate projected base, and a bound CRS
+uses the source CRS it wraps, not its transformation's hub. CRSs with no
+registered base do not match. If a supplied reference names no CRS in the
+active catalog, the filter raises
+{class}`~geodetic_engine.catalog.InvalidFilterError`.
+
 ## By kind
 
 Every entry has a {class}`~geodetic_engine.catalog.CrsKind`, and `kind` takes
@@ -119,6 +135,32 @@ print(len(published), "CRSs have an OSDU record id:", Counter(e.auth_name for e 
 catalog.crs(code="EPSG:23031").one().osdu_ids
 ```
 
+An OSDU record ID can also be given to `code` to find the entry that lists
+it. See {ref}`catalog-record-ids` for accepted forms and error behavior.
+
+### Bound CRSs or WGS 84
+
+`bound=True` selects CRSs that carry a transformation. `based_on_wgs84=True`
+selects `EPSG:4326` and projected CRSs whose direct base is `EPSG:4326`.
+For a bound CRS, it checks the wrapped source, not the transformation hub.
+A CRS with the same datum or a similar name is not a substitute for that
+registered identity.
+
+Set both flags to `True` to match either condition in one listing.
+Use `kind="projected"` for projected CRSs, or `kind="geographic_2d"` for
+bound geographic 2D CRSs together with `EPSG:4326`.
+
+```{code-cell} python
+[str(entry) for entry in catalog.crs(
+    kind="projected", bound=True, based_on_wgs84=True,
+    name="UTM zone 32N", limit=5,
+)]
+```
+
+Other filters narrow the results, and the engine orders and pages the
+union once. Other flag combinations narrow as usual. For example,
+`bound=False, based_on_wgs84=True` selects only the unbound WGS 84 matches.
+
 ## By unit, coordinate system and projection
 
 `unit` matches a CRS with any axis in that unit, and `coordinate_system_kind`
@@ -131,6 +173,28 @@ feet = catalog.crs(
 print(len(feet), "CRSs in US survey feet on a Lambert Conic Conformal projection")
 feet.to_dataframe()[["authority_code", "name", "axis_units"]].head()
 ```
+
+Use `horizontal_unit` or `vertical_unit` to require a matching axis of a
+particular role. Giving both requires a match in each role:
+
+```{code-cell} python
+[str(entry) for entry in catalog.crs(
+    code=("EPSG:4326", "EPSG:4979"),
+    horizontal_unit="EPSG:9122", vertical_unit="metre",
+)]
+```
+
+Compass axes, including those pointing along a polar meridian, are
+horizontal. Up and down axes, including ellipsoidal height and depth,
+are vertical. Geocentric, temporal, grid-index and ambiguous axes count
+toward neither role. Compound CRSs use their component axes, and a
+vertical-only CRS cannot match `horizontal_unit`.
+
+All three unit filters accept supported local OSDU UnitOfMeasure IDs,
+such as `osdu:reference-data--UnitOfMeasure:ftUS:` and
+`osdu:reference-data--UnitOfMeasure:dega:`. `ftUS` means `EPSG:9003`,
+not international foot. `dega` matches decimal degree `EPSG:9102` and
+`EPSG:9122`; an explicit EPSG code still matches only that identity.
 
 ```{code-cell} python
 [str(e) for e in catalog.crs(authority="EPSG", coordinate_system_kind="spherical")]

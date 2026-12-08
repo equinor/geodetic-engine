@@ -7,9 +7,9 @@ kernelspec:
 
 # Filters
 
-Every listing function takes keyword arguments only. Every filter given must
-hold, so filters combine by narrowing. The same filter means the same thing in
-every listing.
+Every listing function takes keyword arguments only. Filters combine by
+narrowing, except that `bound=True` and `based_on_wgs84=True` together match
+either condition in {func}`~geodetic_engine.catalog.crs`.
 
 ## Shared filters
 
@@ -42,9 +42,10 @@ from geodetic_engine import catalog
 ```
 
 Reference filters (`datum`, `unit`, `ellipsoid`, `prime_meridian`, `method`,
-`member_of`, `source_crs`, `target_crs`, `parameter`, `operation`) name another
-object: by code, by entry, or by a name or alias matched exactly but for case.
-A name may match several objects; any of them qualifies:
+`member_of`, `source_crs`, `target_crs`, `base_crs`, `horizontal_unit`,
+`vertical_unit`, `parameter`, `operation`) name another object: by code, by
+entry, or by a name or alias matched exactly but for case. A name may
+match several objects; any of them qualifies:
 
 ```{code-cell} python
 same = [
@@ -62,6 +63,27 @@ This catches the commonest slip, a CRS code given as a datum:
 
 catalog.crs(datum="EPSG:4326")
 ```
+
+(catalog-record-ids)=
+## OSDU record IDs
+
+The `code` filter of {func}`~geodetic_engine.catalog.crs` accepts the CRS
+record IDs exposed by `osdu_ids`. It matches the full registered identifier,
+including its record type, not a code extracted from the ID. Lookup uses
+the active local catalog and does not contact OSDU Storage.
+
+Pass the unqualified identifier as emitted, or prefix it with a partition
+such as `osdu:`. Both a trailing `:` and a trailing numeric version such as
+`:17` are accepted. The catalog first tries the identifier verbatim without
+the partition, then retries without the suffix. This does not select a
+historical version: only the local catalog's definition is available.
+
+A malformed ID or one for the wrong type raises
+{class}`~geodetic_engine.catalog.InvalidFilterError`. A well-formed ID
+absent from the local catalog matches nothing in `code`, but raises
+`InvalidFilterError` when used as a `base_crs` reference. The three
+CRS unit filters accept supported local `UnitOfMeasure` IDs with the same
+partition and suffix syntax and raise `InvalidFilterError` for unknown IDs.
 
 ## Kinds
 

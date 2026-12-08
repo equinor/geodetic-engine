@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import math
 import re
+import shutil
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 from typing import Any
 
 import pyproj
 import pytest
 from pyproj.aoi import AreaOfInterest
+from pyproj.crs import BoundCRS, CoordinateOperation
 from pyproj.database import query_crs_info
 
 from geodetic_engine import catalog
@@ -19,6 +24,7 @@ from geodetic_engine.catalog import (
     UnknownAuthorityError,
 )
 from geodetic_engine.geodesy import CoordinateReferenceSystem
+from tests.support import installed_proj_db
 
 
 def _codes(listing: catalog.Listing[Any]) -> set[str]:
@@ -114,6 +120,57 @@ def test_datum_refuses_an_unknown_name() -> None:
         catalog.crs(datum="Not a datum")
 
 
+@pytest.mark.parametrize("base", ["EPSG:4258", "ETRS89", "EUREF89"])
+def test_base_crs_is_the_registered_crs_not_just_the_datum(base: str) -> None:
+    candidates = ("EPSG:4258", "EPSG:25832", "EPSG:32632")
+    assert _codes(catalog.crs(code=candidates, base_crs=base)) == {"EPSG:25832"}
+    assert not catalog.crs(code="EPSG:25832", base_crs="EPSG:4937")
+
+
+def test_base_alternatives_combine_with_other_filters_before_paging() -> None:
+    found = catalog.crs(
+        authority="EPSG",
+        code=(4326, 25832, 32632),
+        base_crs=iter(("EPSG:4258", "EPSG:4326")),
+        name="UTM",
+        limit=1,
+        offset=1,
+    )
+    assert found.one().authority_code == "EPSG:32632"
+    assert found.filters["base_crs"] == ["EPSG:4258", "EPSG:4326"]
+    with pytest.raises(InvalidFilterError, match="base CRS"):
+        catalog.crs(base_crs="EPSG:999999999")
+
+
+def test_derived_projected_crs_matches_only_its_immediate_base(tmp_path: Path) -> None:
+    database = tmp_path / "proj.db"
+    shutil.copyfile(installed_proj_db(), database)
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            """
+            INSERT INTO derived_projected_crs (
+                auth_name, code, name, coordinate_system_auth_name,
+                coordinate_system_code, base_crs_auth_name, base_crs_code,
+                conversion_auth_name, conversion_code, deprecated
+            )
+            SELECT 'TEST', 'derived', 'Example derived projected CRS',
+                coordinate_system_auth_name, coordinate_system_code,
+                auth_name, code, conversion_auth_name, conversion_code, 0
+            FROM projected_crs WHERE auth_name = 'EPSG' AND code = 32632
+            """
+        )
+    previous = pyproj.datadir.get_data_dir()
+    pyproj.datadir.set_data_dir(str(tmp_path))
+    try:
+        assert catalog.crs(code="TEST:derived", base_crs="EPSG:32632").one().kind == (
+            CrsKind.DERIVED_PROJECTED
+        )
+        assert not catalog.crs(code="TEST:derived", base_crs="EPSG:4326")
+        assert not catalog.crs(code="TEST:derived", based_on_wgs84=True)
+    finally:
+        pyproj.datadir.set_data_dir(previous)
+
+
 def test_a_compound_crs_reports_both_datums_and_every_axis_unit() -> None:
     entry = catalog.crs(code="EPSG:9518").one()
     assert [d.authority_code for d in entry.datums] == ["EPSG:6326", "EPSG:1027"]
@@ -153,6 +210,103 @@ def test_unit_filter_finds_crss_in_us_survey_feet() -> None:
         any(u.authority_code == "EPSG:9003" for u in entry.axis_units)
         for entry in found
     )
+
+
+def test_axes_match_by_role_before_paging() -> None:
+    codes = ("EPSG:4326", "EPSG:4979", "EPSG:5715", "EPSG:9518")
+    assert _codes(catalog.crs(code=codes, horizontal_unit="EPSG:9122")) == {
+        "EPSG:4326",
+        "EPSG:4979",
+        "EPSG:9518",
+    }
+    assert _codes(catalog.crs(code=codes, vertical_unit="metre")) == {
+        "EPSG:4979",
+        "EPSG:5715",
+        "EPSG:9518",
+    }
+    page = catalog.crs(
+        code=codes,
+        horizontal_unit="EPSG:9122",
+        vertical_unit="metre",
+        offset=1,
+        limit=1,
+    )
+    assert page.one().authority_code == "EPSG:9518"
+
+
+def test_horizontal_units_include_polar_axes_but_not_geocentric_axes() -> None:
+    codes = ("EPSG:3031", "EPSG:4978", "EPSG:5715")
+    assert _codes(catalog.crs(code=codes, horizontal_unit="metre")) == {"EPSG:3031"}
+    assert _codes(catalog.crs(code=codes, vertical_unit="metre")) == {"EPSG:5715"}
+    assert _codes(catalog.crs(code=codes, unit="metre")) == set(codes)
+
+
+def test_osdu_unit_filters_match_registered_unit_identities() -> None:
+    survey_foot = "osdu:reference-data--UnitOfMeasure:ftUS:"
+    expected = _codes(catalog.crs(unit="EPSG:9003"))
+    assert "EPSG:2263" in expected
+    assert "EPSG:2223" not in expected
+    assert _codes(catalog.crs(unit=survey_foot)) == expected
+    assert _codes(catalog.crs(horizontal_unit=survey_foot, code=(2263, 2223))) == {
+        "EPSG:2263"
+    }
+    assert catalog.crs(
+        code="EPSG:4979",
+        horizontal_unit="reference-data--UnitOfMeasure:dega",
+        vertical_unit="another:reference-data--UnitOfMeasure:m:17",
+    )
+
+
+@pytest.mark.parametrize("role", ["unit", "horizontal_unit", "vertical_unit"])
+def test_unknown_osdu_unit_ids_are_refused(role: str) -> None:
+    with pytest.raises(InvalidFilterError, match="not-a-unit"):
+        catalog.crs(**{role: "osdu:reference-data--UnitOfMeasure:not-a-unit:"})
+
+
+def test_based_on_wgs84_uses_registered_identity() -> None:
+    wgs84 = {"EPSG:32632", "EPSG:4326"}
+    other = {"EPSG:25832", "EPSG:4979", "IGNF:UTM32W84", "OGC:CRS84"}
+    codes = wgs84 | other
+    assert _codes(catalog.crs(code=codes, based_on_wgs84=True)) == wgs84
+    assert _codes(catalog.crs(code=codes, based_on_wgs84=False)) == other
+
+
+def test_based_on_wgs84_can_match_a_bound_source_with_a_different_hub(
+    tmp_path: Path,
+) -> None:
+    database = tmp_path / "proj.db"
+    shutil.copyfile(installed_proj_db(), database)
+    target = pyproj.CRS.from_epsg(6990)
+    operation = CoordinateOperation.from_epsg(9189)
+
+    def bound_wkt(code: int) -> str:
+        return BoundCRS(pyproj.CRS.from_epsg(code), target, operation).to_wkt()
+
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute(
+            "INSERT INTO projected_crs (auth_name, code, name, text_definition, "
+            "deprecated) VALUES ('TEST', 'bound-grid', 'Bound WGS 84 grid', ?, 0)",
+            (bound_wkt(32632),),
+        )
+        connection.execute(
+            "INSERT INTO geodetic_crs (auth_name, code, name, text_definition, "
+            "type, deprecated) VALUES ('TEST', 'bound-geog', 'Bound WGS 84', "
+            "?, 'geographic 2D', 0)",
+            (bound_wkt(4326),),
+        )
+
+    previous = pyproj.datadir.get_data_dir()
+    pyproj.datadir.set_data_dir(str(tmp_path))
+    try:
+        found = catalog.crs(authority="TEST", based_on_wgs84=True)
+        assert _codes(found) == {"TEST:bound-geog", "TEST:bound-grid"}
+        assert all(entry.bound for entry in found)
+        assert (
+            catalog.crs(authority="TEST", bound=True, based_on_wgs84=True).to_list()
+            == found.to_list()
+        )
+    finally:
+        pyproj.datadir.set_data_dir(previous)
 
 
 def test_coordinate_system_kind_filter() -> None:

@@ -20,7 +20,16 @@ from numpy.typing import NDArray
 from pyproj.aoi import AreaOfInterest, BBox
 from pyproj.aoi import AreaOfUse as PyprojAreaOfUse
 
-from geodetic_engine._referencing.database import DatabaseIdentity
+from geodetic_engine._referencing.database import DatabaseIdentity, identified_object
+from geodetic_engine._referencing.osdu_id import (
+    SCHEME as OSDU_SCHEME,
+)
+from geodetic_engine._referencing.osdu_id import (
+    UNIT_ENTITY,
+    OsduId,
+    parse_osdu_id,
+    parse_unit_id,
+)
 from geodetic_engine.catalog import _registry
 from geodetic_engine.catalog._entry import ObjectRef, RegistryEntry
 from geodetic_engine.catalog.errors import InvalidFilterError, UnknownAuthorityError
@@ -55,6 +64,18 @@ type Reference = str | int | ObjectRef | RegistryEntry
 type Bounds = tuple[float, float, float, float]
 # (auth_name case folded, code): authorities are matched without case.
 type Folded = tuple[str, str]
+
+_OSDU_UNITS = {
+    "m": ("9001",),
+    "km": ("9036",),
+    "cm": ("1033",),
+    "mm": ("1025",),
+    "ft": ("9002",),
+    "ftUS": ("9003",),
+    "rad": ("9101",),
+    "dega": ("9102", "9122"),
+    "gon": ("9106",),
+}
 
 
 def given[T](value: T) -> T:
@@ -126,21 +147,57 @@ def authority_code(value: str, databases: DatabaseIdentity) -> Folded | None:
     return folded(auth.strip(), code.strip())
 
 
+def _osdu_record(value: str, entity: str | None) -> OsduId | None:
+    if entity is None:
+        return None
+    text = value.strip()
+    if not text.startswith("reference-data--") and ":reference-data--" not in text:
+        return None
+    record = parse_unit_id(text) if entity == UNIT_ENTITY else parse_osdu_id(text)
+    if record is None or record.entity != entity or not record.record_id.strip(":"):
+        raise InvalidFilterError(f"{value!r} is not an OSDU {entity} record ID")
+    return record
+
+
+def _recorded_osdu_id(record: OsduId) -> tuple[Folded, str] | None:
+    for identifier in record.candidates():
+        found = identified_object(OSDU_SCHEME, identifier)
+        if found is not None:
+            matches = found.is_crs if record.is_crs else found.is_operation
+            if not matches:
+                raise InvalidFilterError(
+                    f"{record.identifier!r} is not registered as a {record.described}"
+                )
+            return folded(found.auth_name, found.code), identifier
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class Codes:
-    """The ``code`` filter: full authority codes, and bare codes."""
+    """The ``code`` filter: authority codes, bare codes and OSDU records."""
 
     full: frozenset[Folded]
     bare: frozenset[str]
+    osdu: frozenset[tuple[Folded, str]]
 
-    def admits(self, auth_name: str, code: str) -> bool:
-        return code in self.bare or folded(auth_name, code) in self.full
+    def admits(self, auth_name: str, code: str, osdu_ids: tuple[str, ...] = ()) -> bool:
+        key = folded(auth_name, code)
+        return (
+            code in self.bare
+            or key in self.full
+            or (
+                bool(self.osdu)
+                and any((key, identifier) in self.osdu for identifier in osdu_ids)
+            )
+        )
 
 
 def codes(
     value: ReferenceFilter | None,
     databases: DatabaseIdentity,
     allowed: tuple[str, ...] | None,
+    *,
+    osdu_entity: str | None = None,
 ) -> Codes | None:
     """The ``code`` filter, checked against the ``authority`` filter."""
     if value is None:
@@ -150,6 +207,7 @@ def codes(
         raise InvalidFilterError("code is empty")
     full: set[Folded] = set()
     bare: set[str] = set()
+    osdu: set[tuple[Folded, str]] = set()
     for item in items:
         if isinstance(item, (ObjectRef, RegistryEntry)):
             full.add(folded(item.auth_name, item.code))
@@ -158,6 +216,10 @@ def codes(
         elif isinstance(item, int):
             bare.add(str(item))
         elif isinstance(item, str) and item.strip():
+            if (record := _osdu_record(item, osdu_entity)) is not None:
+                if (recorded := _recorded_osdu_id(record)) is not None:
+                    osdu.add(recorded)
+                continue
             parsed = authority_code(item, databases)
             if parsed is None and ":" in item:
                 raise InvalidFilterError(
@@ -171,12 +233,13 @@ def codes(
             raise InvalidFilterError(f"{item!r} is not a code")
     if allowed is not None:
         permitted = {name.casefold() for name in allowed}
-        outside = sorted(f"{a}:{c}" for a, c in full if a not in permitted)
+        qualified = full | {key for key, _ in osdu}
+        outside = sorted(f"{a}:{c}" for a, c in qualified if a not in permitted)
         if outside:
             raise InvalidFilterError(
                 f"code {', '.join(outside)} is outside authority {', '.join(allowed)}"
             )
-    return Codes(full=frozenset(full), bare=frozenset(bare))
+    return Codes(frozenset(full), frozenset(bare), frozenset(osdu))
 
 
 @lru_cache(maxsize=16)
@@ -200,6 +263,8 @@ def references(
     what: str,
     known: Mapping[Folded, tuple[str, ...]],
     databases: DatabaseIdentity,
+    *,
+    osdu_entity: str | None = None,
 ) -> frozenset[Folded] | None:
     """The objects a reference filter names, each checked to exist.
 
@@ -226,8 +291,19 @@ def references(
             bare = str(item).strip()
             matches = {key for key in known if key[1] == bare}
         elif isinstance(item, str) and item.strip():
-            parsed = authority_code(item, databases)
-            if parsed is not None:
+            if (record := _osdu_record(item, osdu_entity)) is not None:
+                if record.entity == UNIT_ENTITY:
+                    matches = set()
+                    for candidate in record.candidates():
+                        symbol = candidate.removeprefix(f"{UNIT_ENTITY}:")
+                        if symbol in _OSDU_UNITS:
+                            matches = {folded("EPSG", c) for c in _OSDU_UNITS[symbol]}
+                            break
+                else:
+                    resolved = _recorded_osdu_id(record)
+                    matches = set() if resolved is None else {resolved[0]}
+                matches &= known.keys()
+            elif (parsed := authority_code(item, databases)) is not None:
                 matches = {parsed} & known.keys()
             else:
                 wanted = item.strip().casefold()
@@ -614,7 +690,14 @@ def passing[E](
     if codes is not None:
         index = _by_code(entries, databases)
         keys: tuple[Folded | str, ...] = (*codes.full, *codes.bare)
-        masks.append(_marked(count, [p for key in keys for p in index.get(key, ())]))
+        code_positions = [p for key in keys for p in index.get(key, ())]
+        code_positions.extend(
+            p
+            for key, identifier in codes.osdu
+            for p in index.get(key, ())
+            if identifier in getattr(found[p], "osdu_ids", ())
+        )
+        masks.append(_marked(count, code_positions))
     keep = np.logical_and.reduce(masks) if masks else None
     if isinstance(name, str):
         texts, needle = _names(entries, databases), name.strip().casefold()
