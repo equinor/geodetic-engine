@@ -450,6 +450,7 @@ def _effects(databases: DatabaseIdentity) -> Mapping[Key, _Effect]:
         if _kind(row) is OperationKind.TRANSFORMATION
     }
     found = dict(atomic)
+    # No step is itself a chain: proj.db refuses one, so one level is complete.
     for key, chain in steps(databases).items():
         effects = {atomic[step] for step in chain if step in atomic}
         if _Effect.MIXED in effects or len(effects) > 1:
