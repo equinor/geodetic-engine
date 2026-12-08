@@ -214,8 +214,10 @@ def test_publication_on_windows_does_not_sync_the_directory(
         return real_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(writer_module, "_WINDOWS", True)
-    monkeypatch.setattr(os, "open", no_directories)
     with ProjDbWriter(config) as writer:
+        # Only once the lock is held: filelock's Unix lock may open the
+        # directory to probe it, which its Windows lock does not.
+        monkeypatch.setattr(os, "open", no_directories)
         writer.insert("scope", [_SCOPE_ROW])
         writer.commit()
     assert _scopes(config.output_db) == {("Example", "1")}
