@@ -590,8 +590,8 @@ def crs(
             base is ``EPSG:4326``, False for other CRSs, None for either. For a
             bound CRS, this tests the wrapped source, not its transformation
             hub. With both this and ``bound`` set to True, a CRS qualifies
-            if it is based on WGS 84 or bound to ``EPSG:4326``; a CRS bound
-            to any other hub does not.
+            if it is based on WGS 84 or bound to ``EPSG:4326``; a CRS that
+            is not based on WGS 84 and is bound to any other hub does not.
         deprecated: False (default) leaves deprecated CRSs out, True lists
             only them, None lists both.
         limit: At most this many entries.

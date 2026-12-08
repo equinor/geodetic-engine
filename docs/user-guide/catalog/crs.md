@@ -158,8 +158,9 @@ substitute for that registered identity.
 
 Set both `bound` and `based_on_wgs84` to `True` to list, in one listing, the
 CRSs bound to WGS 84 and those based on WGS 84. A bound CRS qualifies when
-its hub is `EPSG:4326` or its wrapped source is based on WGS 84; a CRS bound
-to any other hub, such as ETRS89, does not.
+its hub is `EPSG:4326` or its wrapped source is based on WGS 84; a CRS that
+is not based on WGS 84 and is bound to any other hub, such as ETRS89, does
+not.
 Use `kind="projected"` for projected CRSs, or `kind="geographic_2d"` for
 bound geographic 2D CRSs together with `EPSG:4326`.
 
