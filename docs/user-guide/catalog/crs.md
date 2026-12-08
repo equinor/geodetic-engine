@@ -207,8 +207,9 @@ vertical-only CRS cannot match `horizontal_unit`.
 Most geographic CRSs state their axes in `EPSG:9122`, "degree (supplier to
 define representation)", rather than `EPSG:9102`, "degree"; the two differ
 only in how a supplier represents the value. So the name `degree` matches
-both, and so does each unit's full name for itself alone. A code matches
-only that unit: `EPSG:9102` does not find `EPSG:4326`.
+both units, while the full name `degree (supplier to define representation)`
+matches only `EPSG:9122`. A code matches only that unit: `EPSG:9102` does
+not find `EPSG:4326`.
 
 ```{code-cell} python
 [str(entry) for entry in catalog.crs(
