@@ -204,10 +204,15 @@ toward neither role. Compound CRSs use their component axes, and a
 vertical-only CRS cannot match `horizontal_unit`.
 
 All three unit filters accept supported local OSDU UnitOfMeasure IDs,
-such as `osdu:reference-data--UnitOfMeasure:ftUS:` and
-`osdu:reference-data--UnitOfMeasure:dega:`. `ftUS` means `EPSG:9003`,
-not international foot. `dega` matches decimal degree `EPSG:9102` and
-`EPSG:9122`; an explicit EPSG code still matches only that identity.
+such as `osdu:reference-data--UnitOfMeasure:ft%5BUS%5D:` and
+`osdu:reference-data--UnitOfMeasure:dega:`. The symbol is URL-decoded, as
+OSDU encodes Energistics symbols in its IDs: `ft%5BUS%5D` is `ft[US]`, the
+US survey foot `EPSG:9003`, not the international foot, and `ftUS` is
+accepted for it too. `dega` matches decimal degree `EPSG:9102` and
+`EPSG:9122`, and `gon` matches the grad `EPSG:9105` as well as the
+deprecated `EPSG:9106`. An explicit EPSG code still matches only that
+identity. Every unit ID the official OSDU CRS catalogue uses for an axis is
+supported, including `ft%5BSe%5D`, `ft%5BGC%5D` and `link%5BCla%5D`.
 
 ```{code-cell} python
 [str(e) for e in catalog.crs(authority="EPSG", coordinate_system_kind="spherical")]

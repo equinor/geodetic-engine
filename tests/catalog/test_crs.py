@@ -254,6 +254,9 @@ def test_osdu_unit_filters_match_registered_unit_identities() -> None:
         horizontal_unit="reference-data--UnitOfMeasure:dega",
         vertical_unit="another:reference-data--UnitOfMeasure:m:17",
     )
+    grad = _codes(catalog.crs(unit="EPSG:9105"))
+    assert "EPSG:4807" in grad
+    assert _codes(catalog.crs(unit="osdu:reference-data--UnitOfMeasure:gon:")) == grad
 
 
 @pytest.mark.parametrize("role", ["unit", "horizontal_unit", "vertical_unit"])

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from collections import defaultdict
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -246,6 +247,26 @@ def test_a_bound_crs_names_the_crs_it_wraps_however_it_is_given() -> None:
 def test_the_export_of_an_osdu_listing_validates(listing_validator: Any) -> None:
     document = catalog.crs(authority="OSDU").to_json_dict(include_definitions=True)
     listing_validator.validate(document)
+
+
+def test_every_axis_unit_the_catalogue_states_finds_its_crss() -> None:
+    document = json.loads(CATALOG.read_text(encoding="utf-8"))
+    stated: dict[str, set[str]] = defaultdict(set)
+    for record in document["ReferenceData"]:
+        data = record["data"]
+        if "--CoordinateReferenceSystem:" not in record["id"]:
+            continue
+        if data.get("CodeSpace") != "EPSG":
+            continue
+        for role, unit_id in (data.get("CoordinateSystem") or {}).items():
+            if role in ("HorizontalAxisUnitID", "VerticalAxisUnitID"):
+                stated[unit_id].add(f"EPSG:{data['Code']}")
+    assert any(":ft%5BUS%5D:" in unit_id for unit_id in stated)
+    for unit_id, codes in stated.items():
+        known = {e.authority_code for e in catalog.crs(code=codes, deprecated=None)}
+        assert known, unit_id
+        found = catalog.crs(code=codes, deprecated=None, unit=unit_id)
+        assert {e.authority_code for e in found} == known, unit_id
 
 
 def test_a_stock_database_records_no_osdu_ids() -> None:

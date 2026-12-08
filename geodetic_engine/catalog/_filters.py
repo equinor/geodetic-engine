@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any, NamedTuple, cast
+from urllib.parse import unquote
 
 import numpy as np
 from numpy.typing import NDArray
@@ -65,20 +66,27 @@ type Bounds = tuple[float, float, float, float]
 # (auth_name case folded, code): authorities are matched without case.
 type Folded = tuple[str, str]
 
-# OSDU UnitOfMeasure record codes (Energistics UOM symbols), mapped by hand to
-# the EPSG units they denote: "dega" to both EPSG degree units, "ftUS" to the
-# US survey foot, not the international foot. A symbol not listed resolves to
-# nothing, so a unit filter naming it raises InvalidFilterError.
+# OSDU UnitOfMeasure record codes (Energistics UOM symbols, decoded from the
+# record ID, so "ft%5BUS%5D" reads as "ft[US]"), mapped by hand to the EPSG
+# units they denote. The official OSDU CRS catalogue states each symbol it
+# uses for an axis on EPSG CRSs with these units. "dega" maps to both EPSG
+# degree units, and "gon" to EPSG's grad as well as its deprecated gon, which
+# no CRS uses. "ftUS" is kept as an alias of "ft[US]". A symbol not listed
+# resolves to nothing, so a unit filter naming it raises InvalidFilterError.
 _OSDU_UNITS = {
     "m": ("9001",),
     "km": ("9036",),
     "cm": ("1033",),
     "mm": ("1025",),
     "ft": ("9002",),
+    "ft[US]": ("9003",),
     "ftUS": ("9003",),
+    "ft[Se]": ("9041",),
+    "ft[GC]": ("9094",),
+    "link[Cla]": ("9039",),
     "rad": ("9101",),
     "dega": ("9102", "9122"),
-    "gon": ("9106",),
+    "gon": ("9105", "9106"),
 }
 
 
@@ -299,7 +307,7 @@ def references(
                 if record.entity == UNIT_ENTITY:
                     matches = set()
                     for candidate in record.candidates():
-                        symbol = candidate.removeprefix(f"{UNIT_ENTITY}:")
+                        symbol = unquote(candidate.removeprefix(f"{UNIT_ENTITY}:"))
                         if symbol in _OSDU_UNITS:
                             matches = {folded("EPSG", c) for c in _OSDU_UNITS[symbol]}
                             break
