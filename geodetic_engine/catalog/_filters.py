@@ -65,6 +65,10 @@ type Bounds = tuple[float, float, float, float]
 # (auth_name case folded, code): authorities are matched without case.
 type Folded = tuple[str, str]
 
+# OSDU UnitOfMeasure record codes (Energistics UOM symbols), mapped by hand to
+# the EPSG units they denote: "dega" to both EPSG degree units, "ftUS" to the
+# US survey foot, not the international foot. A symbol not listed resolves to
+# nothing, so a unit filter naming it raises InvalidFilterError.
 _OSDU_UNITS = {
     "m": ("9001",),
     "km": ("9036",),
