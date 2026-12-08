@@ -3,6 +3,36 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.4.2 - 2026-12-08
+
+### Fixed
+
+- Catalog unit filters given the name `degree` now also match
+  `EPSG:9122`, the degree most geographic CRSs state, so
+  `horizontal_unit="degree"` finds `EPSG:4326`. Codes still match exactly
+  (#66).
+- Several CRSs given to `catalog.operations(source_crs=..., target_crs=...)`
+  are echoed in `filters` by authority code, as a single one is, instead of
+  as Python reprs. The listing schema states the type of these filters
+  (#66).
+- A paging `offset` (plus `limit`) above `sys.maxsize` raises
+  `InvalidFilterError` when the listing is asked for, instead of a bare
+  `ValueError` when it is first read (#66).
+
+## 0.4.1 - 2026-12-08
+
+### Added
+
+- Catalog CRS filters for the registered base CRS, the hub a bound CRS is
+  bound to (`hub_crs`), horizontal and vertical axis units, and WGS 84
+  identity via `based_on_wgs84`. Set both `bound` and `based_on_wgs84` to
+  `True` to list CRSs bound to WGS 84 or based on WGS 84 together. Catalog
+  operation listings can filter for vertical-only or nonvertical
+  operations (#64).
+- Catalog CRS and operation code filters accept OSDU record IDs, and CRS
+  unit filters accept supported OSDU UnitOfMeasure IDs. All lookups are
+  local (#64).
+
 ## 0.4.0 - 2026-12-04
 
 ### Added

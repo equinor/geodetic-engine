@@ -6,6 +6,7 @@ import inspect
 import json
 import os
 import re
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -79,6 +80,26 @@ def test_limit_and_offset_page_through_the_filtered_entries() -> None:
 def test_malformed_paging_is_refused(limit: object, offset: object) -> None:
     with pytest.raises(InvalidFilterError):
         catalog.crs(limit=limit, offset=offset)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("kind", "paging"),
+    [
+        ("crs", {"offset": 2**63 - 1, "limit": 1}),
+        ("operations", {"offset": 2**63}),
+        ("datums", {"offset": 1, "limit": sys.maxsize}),
+    ],
+)
+def test_paging_past_what_can_be_sliced_is_refused_at_the_call(
+    kind: str, paging: dict[str, int]
+) -> None:
+    with pytest.raises(InvalidFilterError, match=str(sys.maxsize)):
+        getattr(catalog, kind)(**paging)
+
+
+def test_an_offset_past_the_entries_gives_an_empty_listing() -> None:
+    assert not catalog.crs(offset=sys.maxsize)
+    assert catalog.operations(offset=sys.maxsize - 1, limit=1).to_list() == []
 
 
 def test_one_and_first() -> None:
@@ -345,13 +366,18 @@ _EVERY_FILTER: dict[str, dict[str, Any]] = {
         "code": 4326,
         "kind": "projected",
         "datum": "EPSG:6258",
+        "base_crs": "EPSG:4258",
+        "hub_crs": "EPSG:4326",
         "unit": "metre",
+        "horizontal_unit": "metre",
+        "vertical_unit": "metre",
         "coordinate_system_kind": "Cartesian",
         "projection_method": "x",
         "area_of_interest": _AREA,
         "contains": True,
         "area_name": "x",
         "bound": False,
+        "based_on_wgs84": True,
         "deprecated": None,
         "limit": 1,
         "offset": 1,
@@ -361,6 +387,7 @@ _EVERY_FILTER: dict[str, dict[str, Any]] = {
         "name": "x",
         "code": 1612,
         "kind": "transformation",
+        "vertical": False,
         "source_crs": "EPSG:4230",
         "target_crs": "EPSG:4326",
         "either_direction": True,

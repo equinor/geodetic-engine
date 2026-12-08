@@ -69,6 +69,24 @@ def test_an_unknown_crs_is_refused() -> None:
         catalog.operations(source_crs="EPSG:999999999")
 
 
+def test_each_crs_of_several_is_echoed_by_its_code(listing_validator: Any) -> None:
+    ed50, wgs84 = (
+        CoordinateReferenceSystem.from_user_input(code)
+        for code in ("EPSG:4230", "EPSG:4326")
+    )
+    alone = catalog.operations(source_crs=[ed50], target_crs=iter([wgs84]))
+    assert alone.filters["source_crs"] == ["EPSG:4230"]
+    assert alone.filters["target_crs"] == ["EPSG:4326"]
+    both = catalog.operations(
+        source_crs=(ed50, wgs84), target_crs=[wgs84, ed50], limit=1
+    )
+    assert both.filters["source_crs"] == ["EPSG:4230", "EPSG:4326"]
+    listing_validator.validate(both.to_json_dict())
+    exported = both.to_json_dict()
+    exported["filters"]["source_crs"] = [{"crs": "EPSG:4230"}]
+    assert not listing_validator.is_valid(exported)
+
+
 def test_lists_deprecated_operations_proj_never_offers() -> None:
     deprecated = catalog.operations(authority="EPSG", deprecated=True, limit=20)
     assert deprecated
@@ -119,6 +137,38 @@ def test_kinds() -> None:
     assert len(chain.steps) == 2
     found = catalog.operations(authority="EPSG", kind="concatenated_operation")
     assert {e.projjson_type for e in found} == {"ConcatenatedOperation"}
+
+
+def test_vertical_transformations_and_geoid_models_filter_before_paging() -> None:
+    codes = ("EPSG:1612", "EPSG:3858", "EPSG:5429", "EPSG:8361")
+    assert _codes(catalog.operations(code=codes, vertical=True, deprecated=None)) == {
+        "EPSG:3858",
+        "EPSG:5429",
+        "EPSG:8361",
+    }
+    assert _codes(catalog.operations(code=codes, vertical=False, deprecated=None)) == {
+        "EPSG:1612"
+    }
+    page = catalog.operations(
+        code=codes,
+        kind="transformation",
+        vertical=True,
+        offset=1,
+        limit=1,
+    )
+    assert page.one().authority_code == "EPSG:5429"
+    assert page.filters["vertical"] is True
+
+
+def test_a_mixed_chain_is_neither_vertical_only_nor_nonvertical() -> None:
+    codes = ("EPSG:8047", "EPSG:9731", "EPSG:10675")
+    assert _codes(catalog.operations(code=codes, deprecated=None, vertical=True)) == {
+        "EPSG:9731"
+    }
+    assert _codes(catalog.operations(code=codes, deprecated=None, vertical=False)) == {
+        "EPSG:8047"
+    }
+    assert _codes(catalog.operations(code=codes, deprecated=None)) == set(codes)
 
 
 def test_grid_based_operations_name_their_grids() -> None:

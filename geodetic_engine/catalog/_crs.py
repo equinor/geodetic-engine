@@ -2,23 +2,54 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
 from functools import lru_cache
 from typing import Any, ClassVar
 
+from pyproj import CRS
 from pyproj.database import query_crs_info
+from pyproj.exceptions import CRSError
 
-from geodetic_engine._referencing.database import DatabaseIdentity, bound_codes
+from geodetic_engine._referencing.database import (
+    DatabaseIdentity,
+    bound_codes,
+    bound_definition,
+)
+from geodetic_engine._referencing.osdu_id import CRS_ENTITY, UNIT_ENTITY
 from geodetic_engine.catalog import _filters, _registry
-from geodetic_engine.catalog._coordinate_systems import CoordinateSystemKind
+from geodetic_engine.catalog._coordinate_systems import CoordinateSystemKind, direction
 from geodetic_engine.catalog._entry import LocatedEntry, ObjectRef, columns, order
-from geodetic_engine.catalog._filters import AreaFilter, ReferenceFilter, TextFilter
+from geodetic_engine.catalog._filters import (
+    AreaFilter,
+    Folded,
+    ReferenceFilter,
+    TextFilter,
+)
 from geodetic_engine.catalog._listing import Listing
 from geodetic_engine.catalog._registry import Key, TableKey
 from geodetic_engine.catalog.errors import InvalidFilterError
 from geodetic_engine.geodesy import AreaOfUse, CoordinateReferenceSystem
+
+logger = logging.getLogger(__name__)
+
+_WGS84 = ("epsg", "4326")
+_UNIT_TABLES = frozenset({"unit_of_measure"})
+# EPSG:9122 differs from EPSG:9102, "degree", only in leaving the value's
+# representation to the data supplier, and most geographic CRSs state it.
+_SUPPLIER_DEFINED = " (supplier to define representation)"
+
+
+def _unit_labels(databases: DatabaseIdentity) -> Mapping[Folded, tuple[str, ...]]:
+    """Every unit with its names and aliases, a supplier-defined unit also
+    under the name of the unit it represents, so that "degree" names both."""
+    found = {}
+    for key, stated in _filters.registered(_UNIT_TABLES, databases).items():
+        plain = [s.removesuffix(_SUPPLIER_DEFINED) for s in stated]
+        found[key] = tuple(dict.fromkeys((*stated, *plain)))
+    return found
 
 
 class CrsKind(StrEnum):
@@ -215,6 +246,8 @@ class Structure:
     datums: tuple[TableKey, ...]
     coordinate_system: Key | None
     axis_units: tuple[Key, ...]
+    base: Key | None = None
+    components: tuple[Key | None, ...] = ()
 
 
 @lru_cache(maxsize=4)
@@ -305,6 +338,8 @@ def structures(databases: DatabaseIdentity) -> Mapping[Key, Structure]:
             datums=datums_of(key),
             coordinate_system=systems.get(key),
             axis_units=units_of(key),
+            base=bases.get(key),
+            components=components.get(key, ()),
         )
     return found
 
@@ -381,6 +416,110 @@ def entries(databases: DatabaseIdentity) -> tuple[CrsEntry, ...]:
     return tuple(sorted(built, key=lambda e: order(e.auth_name, e.code)))
 
 
+@lru_cache(maxsize=4096)
+def _text_definition(databases: DatabaseIdentity, key: Key) -> CRS | None:
+    """Read WKT-only registry metadata only when a filter needs it."""
+    del databases
+    try:
+        wkt = bound_definition(*key)
+        return CRS.from_wkt(wkt) if wkt is not None else CRS.from_authority(*key)
+    except CRSError as error:
+        logger.debug("Cannot read catalog CRS %s:%s: %s", *key, error)
+        return None
+
+
+def _registered_id(definition: CRS | None) -> Key | None:
+    """The ID stated by PROJ, not an authority match inferred from equivalence."""
+    if definition is None:
+        return None
+    identifier = definition.to_json_dict().get("id")
+    if isinstance(identifier, dict):
+        authority, code = identifier.get("authority"), identifier.get("code")
+        if isinstance(authority, str) and isinstance(code, (str, int)):
+            return authority, str(code)
+    return None
+
+
+def _base(entry: CrsEntry, databases: DatabaseIdentity) -> Folded | None:
+    key = (entry.auth_name, entry.code)
+    shape = structures(databases).get(key)
+    if shape is not None and shape.base is not None:
+        return _filters.folded(*shape.base)
+    if not entry.bound and entry.kind not in (
+        CrsKind.PROJECTED,
+        CrsKind.DERIVED_PROJECTED,
+    ):
+        return None
+    definition = _text_definition(databases, key)
+    base = _registered_id(None if definition is None else definition.source_crs)
+    return None if base is None else _filters.folded(*base)
+
+
+def _hub(entry: CrsEntry, databases: DatabaseIdentity) -> Folded | None:
+    """The registered CRS a bound CRS's transformation targets."""
+    if not entry.bound:
+        return None
+    definition = _text_definition(databases, (entry.auth_name, entry.code))
+    hub = _registered_id(None if definition is None else definition.target_crs)
+    return None if hub is None else _filters.folded(*hub)
+
+
+def _based_on_wgs84(entry: CrsEntry, databases: DatabaseIdentity) -> bool:
+    if entry.kind not in (CrsKind.PROJECTED, CrsKind.GEOGRAPHIC_2D):
+        return False
+    key = (entry.auth_name, entry.code)
+    if not entry.bound:
+        if entry.kind is CrsKind.GEOGRAPHIC_2D:
+            return _filters.folded(*key) == _WGS84
+        return _base(entry, databases) == _WGS84
+    definition = _text_definition(databases, key)
+    source = None if definition is None else definition.source_crs
+    if source is not None and entry.kind is CrsKind.PROJECTED:
+        source = source.source_crs
+    identifier = _registered_id(source)
+    return identifier is not None and _filters.folded(*identifier) == _WGS84
+
+
+def _spatial_axis_units(
+    key: Key, databases: DatabaseIdentity
+) -> Iterator[tuple[str, Folded]]:
+    shapes = structures(databases)
+    shape = shapes.get(key)
+    if shape is not None:
+        if shape.components:
+            for component in shape.components:
+                if component is not None:
+                    yield from _spatial_axis_units(component, databases)
+            return
+        if shape.coordinate_system is not None:
+            system = _registry.coordinate_system_rows(databases).get(
+                shape.coordinate_system
+            )
+            if system is not None:
+                for axis in system.axes:
+                    if axis.unit is not None:
+                        yield (
+                            direction(axis.orientation)[0],
+                            _filters.folded(*axis.unit),
+                        )
+            return
+    definition = _text_definition(databases, key)
+    if definition is None:
+        return
+    if definition.is_bound and definition.source_crs is not None:
+        definition = definition.source_crs
+        source_id = _registered_id(definition)
+        if source_id is not None and source_id != key and source_id in shapes:
+            yield from _spatial_axis_units(source_id, databases)
+            return
+    for stated in definition.axis_info:
+        if stated.unit_auth_code and stated.unit_code:
+            yield (
+                stated.direction,
+                _filters.folded(stated.unit_auth_code, stated.unit_code),
+            )
+
+
 def crs(
     *,
     authority: str | Iterable[str] | None = None,
@@ -388,7 +527,11 @@ def crs(
     code: ReferenceFilter | None = None,
     kind: str | CrsKind | Iterable[str | CrsKind] | None = None,
     datum: ReferenceFilter | None = None,
+    base_crs: ReferenceFilter | None = None,
+    hub_crs: ReferenceFilter | None = None,
     unit: ReferenceFilter | None = None,
+    horizontal_unit: ReferenceFilter | None = None,
+    vertical_unit: ReferenceFilter | None = None,
     coordinate_system_kind: (
         str | CoordinateSystemKind | Iterable[str | CoordinateSystemKind] | None
     ) = None,
@@ -397,14 +540,17 @@ def crs(
     contains: bool = False,
     area_name: TextFilter | None = None,
     bound: bool | None = None,
+    based_on_wgs84: bool | None = None,
     deprecated: bool | None = False,
     limit: int | None = None,
     offset: int = 0,
 ) -> Listing[CrsEntry]:
     """List the coordinate reference systems the active database holds.
 
-    Every filter given must hold. Rows, names, kinds, deprecation and areas
-    come from :func:`pyproj.database.query_crs_info`, and an
+    Every filter given must hold, except that ``bound=True`` together with
+    ``based_on_wgs84=True`` matches a CRS bound to ``EPSG:4326`` or one based
+    on WGS 84. Rows, names, kinds,
+    deprecation and areas come from :func:`pyproj.database.query_crs_info`, and an
     ``area_of_interest`` is tested against those areas exactly as PROJ tests
     it; the datum, coordinate system and units of each CRS are read from
     ``proj.db``.
@@ -416,15 +562,33 @@ def crs(
             :class:`re.Pattern` to search them with.
         code: Only these codes: ``"EPSG:25832"``, a bare code such as
             ``25832`` in any authority, an entry or an :class:`ObjectRef`, or
-            several.
+            an OSDU CRS record ID (with optional partition and version
+            suffix), or several. A well-formed unknown ID matches nothing.
         kind: Only these kinds, by :class:`CrsKind` or its value, for example
             ``"projected"``.
         datum: Only CRSs on these datums or datum ensembles, by code, entry or
             name, for example ``"EPSG:6258"`` or ``"ETRS89"``. Matches the
             datum exactly: ETRS89 does not match a CRS on one of its member
             frames, such as ETRF2000.
+        base_crs: Only CRSs with one of these registered direct bases, by
+            code, entry, exact name or alias, or OSDU CRS record ID. A
+            derived CRS uses its immediate base, and a bound CRS uses the
+            source CRS it wraps, not its transformation's hub.
+        hub_crs: Only bound CRSs whose transformation targets one of these
+            registered CRSs, given as ``base_crs`` is, for example
+            ``"EPSG:4326"``. Unbound CRSs never match, and neither does a
+            bound CRS whose target has no registered ID.
         unit: Only CRSs with an axis in one of these units, by code, entry or
-            name, for example ``"US survey foot"``.
+            name, for example ``"US survey foot"``, or a supported OSDU
+            UnitOfMeasure record ID. The name ``"degree"`` also matches
+            ``EPSG:9122``, the supplier-represented degree most geographic
+            CRSs state; a code matches only that unit.
+        horizontal_unit: As ``unit``, but only for compass axes, including
+            polar easting and northing.
+        vertical_unit: As ``unit``, but only for up/down axes, including
+            ellipsoidal height. Compound CRSs use their component axes.
+            Neither axis-specific filter uses geocentric, temporal, grid
+            index or unspecified axes.
         coordinate_system_kind: Only CRSs whose coordinate system is of these
             kinds, for example ``"Cartesian"``.
         projection_method: Text the projection method's name contains, or a
@@ -436,7 +600,13 @@ def crs(
             contains it entirely, rather than intersects it.
         area_name: Text the area of use's description contains, or a pattern,
             for example ``"Norway"``.
-        bound: True for only bound CRSs, False for none.
+        bound: True for bound CRSs, False for unbound CRSs, None for either.
+        based_on_wgs84: True for ``EPSG:4326`` and projected CRSs whose direct
+            base is ``EPSG:4326``, False for other CRSs, None for either. For a
+            bound CRS, this tests the wrapped source, not its transformation
+            hub. With both this and ``bound`` set to True, a CRS qualifies
+            if it is based on WGS 84 or bound to ``EPSG:4326``; a CRS that
+            is not based on WGS 84 and is bound to any other hub does not.
         deprecated: False (default) leaves deprecated CRSs out, True lists
             only them, None lists both.
         limit: At most this many entries.
@@ -448,8 +618,8 @@ def crs(
     Raises:
         UnknownAuthorityError: If ``authority`` names an authority the
             database does not hold.
-        InvalidFilterError: If a filter is malformed, or ``datum`` or
-            ``unit`` names nothing of that kind.
+        InvalidFilterError: If a filter is malformed or a reference filter
+            names nothing of its kind.
 
     Example:
         >>> from geodetic_engine import catalog
@@ -465,12 +635,15 @@ def crs(
         _filters.given(kind),
         _filters.given(datum),
     )
-    unit = _filters.given(unit)
+    base_crs, hub_crs = _filters.given(base_crs), _filters.given(hub_crs)
+    unit, horizontal_unit, vertical_unit = (
+        _filters.given(value) for value in (unit, horizontal_unit, vertical_unit)
+    )
     coordinate_system_kind = _filters.given(coordinate_system_kind)
     databases = _registry.identity()
     authorities = _filters.authorities(authority, databases)
     names = _filters.text(name, "name")
-    codes = _filters.codes(code, databases, authorities)
+    codes = _filters.codes(code, databases, authorities, osdu_entity=CRS_ENTITY)
     kinds = _filters.choices(kind, CrsKind, "CRS kind")
     datums = _filters.references(
         datum,
@@ -478,11 +651,21 @@ def crs(
         _filters.registered(_registry.DATUM_TABLES, databases),
         databases,
     )
-    units = _filters.references(
-        unit,
-        "unit",
-        _filters.registered(frozenset({"unit_of_measure"}), databases),
-        databases,
+    known_crss = _filters.registered(_registry.CRS_TABLES, databases)
+    bases, hubs = (
+        _filters.references(value, what, known_crss, databases, osdu_entity=CRS_ENTITY)
+        for value, what in ((base_crs, "base CRS"), (hub_crs, "hub CRS"))
+    )
+    known_units = _unit_labels(databases)
+    units, horizontal_units, vertical_units = (
+        _filters.references(
+            value, what, known_units, databases, osdu_entity=UNIT_ENTITY
+        )
+        for value, what in (
+            (unit, "unit"),
+            (horizontal_unit, "horizontal unit"),
+            (vertical_unit, "vertical unit"),
+        )
     )
     systems = _filters.choices(
         coordinate_system_kind, CoordinateSystemKind, "coordinate system kind"
@@ -494,22 +677,42 @@ def crs(
         raise InvalidFilterError("contains must be True or False")
     areas = _filters.text(area_name, "area_name")
     bound_ = _filters.flag(bound, "bound")
+    wgs84 = _filters.flag(based_on_wgs84, "based_on_wgs84")
+    either = bound_ is True and wgs84 is True
+    required_bound = None if either else bound_
     deprecated_ = _filters.flag(deprecated, "deprecated")
     limit, offset = _filters.paging(limit, offset)
     wanted = None if authorities is None else frozenset(authorities)
     system_rows = _registry.coordinate_system_rows(databases) if systems else {}
     system_kinds = {s.value.casefold() for s in systems or ()}
 
+    def matches_axis_units(entry: CrsEntry) -> bool:
+        horizontal, vertical = horizontal_units is None, vertical_units is None
+        if horizontal and vertical:
+            return True
+        crs_key = (entry.auth_name, entry.code)
+        for heading, key in _spatial_axis_units(crs_key, databases):
+            heading = heading.casefold()
+            if horizontal_units is not None and key in horizontal_units:
+                horizontal |= heading.endswith(("north", "south", "east", "west"))
+            if vertical_units is not None and key in vertical_units:
+                vertical |= heading in ("up", "down")
+            if horizontal and vertical:
+                return True
+        return False
+
     def admits(entry: CrsEntry) -> bool:
         if wanted is not None and entry.auth_name not in wanted:
             return False
         if not _filters.admits_flag(deprecated_, entry.deprecated):
             return False
-        if codes is not None and not codes.admits(entry.auth_name, entry.code):
+        if codes is not None and not codes.admits(
+            entry.auth_name, entry.code, entry.osdu_ids
+        ):
             return False
         if kinds is not None and entry.kind not in kinds:
             return False
-        if not _filters.admits_flag(bound_, entry.bound):
+        if not _filters.admits_flag(required_bound, entry.bound):
             return False
         if names is not None and not names((entry.name, *entry.aliases)):
             return False
@@ -530,7 +733,17 @@ def crs(
             return False
         if areas is not None and not areas(a.name for a in entry.areas_of_use):
             return False
-        return _filters.located(entry.areas_of_use, bounds, whole)
+        return (
+            _filters.located(entry.areas_of_use, bounds, whole)
+            and (bases is None or _base(entry, databases) in bases)
+            and (hubs is None or _hub(entry, databases) in hubs)
+            and (
+                wgs84 is None
+                or (either and _hub(entry, databases) == _WGS84)
+                or _based_on_wgs84(entry, databases) == wgs84
+            )
+            and matches_axis_units(entry)
+        )
 
     def produce() -> Iterator[CrsEntry]:
         return _filters.passing(
@@ -544,7 +757,7 @@ def crs(
             authority=("auth_name", wanted),
             deprecated=("deprecated", deprecated_),
             kind=("kind", kinds),
-            bound=("bound", bound_),
+            bound=("bound", required_bound),
         )
 
     filters: Mapping[str, Any] = _filters.echo(
@@ -553,13 +766,18 @@ def crs(
         code=code,
         kind=kind,
         datum=datum,
+        base_crs=base_crs,
+        hub_crs=hub_crs,
         unit=unit,
+        horizontal_unit=horizontal_unit,
+        vertical_unit=vertical_unit,
         coordinate_system_kind=coordinate_system_kind,
         projection_method=projection_method,
         area_of_interest=bounds,
         contains=whole if bounds is not None else None,
         area_name=area_name,
         bound=bound_,
+        based_on_wgs84=wgs84,
         deprecated=deprecated_,
         limit=limit,
         offset=offset or None,

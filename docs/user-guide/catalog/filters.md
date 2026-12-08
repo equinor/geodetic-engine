@@ -7,9 +7,10 @@ kernelspec:
 
 # Filters
 
-Every listing function takes keyword arguments only. Every filter given must
-hold, so filters combine by narrowing. The same filter means the same thing in
-every listing.
+Every listing function takes keyword arguments only. Filters combine by
+narrowing, except that `bound=True` and `based_on_wgs84=True` together match
+a CRS bound to WGS 84 or one based on WGS 84 in
+{func}`~geodetic_engine.catalog.crs`.
 
 ## Shared filters
 
@@ -42,9 +43,13 @@ from geodetic_engine import catalog
 ```
 
 Reference filters (`datum`, `unit`, `ellipsoid`, `prime_meridian`, `method`,
-`member_of`, `source_crs`, `target_crs`, `parameter`, `operation`) name another
-object: by code, by entry, or by a name or alias matched exactly but for case.
-A name may match several objects; any of them qualifies:
+`member_of`, `source_crs`, `target_crs`, `base_crs`, `hub_crs`,
+`horizontal_unit`, `vertical_unit`, `parameter`, `operation`) name another
+object: by code, by entry, or by a name or alias matched exactly but for
+case. A name may match several objects; any of them qualifies. In the CRS
+unit filters, a unit whose name ends in "(supplier to define
+representation)" also answers to the name before it, so `degree` names both
+`EPSG:9102` and `EPSG:9122`; a code names only its own unit:
 
 ```{code-cell} python
 same = [
@@ -62,6 +67,28 @@ This catches the commonest slip, a CRS code given as a datum:
 
 catalog.crs(datum="EPSG:4326")
 ```
+
+(catalog-record-ids)=
+## OSDU record IDs
+
+The `code` filters of {func}`~geodetic_engine.catalog.crs` and
+{func}`~geodetic_engine.catalog.operations` accept the CRS or transformation
+record IDs exposed by `osdu_ids`. They match the full registered identifier,
+including its record type, not a code extracted from the ID. Lookup uses
+the active local catalog and does not contact OSDU Storage.
+
+Pass the unqualified identifier as emitted, or prefix it with a partition
+such as `osdu:`. Both a trailing `:` and a trailing numeric version such as
+`:17` are accepted. The catalog first tries the identifier verbatim without
+the partition, then retries without the suffix. This does not select a
+historical version: only the local catalog's definition is available.
+
+A malformed ID or one for the wrong type raises
+{class}`~geodetic_engine.catalog.InvalidFilterError`. A well-formed ID
+absent from the local catalog matches nothing in `code`, but raises
+`InvalidFilterError` when used as a `base_crs` or `hub_crs` reference. The three
+CRS unit filters accept supported local `UnitOfMeasure` IDs with the same
+partition and suffix syntax and raise `InvalidFilterError` for unknown IDs.
 
 ## Kinds
 
@@ -115,7 +142,10 @@ listings agree.
 ## Paging
 
 `limit` and `offset` apply after every filter, so pages never overlap or skip,
-and reading stops once `limit` entries are found:
+and reading stops once `limit` entries are found. An offset past the last
+entry gives an empty listing, but `offset + limit` (or `offset` alone, without
+a limit) may not exceed {data}`sys.maxsize`: a larger one raises
+{class}`~geodetic_engine.catalog.InvalidFilterError` at the call:
 
 ```{code-cell} python
 first, second = (

@@ -45,8 +45,10 @@ __all__ = [
     "CRS_ENTITY",
     "SCHEME",
     "TRANSFORMATION_ENTITY",
+    "UNIT_ENTITY",
     "OsduId",
     "parse_osdu_id",
+    "parse_unit_id",
     "resolve_osdu_id",
     "unresolved_reason",
 ]
@@ -56,6 +58,7 @@ SCHEME = "OSDU"
 
 CRS_ENTITY = "reference-data--CoordinateReferenceSystem"
 TRANSFORMATION_ENTITY = "reference-data--CoordinateTransformation"
+UNIT_ENTITY = "reference-data--UnitOfMeasure"
 _ENTITIES = (CRS_ENTITY, TRANSFORMATION_ENTITY)
 
 # The characters OSDU's schemas allow in an id after the entity type.
@@ -73,11 +76,10 @@ _VERSIONED = re.compile(r"(?P<id>.*[^:]):\d*")
 
 @dataclass(frozen=True, slots=True)
 class OsduId:
-    """An OSDU record id for a CRS or a coordinate transformation.
+    """An OSDU record id for a CRS, a coordinate transformation or a unit.
 
     Attributes:
-        entity: The record's entity type, :data:`CRS_ENTITY` or
-            :data:`TRANSFORMATION_ENTITY`.
+        entity: The record's entity type.
         record_id: Everything after the entity type, as given; OSDU's
             ``data.ID``, possibly followed by a version separator.
         namespace: The data partition, when one was given.
@@ -105,6 +107,8 @@ class OsduId:
     @property
     def described(self) -> str:
         """What kind of record the id names, in words."""
+        if self.entity == UNIT_ENTITY:
+            return "unit of measure"
         return (
             "coordinate reference system"
             if self.is_crs
@@ -169,8 +173,19 @@ def parse_osdu_id(value: str, *, entity: str | None = None) -> OsduId | None:
     """
     if entity is not None and entity not in _ENTITIES:
         raise ValueError(f"{entity!r} is not an OSDU CRS or transformation entity")
+    return _parse(value, _ENTITIES, bare_entity=entity)
+
+
+def parse_unit_id(value: str) -> OsduId | None:
+    """Recognise a UnitOfMeasure record ID, not a bare unit symbol."""
+    return _parse(value, (UNIT_ENTITY,))
+
+
+def _parse(
+    value: str, entities: tuple[str, ...], *, bare_entity: str | None = None
+) -> OsduId | None:
     text = value.strip()
-    for candidate in _ENTITIES:
+    for candidate in entities:
         marker = f"{candidate}:"
         position = text.find(marker)
         if position < 0:
@@ -182,8 +197,8 @@ def parse_osdu_id(value: str, *, entity: str | None = None) -> OsduId | None:
         if not _RECORD_ID.fullmatch(record_id):
             return None
         return OsduId(candidate, record_id, namespace or None)
-    if entity is not None and _RECORD_ID.fullmatch(text):
-        return OsduId(entity, text)
+    if bare_entity is not None and _RECORD_ID.fullmatch(text):
+        return OsduId(bare_entity, text)
     return None
 
 

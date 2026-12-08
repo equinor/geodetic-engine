@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
-from enum import StrEnum
+from enum import Enum, StrEnum, auto
 from functools import lru_cache
 from typing import Any, ClassVar, NamedTuple, cast
 
@@ -13,6 +13,7 @@ from pyproj import CRS
 from pyproj.crs import CoordinateOperation
 
 from geodetic_engine._referencing.database import DatabaseIdentity, bound_codes
+from geodetic_engine._referencing.osdu_id import TRANSFORMATION_ENTITY
 from geodetic_engine.catalog import _filters, _registry
 from geodetic_engine.catalog._entry import (
     LocatedEntry,
@@ -30,7 +31,7 @@ from geodetic_engine.catalog._filters import (
     TextFilter,
 )
 from geodetic_engine.catalog._listing import Listing
-from geodetic_engine.catalog._registry import Key
+from geodetic_engine.catalog._registry import Key, TableKey
 from geodetic_engine.catalog.errors import InvalidFilterError
 
 # For the annotations the dataclass inherits from LocatedEntry.
@@ -404,6 +405,61 @@ def _kind(row: Row) -> OperationKind:
     return OperationKind.TRANSFORMATION
 
 
+class _Effect(Enum):
+    NONVERTICAL = auto()
+    VERTICAL = auto()
+    MIXED = auto()
+
+
+@lru_cache(maxsize=4)
+def _effects(databases: DatabaseIdentity) -> Mapping[Key, _Effect]:
+    """Classify registered transformations and the transformation steps of chains."""
+    from geodetic_engine.catalog._crs import CrsKind, structures
+
+    shapes = structures(databases)
+
+    def horizontal(key: Key | None) -> Key | None:
+        shape = shapes.get(key) if key is not None else None
+        return shape.components[0] if shape is not None and shape.components else key
+
+    def datum(key: Key | None) -> tuple[TableKey, ...]:
+        shape = shapes.get(key) if key is not None else None
+        return shape.datums if shape is not None else ()
+
+    def classify(row: Row) -> _Effect:
+        kinds = {
+            shapes[key].kind
+            for key in (row.source, row.target)
+            if key is not None and key in shapes
+        }
+        if CrsKind.VERTICAL in kinds:
+            return _Effect.VERTICAL
+        if CrsKind.COMPOUND not in kinds:
+            return _Effect.NONVERTICAL
+        source, target = horizontal(row.source), horizontal(row.target)
+        source_datum = datum(source)
+        if source is not None and (
+            source == target or (source_datum and source_datum == datum(target))
+        ):
+            return _Effect.VERTICAL
+        return _Effect.MIXED
+
+    atomic = {
+        (row.auth_name, row.code): classify(row)
+        for row in rows(databases)
+        if _kind(row) is OperationKind.TRANSFORMATION
+    }
+    found = dict(atomic)
+    # No step is itself a chain: proj.db refuses one, so one level is complete.
+    for key, chain in steps(databases).items():
+        effects = {atomic[step] for step in chain if step in atomic}
+        if _Effect.MIXED in effects or len(effects) > 1:
+            found[key] = _Effect.MIXED
+        elif _Effect.VERTICAL in effects:
+            found[key] = _Effect.VERTICAL
+    return found
+
+
 @lru_cache(maxsize=4)
 def entries(databases: DatabaseIdentity) -> tuple[OperationEntry, ...]:
     """Every operation in the database, built once per database."""
@@ -545,6 +601,7 @@ def operations(
     name: TextFilter | None = None,
     code: ReferenceFilter | None = None,
     kind: str | OperationKind | Iterable[str | OperationKind] | None = None,
+    vertical: bool | None = None,
     source_crs: Any = None,
     target_crs: Any = None,
     either_direction: bool = False,
@@ -576,6 +633,10 @@ def operations(
         name: Text the name or an alias contains, without case, or a pattern.
         code: Only these codes, as for :func:`~geodetic_engine.catalog.crs`.
         kind: Only these kinds, for example ``"transformation"``.
+        vertical: True for vertical-only transformations, including geoid
+            operations, False for operations without a classified vertical
+            effect, or None for all. A mixed horizontal/vertical
+            transformation or chain appears only with None.
         source_crs: Only operations registered from this CRS, or one of
             several: by code, entry, name, or anything
             :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem`
@@ -633,8 +694,11 @@ def operations(
     databases = _registry.identity()
     authorities = _filters.authorities(authority, databases)
     names = _filters.text(name, "name")
-    codes = _filters.codes(code, databases, authorities)
+    codes = _filters.codes(
+        code, databases, authorities, osdu_entity=TRANSFORMATION_ENTITY
+    )
     kinds = _filters.choices(kind, OperationKind, "operation kind")
+    vertical_ = _filters.flag(vertical, "vertical")
     sources = crs_keys(source_crs, "source_crs", databases)
     targets = crs_keys(target_crs, "target_crs", databases)
     reverse = _filters.flag(either_direction, "either_direction")
@@ -681,7 +745,9 @@ def operations(
             return False
         if not _filters.admits_flag(deprecated_, entry.deprecated):
             return False
-        if codes is not None and not codes.admits(entry.auth_name, entry.code):
+        if codes is not None and not codes.admits(
+            entry.auth_name, entry.code, entry.osdu_ids
+        ):
             return False
         if kinds is not None and entry.kind not in kinds:
             return False
@@ -701,6 +767,12 @@ def operations(
             return False
         if areas is not None and not areas(a.name for a in entry.areas_of_use):
             return False
+        if vertical_ is not None:
+            effect = _effects(databases).get(
+                (entry.auth_name, entry.code), _Effect.NONVERTICAL
+            )
+            if effect is not (_Effect.VERTICAL if vertical_ else _Effect.NONVERTICAL):
+                return False
         return _filters.located(entry.areas_of_use, bounds, whole)
 
     def produce() -> Iterator[OperationEntry]:
@@ -730,6 +802,7 @@ def operations(
         name=name,
         code=code,
         kind=kind,
+        vertical=vertical_,
         source_crs=_label(source_crs),
         target_crs=_label(target_crs),
         either_direction=reverse or None,
@@ -757,9 +830,11 @@ def operations(
 
 
 def _label(value: Any) -> Any:
-    """A CRS filter as its export records it."""
+    """A CRS filter as its export records it, each of several as one alone."""
     if isinstance(value, CoordinateReferenceSystem):
         return value.authority_code or value.name
     if isinstance(value, CRS):
         return value.srs
+    if isinstance(value, tuple):
+        return [_label(item) for item in value]
     return value

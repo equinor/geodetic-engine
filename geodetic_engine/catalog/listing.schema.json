@@ -46,7 +46,17 @@
       },
       "operations": {
         "if": { "properties": { "kind": { "const": "operations" } } },
-        "then": { "properties": { "items": { "items": { "$ref": "#/definitions/operation_item" } } } }
+        "then": {
+          "properties": {
+            "filters": {
+              "properties": {
+                "source_crs": { "$ref": "#/definitions/crs_filter" },
+                "target_crs": { "$ref": "#/definitions/crs_filter" }
+              }
+            },
+            "items": { "items": { "$ref": "#/definitions/operation_item" } }
+          }
+        }
       },
       "datums": {
         "if": { "properties": { "kind": { "const": "datums" } } },
@@ -83,6 +93,13 @@
     "bbox": { "$ref": "https://proj.org/schemas/v0.7/projjson.schema.json#/definitions/bbox" },
     "ids": { "type": "array", "items": { "$ref": "#/definitions/id" } },
     "strings": { "type": "array", "items": { "type": "string" } },
+    "crs_filter": {
+      "description": "A source_crs or target_crs filter as given: each CRS by its authority code, else its name or definition, or a bare code; several as an array.",
+      "oneOf": [
+        { "type": ["string", "integer"] },
+        { "type": "array", "items": { "type": ["string", "integer"] } }
+      ]
+    },
     "reference": {
       "description": "Another object in the database, as PROJJSON states an ensemble member or a method: a name and an id.",
       "type": "object",
