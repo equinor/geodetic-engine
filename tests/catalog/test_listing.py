@@ -346,6 +346,7 @@ _EVERY_FILTER: dict[str, dict[str, Any]] = {
         "kind": "projected",
         "datum": "EPSG:6258",
         "base_crs": "EPSG:4258",
+        "hub_crs": "EPSG:4326",
         "unit": "metre",
         "horizontal_unit": "metre",
         "vertical_unit": "metre",

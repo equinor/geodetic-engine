@@ -65,7 +65,8 @@ one or more authority codes, exact names or aliases, or OSDU CRS record IDs:
 
 The filter follows one link. A projected CRS uses its geodetic base, a
 derived projected CRS uses its immediate projected base, and a bound CRS
-uses the source CRS it wraps, not its transformation's hub. CRSs with no
+uses the source CRS it wraps, not its transformation's hub; use `hub_crs`
+for the hub (see {ref}`catalog-bound-or-wgs84`). CRSs with no
 registered base do not match. If a supplied reference names no CRS in the
 active catalog, the filter raises
 {class}`~geodetic_engine.catalog.InvalidFilterError`.
@@ -138,15 +139,27 @@ catalog.crs(code="EPSG:23031").one().osdu_ids
 An OSDU record ID can also be given to `code` to find the entry that lists
 it. See {ref}`catalog-record-ids` for accepted forms and error behavior.
 
+(catalog-bound-or-wgs84)=
 ### Bound CRSs or WGS 84
 
-`bound=True` selects CRSs that carry a transformation. `based_on_wgs84=True`
-selects `EPSG:4326` and projected CRSs whose direct base is `EPSG:4326`.
-For a bound CRS, it checks the wrapped source, not the transformation hub.
-A CRS with the same datum or a similar name is not a substitute for that
-registered identity.
+`bound=True` selects every bound CRS, whatever its transformation targets.
+`hub_crs` narrows that to bound CRSs whose transformation targets one of the
+given registered CRSs, its hub. It takes the same references as `base_crs`
+and never matches an unbound CRS:
 
-Set both flags to `True` to match either condition in one listing.
+```{code-cell} python
+Counter(entry.kind.value for entry in catalog.crs(hub_crs="EPSG:4326"))
+```
+
+`based_on_wgs84=True` selects `EPSG:4326` and projected CRSs whose direct
+base is `EPSG:4326`. For a bound CRS, it checks the wrapped source, not the
+transformation hub. A CRS with the same datum or a similar name is not a
+substitute for that registered identity.
+
+Set both `bound` and `based_on_wgs84` to `True` to list, in one listing, the
+CRSs bound to WGS 84 and those based on WGS 84. A bound CRS qualifies when
+its hub is `EPSG:4326` or its wrapped source is based on WGS 84; a CRS bound
+to any other hub, such as ETRS89, does not.
 Use `kind="projected"` for projected CRSs, or `kind="geographic_2d"` for
 bound geographic 2D CRSs together with `EPSG:4326`.
 

@@ -270,40 +270,94 @@ def test_based_on_wgs84_uses_registered_identity() -> None:
     assert _codes(catalog.crs(code=codes, based_on_wgs84=False)) == other
 
 
-def test_based_on_wgs84_can_match_a_bound_source_with_a_different_hub(
-    tmp_path: Path,
-) -> None:
+@pytest.fixture
+def bound_database(tmp_path: Path) -> Path:
+    """A copy of the installed proj.db with bound CRSs on different hubs."""
     database = tmp_path / "proj.db"
     shutil.copyfile(installed_proj_db(), database)
-    target = pyproj.CRS.from_epsg(6990)
-    operation = CoordinateOperation.from_epsg(9189)
 
-    def bound_wkt(code: int) -> str:
-        return BoundCRS(pyproj.CRS.from_epsg(code), target, operation).to_wkt()
+    def bound_wkt(source: int, hub: int, operation: int) -> str:
+        return BoundCRS(
+            pyproj.CRS.from_epsg(source),
+            pyproj.CRS.from_epsg(hub),
+            CoordinateOperation.from_epsg(operation),
+        ).to_wkt()
 
+    projected = {
+        "bound-grid": ("Bound WGS 84 grid", bound_wkt(32632, 6990, 9189)),
+        "ed50-wgs84": ("ED50 grid bound to WGS 84", bound_wkt(23032, 4326, 1612)),
+        "ed50-etrs89": ("ED50 grid bound to ETRS89", bound_wkt(23032, 4258, 1626)),
+    }
     with closing(sqlite3.connect(database)) as connection, connection:
-        connection.execute(
+        connection.executemany(
             "INSERT INTO projected_crs (auth_name, code, name, text_definition, "
-            "deprecated) VALUES ('TEST', 'bound-grid', 'Bound WGS 84 grid', ?, 0)",
-            (bound_wkt(32632),),
+            "deprecated) VALUES ('TEST', ?, ?, ?, 0)",
+            [(code, *row) for code, row in projected.items()],
         )
         connection.execute(
             "INSERT INTO geodetic_crs (auth_name, code, name, text_definition, "
             "type, deprecated) VALUES ('TEST', 'bound-geog', 'Bound WGS 84', "
             "?, 'geographic 2D', 0)",
-            (bound_wkt(4326),),
+            (bound_wkt(4326, 6990, 9189),),
         )
+    return tmp_path
 
+
+def test_based_on_wgs84_can_match_a_bound_source_with_a_different_hub(
+    bound_database: Path,
+) -> None:
     def check() -> None:
         found = catalog.crs(authority="TEST", based_on_wgs84=True)
         assert _codes(found) == {"TEST:bound-geog", "TEST:bound-grid"}
         assert all(entry.bound for entry in found)
-        assert (
-            catalog.crs(authority="TEST", bound=True, based_on_wgs84=True).to_list()
-            == found.to_list()
-        )
 
-    reading_proj_data(tmp_path, check)
+    reading_proj_data(bound_database, check)
+
+
+def test_bound_and_wgs84_together_need_a_wgs84_base_or_hub(
+    bound_database: Path,
+) -> None:
+    def check() -> None:
+        assert len(catalog.crs(authority="TEST", bound=True)) == 4
+        either = catalog.crs(
+            authority="TEST", kind="projected", bound=True, based_on_wgs84=True
+        )
+        assert _codes(either) == {"TEST:bound-grid", "TEST:ed50-wgs84"}
+        assert _codes(catalog.crs(authority="TEST", hub_crs="EPSG:4326")) == {
+            "TEST:ed50-wgs84"
+        }
+        assert _codes(catalog.crs(authority="TEST", hub_crs="ETRS89")) == {
+            "TEST:ed50-etrs89"
+        }
+        assert _codes(catalog.crs(authority="TEST", hub_crs=(6990, "EPSG:4258"))) == {
+            "TEST:bound-geog",
+            "TEST:bound-grid",
+            "TEST:ed50-etrs89",
+        }
+
+    reading_proj_data(bound_database, check)
+
+
+def test_hub_crs_matches_no_unbound_crs_and_refuses_unknown_references() -> None:
+    assert not catalog.crs(code=("EPSG:4326", "EPSG:32632"), hub_crs="EPSG:4326")
+    for unknown in ("EPSG:999999999", "EPSG:6326"):
+        with pytest.raises(InvalidFilterError, match="hub CRS"):
+            catalog.crs(hub_crs=unknown)
+
+
+@pytest.mark.parametrize("kind", ["projected", "geographic_2d"])
+def test_every_bound_or_wgs84_result_is_unbound_wgs84_or_bound_to_it(
+    kind: str,
+) -> None:
+    found = catalog.crs(kind=kind, bound=True, based_on_wgs84=True).to_list()
+    unbound = [entry for entry in found if not entry.bound]
+    assert unbound == catalog.crs(kind=kind, bound=False, based_on_wgs84=True).to_list()
+    wgs84 = {"authority": "EPSG", "code": 4326}
+    assert all(
+        entry.to_json_dict()["target_crs"].get("id") == wgs84
+        for entry in found
+        if entry.bound
+    )
 
 
 def test_coordinate_system_kind_filter() -> None:

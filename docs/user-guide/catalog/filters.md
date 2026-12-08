@@ -9,7 +9,8 @@ kernelspec:
 
 Every listing function takes keyword arguments only. Filters combine by
 narrowing, except that `bound=True` and `based_on_wgs84=True` together match
-either condition in {func}`~geodetic_engine.catalog.crs`.
+a CRS bound to WGS 84 or one based on WGS 84 in
+{func}`~geodetic_engine.catalog.crs`.
 
 ## Shared filters
 
@@ -42,10 +43,10 @@ from geodetic_engine import catalog
 ```
 
 Reference filters (`datum`, `unit`, `ellipsoid`, `prime_meridian`, `method`,
-`member_of`, `source_crs`, `target_crs`, `base_crs`, `horizontal_unit`,
-`vertical_unit`, `parameter`, `operation`) name another object: by code, by
-entry, or by a name or alias matched exactly but for case. A name may
-match several objects; any of them qualifies:
+`member_of`, `source_crs`, `target_crs`, `base_crs`, `hub_crs`,
+`horizontal_unit`, `vertical_unit`, `parameter`, `operation`) name another
+object: by code, by entry, or by a name or alias matched exactly but for
+case. A name may match several objects; any of them qualifies:
 
 ```{code-cell} python
 same = [
@@ -82,7 +83,7 @@ historical version: only the local catalog's definition is available.
 A malformed ID or one for the wrong type raises
 {class}`~geodetic_engine.catalog.InvalidFilterError`. A well-formed ID
 absent from the local catalog matches nothing in `code`, but raises
-`InvalidFilterError` when used as a `base_crs` reference. The three
+`InvalidFilterError` when used as a `base_crs` or `hub_crs` reference. The three
 CRS unit filters accept supported local `UnitOfMeasure` IDs with the same
 partition and suffix syntax and raise `InvalidFilterError` for unknown IDs.
 

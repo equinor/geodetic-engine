@@ -442,6 +442,15 @@ def _base(entry: CrsEntry, databases: DatabaseIdentity) -> Folded | None:
     return None if base is None else _filters.folded(*base)
 
 
+def _hub(entry: CrsEntry, databases: DatabaseIdentity) -> Folded | None:
+    """The registered CRS a bound CRS's transformation targets."""
+    if not entry.bound:
+        return None
+    definition = _text_definition(databases, (entry.auth_name, entry.code))
+    hub = _registered_id(None if definition is None else definition.target_crs)
+    return None if hub is None else _filters.folded(*hub)
+
+
 def _based_on_wgs84(entry: CrsEntry, databases: DatabaseIdentity) -> bool:
     if entry.kind not in (CrsKind.PROJECTED, CrsKind.GEOGRAPHIC_2D):
         return False
@@ -506,6 +515,7 @@ def crs(
     kind: str | CrsKind | Iterable[str | CrsKind] | None = None,
     datum: ReferenceFilter | None = None,
     base_crs: ReferenceFilter | None = None,
+    hub_crs: ReferenceFilter | None = None,
     unit: ReferenceFilter | None = None,
     horizontal_unit: ReferenceFilter | None = None,
     vertical_unit: ReferenceFilter | None = None,
@@ -525,7 +535,8 @@ def crs(
     """List the coordinate reference systems the active database holds.
 
     Every filter given must hold, except that ``bound=True`` together with
-    ``based_on_wgs84=True`` matches either condition. Rows, names, kinds,
+    ``based_on_wgs84=True`` matches a CRS bound to ``EPSG:4326`` or one based
+    on WGS 84. Rows, names, kinds,
     deprecation and areas come from :func:`pyproj.database.query_crs_info`, and an
     ``area_of_interest`` is tested against those areas exactly as PROJ tests
     it; the datum, coordinate system and units of each CRS are read from
@@ -550,6 +561,10 @@ def crs(
             code, entry, exact name or alias, or OSDU CRS record ID. A
             derived CRS uses its immediate base, and a bound CRS uses the
             source CRS it wraps, not its transformation's hub.
+        hub_crs: Only bound CRSs whose transformation targets one of these
+            registered CRSs, given as ``base_crs`` is, for example
+            ``"EPSG:4326"``. Unbound CRSs never match, and neither does a
+            bound CRS whose target has no registered ID.
         unit: Only CRSs with an axis in one of these units, by code, entry or
             name, for example ``"US survey foot"``, or a supported OSDU
             UnitOfMeasure record ID.
@@ -574,7 +589,9 @@ def crs(
         based_on_wgs84: True for ``EPSG:4326`` and projected CRSs whose direct
             base is ``EPSG:4326``, False for other CRSs, None for either. For a
             bound CRS, this tests the wrapped source, not its transformation
-            hub. With both this and ``bound`` set to True, either qualifies.
+            hub. With both this and ``bound`` set to True, a CRS qualifies
+            if it is based on WGS 84 or bound to ``EPSG:4326``; a CRS bound
+            to any other hub does not.
         deprecated: False (default) leaves deprecated CRSs out, True lists
             only them, None lists both.
         limit: At most this many entries.
@@ -603,7 +620,7 @@ def crs(
         _filters.given(kind),
         _filters.given(datum),
     )
-    base_crs = _filters.given(base_crs)
+    base_crs, hub_crs = _filters.given(base_crs), _filters.given(hub_crs)
     unit, horizontal_unit, vertical_unit = (
         _filters.given(value) for value in (unit, horizontal_unit, vertical_unit)
     )
@@ -619,15 +636,11 @@ def crs(
         _filters.registered(_registry.DATUM_TABLES, databases),
         databases,
     )
-    bases = None
-    if base_crs is not None:
-        bases = _filters.references(
-            base_crs,
-            "base CRS",
-            _filters.registered(_registry.CRS_TABLES, databases),
-            databases,
-            osdu_entity=CRS_ENTITY,
-        )
+    known_crss = _filters.registered(_registry.CRS_TABLES, databases)
+    bases, hubs = (
+        _filters.references(value, what, known_crss, databases, osdu_entity=CRS_ENTITY)
+        for value, what in ((base_crs, "base CRS"), (hub_crs, "hub CRS"))
+    )
     known_units = _filters.registered(_UNIT_TABLES, databases)
     units, horizontal_units, vertical_units = (
         _filters.references(
@@ -708,9 +721,10 @@ def crs(
         return (
             _filters.located(entry.areas_of_use, bounds, whole)
             and (bases is None or _base(entry, databases) in bases)
+            and (hubs is None or _hub(entry, databases) in hubs)
             and (
                 wgs84 is None
-                or (either and entry.bound)
+                or (either and _hub(entry, databases) == _WGS84)
                 or _based_on_wgs84(entry, databases) == wgs84
             )
             and matches_axis_units(entry)
@@ -738,6 +752,7 @@ def crs(
         kind=kind,
         datum=datum,
         base_crs=base_crs,
+        hub_crs=hub_crs,
         unit=unit,
         horizontal_unit=horizontal_unit,
         vertical_unit=vertical_unit,

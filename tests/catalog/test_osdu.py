@@ -167,6 +167,8 @@ def test_bound_crs_filters_use_the_wrapped_source_not_the_hub() -> None:
     assert projected.bound
     assert not catalog.crs(code=identifier, base_crs=["EPSG:4230", "EPSG:4326"])
     assert catalog.crs(code=identifier, horizontal_unit="metre").one() == projected
+    assert catalog.crs(code=identifier, hub_crs="EPSG:4326").one() == projected
+    assert not catalog.crs(code=identifier, hub_crs="EPSG:23031")
 
 
 @pytest.mark.usefixtures("reading_osdu")
