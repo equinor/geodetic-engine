@@ -61,6 +61,7 @@ Each issue links to its full entry below.
 | [A Similarity transformation into a northing-first engineering CRS](#a-similarity-transformation-into-a-northing-first-engineering-crs) | State the operation out of the grid instead |
 | [Area of use is not enforced](#area-of-use-is-not-enforced) | Check points against `area_of_use` yourself |
 | [Deprecated operations cannot be listed by PROJ](#deprecated-operations-cannot-be-listed-by-proj) | List them with `catalog.operations(deprecated=True)` |
+| [An identified CRS can turn a datum ensemble into a datum](#an-identified-crs-can-turn-a-datum-ensemble-into-a-datum) | Build a CRS on the ensemble before identifying one |
 
 ## PROJ and pyproj
 
@@ -671,3 +672,24 @@ PROJ's operation search always excludes deprecated EPSG operations, so
 them. {func}`catalog.operations(deprecated=True) <geodetic_engine.catalog.operations>`
 lists them from the database, and a deprecated operation can still be named
 explicitly by code.
+
+### An identified CRS can turn a datum ensemble into a datum
+
+- **Symptom.** In a fresh process, identifying `EPSG:25832` read from its
+  PROJJSON (`CoordinateReferenceSystem.from_user_input(projjson).authority_code`,
+  or pyproj's `to_authority()`) makes every later `EPSG:25832` built in that
+  thread state ETRS89 as a plain `datum` instead of a `datum_ensemble`. That
+  includes `pyproj.CRS.from_epsg(25832)` and
+  `catalog.crs(code="EPSG:25832").one().to_json_dict()`. The same happens to a
+  CRS created before `pyproj.datadir.set_data_dir()` and identified after it,
+  even when the path is unchanged. Another thread is unaffected.
+- **Cause.** PROJ keeps the state per context, and pyproj keeps one context per
+  thread. The ensemble is kept when a CRS on it is built from the database
+  before the identification. Seen with PROJ 9.9.0 and pyproj 3.8.0. None
+  referenced upstream.
+- **What to do.** Build a CRS on the ensemble before identifying one read from
+  PROJJSON. The tests make each switch to another `proj.db` in a thread of its
+  own, with `reading_proj_data()` in `tests/support.py`, so the test thread's
+  context is never reset.
+- **Removal.** When identifying the PROJJSON in a fresh process no longer
+  changes what `pyproj.CRS.from_epsg(25832)` returns.

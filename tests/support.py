@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import sqlite3
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -43,6 +45,29 @@ def installed_proj_db() -> Path:
         if candidate.is_file() and not _built_here(candidate):
             return candidate
     raise FileNotFoundError("no proj.db on PROJ's search path that was not built here")
+
+
+def reading_proj_data[T](directory: Path | str, check: Callable[[], T]) -> T:
+    """Run ``check`` with PROJ reading ``directory``, in a thread of its own.
+
+    pyproj gives each thread its own PROJ context, and ``set_data_dir()``
+    resets the caller's. Objects this thread's caches still hold would then be
+    identified against a cold context, after which PROJ builds a datum
+    ensemble as a plain datum ("An identified CRS can turn a datum ensemble
+    into a datum" in docs/workarounds.md). Switching in another thread leaves
+    this thread's context as it is.
+    """
+    previous = pyproj.datadir.get_data_dir()
+
+    def switched() -> T:
+        pyproj.datadir.set_data_dir(str(directory))
+        try:
+            return check()
+        finally:
+            pyproj.datadir.set_data_dir(previous)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        return executor.submit(switched).result()
 
 
 def _built_here(database: Path) -> bool:

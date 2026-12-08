@@ -15,7 +15,7 @@ import pytest
 from geodetic_engine import catalog
 from geodetic_engine.osdudb.build import build
 from geodetic_engine.osdudb.config import OsduBuildConfig
-from tests.support import installed_proj_db
+from tests.support import installed_proj_db, reading_proj_data
 
 CATALOG = (
     Path(__file__).parents[2]
@@ -247,9 +247,7 @@ def test_the_export_of_an_osdu_listing_validates(listing_validator: Any) -> None
 
 
 def test_a_stock_database_records_no_osdu_ids() -> None:
-    previous = pyproj.datadir.get_data_dir()
-    pyproj.datadir.set_data_dir(str(installed_proj_db().parent))
-    try:
+    def check() -> None:
         entry = catalog.crs(code="EPSG:23031").one()
         assert not entry.has_persistable_reference
         assert "osdu_ids" not in entry.to_summary_dict()
@@ -259,5 +257,5 @@ def test_a_stock_database_records_no_osdu_ids() -> None:
         assert not catalog.operations(
             code="reference-data--CoordinateTransformation:EPSG::1613"
         )
-    finally:
-        pyproj.datadir.set_data_dir(previous)
+
+    reading_proj_data(installed_proj_db().parent, check)

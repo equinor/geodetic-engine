@@ -24,7 +24,7 @@ from geodetic_engine.catalog import (
     UnknownAuthorityError,
 )
 from geodetic_engine.geodesy import CoordinateReferenceSystem
-from tests.support import installed_proj_db
+from tests.support import installed_proj_db, reading_proj_data
 
 
 def _codes(listing: catalog.Listing[Any]) -> set[str]:
@@ -159,16 +159,15 @@ def test_derived_projected_crs_matches_only_its_immediate_base(tmp_path: Path) -
             FROM projected_crs WHERE auth_name = 'EPSG' AND code = 32632
             """
         )
-    previous = pyproj.datadir.get_data_dir()
-    pyproj.datadir.set_data_dir(str(tmp_path))
-    try:
+
+    def check() -> None:
         assert catalog.crs(code="TEST:derived", base_crs="EPSG:32632").one().kind == (
             CrsKind.DERIVED_PROJECTED
         )
         assert not catalog.crs(code="TEST:derived", base_crs="EPSG:4326")
         assert not catalog.crs(code="TEST:derived", based_on_wgs84=True)
-    finally:
-        pyproj.datadir.set_data_dir(previous)
+
+    reading_proj_data(tmp_path, check)
 
 
 def test_a_compound_crs_reports_both_datums_and_every_axis_unit() -> None:
@@ -295,9 +294,7 @@ def test_based_on_wgs84_can_match_a_bound_source_with_a_different_hub(
             (bound_wkt(4326),),
         )
 
-    previous = pyproj.datadir.get_data_dir()
-    pyproj.datadir.set_data_dir(str(tmp_path))
-    try:
+    def check() -> None:
         found = catalog.crs(authority="TEST", based_on_wgs84=True)
         assert _codes(found) == {"TEST:bound-geog", "TEST:bound-grid"}
         assert all(entry.bound for entry in found)
@@ -305,8 +302,8 @@ def test_based_on_wgs84_can_match_a_bound_source_with_a_different_hub(
             catalog.crs(authority="TEST", bound=True, based_on_wgs84=True).to_list()
             == found.to_list()
         )
-    finally:
-        pyproj.datadir.set_data_dir(previous)
+
+    reading_proj_data(tmp_path, check)
 
 
 def test_coordinate_system_kind_filter() -> None:
