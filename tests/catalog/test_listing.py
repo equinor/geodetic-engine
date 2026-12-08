@@ -365,6 +365,7 @@ _EVERY_FILTER: dict[str, dict[str, Any]] = {
         "name": "x",
         "code": 1612,
         "kind": "transformation",
+        "vertical": False,
         "source_crs": "EPSG:4230",
         "target_crs": "EPSG:4326",
         "either_direction": True,

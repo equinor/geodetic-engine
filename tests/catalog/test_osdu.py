@@ -33,6 +33,7 @@ WANTED = (
     "reference-data--CoordinateReferenceSystem:Geographic2D:EPSG::4258",
     "reference-data--CoordinateReferenceSystem:Projected:EPSG::23031",
     "reference-data--CoordinateTransformation:EPSG::1612",
+    "reference-data--CoordinateTransformation:EPSG::1613",
 )
 
 
@@ -102,14 +103,19 @@ def test_epsg_objects_carry_their_osdu_ids() -> None:
 
 @pytest.mark.usefixtures("reading_osdu")
 def test_osdu_record_ids_round_trip_through_code() -> None:
-    entry = catalog.crs(code="EPSG:23031").one()
-    (identifier,) = entry.osdu_ids
-    assert catalog.crs(code=identifier).one() == entry
-    assert catalog.crs(code=f"osdu:{identifier}:").one() == entry
-    assert (
-        catalog.crs(authority="EPSG", code=f"other-partition:{identifier}:17").one()
-        == entry
-    )
+    crs = catalog.crs(code="EPSG:23031").one()
+    coordinate_transform = catalog.operations(code="EPSG:1613").one()
+    for find, entry in (
+        (catalog.crs, crs),
+        (catalog.operations, coordinate_transform),
+    ):
+        (identifier,) = entry.osdu_ids
+        assert find(code=identifier).one() == entry
+        assert find(code=f"osdu:{identifier}:").one() == entry
+        assert (
+            find(authority="EPSG", code=f"other-partition:{identifier}:17").one()
+            == entry
+        )
 
 
 @pytest.mark.usefixtures("reading_osdu")
@@ -131,6 +137,10 @@ def test_osdu_code_matches_the_full_id_and_pages_a_mixed_query() -> None:
     ("find", "identifier"),
     [
         (catalog.crs, "reference-data--CoordinateTransformation:EPSG::1613"),
+        (
+            catalog.operations,
+            "reference-data--CoordinateReferenceSystem:Projected:EPSG::23031",
+        ),
         (catalog.crs, "bad partition:reference-data--CoordinateReferenceSystem:Record"),
     ],
 )
@@ -245,6 +255,9 @@ def test_a_stock_database_records_no_osdu_ids() -> None:
         assert "osdu_ids" not in entry.to_summary_dict()
         assert not catalog.crs(
             code="reference-data--CoordinateReferenceSystem:Projected:EPSG::23031"
+        )
+        assert not catalog.operations(
+            code="reference-data--CoordinateTransformation:EPSG::1613"
         )
     finally:
         pyproj.datadir.set_data_dir(previous)

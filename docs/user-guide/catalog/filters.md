@@ -67,8 +67,9 @@ catalog.crs(datum="EPSG:4326")
 (catalog-record-ids)=
 ## OSDU record IDs
 
-The `code` filter of {func}`~geodetic_engine.catalog.crs` accepts the CRS
-record IDs exposed by `osdu_ids`. It matches the full registered identifier,
+The `code` filters of {func}`~geodetic_engine.catalog.crs` and
+{func}`~geodetic_engine.catalog.operations` accept the CRS or transformation
+record IDs exposed by `osdu_ids`. They match the full registered identifier,
 including its record type, not a code extracted from the ID. Lookup uses
 the active local catalog and does not contact OSDU Storage.
 

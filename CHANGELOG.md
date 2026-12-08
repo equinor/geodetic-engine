@@ -9,8 +9,9 @@ All notable changes to this project are documented here. The format follows
 
 - Catalog CRS filters for the registered base CRS, horizontal and vertical
   axis units, and WGS 84 identity via `based_on_wgs84`. Set both `bound` and
-  `based_on_wgs84` to `True` to match either (#64).
-- Catalog CRS code filters accept OSDU record IDs, and CRS
+  `based_on_wgs84` to `True` to match either. Catalog operation listings
+  can filter for vertical-only or nonvertical operations (#64).
+- Catalog CRS and operation code filters accept OSDU record IDs, and CRS
   unit filters accept supported OSDU UnitOfMeasure IDs. All lookups are
   local (#64).
 
