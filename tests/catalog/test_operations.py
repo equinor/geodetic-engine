@@ -121,6 +121,38 @@ def test_kinds() -> None:
     assert {e.projjson_type for e in found} == {"ConcatenatedOperation"}
 
 
+def test_vertical_transformations_and_geoid_models_filter_before_paging() -> None:
+    codes = ("EPSG:1612", "EPSG:3858", "EPSG:5429", "EPSG:8361")
+    assert _codes(catalog.operations(code=codes, vertical=True, deprecated=None)) == {
+        "EPSG:3858",
+        "EPSG:5429",
+        "EPSG:8361",
+    }
+    assert _codes(catalog.operations(code=codes, vertical=False, deprecated=None)) == {
+        "EPSG:1612"
+    }
+    page = catalog.operations(
+        code=codes,
+        kind="transformation",
+        vertical=True,
+        offset=1,
+        limit=1,
+    )
+    assert page.one().authority_code == "EPSG:5429"
+    assert page.filters["vertical"] is True
+
+
+def test_a_mixed_chain_is_neither_vertical_only_nor_nonvertical() -> None:
+    codes = ("EPSG:8047", "EPSG:9731", "EPSG:10675")
+    assert _codes(catalog.operations(code=codes, deprecated=None, vertical=True)) == {
+        "EPSG:9731"
+    }
+    assert _codes(catalog.operations(code=codes, deprecated=None, vertical=False)) == {
+        "EPSG:8047"
+    }
+    assert _codes(catalog.operations(code=codes, deprecated=None)) == set(codes)
+
+
 def test_grid_based_operations_name_their_grids() -> None:
     entry = catalog.operations(code="EPSG:15851").one()
     assert entry.grid_based

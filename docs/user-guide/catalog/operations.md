@@ -12,6 +12,10 @@ the active database holds: conversions such as map projections,
 transformations between datums, and the chains an authority publishes as
 concatenated operations.
 
+Use `code` to look up an authority code or a
+{ref}`catalog-record-ids` such as
+`osdu:reference-data--CoordinateTransformation:EPSG::1613:`.
+
 ## Transformations between two CRSs
 
 `source_crs` and `target_crs` find the operations registered between two
@@ -112,6 +116,25 @@ print(utm.kind, utm.method, utm.source_crs)
 chain = catalog.operations(code="EPSG:8047").one()
 print(chain.kind, [str(step) for step in chain.steps])
 ```
+
+`vertical=True` keeps vertical-only transformations. `vertical=False` keeps
+operations with no classified vertical effect. Omit the filter (or pass
+`None`) to see all operations, including mixed horizontal and vertical ones.
+
+```{code-cell} python
+codes = ("EPSG:5429", "EPSG:1612", "EPSG:3858")
+[str(entry) for entry in catalog.operations(code=codes, vertical=True)]
+```
+
+Classification uses the registered CRSs and steps, not operation names.
+A transformation with a vertical CRS at either end counts as vertical,
+as does a transformation to or from a compound CRS whose horizontal CRS
+or datum stays the same. This includes geoid operations that convert
+ellipsoidal heights to gravity-related heights. A compound transformation
+that also changes the horizontal datum is mixed. A concatenated operation
+is vertical-only if its transformation steps are all vertical; a chain with
+both types of transformation step is mixed. Conversion steps alone do
+not classify a chain as vertical or horizontal.
 
 `grid_based` keeps the operations that read grid files, and `grids_available`
 those whose every grid PROJ can read now: the file is on this machine or,
