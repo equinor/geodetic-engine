@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- Catalog unit filters given the name `degree` now also match
+  `EPSG:9122`, the degree most geographic CRSs state, so
+  `horizontal_unit="degree"` finds `EPSG:4326`. Codes still match exactly
+  (#66).
+- Several CRSs given to `catalog.operations(source_crs=..., target_crs=...)`
+  are echoed in `filters` by authority code, as a single one is, instead of
+  as Python reprs. The listing schema states the type of these filters
+  (#66).
+- A paging `offset` (plus `limit`) above `sys.maxsize` raises
+  `InvalidFilterError` when the listing is asked for, instead of a bare
+  `ValueError` when it is first read (#66).
+
 ## 0.4.1 - 2026-12-08
 
 ### Added
