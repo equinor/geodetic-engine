@@ -115,7 +115,13 @@ large listing.
 `filters` holds the filters that were given; one left out was not asked for.
 The exception is `deprecated`, which a listing that has the filter always
 states: `false` is the default, current objects only, and `null` is
-`deprecated=None`, deprecated objects as well.
+`deprecated=None`, deprecated objects as well. An entry or
+{class}`~geodetic_engine.catalog.ObjectRef` given as a filter is recorded by
+its authority code. In `source_crs` and `target_crs`, a
+{class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` is recorded by its
+authority code, else its name, and a {class}`pyproj.CRS` by the definition it
+was made from. Several are recorded as a list, each in the same way, so
+`source_crs=[ed50, wgs84]` is recorded as `["EPSG:4230", "EPSG:4326"]`.
 
 ### The listing schema
 

@@ -830,9 +830,11 @@ def operations(
 
 
 def _label(value: Any) -> Any:
-    """A CRS filter as its export records it."""
+    """A CRS filter as its export records it, each of several as one alone."""
     if isinstance(value, CoordinateReferenceSystem):
         return value.authority_code or value.name
     if isinstance(value, CRS):
         return value.srs
+    if isinstance(value, tuple):
+        return [_label(item) for item in value]
     return value

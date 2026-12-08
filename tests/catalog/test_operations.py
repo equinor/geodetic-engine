@@ -69,6 +69,24 @@ def test_an_unknown_crs_is_refused() -> None:
         catalog.operations(source_crs="EPSG:999999999")
 
 
+def test_each_crs_of_several_is_echoed_by_its_code(listing_validator: Any) -> None:
+    ed50, wgs84 = (
+        CoordinateReferenceSystem.from_user_input(code)
+        for code in ("EPSG:4230", "EPSG:4326")
+    )
+    alone = catalog.operations(source_crs=[ed50], target_crs=iter([wgs84]))
+    assert alone.filters["source_crs"] == ["EPSG:4230"]
+    assert alone.filters["target_crs"] == ["EPSG:4326"]
+    both = catalog.operations(
+        source_crs=(ed50, wgs84), target_crs=[wgs84, ed50], limit=1
+    )
+    assert both.filters["source_crs"] == ["EPSG:4230", "EPSG:4326"]
+    listing_validator.validate(both.to_json_dict())
+    exported = both.to_json_dict()
+    exported["filters"]["source_crs"] = [{"crs": "EPSG:4230"}]
+    assert not listing_validator.is_valid(exported)
+
+
 def test_lists_deprecated_operations_proj_never_offers() -> None:
     deprecated = catalog.operations(authority="EPSG", deprecated=True, limit=20)
     assert deprecated
