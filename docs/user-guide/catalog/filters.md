@@ -46,7 +46,10 @@ Reference filters (`datum`, `unit`, `ellipsoid`, `prime_meridian`, `method`,
 `member_of`, `source_crs`, `target_crs`, `base_crs`, `hub_crs`,
 `horizontal_unit`, `vertical_unit`, `parameter`, `operation`) name another
 object: by code, by entry, or by a name or alias matched exactly but for
-case. A name may match several objects; any of them qualifies:
+case. A name may match several objects; any of them qualifies. In the CRS
+unit filters, a unit whose name ends in "(supplier to define
+representation)" also answers to the name before it, so `degree` names both
+`EPSG:9102` and `EPSG:9122`; a code names only its own unit:
 
 ```{code-cell} python
 same = [

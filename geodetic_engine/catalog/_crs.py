@@ -37,6 +37,19 @@ logger = logging.getLogger(__name__)
 
 _WGS84 = ("epsg", "4326")
 _UNIT_TABLES = frozenset({"unit_of_measure"})
+# EPSG:9122 differs from EPSG:9102, "degree", only in leaving the value's
+# representation to the data supplier, and most geographic CRSs state it.
+_SUPPLIER_DEFINED = " (supplier to define representation)"
+
+
+def _unit_labels(databases: DatabaseIdentity) -> Mapping[Folded, tuple[str, ...]]:
+    """Every unit with its names and aliases, a supplier-defined unit also
+    under the name of the unit it represents, so that "degree" names both."""
+    found = {}
+    for key, stated in _filters.registered(_UNIT_TABLES, databases).items():
+        plain = [s.removesuffix(_SUPPLIER_DEFINED) for s in stated]
+        found[key] = tuple(dict.fromkeys((*stated, *plain)))
+    return found
 
 
 class CrsKind(StrEnum):
@@ -567,7 +580,9 @@ def crs(
             bound CRS whose target has no registered ID.
         unit: Only CRSs with an axis in one of these units, by code, entry or
             name, for example ``"US survey foot"``, or a supported OSDU
-            UnitOfMeasure record ID.
+            UnitOfMeasure record ID. The name ``"degree"`` also matches
+            ``EPSG:9122``, the supplier-represented degree most geographic
+            CRSs state; a code matches only that unit.
         horizontal_unit: As ``unit``, but only for compass axes, including
             polar easting and northing.
         vertical_unit: As ``unit``, but only for up/down axes, including
@@ -641,7 +656,7 @@ def crs(
         _filters.references(value, what, known_crss, databases, osdu_entity=CRS_ENTITY)
         for value, what in ((base_crs, "base CRS"), (hub_crs, "hub CRS"))
     )
-    known_units = _filters.registered(_UNIT_TABLES, databases)
+    known_units = _unit_labels(databases)
     units, horizontal_units, vertical_units = (
         _filters.references(
             value, what, known_units, databases, osdu_entity=UNIT_ENTITY
