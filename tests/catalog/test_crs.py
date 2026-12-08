@@ -211,6 +211,21 @@ def test_unit_filter_finds_crss_in_us_survey_feet() -> None:
     )
 
 
+def test_the_name_degree_finds_both_degree_units_but_codes_stay_exact() -> None:
+    geographic = ("EPSG:4326", "EPSG:4979")
+    for role in ("unit", "horizontal_unit"):
+        assert _codes(catalog.crs(code=geographic, **{role: "Degree"})) == set(
+            geographic
+        )
+    assert not catalog.crs(code=geographic, unit="EPSG:9102")
+    assert _codes(catalog.crs(unit="degree")) == _codes(
+        catalog.crs(unit=("EPSG:9102", "EPSG:9122"))
+    )
+    assert catalog.crs(unit="degree (supplier to define representation)").to_list() == (
+        catalog.crs(unit="EPSG:9122").to_list()
+    )
+
+
 def test_axes_match_by_role_before_paging() -> None:
     codes = ("EPSG:4326", "EPSG:4979", "EPSG:5715", "EPSG:9518")
     assert _codes(catalog.crs(code=codes, horizontal_unit="EPSG:9122")) == {

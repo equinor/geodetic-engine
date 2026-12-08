@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
@@ -724,7 +725,11 @@ def passing[E](
 
 
 def paging(limit: int | None, offset: int) -> tuple[int | None, int]:
-    """``limit`` and ``offset``, checked."""
+    """``limit`` and ``offset``, checked.
+
+    Their sum must be an index Python can slice to, or reading the listing
+    would fail later, not at the call.
+    """
     for value, what in ((limit, "limit"), (offset, "offset")):
         if value is None and what == "limit":
             continue
@@ -732,6 +737,11 @@ def paging(limit: int | None, offset: int) -> tuple[int | None, int]:
             raise InvalidFilterError(
                 f"{what} must be a whole number >= 0, not {value!r}"
             )
+    if offset + (limit or 0) > sys.maxsize:
+        given = "offset" if limit is None else "offset + limit"
+        raise InvalidFilterError(
+            f"{given} must be at most {sys.maxsize}, not {offset + (limit or 0)}"
+        )
     return limit, offset
 
 

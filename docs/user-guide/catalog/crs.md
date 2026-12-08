@@ -204,6 +204,19 @@ are vertical. Geocentric, temporal, grid-index and ambiguous axes count
 toward neither role. Compound CRSs use their component axes, and a
 vertical-only CRS cannot match `horizontal_unit`.
 
+Most geographic CRSs state their axes in `EPSG:9122`, "degree (supplier to
+define representation)", rather than `EPSG:9102`, "degree"; the two differ
+only in how a supplier represents the value. So the name `degree` matches
+both units, while the full name `degree (supplier to define representation)`
+matches only `EPSG:9122`. A code matches only that unit: `EPSG:9102` does
+not find `EPSG:4326`.
+
+```{code-cell} python
+[str(entry) for entry in catalog.crs(
+    code=("EPSG:4326", "EPSG:4979"), horizontal_unit="degree"
+)]
+```
+
 All three unit filters accept supported local OSDU UnitOfMeasure IDs,
 such as `osdu:reference-data--UnitOfMeasure:ft%5BUS%5D:` and
 `osdu:reference-data--UnitOfMeasure:dega:`. The symbol is URL-decoded, as
