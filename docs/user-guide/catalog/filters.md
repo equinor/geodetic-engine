@@ -142,7 +142,10 @@ listings agree.
 ## Paging
 
 `limit` and `offset` apply after every filter, so pages never overlap or skip,
-and reading stops once `limit` entries are found:
+and reading stops once `limit` entries are found. An offset past the last
+entry gives an empty listing, but `offset + limit` (or `offset` alone, without
+a limit) may not exceed {data}`sys.maxsize`: a larger one raises
+{class}`~geodetic_engine.catalog.InvalidFilterError` at the call:
 
 ```{code-cell} python
 first, second = (
