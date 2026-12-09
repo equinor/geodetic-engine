@@ -43,8 +43,14 @@ listing, and its paths are no business of the listing's reader. A listing
 names the database that answered through
 {attr}`~geodetic_engine.catalog.Listing.database`, read when asked for, with
 fingerprints equal to those of a transformation made against the same
-database. Their JSON gives file names, not paths, unless asked for paths. See
-{doc}`/user-guide/database`.
+database. {meth}`DatabaseInfo.to_json_dict()
+<geodetic_engine.database.DatabaseInfo.to_json_dict>` gives file names, not
+paths, unless asked for paths. A transformation result's JSON does not:
+{meth}`TransformationResult.to_json_dict()
+<geodetic_engine.geodesy.TransformationResult.to_json_dict>` records
+`database_fingerprints` keyed by the full path of each database. Leave that
+field out, or keep only its digests, before returning a result from a
+service. See {doc}`/user-guide/database`.
 
 ## In a custom database
 

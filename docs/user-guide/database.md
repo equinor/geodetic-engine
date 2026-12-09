@@ -105,6 +105,15 @@ print(list(info.to_json_dict(paths=True)))
 print(sorted(info.to_json_dict(paths=True)["fingerprints"][0]))
 ```
 
+```{warning}
+This holds for `DatabaseInfo` alone.
+{meth}`TransformationResult.to_json_dict()
+<geodetic_engine.geodesy.TransformationResult.to_json_dict>` records
+`database_fingerprints` keyed by the full path of each database, and has no
+`paths` option. Leave that field out, or keep only its digests, before
+returning a result from a service.
+```
+
 ## Tying answers to a database
 
 A catalogue listing names the database that answered it through
