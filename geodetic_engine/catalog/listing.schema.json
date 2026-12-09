@@ -20,12 +20,11 @@
         "grids"
       ]
     },
-    "database": { "$ref": "#/definitions/database" },
     "filters": { "type": "object" },
     "count": { "type": "integer", "minimum": 0 },
     "items": { "type": "array" }
   },
-  "required": ["type", "kind", "database", "filters", "count", "items"],
+  "required": ["type", "kind", "filters", "count", "items"],
   "additionalProperties": false,
   "allOf": [
     { "$ref": "#/definitions/items_of/crs" },
@@ -126,29 +125,6 @@
     "accuracy": {
       "description": "An accuracy in metres, as a string, as PROJJSON states one.",
       "type": "string"
-    },
-
-    "database": {
-      "type": "object",
-      "properties": {
-        "path": { "type": "string" },
-        "proj_version": { "type": "string" },
-        "metadata": { "type": "object", "additionalProperties": { "type": "string" } },
-        "fingerprints": {
-          "type": "array",
-          "items": {
-            "type": "object",
-            "properties": {
-              "path": { "type": "string" },
-              "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
-            },
-            "required": ["path", "sha256"],
-            "additionalProperties": false
-          }
-        }
-      },
-      "required": ["path", "proj_version", "metadata", "fingerprints"],
-      "additionalProperties": false
     },
 
     "crs_item": {

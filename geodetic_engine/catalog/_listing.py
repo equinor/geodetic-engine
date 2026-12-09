@@ -11,7 +11,8 @@ from typing import TYPE_CHECKING, Any, overload
 from geodetic_engine._referencing.database import DatabaseIdentity
 from geodetic_engine.catalog import _registry
 from geodetic_engine.catalog._entry import CatalogEntry
-from geodetic_engine.catalog.errors import NotFoundError, NotUniqueError
+from geodetic_engine.catalog.errors import CatalogError, NotFoundError, NotUniqueError
+from geodetic_engine.database import DatabaseError, DatabaseInfo, _info
 
 if TYPE_CHECKING:
     import pandas as pd
@@ -38,8 +39,10 @@ class Listing[E: CatalogEntry](Sequence[E]):
 
     A listing belongs to the database it was made for. Once PROJ's database
     has been switched, a listing not yet read refuses to be read, and any
-    listing refuses to be exported as JSON, since the export names the
-    database that answered. Entries already read stay as they were read.
+    listing refuses to be exported as JSON or to name its
+    :attr:`database`: the JSON does not say which database answered, so it
+    would pass for an answer of the new one. Entries already read stay as
+    they were read.
 
     Example:
         >>> from geodetic_engine import catalog
@@ -103,6 +106,25 @@ class Listing[E: CatalogEntry](Sequence[E]):
         A copy, lists and all: changing it does not change the listing.
         """
         return copy.deepcopy(self._filters)
+
+    @property
+    def database(self) -> DatabaseInfo:
+        """The database that answered this listing, for provenance.
+
+        Read when asked for, and not part of :meth:`to_json_dict`. Its
+        :attr:`~geodetic_engine.database.DatabaseInfo.fingerprints` are those
+        a :class:`~geodetic_engine.geodesy.TransformationResult` made against
+        the same database records.
+
+        Raises:
+            CatalogError: If PROJ's database was switched after the listing
+                was made, or it cannot be read.
+        """
+        _registry.unchanged(self._databases)
+        try:
+            return _info(self._databases)
+        except DatabaseError as error:
+            raise CatalogError(str(error)) from error
 
     def _all(self) -> tuple[E, ...]:
         if self._entries is None:
@@ -174,11 +196,12 @@ class Listing[E: CatalogEntry](Sequence[E]):
         return pd.DataFrame(rows, columns=list(self._columns))
 
     def to_json_dict(self, *, include_definitions: bool = False) -> dict[str, Any]:
-        """The listing as JSON, with the database that answered it.
+        """The listing as JSON: what was asked for, and what was found.
 
         Every item is the entry's
         :meth:`~geodetic_engine.catalog.RegistryEntry.to_summary_dict`. The
         whole validates against :func:`~geodetic_engine.catalog.listing_schema`.
+        The database that answered is not part of it; it is :attr:`database`.
 
         Args:
             include_definitions: Add each entry's full PROJJSON as
@@ -188,10 +211,9 @@ class Listing[E: CatalogEntry](Sequence[E]):
         Raises:
             CatalogError: If PROJ's database was switched after the listing
                 was made, whether or not its entries were read before. The
-                export would name a database that did not answer.
+                export would pass for an answer of a database that did not
+                give it.
         """
-        from geodetic_engine.catalog._database import database
-
         _registry.unchanged(self._databases)
         items = []
         for entry in self._all():
@@ -203,7 +225,6 @@ class Listing[E: CatalogEntry](Sequence[E]):
             "$schema": LISTING_SCHEMA_URL,
             "type": "CatalogListing",
             "kind": self._kind,
-            "database": database().to_json_dict(),
             "filters": self.filters,
             "count": len(items),
             "items": items,

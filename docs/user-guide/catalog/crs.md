@@ -106,7 +106,7 @@ filter finds none. The kind here is read from `proj.db`, so
 
 ## By authority
 
-`authority` takes any authority {func}`~geodetic_engine.catalog.authorities`
+`authority` takes any authority {func}`~geodetic_engine.database.authorities`
 lists, or several:
 
 ```{code-cell} python

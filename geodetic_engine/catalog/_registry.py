@@ -19,8 +19,6 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
-from pyproj.database import get_authorities
-
 from geodetic_engine._referencing.database import (
     DatabaseIdentity,
     database_identity,
@@ -30,6 +28,7 @@ from geodetic_engine._referencing.database import (
 from geodetic_engine._referencing.osdu_id import SCHEME as OSDU_SCHEME
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.catalog.errors import CatalogError
+from geodetic_engine.database import _authority_names
 from geodetic_engine.geodesy import AreaOfUse
 
 logger = logging.getLogger(__name__)
@@ -114,11 +113,9 @@ def number(value: object) -> float | None:
     return None if value is None else float(value)  # type: ignore[arg-type]
 
 
-@lru_cache(maxsize=4)
 def authorities(databases: DatabaseIdentity) -> tuple[str, ...]:
     """The authorities PROJ knows in this database, as it spells them."""
-    del databases
-    return tuple(get_authorities())
+    return _authority_names(databases)
 
 
 @lru_cache(maxsize=4)

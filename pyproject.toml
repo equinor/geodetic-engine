@@ -171,3 +171,20 @@ forbidden_modules = [
     "geodetic_engine.projdb",
     "geodetic_engine.georepository",
 ]
+
+[[tool.importlinter.contracts]]
+name = "database describes the installation without the packages that query it"
+type = "forbidden"
+source_modules = ["geodetic_engine.database"]
+forbidden_modules = [
+    "geodetic_engine.geodesy",
+    "geodetic_engine.persistablereference",
+    "geodetic_engine.units",
+    "geodetic_engine.welltrajectory",
+    "geodetic_engine.bingrid",
+    "geodetic_engine.geojson",
+    "geodetic_engine.catalog",
+    "geodetic_engine.osdudb",
+    "geodetic_engine.projdb",
+    "geodetic_engine.georepository",
+]

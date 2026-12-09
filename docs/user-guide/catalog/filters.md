@@ -16,7 +16,7 @@ a CRS bound to WGS 84 or one based on WGS 84 in
 
 | Filter | Takes | Matches |
 |---|---|---|
-| `authority` | A name, or several, without case | Objects of those authorities. Must be one {func}`~geodetic_engine.catalog.authorities` lists |
+| `authority` | A name, or several, without case | Objects of those authorities. Must be one {func}`~geodetic_engine.database.authorities` lists |
 | `name` | Text, or a {class}`re.Pattern` | Text: a case-insensitive substring of the name or any alias. Pattern: `search()` on them |
 | `code` | `"AUTH:CODE"`, a bare code, an entry, an {class}`~geodetic_engine.catalog.ObjectRef`, or several | Those objects. A bare code (`4326`, `"4326"`) matches it in any authority |
 | `deprecated` | `False` (default), `True`, `None` | Current only, deprecated only, or both |

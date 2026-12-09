@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pyproj
 import pytest
 from hypothesis import given, settings
@@ -18,7 +19,7 @@ from hypothesis import strategies as st
 from pyproj.aoi import AreaOfInterest
 from pyproj.database import get_database_metadata, query_crs_info
 
-from geodetic_engine import catalog
+from geodetic_engine import catalog, database
 from geodetic_engine.catalog import (
     CatalogError,
     InvalidFilterError,
@@ -141,6 +142,8 @@ def test_every_export_validates(kind: str, listing_validator: Any) -> None:
     document = listing.to_json_dict(include_definitions=True)
     assert document["kind"] == kind
     assert document["count"] == len(listing) > 0
+    assert document["$schema"] == catalog.LISTING_SCHEMA_URL
+    assert "database" not in document
     listing_validator.validate(document)
     json.dumps(document)
 
@@ -228,14 +231,21 @@ def test_deprecated_objects_as_well_is_null_in_the_export(
     assert {item["deprecated"] for item in document["items"]} == {False, True}
 
 
-def test_the_export_names_the_database_that_answered() -> None:
-    info = catalog.database()
+def test_the_listing_names_the_database_that_answered_outside_its_export(
+    listing_validator: Any,
+) -> None:
+    listing = catalog.crs(code="EPSG:4326")
+    info = listing.database
+    assert info == database.info()
     assert info.epsg_version == get_database_metadata("EPSG.VERSION")
     assert info.proj_version == pyproj.proj_version_str
     result = transform("EPSG:4230", "EPSG:4326", (2.5, 63.5), operation="EPSG:1612")
     assert info.fingerprints == result.database_fingerprints
-    document = catalog.crs(code="EPSG:4326").to_json_dict()
-    assert document["database"] == info.to_json_dict()
+    document = listing.to_json_dict()
+    assert "database" not in document
+    # The schema refuses the block it once required.
+    with pytest.raises(jsonschema.ValidationError, match="database"):
+        listing_validator.validate({**document, "database": info.to_json_dict()})
 
 
 def test_authorities_carry_their_versions() -> None:
@@ -259,6 +269,8 @@ def test_a_listing_refuses_a_database_switched_under_it(
     pyproj.datadir.set_data_dir(f"{previous}{os.pathsep}{tmp_path}")
     with pytest.raises(CatalogError, match="database changed"):
         len(listing)
+    with pytest.raises(CatalogError, match="database changed"):
+        _ = listing.database
 
 
 def test_a_listing_already_read_refuses_to_be_exported_after_a_switch(
@@ -266,17 +278,22 @@ def test_a_listing_already_read_refuses_to_be_exported_after_a_switch(
 ) -> None:
     listing = catalog.crs(code="EPSG:4326")
     entries = listing.to_list()
+    answered = listing.database
     previous = pyproj.datadir.get_data_dir()
     pyproj.datadir.set_data_dir(f"{previous}{os.pathsep}{tmp_path}")
-    # The export would name, and resolve definitions against, another database.
+    # The export would pass for an answer of, and resolve definitions against,
+    # another database.
     with pytest.raises(CatalogError, match="database changed"):
         listing.to_json_dict()
     with pytest.raises(CatalogError, match="database changed"):
         listing.to_json(include_definitions=True)
+    with pytest.raises(CatalogError, match="database changed"):
+        _ = listing.database
     assert listing.to_list() == entries
     assert len(listing.to_dataframe()) == 1
     pyproj.datadir.set_data_dir(previous)
     assert listing.to_json_dict()["count"] == 1
+    assert listing.database == answered
 
 
 _LONGITUDES = st.floats(-180, 180, allow_nan=False)

@@ -44,6 +44,11 @@ SUBPACKAGES: tuple[tuple[str, str], ...] = (
         "methods, coordinate systems and grids the PROJ database holds.",
     ),
     (
+        "geodetic_engine.database",
+        "Which proj.db answers, with the versions of PROJ, proj-data, pyproj "
+        "and every authority's dataset behind its answers.",
+    ),
+    (
         "geodetic_engine.geojson",
         "Convert GeoJSON, OGC JSON-FG and OSDU AnyCrs GeoJSON documents to "
         "another CRS.",

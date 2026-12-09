@@ -29,6 +29,15 @@ them by area, datum, accuracy and more, and export them as a table or
 PROJJSON.
 :::
 
+:::{grid-item-card} Database and versions
+:link: database
+:link-type: doc
+
+`geodetic_engine.database`: which `proj.db` answers, the versions of PROJ,
+proj-data, pyproj and every authority's dataset behind its answers, and
+fingerprints that tie a listing to a transformation result.
+:::
+
 :::{grid-item-card} GeoJSON documents
 :link: geojson
 :link-type: doc

@@ -55,6 +55,7 @@ operation needs a coordinate epoch.
 |---|---|
 | {mod}`geodetic_engine.geodesy` | Transformations, CRS inspection, operation lookup, results and provenance, projection factors |
 | {mod}`geodetic_engine.catalog` | Discover CRSs, operations, datums, ellipsoids, units, methods, coordinate systems and grids in the PROJ database |
+| {mod}`geodetic_engine.database` | Which `proj.db` answers, and the versions of PROJ, proj-data, pyproj and every authority's dataset behind its answers |
 | {mod}`geodetic_engine.welltrajectory` | Well trajectories from directional surveys: minimum curvature, georeferencing in a CRS, 3D plots |
 | {mod}`geodetic_engine.bingrid` | Seismic bin grids: P6 conversion, four-corner squaring and QC, outlines |
 | {mod}`geodetic_engine.persistablereference` | Parse and emit OSDU `persistableReference` payloads |
@@ -148,6 +149,7 @@ each workaround can be removed.
 | Find a CRS for an area and datum, or list what the database holds | {doc}`user-guide/catalog/crs`, {doc}`user-guide/catalog/index` |
 | List the transformations an authority publishes, deprecated ones included | {doc}`user-guide/catalog/operations` |
 | See which grid files are installed, and which operations need them | {doc}`user-guide/catalog/grids` |
+| Report the PROJ, proj-data and EPSG versions behind an answer, or which `proj.db` gave it | {doc}`user-guide/database` |
 | Understand why my transformation was refused | {doc}`user-guide/geodesy/errors` |
 | Turn an azimuth between true and grid north, or scale a distance onto the grid | {doc}`user-guide/geodesy/projection-factors` |
 | Transform or round a geometry in WKT, WKB, EWKB, GeoJSON or Esri JSON | {doc}`user-guide/geodesy/geometries` |
@@ -175,6 +177,7 @@ getting-started/index
 
 user-guide/geodesy/index
 user-guide/catalog/index
+user-guide/database
 user-guide/geojson
 user-guide/welltrajectory/index
 user-guide/bingrid

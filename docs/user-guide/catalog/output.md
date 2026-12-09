@@ -42,10 +42,11 @@ catalog.crs(authority="EPSG", name="UTM zone 32N").one()
 
 A listing belongs to the database it was made for. If PROJ's search path is
 switched to another database, a listing not yet read refuses to be read, and
-any listing refuses to be exported as JSON, since the export names the
-database that answered. Both raise
-{class}`~geodetic_engine.catalog.CatalogError`; call the listing function
-again. Entries already read stay as they are.
+any listing refuses to be exported as JSON or to name its
+{attr}`~geodetic_engine.catalog.Listing.database`: the JSON does not say which
+database answered, so it would pass for an answer of the new one. All three
+raise {class}`~geodetic_engine.catalog.CatalogError`; call the listing
+function again. Entries already read stay as they are.
 
 ## A table
 
@@ -96,16 +97,17 @@ own. A grid file has no PROJJSON form.
 PROJJSON has no place for what a listing is about: it allows no property its
 schema does not name, and names no deprecation, replacement, OSDU id or grid
 availability. So {meth}`~geodetic_engine.catalog.Listing.to_json_dict` wraps
-items in a small envelope that records the database that answered and the
-filters asked for. Each item uses PROJJSON's names and value shapes wherever
-PROJJSON has the property -- `type`, `name`, `id`, `area`, `bbox`, `accuracy`,
-references as `{name, id}` -- and adds the rest beside them:
+items in a small envelope that records what was listed and the filters asked
+for. It does not record the database that answered; see
+[Provenance](#provenance). Each item uses PROJJSON's names and value shapes
+wherever PROJJSON has the property -- `type`, `name`, `id`, `area`, `bbox`,
+`accuracy`, references as `{name, id}` -- and adds the rest beside them:
 
 ```{code-cell} python
 import json
 
 document = catalog.datums(code="EPSG:6258").to_json_dict()
-print(json.dumps({**document, "database": "..."}, indent=2)[:1500])
+print(json.dumps(document, indent=2)[:1500])
 ```
 
 `include_definitions=True` adds each entry's full PROJJSON to its item as
@@ -164,14 +166,24 @@ version; the PROJJSON version follows PROJ.
 
 ## Provenance
 
-{func}`~geodetic_engine.catalog.database` names the `proj.db` that answered,
-with the versions of the datasets it holds and fingerprints of every database
-on PROJ's search path. The fingerprints are those a
+A listing's JSON leaves out the database that answered. That would describe
+the installation, not the query: it is the same on every page of every
+listing, and it names file paths a service should not return. The listing
+names it through {attr}`~geodetic_engine.catalog.Listing.database` instead,
+read when asked for: a {class}`~geodetic_engine.database.DatabaseInfo` with
+the versions of the datasets it holds and fingerprints of every database on
+PROJ's search path. The fingerprints are those a
 {class}`~geodetic_engine.geodesy.TransformationResult` records, so a listing
 and a transformation can be tied to the same database:
 
 ```{code-cell} python
-info = catalog.database()
+info = catalog.crs(code="EPSG:25832").database
 print(info.proj_version, info.epsg_version)
-print([str(a) for a in catalog.authorities()])
+print(info.versions())
 ```
+
+{mod}`geodetic_engine.database` describes the active database without a
+listing, and gives it as JSON without file paths; see
+{doc}`/user-guide/database`. `catalog.database()` and `catalog.authorities()`
+are the same functions as {func}`geodetic_engine.database.info` and
+{func}`geodetic_engine.database.authorities`.

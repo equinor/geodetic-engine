@@ -12,7 +12,6 @@ and its own, and returning a lazy :class:`Listing` of entries:
   :func:`methods`, :func:`coordinate_systems` -- the building blocks.
 * :func:`grids` -- the grid files operations read, and whether each is
   installed.
-* :func:`authorities` and :func:`database` -- what answered, for provenance.
 
 Everything is read from the ``proj.db`` PROJ resolves codes against, through
 pyproj wherever pyproj can answer. An entry's ``to_json_dict()`` is the
@@ -20,6 +19,14 @@ object's official PROJJSON, as PROJ exports it; a listing's
 :meth:`~Listing.to_json_dict` wraps short PROJJSON-shaped items, with what
 PROJJSON has no place for, such as deprecation, in an envelope described by
 :func:`listing_schema`.
+
+Which database answered is not part of that JSON. It is the listing's
+:attr:`~Listing.database`, read when asked for, and
+:mod:`geodetic_engine.database` describes the active one: its versions,
+authorities and fingerprints. ``authorities``, ``database``, ``Authority``
+and ``DatabaseInfo`` are still importable from here: they are the same
+objects as :func:`geodetic_engine.database.authorities`,
+:func:`geodetic_engine.database.info`, and the classes of the same names.
 
 This module lists what the registry holds. To see which operations PROJ
 would apply between two CRSs, including chains it assembles itself, use
@@ -48,12 +55,6 @@ from geodetic_engine.catalog._coordinate_systems import (
     coordinate_systems,
 )
 from geodetic_engine.catalog._crs import CrsEntry, CrsKind, crs
-from geodetic_engine.catalog._database import (
-    Authority,
-    DatabaseInfo,
-    authorities,
-    database,
-)
 from geodetic_engine.catalog._datums import DatumEntry, DatumKind, datums
 from geodetic_engine.catalog._ellipsoids import EllipsoidEntry, ellipsoids
 from geodetic_engine.catalog._entry import (
@@ -89,6 +90,8 @@ from geodetic_engine.catalog.errors import (
     NotUniqueError,
     UnknownAuthorityError,
 )
+from geodetic_engine.database import Authority, DatabaseInfo, authorities
+from geodetic_engine.database import info as database
 
 
 def listing_schema() -> dict[str, Any]:
