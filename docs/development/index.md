@@ -63,11 +63,16 @@ include the source versions, build configuration, and relevant toolchain and
 runner details. Every run still builds and smoke-tests each Python wheel.
 Linux wheels are also tested in the unmodified manylinux image.
 
-The first build for a set of inputs is cold. To prime caches available to
-other branches, run the workflow manually on the default branch with
-**publish** unchecked. Pull-request caches are scoped to that pull request and
-cannot prime the default branch or other pull requests. GitHub may evict
-unused caches, so a later run can be cold again.
+The first build for a set of inputs is cold. The workflow runs on the default
+branch only: on a push that changes what the wheels are built from, such as
+the pins or `pyproject.toml`, and by hand. Its caches are then saved for the
+default branch, where every branch can restore them. It does not run on pull
+requests. A pull request's caches would be scoped to that pull request, so
+each one would rebuild the native dependencies, downloading them from their
+upstream servers, and fail whenever one of those is down. To build a
+branch's wheels before merging, run the workflow by hand on that branch with
+**publish** unchecked. Publishing is refused anywhere but the default branch.
+GitHub may evict unused caches, so a later run can be cold again.
 
 For a clean native rebuild, run the workflow manually with **rebuild_native**
 checked. This bypasses both native and vcpkg cache restores and saves for that

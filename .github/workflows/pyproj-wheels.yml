@@ -11,6 +11,13 @@ name: pyproj wheels
 # installs pyproj with the pinned PROJ. No version is set here: PROJ, its
 # checksum, pyproj and the index all come from .devcontainer/pins.env, so the
 # wheels bundle exactly the PROJ the tests ran against.
+#
+# It runs on the default branch only: when a merge changes what the wheels are
+# built from, and by hand. Its native caches are then saved for the default
+# branch, which every branch can restore. A pull request run would rebuild
+# the native dependencies in a cache of its own, downloading them from their
+# upstream servers each time. To build a branch's wheels before merging, run
+# the workflow by hand on that branch; publishing is refused there.
 
 on:
   workflow_dispatch:
@@ -23,7 +30,8 @@ on:
         description: Rebuild native dependencies without using or saving caches
         type: boolean
         default: false
-  pull_request:
+  push:
+    branches: [main]
     paths:
       - .github/workflows/pyproj-wheels.yml
       - .devcontainer/pins.env

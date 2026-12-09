@@ -34,6 +34,13 @@ All notable changes to this project are documented here. The format follows
   table, these raise `geodetic_engine.database.DatabaseError` instead of
   `CatalogError`. When PROJ has no data directory at all, they raise
   `DatabaseError` instead of pyproj's `DataDirError` (#68).
+- The pyproj wheel workflow runs on the default branch only: on a push that
+  changes what the wheels are built from, and by hand. It no longer runs on
+  pull requests. Each pull request had a native cache of its own, so it
+  rebuilt the native dependencies from their upstream servers, and failed
+  whenever one of those was down. The default branch's caches can be restored
+  on every branch. To build a branch's wheels before merging, run the
+  workflow by hand on that branch.
 
 ## 0.4.2 - 2026-12-08
 

@@ -120,6 +120,10 @@ def test_wheel_workflow_runs_when_its_pin_or_patch_changes() -> None:
     assert "- pyproject.toml" in text
     assert "- scripts/patch_pyproj_build.py" in text
     assert "cp315-*" in text
+    # On the default branch alone, whose native caches every branch restores.
+    triggers = text.split("\non:\n", 1)[1].split("\nconcurrency:", 1)[0]
+    assert "pull_request" not in triggers
+    assert "  push:\n    branches: [main]\n    paths:\n" in triggers
 
 
 @pytest.mark.parametrize(
