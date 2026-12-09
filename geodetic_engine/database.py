@@ -34,6 +34,7 @@ from typing import Any
 
 import pyproj
 from pyproj.database import get_authorities
+from pyproj.exceptions import DataDirError
 
 import geodetic_engine
 from geodetic_engine._environment import PINNED_PROJ_DATA_VERSION
@@ -55,7 +56,12 @@ __all__ = [
 
 
 class DatabaseError(GeodeticEngineError):
-    """There is no ``proj.db`` on PROJ's search path, or it cannot be read."""
+    """PROJ has no ``proj.db`` to read, or the one it reads cannot be read.
+
+    Raised when PROJ finds no data directory at all, when there is no
+    ``proj.db`` on its search path, and when the database's ``metadata``
+    table cannot be read.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,15 +177,16 @@ def info() -> DatabaseInfo:
     parts are read once per database and kept.
 
     Raises:
-        DatabaseError: If there is no ``proj.db`` on PROJ's search path, or
-            its ``metadata`` table cannot be read.
+        DatabaseError: If PROJ has no data directory, there is no ``proj.db``
+            on its search path, or the database's ``metadata`` table cannot
+            be read.
 
     Example:
         >>> from geodetic_engine import database
         >>> database.info().epsg_version  # doctest: +SKIP
         'v12.013'
     """
-    return _info(database_identity())
+    return _info(_identity())
 
 
 def authorities() -> tuple[Authority, ...]:
@@ -199,7 +206,21 @@ def authorities() -> tuple[Authority, ...]:
         >>> "EPSG" in [authority.name for authority in database.authorities()]
         True
     """
-    return _authorities(database_identity())
+    return _authorities(_identity())
+
+
+def _identity() -> DatabaseIdentity:
+    """The databases PROJ reads now, by the identity every cache here is keyed by.
+
+    pyproj raises its own ``DataDirError`` when it finds no data directory;
+    callers of this module catch :class:`DatabaseError` alone.
+    """
+    try:
+        return database_identity()
+    except DataDirError as error:
+        raise DatabaseError(
+            f"PROJ has no data directory to read a proj.db from: {error}"
+        ) from error
 
 
 def _info(identity: DatabaseIdentity) -> DatabaseInfo:

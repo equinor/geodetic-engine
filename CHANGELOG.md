@@ -32,7 +32,8 @@ All notable changes to this project are documented here. The format follows
   `DatabaseInfo` has new fields `proj_data_version` and `authorities`. With
   no `proj.db` on PROJ's search path, or one without a readable `metadata`
   table, these raise `geodetic_engine.database.DatabaseError` instead of
-  `CatalogError` (#68).
+  `CatalogError`. When PROJ has no data directory at all, they raise
+  `DatabaseError` instead of pyproj's `DataDirError` (#68).
 
 ## 0.4.2 - 2026-12-08
 

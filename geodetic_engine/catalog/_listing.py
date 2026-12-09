@@ -8,6 +8,8 @@ import json
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, overload
 
+from pyproj.exceptions import DataDirError
+
 from geodetic_engine._referencing.database import DatabaseIdentity
 from geodetic_engine.catalog import _registry
 from geodetic_engine.catalog._entry import CatalogEntry
@@ -120,10 +122,10 @@ class Listing[E: CatalogEntry](Sequence[E]):
             CatalogError: If PROJ's database was switched after the listing
                 was made, or it cannot be read.
         """
-        _registry.unchanged(self._databases)
         try:
+            _registry.unchanged(self._databases)
             return _info(self._databases)
-        except DatabaseError as error:
+        except (DatabaseError, DataDirError) as error:
             raise CatalogError(str(error)) from error
 
     def _all(self) -> tuple[E, ...]:

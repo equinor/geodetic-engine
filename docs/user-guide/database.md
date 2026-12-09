@@ -145,8 +145,9 @@ exporting the listing does ({doc}`catalog/output`).
 
 {func}`~geodetic_engine.database.info` and
 {func}`~geodetic_engine.database.authorities` raise
-{class}`~geodetic_engine.database.DatabaseError` when there is no `proj.db` on
-PROJ's search path, or its `metadata` table cannot be read. A listing raises
+{class}`~geodetic_engine.database.DatabaseError` when PROJ has no data
+directory, when there is no `proj.db` on PROJ's search path, or when its
+`metadata` table cannot be read. A listing raises
 {class}`~geodetic_engine.catalog.CatalogError` instead, as it does for any
 other failure.
 

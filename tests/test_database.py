@@ -16,11 +16,13 @@ from typing import Any
 import pyproj
 import pytest
 from pyproj.database import get_authorities, get_database_metadata
+from pyproj.exceptions import DataDirError
 
 import geodetic_engine
 from geodetic_engine import _pins, catalog, database
+from geodetic_engine._referencing.database import DatabaseIdentity
 from geodetic_engine._sqlite import read_only
-from geodetic_engine.catalog import CatalogError
+from geodetic_engine.catalog import CatalogError, _registry
 from geodetic_engine.database import Authority, DatabaseError
 from geodetic_engine.errors import GeodeticEngineError
 from tests.support import installed_proj_db, reading_proj_data
@@ -182,6 +184,24 @@ def test_no_proj_db_on_the_search_path_is_an_error(
     assert isinstance(raised.value, GeodeticEngineError)
     with pytest.raises(DatabaseError, match=r"no proj\.db"):
         catalog.authorities()
+
+
+def test_no_proj_data_directory_is_a_database_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listing = catalog.crs(code="EPSG:4326")
+
+    def no_directory() -> DatabaseIdentity:
+        raise DataDirError("Valid PROJ data directory not found.")
+
+    # What pyproj raises when no directory it knows of holds a proj.db.
+    monkeypatch.setattr(database, "database_identity", no_directory)
+    monkeypatch.setattr(_registry, "database_identity", no_directory)
+    for call in (database.info, database.authorities, catalog.database):
+        with pytest.raises(DatabaseError, match="no data directory"):
+            call()
+    with pytest.raises(CatalogError, match="data directory"):
+        _ = listing.database
 
 
 @pytest.mark.filterwarnings("ignore:pyproj unable to set PROJ database path")
