@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- The pyproj wheel build and the devcontainer image no longer fail when
+  `download.osgeo.org` is down. The wheel build downloaded libtiff from it
+  unchecked, so its `502 Bad Gateway` page was saved as the archive, and
+  proj-data had no other source. PROJ, proj-data and libtiff are now tried
+  from several mirrors in turn, and only a download with the pinned SHA-256
+  is kept; a stalled download fails over to the next mirror. libtiff's
+  checksum is pinned in `scripts/fetch_pyproj_sources.py`, which refuses a
+  pyproj release that builds another libtiff until it is pinned too.
+
 ## 0.5.0 - 2026-12-09
 
 ### Added

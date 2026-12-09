@@ -7,11 +7,10 @@ ARG PYPROJ_REVISION
 
 WORKDIR /opt/pyproj-native-build
 COPY proj-compile-wheels.sh ./
-COPY proj.tar.gz archives/proj.tar.gz
+COPY archives/ archives/
 
 RUN set -eux; \
     test -n "$PROJ_VERSION"; test -n "$PROJ_SHA256"; test -n "$PYPROJ_REVISION"; \
-    mv archives/proj.tar.gz "archives/proj-${PROJ_VERSION}.tar.gz"; \
     printf '%s  %s\n' "$PROJ_SHA256" "archives/proj-${PROJ_VERSION}.tar.gz" | sha256sum --check --strict -; \
     PROJ_WHEEL=true PROJ_VERSION="$PROJ_VERSION" PROJ_DIR=/project/pyproj-src/pyproj/proj_dir \
       bash -e proj-compile-wheels.sh; \

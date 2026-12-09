@@ -74,6 +74,17 @@ branch's wheels before merging, run the workflow by hand on that branch with
 **publish** unchecked. Publishing is refused anywhere but the default branch.
 GitHub may evict unused caches, so a later run can be cold again.
 
+A cold build downloads source archives. PROJ and libtiff are published on
+`download.osgeo.org`, which at times answers 502 or stalls, so
+`scripts/fetch_pyproj_sources.py` fetches both before the build: it tries
+each mirror of an archive in turn and keeps the first download with the
+pinned SHA-256. `.devcontainer/install-proj.sh` does the same for PROJ and
+proj-data. The mirrors are GitHub's releases, the distfiles of FreeBSD,
+MacPorts and the Yocto Project, OSUOSL's mirror of OSGeo, and OSGeo last.
+pyproj's build script still downloads zlib, SQLite, curl, nghttp2 and OpenSSL
+from their own servers, without a mirror; its download is patched to fail on
+an HTTP error rather than save the error page as the archive.
+
 For a clean native rebuild, run the workflow manually with **rebuild_native**
 checked. This bypasses both native and vcpkg cache restores and saves for that
 run; it does not delete existing caches. If a restored cache fails validation,

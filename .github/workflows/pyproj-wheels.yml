@@ -40,6 +40,7 @@ on:
       - geodetic_engine/_pins.py
       - scripts/sync_pins.py
       - scripts/check_pyproj_wheel.py
+      - scripts/fetch_pyproj_sources.py
       - scripts/patch_pyproj_build.py
       - scripts/pyproj-manylinux.Dockerfile
       - scripts/pyproj_native_cache.py
@@ -114,19 +115,18 @@ jobs:
         with:
           python-version: "3.13"
 
-      # proj-compile-wheels.sh downloads PROJ unchecked unless the archive is
-      # already in archives/, so the checked one is put there first.
-      - name: Fetch the PROJ source and check its checksum
+      # proj-compile-wheels.sh downloads PROJ and libtiff unchecked from
+      # download.osgeo.org unless their archives are already in archives/, so
+      # the checked ones are put there first, from the first mirror that
+      # delivers them. vcpkg provides libtiff on Windows.
+      - name: Fetch the source archives and check their checksums
         shell: bash
         run: |
-          mkdir -p archives
-          archive="archives/proj-${PROJ_VERSION}.tar.gz"
-          curl -fsSL --retry 3 -o "$archive" "https://download.osgeo.org/proj/proj-${PROJ_VERSION}.tar.gz" \
-            || curl -fsSL --retry 3 -o "$archive" "https://github.com/OSGeo/PROJ/releases/download/${PROJ_VERSION}/proj-${PROJ_VERSION}.tar.gz"
-          actual=$(cmake -E sha256sum "$archive" | cut -d' ' -f1)
-          if [[ "$actual" != "$PROJ_SHA256" ]]; then
-            echo "::error::$archive has SHA-256 $actual, expected $PROJ_SHA256"
-            exit 1
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            python scripts/fetch_pyproj_sources.py archives
+          else
+            python scripts/fetch_pyproj_sources.py archives \
+              --build-script pyproj-src/ci/proj-compile-wheels.sh
           fi
 
       # The local version label distinguishes the wheels from PyPI's. Disable
@@ -154,7 +154,7 @@ jobs:
           cp pyproj-src/ci/proj-compile-wheels.sh "$context/"
           cp scripts/pyproj_native_cache.py "$context/"
           cp scripts/pyproj-manylinux.Dockerfile "$context/Dockerfile"
-          cp "archives/proj-${PROJ_VERSION}.tar.gz" "$context/proj.tar.gz"
+          cp -R archives "$context/archives"
           echo "CIBW_MANYLINUX_X86_64_IMAGE=geodetic-pyproj-native:ci" >> "$GITHUB_ENV"
           echo "CIBW_MANYLINUX_AARCH64_IMAGE=geodetic-pyproj-native:ci" >> "$GITHUB_ENV"
 
@@ -244,7 +244,7 @@ jobs:
           NATIVE_ARCH: ${{ matrix.arch }}
           NATIVE_MACOS_TARGET: ${{ matrix.macos-target }}
           NATIVE_TRIPLET: ${{ matrix.triplet }}
-          NATIVE_CONFIG_HASH: ${{ hashFiles('.github/workflows/pyproj-wheels.yml', 'scripts/patch_pyproj_build.py', 'scripts/pyproj_native_cache.py', 'pyproj-src/ci/vcpkg.json') }}
+          NATIVE_CONFIG_HASH: ${{ hashFiles('.github/workflows/pyproj-wheels.yml', 'scripts/fetch_pyproj_sources.py', 'scripts/patch_pyproj_build.py', 'scripts/pyproj_native_cache.py', 'pyproj-src/ci/vcpkg.json') }}
           PYPROJ_REVISION: ${{ steps.pyproj-source.outputs.revision }}
         run: python scripts/pyproj_native_cache.py key
 
