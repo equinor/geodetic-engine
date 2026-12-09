@@ -260,13 +260,16 @@ pyproj wheels are published only from the default branch, so the order is
 fixed:
 
 1. Open the pull request. These must pass on it: **Lint and type check**,
-   **Tests**, **Python 3.15 tests**, and **pyproj wheels**, which runs on the
-   pull request because the pins changed. It builds and smoke-tests every
-   wheel against the new PROJ without publishing.
+   **Tests** and **Python 3.15 tests**. **pyproj wheels** does not run on pull
+   requests. Run **Actions > pyproj wheels > Run workflow** on the pull
+   request's branch with **publish** unchecked. It builds and smoke-tests
+   every wheel against the new PROJ without publishing, and must pass too.
 2. **Windows tests** and **Installed wheel (Linux)** fail on the pull request
    at installing `pyproj==<PYPROJ_VERSION>+proj<PROJ_VERSION>`, because no such
    wheel is on the index yet. That is expected; nothing else may be red.
-3. Merge.
+3. Merge. The merge starts **pyproj wheels** on the default branch, which
+   builds the wheels and saves its native caches without publishing. Starting
+   the publishing run below cancels that run if it is still going.
 4. Run **Actions > pyproj wheels > Run workflow** on the default branch with
    **publish** checked. It creates the GitHub release
    `pyproj-<PYPROJ_VERSION>-proj<PROJ_VERSION>` with a `SHA256SUMS` file, then

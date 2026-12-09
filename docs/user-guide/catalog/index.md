@@ -44,8 +44,15 @@ deprecated one. The two answer different questions; see
 | Operation methods | {func}`~geodetic_engine.catalog.methods` | {class}`~geodetic_engine.catalog.MethodEntry` |
 | Coordinate systems | {func}`~geodetic_engine.catalog.coordinate_systems` | {class}`~geodetic_engine.catalog.CoordinateSystemEntry` |
 | Grid files | {func}`~geodetic_engine.catalog.grids` | {class}`~geodetic_engine.catalog.GridEntry` |
-| Authorities and their dataset versions | {func}`~geodetic_engine.catalog.authorities` | {class}`~geodetic_engine.catalog.Authority` |
-| The database that answered | {func}`~geodetic_engine.catalog.database` | {class}`~geodetic_engine.catalog.DatabaseInfo` |
+| Authorities and their dataset versions | {func}`~geodetic_engine.database.authorities` | {class}`~geodetic_engine.database.Authority` |
+| The database that answered a listing | {attr}`Listing.database <geodetic_engine.catalog.Listing.database>` | {class}`~geodetic_engine.database.DatabaseInfo` |
+
+Authorities and the database that answers are described by
+{mod}`geodetic_engine.database` ({doc}`/user-guide/database`), not by the
+catalogue. A listing's JSON leaves the database out; see
+{doc}`output`. `catalog.authorities()` and `catalog.database()` still work:
+they are the same functions as {func}`geodetic_engine.database.authorities`
+and {func}`geodetic_engine.database.info`.
 
 ## How it works
 

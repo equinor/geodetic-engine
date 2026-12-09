@@ -28,6 +28,30 @@ its `operation.to_wkt()` returns None rather than exporting the wrong
 direction. Use the result's `pipeline` to replay the whole transformation,
 including inversions and surrounding conversions.
 
+## The database that answered
+
+{func}`geodetic_engine.database.info` describes the installation behind every
+answer: the PROJ release this package runs, the proj-data release it pins, the
+dataset version of every authority in the active `proj.db`, its `metadata`
+table, and the same fingerprints a result records.
+{meth}`~geodetic_engine.database.DatabaseInfo.versions` gives these as a flat
+name-to-version mapping, for a service's version endpoint.
+
+Catalogue listings leave it out of their JSON. A listing's JSON describes the
+query and what it found. The database is the same on every page of every
+listing, and its paths are no business of the listing's reader. A listing
+names the database that answered through
+{attr}`~geodetic_engine.catalog.Listing.database`, read when asked for, with
+fingerprints equal to those of a transformation made against the same
+database. {meth}`DatabaseInfo.to_json_dict()
+<geodetic_engine.database.DatabaseInfo.to_json_dict>` gives file names, not
+paths, unless asked for paths. A transformation result's JSON does not:
+{meth}`TransformationResult.to_json_dict()
+<geodetic_engine.geodesy.TransformationResult.to_json_dict>` records
+`database_fingerprints` keyed by the full path of each database. Leave that
+field out, or keep only its digests, before returning a result from a
+service. See {doc}`/user-guide/database`.
+
 ## In a custom database
 
 Builds use a locked staging database and validate it in an isolated subprocess

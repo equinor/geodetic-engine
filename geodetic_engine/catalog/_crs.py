@@ -557,7 +557,7 @@ def crs(
 
     Args:
         authority: Only these authorities, for example ``"EPSG"``; see
-            :func:`~geodetic_engine.catalog.authorities`.
+            :func:`~geodetic_engine.database.authorities`.
         name: Text the name or an alias contains, without case, or a
             :class:`re.Pattern` to search them with.
         code: Only these codes: ``"EPSG:25832"``, a bare code such as

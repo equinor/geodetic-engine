@@ -46,6 +46,10 @@ exactly as specified is refused with an error rather than approximated.
   datums, ellipsoids, prime meridians, units, methods, coordinate systems and
   grid files `proj.db` holds, by area, datum, accuracy, deprecation and more,
   with `geodetic_engine.catalog`; export them as DataFrames or PROJJSON.
+- **Versions behind every answer.** `geodetic_engine.database` names the
+  `proj.db` that answers, and the versions of PROJ, proj-data, pyproj and every
+  authority's dataset behind it, as JSON without file paths or as a flat
+  mapping for a version endpoint.
 - **Projection factors.** Grid convergence and scale factor of any projected
   CRS, with `geodetic_engine.geodesy.projection_factors`.
 - **Well trajectories.** Minimum-curvature trajectories from directional

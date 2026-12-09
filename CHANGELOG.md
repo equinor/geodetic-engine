@@ -3,6 +3,45 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.5.0 - 2026-12-09
+
+### Added
+
+- `geodetic_engine.database`, the one place to ask which `proj.db` answers
+  and what versions are behind it. `database.info()` gives the PROJ release,
+  the pinned proj-data release, every authority with its dataset version and
+  date, the database's `metadata` table and the fingerprints of every
+  `proj.db` on PROJ's search path. `info.versions()` gives them as a flat
+  name-to-version mapping for a service's version endpoint.
+  `info.to_json_dict()` names no file path unless called with `paths=True`
+  (#68).
+- `Listing.database`: the database that answered a catalogue listing, read
+  when asked for. It raises `CatalogError` once PROJ's database has been
+  switched after the listing was made (#68).
+
+### Changed
+
+- Catalogue listings' `to_json_dict()` no longer includes a `database` block
+  with the database's paths, metadata and fingerprints. The listing schema
+  `catalog-listing-v1.schema.json` is updated in place to match, at the same
+  `$schema` URL, so a listing can be returned unchanged. Use
+  `listing.database` or `geodetic_engine.database` instead (#68).
+- `catalog.database()`, `catalog.authorities()`, `catalog.DatabaseInfo` and
+  `catalog.Authority` are now the same objects as `database.info()`,
+  `database.authorities()` and the classes in `geodetic_engine.database`.
+  `DatabaseInfo` has new fields `proj_data_version` and `authorities`. With
+  no `proj.db` on PROJ's search path, or one without a readable `metadata`
+  table, these raise `geodetic_engine.database.DatabaseError` instead of
+  `CatalogError`. When PROJ has no data directory at all, they raise
+  `DatabaseError` instead of pyproj's `DataDirError` (#68).
+- The pyproj wheel workflow runs on the default branch only: on a push that
+  changes what the wheels are built from, and by hand. It no longer runs on
+  pull requests. Each pull request had a native cache of its own, so it
+  rebuilt the native dependencies from their upstream servers, and failed
+  whenever one of those was down. The default branch's caches can be restored
+  on every branch. To build a branch's wheels before merging, run the
+  workflow by hand on that branch.
+
 ## 0.4.2 - 2026-12-08
 
 ### Fixed

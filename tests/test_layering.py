@@ -11,7 +11,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _LOADED = """
 import importlib, pkgutil, sys
 package = importlib.import_module(sys.argv[1])
-for module in pkgutil.walk_packages(package.__path__, package.__name__ + "."):
+for module in pkgutil.walk_packages(
+    getattr(package, "__path__", []), package.__name__ + "."
+):
     importlib.import_module(module.name)
 forbidden = sys.argv[2:]
 for name in sorted(sys.modules):
@@ -43,6 +45,18 @@ for name in sorted(sys.modules):
                 "geodetic_engine.welltrajectory",
                 "geodetic_engine.geojson",
                 "geodetic_engine.bingrid",
+            ],
+        ),
+        (
+            "geodetic_engine.database",
+            [
+                "geodetic_engine.geodesy",
+                "geodetic_engine.catalog",
+                "geodetic_engine.persistablereference",
+                "geodetic_engine.osdudb",
+                "geodetic_engine.projdb",
+                "pandas",
+                "shapely",
             ],
         ),
     ],

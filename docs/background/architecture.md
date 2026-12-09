@@ -63,6 +63,7 @@ straight from it.
 | --- | --- |
 | {mod}`geodetic_engine.geodesy` | Public transformation API, CRS handling, operation checks, result provenance, projection factors |
 | {mod}`geodetic_engine.catalog` | Read-only discovery: listing and filtering CRSs, operations, datums, ellipsoids, prime meridians, units, methods, coordinate systems and grids in the active database |
+| {mod}`geodetic_engine.database` | Which `proj.db` answers: the PROJ, proj-data and pyproj releases, every authority's dataset version, the `metadata` table, and fingerprints of every `proj.db` on PROJ's search path |
 | {mod}`geodetic_engine.geodesy.utils` | Helmert composition and collapse, abridged-transformation unit fixes |
 | {mod}`geodetic_engine.welltrajectory` | Directional surveys, minimum curvature, georeferencing in a CRS through `geodesy`, 3D plots |
 | {mod}`geodetic_engine.persistablereference` | OSDU `persistableReference` and ESRI WKT reading and writing |
@@ -96,3 +97,6 @@ and under `TYPE_CHECKING` count as imports.
   other. `catalog` sits above `geodesy`: it lists through pyproj and
   `_referencing`, and resolves CRSs and grid usages through `geodesy`.
 - `units` imports neither `geodesy` nor any domain package.
+- `database` imports no package that queries the database: not `geodesy`,
+  `persistablereference`, `units` or any domain package. It reads the active
+  `proj.db` through `_referencing`, and `catalog` re-exports it.

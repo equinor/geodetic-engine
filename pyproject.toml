@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pygeodetic-engine"
-version = "0.4.2"
+version = "0.5.0"
 description = "Geodetic transformation engine built on PROJ, with provenance and quality control"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -163,6 +163,23 @@ type = "forbidden"
 source_modules = ["geodetic_engine.units"]
 forbidden_modules = [
     "geodetic_engine.geodesy",
+    "geodetic_engine.welltrajectory",
+    "geodetic_engine.bingrid",
+    "geodetic_engine.geojson",
+    "geodetic_engine.catalog",
+    "geodetic_engine.osdudb",
+    "geodetic_engine.projdb",
+    "geodetic_engine.georepository",
+]
+
+[[tool.importlinter.contracts]]
+name = "database describes the installation without the packages that query it"
+type = "forbidden"
+source_modules = ["geodetic_engine.database"]
+forbidden_modules = [
+    "geodetic_engine.geodesy",
+    "geodetic_engine.persistablereference",
+    "geodetic_engine.units",
     "geodetic_engine.welltrajectory",
     "geodetic_engine.bingrid",
     "geodetic_engine.geojson",
