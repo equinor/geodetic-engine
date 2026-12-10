@@ -71,14 +71,15 @@ cd "${workdir}"
 # canonical source and comes last: it at times answers 502 or stalls, and is
 # unreachable behind corporate proxies that intercept TLS with their own root
 # CA. A mirror that has dropped a release answers 404 and is passed over.
-# --speed-time makes a stalled download fail over instead of hanging the build.
+# --speed-limit makes a download that stalls, or trickles at under 10 kB a
+# second for a minute, fail over instead of holding the build.
 fetch() {
     local output="$1" sha256="$2"
     shift 2
     local url actual
     for url in "$@"; do
         if ! curl -fsSL --retry 3 --connect-timeout 30 \
-            --speed-limit 1 --speed-time 300 -o "${output}" "${url}"; then
+            --speed-limit 10000 --speed-time 60 -o "${output}" "${url}"; then
             echo "download failed, trying next mirror: ${url}" >&2
             continue
         fi

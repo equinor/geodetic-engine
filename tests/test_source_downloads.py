@@ -9,6 +9,7 @@ import hashlib
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,7 +39,10 @@ def _no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @contextmanager
-def _serve(routes: dict[str, tuple[int, bytes]]) -> Iterator[tuple[str, list[str]]]:
+def _serve(
+    routes: dict[str, tuple[int, bytes]], trickled: str | None = None
+) -> Iterator[tuple[str, list[str]]]:
+    """Serve the routes; the trickled one a byte at a time, 50 bytes a second."""
     seen: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -51,7 +55,21 @@ def _serve(routes: dict[str, tuple[int, bytes]]) -> Iterator[tuple[str, list[str
             self.send_response(status)
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            if self.path != trickled:
+                self.wfile.write(body)
+                return
+            # Until the client gives it up. A client that never does, blocked
+            # in a read no byte ends, is recorded, and the test fails on it.
+            deadline = time.monotonic() + 5
+            try:
+                for byte in body:
+                    if time.monotonic() > deadline:
+                        seen.append(f"{self.path} was never given up")
+                        break
+                    self.wfile.write(bytes([byte]))
+                    time.sleep(0.02)
+            except OSError:
+                pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(
@@ -102,6 +120,25 @@ def test_fetch_leaves_no_archive_when_no_mirror_delivers_it(tmp_path: Path) -> N
         message
     )
     assert list(tmp_path.iterdir()) == []
+
+
+def test_fetch_gives_up_a_mirror_that_trickles(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Every byte arrives within the read timeout, so that never ends it."""
+    monkeypatch.setattr(sources, "SPEED_TIME", 0.5)
+    monkeypatch.setattr(sources, "LOW_SPEED_LIMIT", 1000)
+    destination = tmp_path / "tiff.tar.gz"
+    routes = {"/slow": (200, ARCHIVE), "/good": (200, ARCHIVE)}
+    with _serve(routes, trickled="/slow") as (base, seen):
+        delivered = sources.fetch([f"{base}/slow", f"{base}/good"], SHA256, destination)
+
+    assert delivered == f"{base}/good"
+    assert seen == ["/slow", "/good"]
+    assert destination.read_bytes() == ARCHIVE
+    assert f"{base}/slow: slower than 1000 bytes a second" in capsys.readouterr().err
 
 
 def _run_main(

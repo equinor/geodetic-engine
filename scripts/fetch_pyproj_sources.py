@@ -15,6 +15,7 @@ import http.client
 import os
 import re
 import sys
+import time
 import urllib.request
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -22,6 +23,12 @@ from typing import IO
 
 # For each read, so that a stalled download fails over instead of hanging.
 READ_TIMEOUT = 60
+
+# The timeout is met by a single byte, so a mirror that trickles would hold
+# the build without it. A mirror must also average LOW_SPEED_LIMIT bytes a
+# second over every SPEED_TIME seconds, as curl's --speed-limit requires.
+LOW_SPEED_LIMIT = 10_000
+SPEED_TIME = 60
 
 # The libtiff release pyproj's build script names, and the SHA-256 of its
 # archive, which MacPorts and Homebrew publish and every mirror below serves.
@@ -64,8 +71,20 @@ def _chunks(url: str) -> Iterator[bytes]:
     # not taken for a mirror's failure and tried again on the next one.
     try:
         with urllib.request.urlopen(url, timeout=READ_TIMEOUT) as response:
-            while chunk := response.read(1 << 20):
+            started, received = time.monotonic(), 0
+            # read1 returns what has arrived instead of waiting for a full
+            # chunk, so the speed is checked however slowly the bytes come.
+            while chunk := response.read1(1 << 16):
                 yield chunk
+                received += len(chunk)
+                elapsed = time.monotonic() - started
+                if elapsed >= SPEED_TIME:
+                    if received < LOW_SPEED_LIMIT * elapsed:
+                        raise MirrorError(
+                            f"slower than {LOW_SPEED_LIMIT} bytes a second "
+                            f"for {elapsed:.0f} seconds"
+                        )
+                    started, received = time.monotonic(), 0
     except (OSError, http.client.HTTPException) as error:
         raise MirrorError(str(error)) from error
 

@@ -12,9 +12,10 @@ All notable changes to this project are documented here. The format follows
   unchecked, so its `502 Bad Gateway` page was saved as the archive, and
   proj-data had no other source. PROJ, proj-data and libtiff are now tried
   from several mirrors in turn, and only a download with the pinned SHA-256
-  is kept; a stalled download fails over to the next mirror. libtiff's
-  checksum is pinned in `scripts/fetch_pyproj_sources.py`, which refuses a
-  pyproj release that builds another libtiff until it is pinned too.
+  is kept; a download that stalls, or trickles at under 10 kB a second for a
+  minute, fails over to the next mirror. libtiff's checksum is pinned in
+  `scripts/fetch_pyproj_sources.py`, which refuses a pyproj release that
+  builds another libtiff until it is pinned too.
 
 ## 0.5.0 - 2026-12-09
 
