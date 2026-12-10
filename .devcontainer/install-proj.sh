@@ -78,8 +78,10 @@ fetch() {
     shift 2
     local url actual
     for url in "$@"; do
-        if ! curl -fsSL --retry 3 --connect-timeout 30 \
+        rm -f "${output}"
+        if ! curl -fsSL --retry 3 --retry-max-time 30 --connect-timeout 30 \
             --speed-limit 10000 --speed-time 60 -o "${output}" "${url}"; then
+            rm -f "${output}"
             echo "download failed, trying next mirror: ${url}" >&2
             continue
         fi
@@ -88,6 +90,7 @@ fetch() {
             echo "fetched ${output} from ${url}"
             return 0
         fi
+        rm -f "${output}"
         echo "SHA-256 is ${actual}, but ${sha256} is pinned," \
              "trying next mirror: ${url}" >&2
     done

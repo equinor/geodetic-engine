@@ -150,6 +150,7 @@ jobs:
         shell: bash
         run: |
           context="$RUNNER_TEMP/pyproj-native-context"
+          rm -rf "$context"
           mkdir -p "$context"
           cp pyproj-src/ci/proj-compile-wheels.sh "$context/"
           cp scripts/pyproj_native_cache.py "$context/"

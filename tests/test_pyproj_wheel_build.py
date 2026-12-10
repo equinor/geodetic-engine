@@ -80,8 +80,11 @@ def test_wheel_patches_keep_explicit_data_dir_first_and_honor_proj_data(
         in (build_script)
     )
     assert "--with-darwinssl" not in build_script
-    # Fails on an HTTP error instead of saving the error page as the archive.
-    assert "curl -fL --retry 3 -o $out_archive $url" in build_script
+    # Fails on an HTTP error or stalled transfer instead of saving an error page.
+    assert (
+        "curl -fsSL --retry 3 --connect-timeout 30"
+        ' --speed-limit 10000 --speed-time 60 -o "$out_archive" "$url"' in build_script
+    )
     assert "curl -L" not in build_script
 
     data_dir = (upstream / "pyproj/datadir.py").read_text()
@@ -122,6 +125,7 @@ def test_wheel_workflow_runs_when_its_pin_or_patch_changes() -> None:
     text = workflow.read_text(encoding="utf-8")
     assert "- .devcontainer/pins.env" in text
     assert "- pyproject.toml" in text
+    assert "- scripts/fetch_pyproj_sources.py" in text
     assert "- scripts/patch_pyproj_build.py" in text
     assert "cp315-*" in text
     # On the default branch alone, whose native caches every branch restores.

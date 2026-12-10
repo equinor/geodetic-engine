@@ -81,13 +81,15 @@ def patch_build(source: Path, pyproj_version: str, proj_version: str) -> None:
     _replace(
         source, "ci/proj-compile-wheels.sh", _OPENSSL_CHECK, _OPENSSL_CHECK_PATCHED
     )
-    # A bare curl saves a server's error page as the archive. This is for the
-    # archives fetch_pyproj_sources.py does not put there first.
+    # A bare curl saves a server's error page as the archive and can hang
+    # forever on a stalled transfer. This is for the archives
+    # fetch_pyproj_sources.py does not put there first.
     _replace(
         source,
         "ci/proj-compile-wheels.sh",
         "            curl -L $url > $out_archive",
-        "            curl -fL --retry 3 -o $out_archive $url",
+        "            curl -fsSL --retry 3 --connect-timeout 30"
+        ' --speed-limit 10000 --speed-time 60 -o "$out_archive" "$url"',
     )
     # curl 8.22 no longer provides the Darwin SSL backend.
     _replace(

@@ -165,7 +165,7 @@ Check them against the new release before CI does:
 ```bash
 git clone --depth 1 --branch "<PYPROJ_VERSION>" https://github.com/pyproj4/pyproj /tmp/pyproj-src
 python scripts/patch_pyproj_build.py /tmp/pyproj-src "<PYPROJ_VERSION>" "<PROJ_VERSION>"
-grep LIBTIFF_VERSION /tmp/pyproj-src/ci/proj-compile-wheels.sh scripts/fetch_pyproj_sources.py
+grep -E '^LIBTIFF_VERSION[ =]' /tmp/pyproj-src/ci/proj-compile-wheels.sh scripts/fetch_pyproj_sources.py
 ```
 
 - If a patch no longer applies, port it to the new text and keep its intent.

@@ -332,8 +332,10 @@ def test_install_proj_fetch_fails_when_no_mirror_has_the_pinned_archive(
 ) -> None:
     wrong = tmp_path / "wrong.tar.gz"
     wrong.write_bytes(ERROR_PAGE)
+    output = tmp_path / "proj.tar.gz"
 
-    result = _install_proj_fetch(tmp_path / "proj.tar.gz", SHA256, wrong.as_uri())
+    result = _install_proj_fetch(output, SHA256, wrong.as_uri())
 
     assert result.returncode != 0
-    assert f"no mirror delivered {tmp_path / 'proj.tar.gz'}" in result.stderr
+    assert f"no mirror delivered {output}" in result.stderr
+    assert not output.exists()

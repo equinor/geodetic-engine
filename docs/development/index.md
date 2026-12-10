@@ -81,7 +81,7 @@ each mirror of an archive in turn and keeps the first download with the
 pinned SHA-256. `.devcontainer/install-proj.sh` does the same for PROJ and
 proj-data. The mirrors are GitHub's releases, the distfiles of FreeBSD,
 MacPorts and the Yocto Project, OSUOSL's mirror of OSGeo, and OSGeo last.
-pyproj's build script still downloads zlib, SQLite, curl, nghttp2 and OpenSSL
+pyproj's build script still downloads SQLite, curl, nghttp2 and OpenSSL
 from their own servers, without a mirror; its download is patched to fail on
 an HTTP error rather than save the error page as the archive.
 

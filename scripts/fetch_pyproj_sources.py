@@ -87,7 +87,8 @@ def _chunks(url: str) -> Iterator[bytes]:
             started, received = time.monotonic(), 0
             # read1 returns what has arrived instead of waiting for a full
             # chunk, so the speed is checked however slowly the bytes come.
-            while chunk := response.read1(1 << 16):
+            read = getattr(response, "read1", response.read)
+            while chunk := read(1 << 16):
                 yield chunk
                 received += len(chunk)
                 elapsed = time.monotonic() - started
