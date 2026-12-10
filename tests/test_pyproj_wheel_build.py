@@ -41,6 +41,7 @@ def upstream(tmp_path: Path) -> Path:
         "OPENSSL_HASH=${OPENSSL_HASH:-6ae015467dabf0469b139ada93319327"
         "be24b98251ffaeceda0221848dc09262}\n"
         "    check_sha256sum $ARCHIVE_SDIR/${OPENSSL_ROOT}.tar.gz ${OPENSSL_HASH}\n"
+        "            curl -L $url > $out_archive\n"
         "        yum_install perl-core\n"
         '        flags="$flags --with-darwinssl"\n'
         "-DBUILD_TESTING:BOOL=OFF \\\n",
@@ -79,6 +80,12 @@ def test_wheel_patches_keep_explicit_data_dir_first_and_honor_proj_data(
         in (build_script)
     )
     assert "--with-darwinssl" not in build_script
+    # Fails on an HTTP error or stalled transfer instead of saving an error page.
+    assert (
+        "curl -fsSL --retry 3 --connect-timeout 30"
+        ' --speed-limit 10000 --speed-time 60 -o "$out_archive" "$url"' in build_script
+    )
+    assert "curl -L" not in build_script
 
     data_dir = (upstream / "pyproj/datadir.py").read_text()
     assert data_dir.index("valid_data_dirs(_USER_PROJ_DATA)") < data_dir.index(
@@ -118,6 +125,7 @@ def test_wheel_workflow_runs_when_its_pin_or_patch_changes() -> None:
     text = workflow.read_text(encoding="utf-8")
     assert "- .devcontainer/pins.env" in text
     assert "- pyproject.toml" in text
+    assert "- scripts/fetch_pyproj_sources.py" in text
     assert "- scripts/patch_pyproj_build.py" in text
     assert "cp315-*" in text
     # On the default branch alone, whose native caches every branch restores.

@@ -65,29 +65,45 @@ workdir="$(mktemp -d)"
 trap 'rm -rf "${workdir}"' EXIT
 cd "${workdir}"
 
-# Tries each mirror in turn. download.osgeo.org is the canonical source but is
+# Tries each mirror in turn and keeps the first download that matches the
+# pinned SHA-256, so no mirror is trusted on its own, and one that delivers an
+# error page or half an archive is passed over. download.osgeo.org is the
+# canonical source and comes last: it at times answers 502 or stalls, and is
 # unreachable behind corporate proxies that intercept TLS with their own root
-# CA, so the GitHub release is kept as a fallback. Neither source is trusted on
-# its own: every download is checked against a pinned SHA-256 below.
+# CA. A mirror that has dropped a release answers 404 and is passed over.
+# --speed-limit makes a download that stalls, or trickles at under 10 kB a
+# second for a minute, fail over instead of holding the build.
 fetch() {
-    local output="$1"
-    shift
-    local url
+    local output="$1" sha256="$2"
+    shift 2
+    local url actual
     for url in "$@"; do
-        if curl -fsSL --retry 3 -o "${output}" "${url}"; then
+        rm -f "${output}"
+        if ! curl -fsSL --retry 3 --retry-max-time 30 --connect-timeout 30 \
+            --speed-limit 10000 --speed-time 60 -o "${output}" "${url}"; then
+            rm -f "${output}"
+            echo "download failed, trying next mirror: ${url}" >&2
+            continue
+        fi
+        actual="$(sha256sum "${output}" | cut -d' ' -f1)"
+        if [[ "${actual}" == "${sha256}" ]]; then
+            echo "fetched ${output} from ${url}"
             return 0
         fi
-        echo "download failed, trying next mirror: ${url}" >&2
+        rm -f "${output}"
+        echo "SHA-256 is ${actual}, but ${sha256} is pinned," \
+             "trying next mirror: ${url}" >&2
     done
+    echo "error: no mirror delivered ${output} with SHA-256 ${sha256}" >&2
     return 1
 }
 
 tarball="proj-${PROJ_VERSION}.tar.gz"
-fetch "${tarball}" \
-    "https://download.osgeo.org/proj/${tarball}" \
-    "https://github.com/OSGeo/PROJ/releases/download/${PROJ_VERSION}/${tarball}"
-
-echo "${PROJ_SHA256}  ${tarball}" | sha256sum --check --strict -
+fetch "${tarball}" "${PROJ_SHA256}" \
+    "https://github.com/OSGeo/PROJ/releases/download/${PROJ_VERSION}/${tarball}" \
+    "https://pkg.freebsd.org/ports-distfiles/${tarball}" \
+    "https://ftp2.osuosl.org/pub/osgeo/download/proj/${tarball}" \
+    "https://download.osgeo.org/proj/${tarball}"
 
 tar xzf "${tarball}"
 
@@ -126,9 +142,15 @@ fi
 
 data_tarball="proj-data-${PROJ_DATA_VERSION}.tar.gz"
 
-# Not from GitHub: its PROJ-data 1.25.0 release has no archives attached.
-fetch "${data_tarball}" "https://download.osgeo.org/proj/${data_tarball}"
-echo "${PROJ_DATA_SHA256}  ${data_tarball}" | sha256sum --check --strict -
+# GitHub tags proj-data 1.25 as 1.25.0. That release has no archives attached,
+# so GitHub answers 404 for it; earlier releases have them, and later ones may.
+data_tag="${PROJ_DATA_VERSION}"
+[[ "${data_tag}" == *.*.* ]] || data_tag="${data_tag}.0"
+fetch "${data_tarball}" "${PROJ_DATA_SHA256}" \
+    "https://pkg.freebsd.org/ports-distfiles/${data_tarball}" \
+    "https://github.com/OSGeo/PROJ-data/releases/download/${data_tag}/${data_tarball}" \
+    "https://ftp2.osuosl.org/pub/osgeo/download/proj/${data_tarball}" \
+    "https://download.osgeo.org/proj/${data_tarball}"
 
 # The archive is flat and extracts directly into the PROJ data directory.
 tar xzf "${data_tarball}" -C "${PROJ_PREFIX}/share/proj"

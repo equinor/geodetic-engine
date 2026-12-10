@@ -59,7 +59,7 @@ What stops a mistake:
 | `tests/test_pins.py` | Any build input states a version of its own; `install-proj.sh` does not read the pins |
 | `tests/test_environment.py` | pyproj is not the pinned release, links or was compiled against another PROJ, or proj-data does not match the `proj.db` |
 | `import geodetic_engine` | pyproj links another PROJ release than the pinned one |
-| `install-proj.sh` and `pyproj-wheels.yml` | A downloaded archive does not match its pinned SHA-256 |
+| `install-proj.sh` and `pyproj-wheels.yml` | No mirror delivers an archive that matches its pinned SHA-256 |
 | `uv sync --locked` in CI | `uv.lock` was not updated after a pyproj change |
 | `scripts/check_installed_wheel.py`, in the release | The shipped OSDU database was not built from the pinned pyproj wheel's own `proj.db`, or OSDU lookups fail in a clean install |
 
@@ -83,9 +83,9 @@ and EPSG's release notes for the dataset it brings.
 
 ## 1. Collect and verify the new values
 
-Never take a checksum from a single source. Download the PROJ archive from both
-mirrors `install-proj.sh` uses; the two SHA-256 values must be identical, and
-match the MD5 OSGeo publishes beside the archive:
+Never take a checksum from a single source. Download the PROJ archive from
+OSGeo and from GitHub; the two SHA-256 values must be identical, and match the
+MD5 OSGeo publishes beside the archive:
 
 ```bash
 v=9.9.1   # the new PROJ release
@@ -104,15 +104,23 @@ tar -xOzf "proj-$v.tar.gz" "proj-$v/data/sql/metadata.sql" | grep VERSION
 ```
 
 If `PROJ_DATA.VERSION` differs from the pinned `PROJ_DATA_VERSION`, download
-that proj-data release and take its checksum. GitHub's proj-data releases have
-no archives attached, so OSGeo is the only source; check the MD5 there too:
+that proj-data release and take its checksum. Check the MD5 OSGeo publishes,
+and the SHA-256 against a second source: the archive attached to the GitHub
+release where there is one (1.25.0 has none), or else the `distinfo` of
+FreeBSD's port:
 
 ```bash
 d=1.26   # PROJ_DATA.VERSION from metadata.sql
 curl -fsSLO "https://download.osgeo.org/proj/proj-data-$d.tar.gz"
 sha256sum "proj-data-$d.tar.gz"
 curl -fsSL "https://download.osgeo.org/proj/proj-data-$d.tar.gz.md5"; md5sum "proj-data-$d.tar.gz"
+curl -fsSL "https://cgit.freebsd.org/ports/plain/graphics/proj-data/distinfo"
 ```
+
+`install-proj.sh` and `scripts/fetch_pyproj_sources.py` try several mirrors
+of each archive and keep the first download with the pinned SHA-256, so a
+mirror that does not have the new release yet is passed over. Their mirror
+lists are built from the version, and need no change for a new release.
 
 For a new pyproj, check that the tag exists at
 <https://github.com/pyproj4/pyproj/tags>: `pyproj-wheels.yml` checks pyproj
@@ -147,23 +155,32 @@ If uv is not on your path, run `uv lock` yourself after a pyproj change.
 
 `scripts/patch_pyproj_build.py` patches pyproj's own release tooling before
 the wheels are built: the `+proj<PROJ_VERSION>` version label, a PROJ build
-without embedded resources, an OpenSSL checksum, the macOS TLS backend, and
-`pyproj/datadir.py`, so that a `PROJ_DATA` holding a `proj.db` beats the
-bundled database while `set_data_dir()` still beats both. Every patch replaces
-an exact text and refuses, naming the file, when that text is not found once.
+without embedded resources, an OpenSSL checksum, the macOS TLS backend, a
+download that fails on an HTTP error, and `pyproj/datadir.py`, so that a
+`PROJ_DATA` holding a `proj.db` beats the bundled database while
+`set_data_dir()` still beats both. Every patch replaces an exact text and
+refuses, naming the file, when that text is not found once.
 Check them against the new release before CI does:
 
 ```bash
 git clone --depth 1 --branch "<PYPROJ_VERSION>" https://github.com/pyproj4/pyproj /tmp/pyproj-src
 python scripts/patch_pyproj_build.py /tmp/pyproj-src "<PYPROJ_VERSION>" "<PROJ_VERSION>"
+grep -E '^LIBTIFF_VERSION[ =]' /tmp/pyproj-src/ci/proj-compile-wheels.sh scripts/fetch_pyproj_sources.py
 ```
 
 - If a patch no longer applies, port it to the new text and keep its intent.
   `tests/test_pyproj_wheel_build.py` states the data directory precedence the
   patch must keep.
 - If upstream fixed what a patch works around (the OpenSSL checksum, the
-  `--with-darwinssl` flag, the `perl-core` package), remove that patch and its
-  test rather than carrying it.
+  `--with-darwinssl` flag, the `perl-core` package, the bare `curl`), remove
+  that patch and its test rather than carrying it.
+- If the two `LIBTIFF_VERSION` differ, pyproj builds another libtiff, and the
+  workflow refuses to build until it is pinned. Set `LIBTIFF_VERSION` and
+  `LIBTIFF_SHA256` in `scripts/fetch_pyproj_sources.py`. Take the SHA-256 of
+  `https://download.osgeo.org/libtiff/tiff-<version>.tar.gz` and check it
+  against a second source, such as the checksum in MacPorts' or Homebrew's
+  libtiff package. Then check that the mirrors in `libtiff_urls` have the
+  release; one that does not is passed over.
 - `geodetic_engine/_bundled_database.py` reads pyproj's private
   `pyproj.datadir._USER_PROJ_DATA` to tell whether the caller chose a data
   directory before the import.
@@ -320,7 +337,8 @@ pinning the wheels it was released with.
 | `ImportError: geodetic-engine requires PROJ X, but pyproj ... uses PROJ Y` | pyproj links another PROJ | Step 4; or install the pinned wheel |
 | `test_proj_version_is_pinned` fails on `__proj_compiled_version__` | pyproj was compiled against the old PROJ, from uv's cache | `uv cache clean pyproj && uv sync --reinstall-package pyproj --extra dev --extra docs` |
 | `test_proj_data_matches_the_pinned_proj` fails | `PROJ_DATA_VERSION` is not what the new `proj.db` records | Step 1; update version and checksum, rebuild the container |
-| `sha256sum: WARNING: 1 computed checksum did NOT match` from `install-proj.sh`, or `has SHA-256 ..., expected ...` from `pyproj-wheels.yml` | A wrong checksum in the pins, or a corrupted download | Recompute from both mirrors (step 1) |
+| `no mirror delivered ...` from `install-proj.sh` or `pyproj-wheels.yml` | Each mirror's line above it says why. `SHA-256 is ..., but ... is pinned` on all of them is a wrong checksum in the pins; otherwise every mirror is down or does not have the release | Recompute from two sources (step 1), or run it again later |
+| `builds libtiff X, but the SHA-256 pinned in fetch_pyproj_sources.py is for Y` | The new pyproj builds another libtiff | Step 3 |
 | `error: .../pins.env:N: ...` | The pins file is malformed | Fix the line it names; `KEY=VALUE`, no quotes or spaces |
 | `stale copies of .devcontainer/pins.env: ...` | `sync_pins.py` was not run | `python scripts/sync_pins.py` |
 | `found ... 0 times, not once; update COPIES` | A copy was reworded or moved | Update `COPIES` in `scripts/sync_pins.py` |
@@ -335,11 +353,11 @@ pinning the wheels it was released with.
 ## Checklist
 
 - [ ] Decided what moves, and checked pyproj supports the PROJ release
-- [ ] New checksums taken from both mirrors and checked against OSGeo's MD5
+- [ ] New checksums taken from two sources and checked against OSGeo's MD5
 - [ ] `PROJ_DATA_VERSION` matches `PROJ_DATA.VERSION` in the new `metadata.sql`
 - [ ] `.devcontainer/pins.env` edited
 - [ ] `python scripts/sync_pins.py` run, `--check` clean, diff reviewed, `uv.lock` updated if pyproj moved
-- [ ] pyproj only: the wheel build patches apply to the new release
+- [ ] pyproj only: the wheel build patches apply to the new release, and the libtiff it builds is the one pinned
 - [ ] Container rebuilt, pyproj rebuilt from a clean cache, `tests/test_environment.py` green
 - [ ] Full suite, dataset sweep, fresh property examples, lint, mypy and docs build green
 - [ ] Every changed expectation explained by a release note
