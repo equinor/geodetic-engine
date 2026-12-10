@@ -15,7 +15,10 @@ All notable changes to this project are documented here. The format follows
   is kept; a download that stalls, or trickles at under 10 kB a second for a
   minute, fails over to the next mirror. libtiff's checksum is pinned in
   `scripts/fetch_pyproj_sources.py`, which refuses a pyproj release that
-  builds another libtiff until it is pinned too.
+  builds another libtiff until it is pinned too. The script also works
+  behind a proxy that inspects TLS: it accepts a certificate without an
+  Authority Key Identifier, which Python 3.13 refuses, and still verifies
+  the certificate chain and the host name.
 
 ## 0.5.0 - 2026-12-09
 

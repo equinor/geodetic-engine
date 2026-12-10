@@ -14,6 +14,7 @@ import hashlib
 import http.client
 import os
 import re
+import ssl
 import sys
 import time
 import urllib.request
@@ -66,11 +67,23 @@ def libtiff_urls(version: str) -> list[str]:
     ]
 
 
+def _ssl_context() -> ssl.SSLContext:
+    # Python 3.13 turned VERIFY_X509_STRICT on, which refuses a certificate
+    # without an Authority Key Identifier, as a proxy that inspects TLS signs
+    # them; curl accepts those. The chain and the host name are still
+    # verified, and only a download with the pinned SHA-256 is kept.
+    context = ssl.create_default_context()
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
 def _chunks(url: str) -> Iterator[bytes]:
     # Only the network is read here, so that an error writing the archive is
     # not taken for a mirror's failure and tried again on the next one.
     try:
-        with urllib.request.urlopen(url, timeout=READ_TIMEOUT) as response:
+        with urllib.request.urlopen(
+            url, timeout=READ_TIMEOUT, context=_ssl_context()
+        ) as response:
             started, received = time.monotonic(), 0
             # read1 returns what has arrived instead of waiting for a full
             # chunk, so the speed is checked however slowly the bytes come.

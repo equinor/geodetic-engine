@@ -85,6 +85,12 @@ pyproj's build script still downloads zlib, SQLite, curl, nghttp2 and OpenSSL
 from their own servers, without a mirror; its download is patched to fail on
 an HTTP error rather than save the error page as the archive.
 
+`fetch_pyproj_sources.py` also runs behind a proxy that inspects TLS, whose
+root CA the devcontainer image trusts. Python 3.13 refuses such a proxy's
+certificates for their missing Authority Key Identifier, so the script turns
+that one check off, as curl has it. It still verifies the certificate chain
+and the host name. A mirror the proxy does not let through is passed over.
+
 For a clean native rebuild, run the workflow manually with **rebuild_native**
 checked. This bypasses both native and vcpkg cache restores and saves for that
 run; it does not delete existing caches. If a restored cache fails validation,

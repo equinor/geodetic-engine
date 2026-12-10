@@ -7,13 +7,16 @@ turn, and keep only a download with the pinned SHA-256.
 
 import hashlib
 import shutil
+import ssl
 import subprocess
 import threading
 import time
+import urllib.request
 from collections.abc import Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 
@@ -38,11 +41,63 @@ def _no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("no_proxy", "*")
 
 
+class Certificate(NamedTuple):
+    """A server certificate for 127.0.0.1, and the CA that signed it."""
+
+    certificate: Path
+    key: Path
+    authority: Path
+
+
+@pytest.fixture(scope="module")
+def proxy_certificate(tmp_path_factory: pytest.TempPathFactory) -> Certificate:
+    """A certificate as a proxy that inspects TLS signs it.
+
+    It is valid, but has no Authority Key Identifier.
+    """
+    if shutil.which("openssl") is None:
+        pytest.skip("needs openssl")
+    directory = tmp_path_factory.mktemp("proxy-certificate")
+
+    def openssl(*arguments: str) -> None:
+        subprocess.run(
+            ["openssl", *arguments], cwd=directory, check=True, capture_output=True
+        )
+
+    key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes")
+    openssl(
+        *("req", "-x509", *key, "-keyout", "ca.key", "-out", "ca.pem", "-days", "2"),
+        *("-subj", "/CN=a proxy that inspects TLS"),
+        *("-addext", "basicConstraints=critical,CA:TRUE"),
+        *("-addext", "keyUsage=critical,keyCertSign,cRLSign"),
+    )
+    openssl(
+        *("req", *key, "-keyout", "leaf.key", "-out", "leaf.csr"),
+        *("-subj", "/CN=127.0.0.1"),
+    )
+    (directory / "extensions").write_text(
+        "subjectAltName=IP:127.0.0.1\nauthorityKeyIdentifier=none\n", encoding="utf-8"
+    )
+    openssl(
+        *("x509", "-req", "-in", "leaf.csr", "-out", "leaf.pem", "-days", "2"),
+        *("-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial"),
+        *("-extfile", "extensions"),
+    )
+    return Certificate(
+        directory / "leaf.pem", directory / "leaf.key", directory / "ca.pem"
+    )
+
+
 @contextmanager
 def _serve(
-    routes: dict[str, tuple[int, bytes]], trickled: str | None = None
+    routes: dict[str, tuple[int, bytes]],
+    trickled: str | None = None,
+    certificate: Certificate | None = None,
 ) -> Iterator[tuple[str, list[str]]]:
-    """Serve the routes; the trickled one a byte at a time, 50 bytes a second."""
+    """Serve the routes; the trickled one a byte at a time, 50 bytes a second.
+
+    Over TLS when given a certificate.
+    """
     seen: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -72,12 +127,18 @@ def _serve(
                 pass
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    scheme = "http"
+    if certificate is not None:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(certificate.certificate, certificate.key)
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        scheme = "https"
     thread = threading.Thread(
         target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
     )
     thread.start()
     try:
-        yield f"http://127.0.0.1:{server.server_port}", seen
+        yield f"{scheme}://127.0.0.1:{server.server_port}", seen
     finally:
         server.shutdown()
         server.server_close()
@@ -139,6 +200,39 @@ def test_fetch_gives_up_a_mirror_that_trickles(
     assert seen == ["/slow", "/good"]
     assert destination.read_bytes() == ARCHIVE
     assert f"{base}/slow: slower than 1000 bytes a second" in capsys.readouterr().err
+
+
+def test_fetch_accepts_the_certificate_of_a_proxy_that_inspects_tls(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proxy_certificate: Certificate
+) -> None:
+    """Python 3.13 refuses it for its missing Authority Key Identifier."""
+    # As update-ca-certificates does with the proxy's root CA in the image.
+    monkeypatch.setenv("SSL_CERT_FILE", str(proxy_certificate.authority))
+    destination = tmp_path / "tiff.tar.gz"
+    with _serve({"/good": (200, ARCHIVE)}, certificate=proxy_certificate) as (base, _):
+        # Or the test would pass with nothing relaxed.
+        with pytest.raises(OSError, match="Missing Authority Key Identifier"):
+            urllib.request.urlopen(f"{base}/good", timeout=5)
+        assert sources.fetch([f"{base}/good"], SHA256, destination) == f"{base}/good"
+
+    assert destination.read_bytes() == ARCHIVE
+
+
+def test_fetch_still_refuses_an_untrusted_issuer_and_another_host_name(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proxy_certificate: Certificate
+) -> None:
+    destination = tmp_path / "tiff.tar.gz"
+    with _serve({"/good": (200, ARCHIVE)}, certificate=proxy_certificate) as (base, _):
+        monkeypatch.delenv("SSL_CERT_FILE", raising=False)
+        with pytest.raises(SystemExit, match="unable to get local issuer"):
+            sources.fetch([f"{base}/good"], SHA256, destination)
+
+        monkeypatch.setenv("SSL_CERT_FILE", str(proxy_certificate.authority))
+        other = base.replace("127.0.0.1", "localhost")
+        with pytest.raises(SystemExit, match="Hostname mismatch"):
+            sources.fetch([f"{other}/good"], SHA256, destination)
+
+    assert not destination.exists()
 
 
 def _run_main(
