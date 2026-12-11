@@ -5,8 +5,50 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `AreaOfUse.contains(lon, lat)` and `AreaOfUse.contains_points(lon, lat)` for
+  antimeridian-safe (`west > east`), vectorized Greenwich degree point checks
+  over scalars, 1D arrays, and N-D grids (#73).
+- `extent=` filter on `available_operations(...)`, normalizing source extents
+  `(xmin, ymin, xmax, ymax)` to Greenwich degrees without changing datum
+  (handling grads, radians, non-Greenwich prime meridians, antimeridian-crossing
+  geographic extents, and densified projected parallel curvature) (#73).
+- `area_of_use` on `AppliedOperation` and `Transformation` (plus
+  `"area_of_use"` in serialized operation provenance), and `within_area_of_use`
+  on `Transformation`, `ArrayTransformationResult`, and `TransformationResult`
+  (#73).
+- `cut_antimeridian(geometry, *, mode="split", orient="ccw", crs=None)`
+  exported from `geodetic_engine.geodesy` and `geodetic_engine.geodesy.geometry`
+  for direct antimeridian splitting/unwrapping, polar closure, and RFC 7946
+  ring orientation without wrapping geometries in a no-op `Transformation`
+  (#73).
+- `esri_rings="lenient"` option on `read_geometry`,
+  `Transformation.transform_geometry`, and `Transformation.transform_geometries`
+  to promote unenclosed counterclockwise Esri rings to outer rings and skip
+  degenerate rings/paths (#73).
+- `read_esri_batch` and `EsriBatch` (with vectorized `bounds`, `transform`,
+  `within_area_of_use`, and `to_shapely`) in `geodetic_engine.geodesy.geometry`
+  for reading and transforming homogeneous Esri JSON geometry batches directly
+  as contiguous `float64` coordinates and `int64` ragged offsets without
+  per-feature Shapely wrapper overhead (#73).
+
+### Changed
+
+- Esri JSON parsing and writing in `geodetic_engine.geodesy.geometry` now build
+  and extract Shapely geometries directly from NumPy `float64` arrays (and ISO
+  WKB for measured `M`/`ZM` geometries) with zero WKT round-trips, and pair
+  polygon holes with `shapely.STRtree` in O(N log N). When the Esri
+  `spatialReference` or caller-supplied `crs` is geographic in degrees, polygon
+  rings unwrap across `±180°`, close pole-winding caps/holes through `±90°`,
+  and test `±360°` hole shifts and polar/world-band overhangs (#73).
+
 ### Fixed
 
+- Antimeridian polygon cutting now clips and subtracts each hole across its own
+  overlapping longitude sheets, fixing polar annuli and antimeridian polygons
+  whose holes start on a different meridian or winding direction than their
+  outer ring (#73).
 - The pyproj wheel build and the devcontainer image no longer fail when
   `download.osgeo.org` is down. The wheel build downloaded libtiff from it
   unchecked, so its `502 Bad Gateway` page was saved as the archive, and

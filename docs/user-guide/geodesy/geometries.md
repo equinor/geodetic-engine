@@ -209,6 +209,50 @@ to keep that vertex on the path. A cut polygon is a multipolygon, which a
 database column typed for polygons refuses: write it unwrapped there. A
 geometry with M values that crosses is refused, as cutting would lose them.
 
+For geometries already in WGS 84 (for example built from `transform_arrays` or
+produced directly on the sphere), {func}`~geodetic_engine.geodesy.cut_antimeridian`
+runs the same splitting, polar closure and RFC 7946 ring orientation directly,
+without constructing a no-op `Transformation`:
+
+```{code-cell} python
+from geodetic_engine.geodesy import cut_antimeridian
+import shapely
+
+crossing = shapely.LineString([(175.0, 10.0), (-175.0, 10.0)])
+cut_antimeridian(crossing).wkt
+```
+
+## Esri JSON rings and ragged batches
+
+Esri JSON geometries are built directly from NumPy `float64` arrays and pair
+polygon holes with `shapely.STRtree` in $O(N \log N)$. When the geometry's
+`spatialReference` or the caller's `crs` is geographic in degrees, rings
+unwrap across `±180°`, close pole-winding rings through `±90°`, and match
+holes across `±360°` shifts.
+
+Real-world ArcGIS layers occasionally hold unenclosed counterclockwise rings;
+pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
+`transform_geometries` to treat unenclosed counterclockwise rings as outer
+rings and drop degenerate rings or paths instead of raising `GeometryError`.
+
+For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
+pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
+sequence of Esri JSON geometries directly into one contiguous `float64`
+coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`),
+and `batch.transform(tfm)` runs `transform_arrays` without per-feature Shapely
+objects:
+
+```{code-cell} python
+from geodetic_engine.geodesy.geometry import read_esri_batch
+
+batch = read_esri_batch(
+    [{"x": 450000.0, "y": 6500000.0}, None, {"x": 460000.0, "y": 6510000.0}],
+    crs="EPSG:23031",
+)
+moved = batch.transform(Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613"))
+moved.coordinates.shape, moved.within_area_of_use
+```
+
 ## Without a CRS change
 
 {func}`~geodetic_engine.geodesy.geometry.read_geometry` reads any encoding
