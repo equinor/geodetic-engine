@@ -23,6 +23,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+import numpy as np
+from numpy.typing import ArrayLike, NDArray
 from pyproj.crs import CoordinateOperation
 from pyproj.database import get_authorities
 from pyproj.enums import TransformDirection
@@ -325,6 +327,9 @@ class AppliedOperation:
     parts: tuple[AppliedOperation, ...] = ()
     """Individual operations applied in order for a multi-operation transformation."""
 
+    area_of_use: AreaOfUse | None = None
+    """Bounding box the applied operation is stated to be valid within, or None."""
+
     @property
     def authority_code(self) -> str | None:
         """``"AUTH:CODE"`` of the applied operation, or None if unidentified."""
@@ -456,6 +461,75 @@ class AreaOfUse:
     def bounds(self) -> tuple[float, float, float, float]:
         """``(west, south, east, north)``, as accepted by most GIS tooling."""
         return (self.west, self.south, self.east, self.north)
+
+    def contains_points(self, lon: ArrayLike, lat: ArrayLike) -> NDArray[np.bool_]:
+        """Vectorized check of whether Greenwich ``(lon, lat)`` points lie inside.
+
+        Handles antimeridian-crossing areas where ``west > east`` (matching
+        longitudes in ``[west, 180]`` or ``[-180, east]``). Non-finite values
+        always evaluate to ``False``.
+
+        Args:
+            lon: Longitude(s) in Greenwich decimal degrees.
+            lat: Latitude(s) in decimal degrees. Scalars broadcast against
+                arrays; non-scalar arrays must have the same shape.
+
+        Returns:
+            Boolean NumPy array with the broadcasted shape of ``lon`` and ``lat``.
+
+        Raises:
+            ValueError: If ``lon`` and ``lat`` are non-scalar arrays with
+                differing shapes.
+        """
+        lon_arr = np.asarray(lon, dtype=np.float64)
+        lat_arr = np.asarray(lat, dtype=np.float64)
+        if lon_arr.ndim > 0 and lat_arr.ndim > 0 and lon_arr.shape != lat_arr.shape:
+            raise ValueError(
+                f"lon and lat shapes must match, got {lon_arr.shape} and "
+                f"{lat_arr.shape}"
+            )
+        lon_b, lat_b = np.broadcast_arrays(lon_arr, lat_arr)
+        if self.west <= self.east:
+            in_lon = (self.west <= lon_b) & (lon_b <= self.east)
+        else:
+            in_lon = ((self.west <= lon_b) & (lon_b <= 180.0)) | (
+                (lon_b >= -180.0) & (lon_b <= self.east)
+            )
+        in_lat = (self.south <= lat_b) & (lat_b <= self.north)
+        return np.asarray(in_lon & in_lat, dtype=np.bool_)
+
+    def contains(self, lon: ArrayLike, lat: ArrayLike) -> bool:
+        """Whether every Greenwich ``(lon, lat)`` point lies inside this area.
+
+        Handles antimeridian-crossing areas where ``west > east``. Accepts
+        scalars, 1D sequences, or N-D NumPy arrays.
+
+        Args:
+            lon: Longitude(s) in Greenwich decimal degrees.
+            lat: Latitude(s) in decimal degrees.
+
+        Returns:
+            ``True`` when every supplied point lies within the bounding box,
+            ``False`` otherwise.
+
+        Raises:
+            ValueError: If ``lon`` and ``lat`` are non-scalar arrays with
+                differing shapes.
+        """
+        if (
+            isinstance(lon, int | float)
+            and not isinstance(lon, bool)
+            and isinstance(lat, int | float)
+            and not isinstance(lat, bool)
+        ):
+            x = float(lon)
+            y = float(lat)
+            if not (self.south <= y <= self.north):
+                return False
+            if self.west <= self.east:
+                return self.west <= x <= self.east
+            return (self.west <= x <= 180.0) or (-180.0 <= x <= self.east)
+        return bool(np.all(self.contains_points(lon, lat)))
 
     def __str__(self) -> str:
         return self.name

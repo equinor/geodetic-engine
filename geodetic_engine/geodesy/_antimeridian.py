@@ -115,6 +115,56 @@ def middles(
     return lon
 
 
+def direct_crossings(
+    lon: FloatArray,
+    parts: IndexArray,
+    closed: NDArray[np.bool_],
+    half: float,
+) -> NDArray[np.bool_]:
+    """Identify antimeridian crossings directly from geographic longitudes.
+
+    Used when no source transformation is available (for example, geometries
+    already in WGS 84). Every segment jumping more than ``half`` a turn is
+    taken as crossing the antimeridian, except:
+
+    * full-turn (``±2 * half``) jumps on open lines; and
+    * full-turn jumps on closed rings that already contain a full-turn jump
+      on a non-closing edge (planar full-world bands such as ``[-180, 180]``).
+    """
+    crossing = np.zeros(len(lon), dtype=np.bool_)
+    if len(lon) < 2:
+        return crossing
+    same = parts[1:] == parts[:-1]
+    abs_diff = np.abs(np.diff(lon))
+    jumps = np.flatnonzero(same & (abs_diff > half))
+    if not len(jumps):
+        return crossing
+
+    full_thresh = 2.0 * half - 1e-9
+    full_jumps = jumps[abs_diff[jumps] >= full_thresh]
+    if not len(full_jumps):
+        crossing[jumps] = True
+        return crossing
+
+    # Locate the last edge index of each part so closing edges can be told from
+    # interior edges on closed rings.
+    n_parts = len(closed)
+    bounds = np.searchsorted(parts, np.arange(n_parts + 1))
+    last_edge = bounds[1:] - 2
+
+    part_ids = parts[full_jumps]
+    is_closing = closed[part_ids] & (full_jumps == last_edge[part_ids])
+    # A ring with any non-closing full-turn jump is a planar world band.
+    band_parts = np.zeros(n_parts, dtype=np.bool_)
+    band_parts[part_ids[~is_closing]] = True
+
+    crossing[jumps] = True
+    # Drop all full-turn jumps on open lines and on planar world bands.
+    drop = full_jumps[(~is_closing) | band_parts[part_ids]]
+    crossing[drop] = False
+    return crossing
+
+
 def turns(
     lon: FloatArray, parts: IndexArray, crossing: NDArray[np.bool_]
 ) -> IndexArray:
@@ -157,15 +207,23 @@ def cut(
         return geometry
     if isinstance(geometry, shapely.LineString):
         rows, turned = next(lines)
-        if not turned.any():
+        outside = mode == "split" and bool(
+            (rows[:, 0].min() < -half) or (rows[:, 0].max() > half)
+        )
+        if not turned.any() and not outside:
             return geometry
         if mode == "unwrap":
             return type(geometry)(_unwrapped(rows, turned, half))
+        if outside:
+            rows, turned = _fold_to_sheets(rows, turned, half)
         pieces = [shapely.LineString(piece) for piece in _cut_line(rows, turned, half)]
         return pieces[0] if len(pieces) == 1 else shapely.MultiLineString(pieces)
     if isinstance(geometry, shapely.Polygon):
         rings = [next(lines) for _ in range(1 + len(geometry.interiors))]
-        if not any(turned.any() for _, turned in rings):
+        outside = mode == "split" and any(
+            bool((r[:, 0].min() < -half) or (r[:, 0].max() > half)) for r, _ in rings
+        )
+        if not outside and not any(turned.any() for _, turned in rings):
             return geometry
         return _cut_polygon(rings, mode, half, pole)
     if isinstance(geometry, BaseMultipartGeometry) and not isinstance(
@@ -184,6 +242,20 @@ def cut(
     return geometry
 
 
+def _fold_to_sheets(
+    rows: FloatArray, turned: IndexArray, half: float
+) -> tuple[FloatArray, IndexArray]:
+    """Fold already-unwrapped longitudes into ``[-half, half]`` + sheet turns."""
+    full = 2.0 * half
+    unwrapped = rows[:, 0] + full * turned
+    sheet = np.where(unwrapped == half, 0, np.floor((unwrapped + half) / full)).astype(
+        np.intp
+    )
+    folded = rows.copy()
+    folded[:, 0] = unwrapped - full * sheet
+    return folded, sheet
+
+
 def _unwrapped(rows: FloatArray, turned: IndexArray, half: float) -> FloatArray:
     out = rows.copy()
     out[:, 0] = rows[:, 0] + 2 * half * turned
@@ -192,22 +264,27 @@ def _unwrapped(rows: FloatArray, turned: IndexArray, half: float) -> FloatArray:
 
 def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatArray]:
     """The pieces of a line between the places it crosses the antimeridian."""
+    full = 2.0 * half
     pieces: list[FloatArray] = []
     current = [rows[0]]
     for index in range(1, len(rows)):
-        direction = int(turned[index] - turned[index - 1])
-        if direction:
-            before, after = rows[index - 1], rows[index].copy()
-            after[0] += 2 * half * direction
-            edge = half * direction
-            share = (edge - before[0]) / (after[0] - before[0])
-            exit_ = before + share * (after - before)
-            exit_[0] = edge
-            current.append(exit_)
-            pieces.append(np.array(current))
-            entry = exit_.copy()
-            entry[0] = -edge
-            current = [entry]
+        delta_turn = int(turned[index] - turned[index - 1])
+        if delta_turn:
+            step_sign = 1 if delta_turn > 0 else -1
+            before = rows[index - 1].copy()
+            after = rows[index].copy()
+            after[0] += full * delta_turn
+            edge = half * step_sign
+            for step in range(abs(delta_turn)):
+                cut_x = edge + full * step * step_sign
+                share = (cut_x - before[0]) / (after[0] - before[0])
+                exit_ = before + share * (after - before)
+                exit_[0] = edge
+                current.append(exit_)
+                pieces.append(np.array(current))
+                entry = exit_.copy()
+                entry[0] = -edge
+                current = [entry]
         current.append(rows[index])
     pieces.append(np.array(current))
     return [piece for piece in pieces if len(piece) > 1]
@@ -223,49 +300,79 @@ def _cut_polygon(
     shell_rows, shell_turns = rings[0]
     unwrapped = _ring(shell_rows, shell_turns, 0, full, pole)
     ccw = bool(shapely.is_ccw(shapely.LinearRing(unwrapped[:, :2])))
-    shell = shapely.Polygon(unwrapped)
-    shifts = [0] + [_shift(rows, turned, shell, full) for rows, turned in rings[1:]]
     if mode == "unwrap":
-        sheets = [0]
+        shell = shapely.Polygon(unwrapped)
+        s_low, s_high = float(unwrapped[:, 0].min()), float(unwrapped[:, 0].max())
+        holes: list[shapely.Geometry] = []
+        for rows, turned in rings[1:]:
+            h_base = _ring(rows, turned, 0, full, pole)
+            h_low, h_high = float(h_base[:, 0].min()), float(h_base[:, 0].max())
+            lo = int(np.floor((s_low - h_high) / full))
+            hi = int(np.ceil((s_high - h_low) / full))
+            for shift in range(lo, hi + 1):
+                if shift == 0:
+                    holes.append(shapely.Polygon(h_base))
+                else:
+                    holes.append(
+                        shapely.Polygon(_ring(rows, turned + shift, 0, full, pole))
+                    )
+        area = _difference(shell, holes)
     else:
-        low, high = float(unwrapped[:, 0].min()), float(unwrapped[:, 0].max())
-        sheets = list(
-            range(
-                int(np.floor((low + half) / full)),
-                int(np.floor((high + half) / full)) + 1,
-            )
-        )
-    window = shapely.box(-half, -2 * pole, half, 2 * pole)
-    polygons: list[shapely.Polygon] = []
-    for sheet in sheets:
-        shell_k = shapely.Polygon(_ring(shell_rows, shell_turns, sheet, full, pole))
-        holes = [
-            shapely.Polygon(_ring(rows, turned + shift, sheet, full, pole))
-            for (rows, turned), shift in zip(rings[1:], shifts[1:], strict=True)
+        window = shapely.box(-half, -2 * pole, half, 2 * pole)
+        shell_in_window = _ring_in_window(shell_rows, shell_turns, half, pole, window)
+        if shell_in_window is None:
+            return shapely.Polygon()
+        hole_geoms = [
+            geom
+            for rows, turned in rings[1:]
+            if (geom := _ring_in_window(rows, turned, half, pole, window)) is not None
         ]
-        area = _difference(shell_k, holes)
-        if mode == "split":
-            area = _overlay(shapely.intersection, area, window)
-        polygons.extend(
-            part
-            for part in shapely.get_parts(area)
-            if isinstance(part, shapely.Polygon)
-        )
+        area = _difference(shell_in_window, hole_geoms)
+
+    polygons = [
+        part
+        for part in shapely.get_parts(area)
+        if isinstance(part, shapely.Polygon) and not part.is_empty
+    ]
     if not polygons:
         return shapely.Polygon()
-    if len(polygons) > 1:
-        # A ring round a pole spans a whole turn: its pieces from the sheets
-        # either side meet along the meridian it starts on, and are one part.
-        merged = shapely.union_all(np.array(polygons, dtype=object))
-        polygons = [
-            part
-            for part in shapely.get_parts(merged)
-            if isinstance(part, shapely.Polygon)
-        ]
     oriented = shapely.orient_polygons(
         np.array(polygons, dtype=object), exterior_cw=not ccw
     )
     return oriented[0] if len(oriented) == 1 else shapely.MultiPolygon(list(oriented))
+
+
+def _ring_in_window(
+    rows: FloatArray,
+    turned: IndexArray,
+    half: float,
+    pole: float,
+    window: shapely.Polygon,
+) -> shapely.Geometry | None:
+    """Clip a ring across every sheet overlapping ``[-half, half]`` and union."""
+    import shapely
+
+    full = 2 * half
+    base = _ring(rows, turned, 0, full, pole)
+    low, high = float(base[:, 0].min()), float(base[:, 0].max())
+    sheets = range(
+        int(np.floor((low + half) / full)),
+        int(np.floor((high + half) / full)) + 1,
+    )
+    pieces: list[shapely.Polygon] = []
+    for sheet in sheets:
+        ring_k = base if sheet == 0 else _ring(rows, turned, sheet, full, pole)
+        clipped = _overlay(shapely.intersection, shapely.Polygon(ring_k), window)
+        pieces.extend(
+            part
+            for part in shapely.get_parts(clipped)
+            if isinstance(part, shapely.Polygon) and not part.is_empty
+        )
+    if not pieces:
+        return None
+    if len(pieces) == 1:
+        return pieces[0]
+    return shapely.union_all(np.array(pieces, dtype=object))
 
 
 def _ring(
@@ -288,24 +395,20 @@ def _ring(
     return out
 
 
-def _shift(
-    rows: FloatArray, turned: IndexArray, shell: shapely.Polygon, full: float
-) -> int:
-    """The turns that put a hole inside its shell."""
-    import shapely
-
-    lon, lat = float(rows[0, 0]), float(rows[0, 1])
-    for shift in (0, 1, -1, 2, -2):
-        if shell.covers(shapely.Point(lon + full * shift, lat)):
-            return shift
-    return 0
-
-
 def _difference(
-    shell: shapely.Polygon, holes: list[shapely.Polygon]
+    shell: shapely.Geometry, holes: list[shapely.Geometry]
 ) -> shapely.Geometry:
     import shapely
+    from shapely.errors import GEOSException
 
+    if not holes:
+        return shell
+    if len(holes) > 1:
+        try:
+            merged = shapely.union_all(np.array(holes, dtype=object))
+            return _overlay(shapely.difference, shell, merged)
+        except GEOSException:
+            pass
     area: shapely.Geometry = shell
     for hole in holes:
         area = _overlay(shapely.difference, area, hole)

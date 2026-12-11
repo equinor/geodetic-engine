@@ -56,6 +56,12 @@ from geodetic_engine._referencing.database import (
 )
 from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
+from geodetic_engine.geodesy._extent import (
+    check_columns_within_area,
+    intersect_areas,
+    operation_areas,
+    sample_extent_greenwich,
+)
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
@@ -100,6 +106,7 @@ from geodetic_engine.geodesy.result import (
 
 if TYPE_CHECKING:
     from geodetic_engine.geodesy._antimeridian import Antimeridian
+    from geodetic_engine.geodesy._esri import EsriRings
     from geodetic_engine.geodesy._segments import Segments
     from geodetic_engine.geodesy.geometry import (
         AxisOrder,
@@ -560,6 +567,57 @@ class Transformation:
         """
         return self._requires_epoch
 
+    @property
+    def area_of_use(self) -> AreaOfUse | None:
+        """Bounding box the applied operation is stated to be valid within, or None."""
+        return self._applied.area_of_use
+
+    def within_area_of_use(
+        self,
+        x: ArrayLike | None = None,
+        y: ArrayLike | None = None,
+        z: ArrayLike | None = None,
+        *,
+        extent: Sequence[float] | None = None,
+    ) -> bool | None:
+        """Whether source coordinates or an extent lie in the operation's area of use.
+
+        Normalizes coordinates or ``extent`` from :attr:`source_crs` into
+        Greenwich decimal degrees without changing datum (respecting angular
+        units, prime meridians, and projected extent curvature), and tests
+        them against :attr:`area_of_use` (or every part's area of use for a
+        multi-operation chain).
+
+        Pass either coordinate arguments ``(x, y, z)`` (matching
+        :meth:`transform_arrays`) or ``extent=(xmin, ymin, xmax, ymax)`` in
+        :attr:`source_crs` ``xy`` value order, not both.
+
+        Returns:
+            ``True`` if every point lies inside, ``False`` if any point lies
+            outside, or ``None`` if the operation states no area of use, no
+            points were supplied, or :attr:`source_crs` has no geographic
+            horizontal position.
+
+        Raises:
+            ValueError: If neither or both of coordinates and ``extent`` are
+                given, or if ``extent`` or coordinate shapes are invalid.
+        """
+        has_coords = x is not None or y is not None or z is not None
+        if has_coords == (extent is not None):
+            raise ValueError(
+                "give either source coordinates (x[, y[, z]]) or "
+                "extent=(xmin, ymin, xmax, ymax)"
+            )
+        areas = operation_areas(self._applied)
+        if extent is not None:
+            lons, lats = sample_extent_greenwich(self._source, extent)
+            if not areas:
+                return None
+            return all(area.contains(lons, lats) for area in areas)
+        assert x is not None
+        columns = _array_columns(self._source, x, y, z)
+        return check_columns_within_area(self._applied, self._source, columns)
+
     def transform(
         self,
         x: Iterable[Iterable[float]] | Iterable[float] | float,
@@ -720,6 +778,7 @@ class Transformation:
         antimeridian: Antimeridian | None = "split",
         orient: Orientation | None = None,
         srid_authority: str = "EPSG",
+        esri_rings: EsriRings = "strict",
     ) -> GeometryResult:
         """Transform a geometry, read from any encoding geometry WKT to Esri JSON.
 
@@ -793,6 +852,7 @@ class Transformation:
                 antimeridian=antimeridian,
                 orient=orient,
                 srid_authority=srid_authority,
+                esri_rings=esri_rings,
             ),
         )
 
@@ -807,6 +867,7 @@ class Transformation:
         antimeridian: Antimeridian | None = "split",
         orient: Orientation | None = None,
         srid_authority: str = "EPSG",
+        esri_rings: EsriRings = "strict",
     ) -> GeometryResults:
         """Transform many geometries, with one call per number of values per position.
 
@@ -838,6 +899,7 @@ class Transformation:
                 antimeridian=antimeridian,
                 orient=orient,
                 srid_authority=srid_authority,
+                esri_rings=esri_rings,
             ),
         )
 
@@ -1282,6 +1344,7 @@ def available_operations(
     accuracy: float | None = None,
     allow_superseded: bool = True,
     allow_ballpark: bool = True,
+    extent: Sequence[float] | None = None,
 ) -> tuple[OperationCandidate, ...]:
     """List every coordinate operation PROJ offers between two CRSs.
 
@@ -1313,6 +1376,14 @@ def available_operations(
             candidates. True by default, so its presence and its lack of a
             usable accuracy are visible here rather than only discovered when
             :class:`Transformation` refuses it.
+        extent: Optional ``(xmin, ymin, xmax, ymax)`` bounding box in
+            ``source_crs`` ``xy`` value coordinates. When supplied, keeps only
+            candidates whose :attr:`~OperationCandidate.area_of_use` covers
+            the entire extent. Projected extents are densified across edges
+            and interior so curved parallels near datum boundaries are not
+            missed; non-degree angular units (grads, radians) and
+            non-Greenwich prime meridians are normalized to Greenwich degrees
+            without changing datum.
 
     Returns:
         One candidate per operation PROJ offers, in the order PROJ ranks them,
@@ -1348,6 +1419,7 @@ def available_operations(
     """
     source = CoordinateReferenceSystem.from_user_input(source_crs)
     target = CoordinateReferenceSystem.from_user_input(target_crs)
+    extent_sample = None if extent is None else sample_extent_greenwich(source, extent)
     search = _Search(
         authority=authority,
         accuracy=accuracy,
@@ -1367,7 +1439,16 @@ def available_operations(
             _as_built(candidate, built.get(_step_key(candidate)))
             for candidate in withheld
         ]
-    return (*candidates, *withheld)
+    all_candidates = (*candidates, *withheld)
+    if extent_sample is None:
+        return all_candidates
+    lons, lats = extent_sample
+    return tuple(
+        candidate
+        for candidate in all_candidates
+        if candidate.area_of_use is not None
+        and candidate.area_of_use.contains(lons, lats)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -2959,6 +3040,7 @@ def _describe_chain(
         )
     accuracies = [part.accuracy for part in parts]
     known = [a for a in accuracies if a is not None]
+    part_areas = [part.area_of_use for part in parts if part.area_of_use is not None]
     return AppliedOperation(
         requested=requested,
         auth_name=None,
@@ -2972,6 +3054,7 @@ def _describe_chain(
         bound_operations=bound_ops,
         axis_order_corrected=any(part.axis_order_corrected for part in parts),
         parts=tuple(parts),
+        area_of_use=intersect_areas(part_areas),
     )
 
 
@@ -3067,6 +3150,18 @@ def _describe(
     )
     if pipeline.core_direction is TransformDirection.INVERSE:
         name = f"Inverse of {name}"
+    core_area = pipeline.core.area_of_use
+    area = (
+        None
+        if core_area is None
+        else AreaOfUse(
+            west=core_area.west,
+            south=core_area.south,
+            east=core_area.east,
+            north=core_area.north,
+            name=core_area.name or "",
+        )
+    )
     return AppliedOperation(
         requested=None if not requests else " + ".join(r.text for r in requests),
         auth_name=None if identifier is None else identifier[0],
@@ -3088,6 +3183,7 @@ def _describe(
         execution_direction=pipeline.core_direction,
         bound_operations=tuple(r.text for r in pipeline.identified_by),
         axis_order_corrected=pipeline.corrected is not None,
+        area_of_use=area,
     )
 
 

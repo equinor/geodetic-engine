@@ -1,0 +1,385 @@
+"""Extent-aware AreaOfUse checks, operation filtering, and within_area_of_use."""
+
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pytest
+
+from geodetic_engine.geodesy import (
+    AreaOfUse,
+    Transformation,
+    available_operations,
+)
+
+
+def _codes(candidates: tuple[object, ...]) -> set[str]:
+    """Every authority code referenced across candidates (single or chained)."""
+    found: set[str] = set()
+    for candidate in candidates:
+        code = getattr(candidate, "authority_code", None)
+        if code is not None:
+            found.add(code)
+        for ref in getattr(candidate, "references", ()):
+            found.add(ref)
+    return found
+
+
+# -- AreaOfUse.contains and AreaOfUse.contains_points -------------------------
+
+
+def test_area_of_use_contains_scalar_and_vectorized() -> None:
+    norway = AreaOfUse(1.37, 56.08, 10.81, 62.01, "Norway south of 62N")
+    assert norway.contains(2.5, 59.0) is True
+    assert norway.contains(1.37, 56.08) is True  # boundary inclusive
+    assert norway.contains(10.81, 62.01) is True
+    assert norway.contains(2.5, 62.02) is False
+    assert norway.contains(float("nan"), 59.0) is False
+
+    lons = np.array([2.0, 5.0, 12.0])
+    lats = np.array([58.0, 61.0, 59.0])
+    mask = norway.contains_points(lons, lats)
+    assert mask.dtype == np.bool_
+    assert mask.tolist() == [True, True, False]
+    assert norway.contains(lons, lats) is False
+    assert norway.contains(lons[:2], lats[:2]) is True
+
+    # 2D grids (such as BasinGrid node arrays) and scalar broadcasts
+    grid_lon, grid_lat = np.meshgrid([2.0, 4.0], [58.0, 60.0])
+    assert norway.contains_points(grid_lon, grid_lat).shape == (2, 2)
+    assert norway.contains(grid_lon, grid_lat) is True
+    assert norway.contains_points(np.array([2.0, 12.0]), 59.0).tolist() == [True, False]
+    assert norway.contains([], []) is True
+    assert norway.contains_points([], []).shape == (0,)
+
+    with pytest.raises(ValueError, match="shapes must match"):
+        norway.contains([1.0, 2.0], [59.0])
+
+
+def test_area_of_use_contains_antimeridian_bounds() -> None:
+    fiji = AreaOfUse(170.0, -25.0, -170.0, 15.0, "Across antimeridian")
+    for lon in (170.0, 175.0, 180.0, -180.0, -175.0, -170.0):
+        assert fiji.contains(lon, 0.0) is True
+    for lon in (
+        0.0,
+        169.99,
+        -169.99,
+        200.0,
+        -200.0,
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+    ):
+        assert fiji.contains(lon, 0.0) is False
+
+    lons = np.array([175.0, -175.0, 0.0, 200.0, np.inf, np.nan])
+    lats = np.zeros_like(lons)
+    assert fiji.contains_points(lons, lats).tolist() == [
+        True,
+        True,
+        False,
+        False,
+        False,
+        False,
+    ]
+
+
+# -- available_operations(..., extent=...) ------------------------------------
+
+
+def test_available_operations_extent_filters_projected_and_geographic() -> None:
+    # North Sea offshore Norway south of 62°N in ED50 / UTM zone 31N.
+    ops = available_operations(
+        "EPSG:23031",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(450000.0, 6500000.0, 460000.0, 6510000.0),
+    )
+    codes = _codes(ops)
+    assert "EPSG:1613" in codes
+    assert "EPSG:1612" not in codes
+
+    # Same region in geographic ED50.
+    geog_ops = available_operations(
+        "EPSG:4230",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(2.0, 58.5, 3.0, 59.5),
+    )
+    geog_codes = {c.authority_code for c in geog_ops}
+    assert "EPSG:1613" in geog_codes
+    assert "EPSG:1612" not in geog_codes
+
+    # Extent outside every ED50 regional operation yields no non-ballpark ops.
+    outside = available_operations(
+        "EPSG:4230",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(-120.0, -40.0, -100.0, -20.0),
+    )
+    assert outside == ()
+
+
+def test_available_operations_extent_catches_projected_parallel_curvature() -> None:
+    """All 4 corners are south of 62.01°N while x=500000 curves north of 62.01°N."""
+    ops = available_operations(
+        "EPSG:23031",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(450000.0, 6874456.76, 550000.0, 6875600.0),
+    )
+    codes = _codes(ops)
+    assert "EPSG:1613" not in codes
+    assert "EPSG:1612" not in codes
+    assert "EPSG:1311" in codes
+
+
+def test_available_operations_extent_normalizes_grads_radians_and_prime_meridian() -> (
+    None
+):
+    # ED50 geographic WKT in grads (~2..3°E, 59..59.5°N = ~65.5..66.1 grad).
+    ed50_grad_wkt = (
+        'GEOGCS["ED50_grad",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],PRIMEM["Greenwich",0],'
+        'UNIT["grad",0.015707963267948967]]'
+    )
+    grad_ops = available_operations(
+        ed50_grad_wkt,
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(2.0 / 0.9, 59.0 / 0.9, 3.0 / 0.9, 59.5 / 0.9),
+    )
+    grad_codes = _codes(grad_ops)
+    assert "EPSG:1613" in grad_codes
+    assert "EPSG:1612" not in grad_codes
+
+    # Projected CRS whose base geographic CRS is in grads.
+    ed50_proj_grad_wkt = (
+        'PROJCS["ED50_TM_gradbase",GEOGCS["ED50_grad",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],PRIMEM["Greenwich",0],'
+        'UNIT["grad",0.015707963267948967]],PROJECTION["Transverse_Mercator"],'
+        'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",3],'
+        'PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
+        'PARAMETER["false_northing",0],UNIT["metre",1]]'
+    )
+    proj_grad_ops = available_operations(
+        ed50_proj_grad_wkt,
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(500000.0, 6500000.0, 520000.0, 6520000.0),
+    )
+    assert "EPSG:1613" in _codes(proj_grad_ops)
+
+    # ED50 geographic WKT in radians (~2..3°E, 59..59.5°N).
+    ed50_rad_wkt = (
+        'GEOGCS["ED50_rad",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],PRIMEM["Greenwich",0],'
+        'UNIT["radian",1]]'
+    )
+    rad_ops = available_operations(
+        ed50_rad_wkt,
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(
+            math.radians(2.0),
+            math.radians(59.0),
+            math.radians(3.0),
+            math.radians(59.5),
+        ),
+    )
+    rad_codes = _codes(rad_ops)
+    assert "EPSG:1613" in rad_codes
+    assert "EPSG:1612" not in rad_codes
+
+    # NTF (Paris) in grads (EPSG:4807): 0..1 grad E of Paris, 55..56 grad N
+    # (= ~2.34..3.24°E Greenwich, 49.5..50.4°N -> inside EPSG:8094).
+    paris_ops = available_operations(
+        "EPSG:4807",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(0.0, 55.0, 1.0, 56.0),
+    )
+    assert "EPSG:8094" in _codes(paris_ops)
+
+    # Projected NTF (Paris) / Lambert zone II (EPSG:27572) in France:
+    # PROJ decomposes into Inverse Lambert (18082) + Paris->Greenwich (1763) + NTF->WGS84 (1193).
+    lambert_ops = available_operations(
+        "EPSG:27572",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(590000.0, 2390000.0, 610000.0, 2410000.0),
+    )
+    assert {"EPSG:1763", "EPSG:1193"} <= _codes(lambert_ops)
+    # Far outside France -> excluded.
+    assert (
+        available_operations(
+            "EPSG:27572",
+            "EPSG:4326",
+            allow_ballpark=False,
+            extent=(590000.0, 100000.0, 610000.0, 120000.0),
+        )
+        == ()
+    )
+
+
+def test_available_operations_extent_antimeridian_and_validation() -> None:
+    # Fiji 1986 (EPSG:4720 -> EPSG:4326) has real antimeridian-crossing areas of use:
+    # EPSG:15876 covers (176.81, -20.81, -178.15, -12.42);
+    # EPSG:15877 covers (176.81, -19.22, -179.77, -16.10).
+    tight = available_operations(
+        "EPSG:4720",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(177.5, -18.5, -179.8, -16.5),
+    )
+    assert {"EPSG:15876", "EPSG:15877"} <= _codes(tight)
+
+    wider = available_operations(
+        "EPSG:4720",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(177.5, -20.0, -178.5, -14.0),
+    )
+    assert "EPSG:15876" in _codes(wider)
+    assert "EPSG:15877" not in _codes(wider)
+
+    # Whole-world equatorial band must NOT falsely match Fiji's antimeridian box
+    # even though both -180° and +180° corners lie inside [176.81, -178.15].
+    world_band = available_operations(
+        "EPSG:4720",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(-180.0, -18.0, 180.0, -17.0),
+    )
+    assert world_band == ()
+
+    # Invalid extents raise ValueError.
+    with pytest.raises(ValueError, match="4-tuple"):
+        available_operations("EPSG:4230", "EPSG:4326", extent=(1.0, 2.0, 3.0))
+    with pytest.raises(ValueError, match="finite"):
+        available_operations(
+            "EPSG:4230", "EPSG:4326", extent=(1.0, 2.0, float("nan"), 4.0)
+        )
+    with pytest.raises(ValueError, match="ymin"):
+        available_operations("EPSG:4230", "EPSG:4326", extent=(1.0, 60.0, 2.0, 59.0))
+    with pytest.raises(ValueError, match="xmin"):
+        available_operations(
+            "EPSG:23031", "EPSG:4326", extent=(500000.0, 6500000.0, 450000.0, 6510000.0)
+        )
+    with pytest.raises(ValueError, match="geographic or projected"):
+        available_operations("EPSG:3855", "EPSG:4979", extent=(0.0, 0.0, 1.0, 1.0))
+
+
+# -- Transformation & Result area_of_use / within_area_of_use -----------------
+
+
+def test_transformation_and_results_within_area_of_use() -> None:
+    tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    assert tfm.area_of_use is not None
+    assert tfm.area_of_use == tfm.operation.area_of_use
+    assert tfm.area_of_use.bounds == pytest.approx((1.37, 56.08, 10.81, 62.01))
+
+    # Pre-transform source checks (points and curved extent)
+    assert tfm.within_area_of_use([450000.0, 460000.0], [6500000.0, 6510000.0]) is True
+    assert tfm.within_area_of_use([500000.0], [7000000.0]) is False
+    assert (
+        tfm.within_area_of_use(extent=(450000.0, 6500000.0, 460000.0, 6510000.0))
+        is True
+    )
+    # Curved top edge exceeds 62.01°N at x=500000 -> False!
+    assert (
+        tfm.within_area_of_use(extent=(450000.0, 6874456.76, 550000.0, 6875600.0))
+        is False
+    )
+
+    # Post-transform checks on ArrayTransformationResult & TransformationResult
+    arr_in = tfm.transform_arrays([450000.0, 460000.0], [6500000.0, 6510000.0])
+    assert arr_in.within_area_of_use is True
+    assert arr_in.to_result().within_area_of_use is True
+    assert arr_in.metadata_json_dict()["operation"]["area_of_use"] == {
+        "name": tfm.area_of_use.name,
+        "west": tfm.area_of_use.west,
+        "south": tfm.area_of_use.south,
+        "east": tfm.area_of_use.east,
+        "north": tfm.area_of_use.north,
+    }
+
+    arr_out = tfm.transform_arrays([500000.0], [7000000.0])
+    assert arr_out.within_area_of_use is False
+    assert arr_out.to_result().within_area_of_use is False
+
+    arr_empty = tfm.transform_arrays([], [])
+    assert arr_empty.within_area_of_use is None
+    assert arr_empty.to_result().within_area_of_use is None
+
+    with pytest.raises(ValueError, match="either source coordinates"):
+        tfm.within_area_of_use()
+    with pytest.raises(ValueError, match="either source coordinates"):
+        tfm.within_area_of_use(
+            [450000.0], [6500000.0], extent=(450000.0, 6500000.0, 460000.0, 6510000.0)
+        )
+
+
+def test_within_area_of_use_for_projected_grad_geocentric_and_vertical_targets() -> (
+    None
+):
+    # Projected target (EPSG:32631) normalizes back to Greenwich degrees cleanly.
+    to_utm = Transformation("EPSG:4230", "EPSG:32631", operation="EPSG:1612")
+    assert to_utm.transform_arrays([4.0], [63.5]).within_area_of_use is True
+    assert to_utm.transform_arrays([4.0], [58.0]).within_area_of_use is False
+
+    # Non-Greenwich grad target (EPSG:4807 NTF Paris grads).
+    to_paris = Transformation("EPSG:4326", "EPSG:4807", operation="EPSG:8094")
+    assert to_paris.transform_arrays([2.5], [48.8]).within_area_of_use is True
+    assert to_paris.transform_arrays([20.0], [60.0]).within_area_of_use is False
+
+    # Geocentric target (EPSG:4978, 3D Cartesian).
+    to_ecef = Transformation("EPSG:4230", "EPSG:4978", operation="EPSG:1613")
+    assert to_ecef.transform_arrays([3.0], [59.0], [100.0]).within_area_of_use is True
+    assert to_ecef.transform_arrays([3.0], [65.0], [100.0]).within_area_of_use is False
+
+    # Vertical-only target (no horizontal position) returns None.
+    to_vert = Transformation("EPSG:4979", "EPSG:3855", operation="EPSG:3858")
+    assert (
+        to_vert.transform_arrays([-144.0], [72.0], [548.4]).within_area_of_use is None
+    )
+
+    # Unambiguous WGS 84 projected CRS with an antimeridian-crossing Pacific
+    # area of use (EPSG:3832) transforms out-of-zone points cleanly and reports
+    # within_area_of_use=False.
+    pdc = Transformation("EPSG:3832", "EPSG:4326")
+    assert pdc.area_of_use is not None and pdc.area_of_use.west > pdc.area_of_use.east
+    assert pdc.within_area_of_use([-16700000.0], [-1950000.0]) is False
+    assert pdc.transform_arrays([-16700000.0], [-1950000.0]).within_area_of_use is False
+
+
+def test_esri_batch_bounds_feeds_extent_operation_selection() -> None:
+    """Selected-feature EsriBatch.bounds filters operations without full layer extent."""
+    from geodetic_engine.geodesy.geometry import read_esri_batch
+
+    # Full extent spans far south of Europe -> no covering non-ballpark op.
+    assert (
+        available_operations(
+            "EPSG:23031",
+            "EPSG:4326",
+            allow_ballpark=False,
+            extent=(450000.0, -4000000.0, 460000.0, 7410000.0),
+        )
+        == ()
+    )
+
+    # Selected North Sea subset -> batch.bounds selects EPSG:1613 and transforms.
+    subset = read_esri_batch(
+        [{"paths": [[[450000.0, 6500000.0], [460000.0, 6510000.0]]]}],
+        crs="EPSG:23031",
+    )
+    assert subset.bounds == (450000.0, 6500000.0, 460000.0, 6510000.0)
+    ops = available_operations(
+        "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=subset.bounds
+    )
+    assert "EPSG:1613" in _codes(ops)
+    moved = subset.transform(
+        Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    )
+    assert moved.within_area_of_use is True

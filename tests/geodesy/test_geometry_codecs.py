@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import warnings
 from typing import Any
 
@@ -16,10 +17,13 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     GeometryError,
     GeometryValidityWarning,
+    Transformation,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.geometry import (
     FORMATS,
+    EsriBatch,
+    read_esri_batch,
     read_geometry,
     round_geometry,
     write_geometry,
@@ -418,3 +422,381 @@ def test_wkt_wkb_and_hex_are_lossless(
     for format in ("wkt", "wkb", "wkb_hex", "ewkb_hex"):
         read, _ = read_geometry(write_geometry(line, format, crs="EPSG:4979"))  # type: ignore[arg-type]
         assert _same(read, line)
+
+
+# -- Fast Esri JSON parsing, STRtree hole pairing, and EsriBatch --------------
+
+_ESRI_SQUARE = [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]  # CW: outer
+_ESRI_HOLE = [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]  # CCW: hole
+_ESRI_ISLAND = [[3, 3], [3, 3.5], [3.5, 3.5], [3.5, 3], [3, 3]]  # CW: island
+
+
+def test_esri_parsing_uses_no_wkt_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every Esri geometry type and dimension parses directly without WKT."""
+
+    def forbid_wkt(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("shapely.from_wkt must not be called for Esri JSON")
+
+    monkeypatch.setattr(shapely, "from_wkt", forbid_wkt)
+    cases: list[dict[str, Any]] = [
+        {"x": 1.5, "y": 2.5},
+        {"x": 1.5, "y": 2.5, "z": 3.5},
+        {"x": 1.5, "y": 2.5, "m": 4.5},
+        {"x": 1.5, "y": 2.5, "z": 3.5, "m": 4.5},
+        {"x": None},
+        {"x": "NaN", "y": 1.0},
+        {"x": float("nan"), "y": 1.0},
+        {"x": None, "z": 1.0, "m": 2.0},
+        {"points": []},
+        {"points": [[1, 2], [3, 4]]},
+        {"points": [[1, 2, 3], [4, 5, 6]], "hasZ": True},
+        {"points": [[1, 2, 3, 4], [5, 6, 7, 8]], "hasZ": True, "hasM": True},
+        {"paths": []},
+        {"paths": [[[0, 0], [1, 1]]]},
+        {"paths": [[[0, 0, 5], [1, 1, 6]], [[2, 2, 7], [3, 3, 8]]], "hasM": True},
+        {"rings": []},
+        {"rings": [_ESRI_SQUARE, _ESRI_HOLE]},
+        {
+            "rings": [
+                [
+                    [0, 0, 1, 2],
+                    [0, 10, 1, 2],
+                    [10, 10, 1, 2],
+                    [10, 0, 1, 2],
+                    [0, 0, 1, 2],
+                ],
+                [[2, 2, 1, 2], [4, 2, 1, 2], [4, 4, 1, 2], [2, 4, 1, 2], [2, 2, 1, 2]],
+            ],
+            "hasZ": True,
+            "hasM": True,
+        },
+        {"xmin": 0, "ymin": 1, "xmax": 2, "ymax": 3},
+    ]
+    for raw in cases:
+        geom, _ = read_geometry(raw)
+        assert isinstance(geom, shapely.Geometry)
+        # Round-trip back through the Esri writer and verify equality.
+        if "xmin" not in raw:
+            written = write_geometry(geom, "esrijson")
+            reread, _ = read_geometry(written)
+            assert _same(reread, geom) or (reread.is_empty and geom.is_empty)
+
+
+def test_esri_hole_pairing_topology_edge_cases() -> None:
+    """Touching holes under all rotations, concave holes, islands, nested outers."""
+    adjacent = [[10, 0], [10, 10], [15, 10], [15, 0], [10, 0]]
+    verts = [[10, 5], [8, 6], [8, 4]]
+    for start in range(len(verts)):
+        rotated = verts[start:] + verts[:start] + [verts[start]]
+        geom, _ = read_geometry({"rings": [_ESRI_SQUARE, adjacent, rotated]})
+        assert geom.geom_type == "MultiPolygon"
+        assert [len(p.interiors) for p in geom.geoms] == [1, 0]
+
+    diamond = [[5, 0], [10, 5], [5, 10], [0, 5], [5, 0]]
+    geom, _ = read_geometry({"rings": [_ESRI_SQUARE, diamond]})
+    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+
+    concave = [[10, 5], [7, 8], [2, 8], [2, 2], [7, 2], [4, 4], [4, 6], [7, 6], [10, 5]]
+    geom, _ = read_geometry({"rings": [_ESRI_SQUARE, concave]})
+    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+
+    # Island inside a hole never claims its enclosing hole, and keeps its own hole.
+    big_hole = [[2, 2], [8, 2], [8, 8], [2, 8], [2, 2]]
+    island = [[3, 3], [3, 7], [7, 7], [7, 3], [3, 3]]
+    island_hole = [[4, 4], [6, 4], [6, 6], [4, 6], [4, 4]]
+    geom, _ = read_geometry({"rings": [_ESRI_SQUARE, big_hole, island, island_hole]})
+    assert geom.geom_type == "MultiPolygon"
+    assert [len(p.interiors) for p in geom.geoms] == [1, 1]
+    assert geom.geoms[0].area == pytest.approx(100.0 - 36.0)
+    assert geom.geoms[1].area == pytest.approx(16.0 - 4.0)
+
+    # Smallest enclosing outer ring wins.
+    big = [[-10, -10], [-10, 20], [20, 20], [20, -10], [-10, -10]]
+    geom, _ = read_geometry({"rings": [big, _ESRI_SQUARE, _ESRI_HOLE]})
+    assert [len(p.interiors) for p in geom.geoms] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("ox", "oy", "size"),
+    [
+        (129.0, 65.0, 1e-6),
+        (450000.0, 6500000.0, 0.5),
+    ],
+)
+def test_esri_small_rings_at_large_offsets_keep_winding(
+    ox: float, oy: float, size: float
+) -> None:
+    s3, s2 = 3.0 * size, 2.0 * size
+    outer = [[ox, oy], [ox, oy + s3], [ox + s3, oy + s3], [ox + s3, oy], [ox, oy]]
+    hole = [
+        [ox + size, oy + size],
+        [ox + s2, oy + size],
+        [ox + s2, oy + s2],
+        [ox + size, oy + s2],
+        [ox + size, oy + size],
+    ]
+    geom, _ = read_geometry({"rings": [outer, hole]})
+    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+
+
+def test_esri_10k_outer_hole_rings_indexed_under_one_second() -> None:
+    """Acceptance benchmark: 10,000 outer+hole rings (20,000 rings) in < 1 s."""
+    rings: list[list[list[float]]] = []
+    for k in range(10_000):
+        x = 500_000.0 + float(k * 10)
+        rings.append([[x, 0.0], [x, 8.0], [x + 8.0, 8.0], [x + 8.0, 0.0], [x, 0.0]])
+        rings.append(
+            [
+                [x + 2.0, 2.0],
+                [x + 6.0, 2.0],
+                [x + 6.0, 6.0],
+                [x + 2.0, 6.0],
+                [x + 2.0, 2.0],
+            ]
+        )
+    started = time.perf_counter()
+    geom, crs = read_geometry({"rings": rings, "spatialReference": {"wkid": 23031}})
+    elapsed = time.perf_counter() - started
+    assert crs.authority_code == "EPSG:23031"
+    assert geom.geom_type == "MultiPolygon"
+    assert len(geom.geoms) == 10_000
+    assert all(len(p.interiors) == 1 for p in geom.geoms)
+    assert elapsed < 1.0, f"10k outer+hole Esri parse took {elapsed:.3f}s"
+
+
+def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
+    """Geographic-degree polygons unwrap antimeridian holes and close polar caps."""
+    outer_70_cw = [
+        [-135.0, 70.0],
+        [135.0, 70.0],
+        [45.0, 70.0],
+        [-45.0, 70.0],
+        [-135.0, 70.0],
+    ]
+    hole_80_ccw = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [180.0, 80.0],
+        [-180.0, 80.0],
+    ]
+    # Embedded spatialReference
+    geom, crs = read_geometry(
+        {"rings": [outer_70_cw, hole_80_ccw], "spatialReference": {"wkid": 4326}}
+    )
+    assert crs.authority_code == "EPSG:4326"
+    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+    # Caller-supplied crs= without embedded spatialReference
+    geom_crs, _ = read_geometry({"rings": [outer_70_cw, hole_80_ccw]}, crs="EPSG:4326")
+    assert geom_crs.geom_type == "Polygon" and len(geom_crs.interiors) == 1
+
+    # South Pole annulus: CW outer walks east along -70°, CCW hole walks west along -80°.
+    south_outer_cw = [
+        [-180.0, -70.0],
+        [-90.0, -70.0],
+        [0.0, -70.0],
+        [90.0, -70.0],
+        [180.0, -70.0],
+        [-180.0, -70.0],
+    ]
+    south_hole_ccw = [
+        [135.0, -80.0],
+        [45.0, -80.0],
+        [-45.0, -80.0],
+        [-135.0, -80.0],
+        [135.0, -80.0],
+    ]
+    south_geom, _ = read_geometry(
+        {"rings": [south_outer_cw, south_hole_ccw]}, crs="EPSG:4326"
+    )
+    assert south_geom.geom_type == "Polygon" and len(south_geom.interiors) == 1
+
+    # Antimeridian-crossing hole under every starting-vertex rotation (single & STRtree).
+    outer_am = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [-170.0, 20.0],
+        [-170.0, 10.0],
+        [170.0, 10.0],
+    ]
+    hole_verts = [[175.0, 12.0], [-175.0, 12.0], [-175.0, 18.0], [175.0, 18.0]]
+    other_outer = [[0.0, 0.0], [0.0, 5.0], [5.0, 5.0], [5.0, 0.0], [0.0, 0.0]]
+    for start in range(len(hole_verts)):
+        rotated = hole_verts[start:] + hole_verts[:start] + [hole_verts[start]]
+        single, _ = read_geometry({"rings": [outer_am, rotated]}, crs="EPSG:4326")
+        assert single.geom_type == "Polygon" and len(single.interiors) == 1
+        multi, _ = read_geometry(
+            {"rings": [outer_am, other_outer, rotated]}, crs="EPSG:4326"
+        )
+        assert multi.geom_type == "MultiPolygon"
+        assert sorted(len(p.interiors) for p in multi.geoms) == [0, 1]
+
+    # Non-polar antimeridian-crossing hole inside a polar cap AND inside a world band.
+    polar_hole = [
+        [175.0, 75.0],
+        [-175.0, 75.0],
+        [-175.0, 85.0],
+        [175.0, 85.0],
+        [175.0, 75.0],
+    ]
+    polar_with_am_hole, _ = read_geometry(
+        {"rings": [outer_70_cw, polar_hole]}, crs="EPSG:4326"
+    )
+    assert (
+        polar_with_am_hole.geom_type == "Polygon"
+        and len(polar_with_am_hole.interiors) == 1
+    )
+
+    world_band_cw = [
+        [-180.0, -80.0],
+        [-180.0, 80.0],
+        [180.0, 80.0],
+        [180.0, -80.0],
+        [-180.0, -80.0],
+    ]
+    band_geom, _ = read_geometry(
+        {"rings": [world_band_cw, [*hole_verts, hole_verts[0]]]}, crs="EPSG:4326"
+    )
+    assert band_geom.geom_type == "Polygon" and len(band_geom.interiors) == 1
+
+
+def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
+    """Non-degree CRSs near (0, 0) keep planar winding without ±180° wrapping."""
+    outer = [
+        [-100.0, -20.0],
+        [-100.0, 20.0],
+        [100.0, 20.0],
+        [100.0, -20.0],
+        [-100.0, -20.0],
+    ]
+    hole = [[-10.0, -5.0], [10.0, -5.0], [10.0, 5.0], [-10.0, 5.0], [-10.0, -5.0]]
+    ed50_grad_wkt = (
+        'GEOGCS["ED50_grad",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],PRIMEM["Greenwich",0],'
+        'UNIT["grad",0.015707963267948967]]'
+    )
+    for crs in (None, "EPSG:23031", "EPSG:4807", ed50_grad_wkt):
+        geom, _ = read_geometry({"rings": [outer, hole]}, crs=crs)
+        assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+
+
+def test_esri_lenient_rings_mode() -> None:
+    """Lenient mode promotes unenclosed CCW rings and drops degenerate rings/paths."""
+    reversed_square = _ESRI_SQUARE[::-1]
+    far_hole = [[50, 50], [52, 50], [52, 52], [50, 52], [50, 50]]
+
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_geometry({"rings": [reversed_square, _ESRI_HOLE]})
+    with pytest.raises(GeometryError, match="not a ring"):
+        read_geometry({"rings": [_ESRI_SQUARE, [[0, 0], [1, 1]]]})
+
+    all_ccw, _ = read_geometry(
+        {"rings": [reversed_square, _ESRI_HOLE]}, esri_rings="lenient"
+    )
+    assert all_ccw.geom_type == "MultiPolygon" and len(all_ccw.geoms) == 2
+
+    with_lonely, _ = read_geometry(
+        {"rings": [_ESRI_SQUARE, far_hole, [[0, 0], [1, 1]]]}, esri_rings="lenient"
+    )
+    assert with_lonely.geom_type == "MultiPolygon" and len(with_lonely.geoms) == 2
+
+    line, _ = read_geometry(
+        {"paths": [[[0, 0], [1, 1]], [[5, 5]]]}, esri_rings="lenient"
+    )
+    assert line.geom_type == "LineString" and len(line.coords) == 2
+
+    tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    utm_ccw = [
+        [450000, 6500000],
+        [460000, 6500000],
+        [460000, 6510000],
+        [450000, 6510000],
+        [450000, 6500000],
+    ]
+    moved = tfm.transform_geometries([{"rings": [utm_ccw]}], esri_rings="lenient")
+    assert moved.geometries[0].geom_type == "Polygon"
+
+
+def test_read_esri_batch_and_transform() -> None:
+    """Ragged EsriBatch parses, transforms without per-feature Shapely, and converts."""
+    tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+
+    # Points with None and NaN empty entries
+    pts = read_esri_batch(
+        [
+            {"x": 450000.0, "y": 6500000.0, "spatialReference": {"wkid": 23031}},
+            None,
+            {"x": "NaN", "y": 1.0, "spatialReference": {"wkid": 23031}},
+            {"x": 460000.0, "y": 6510000.0, "spatialReference": {"wkid": 23031}},
+        ]
+    )
+    assert isinstance(pts, EsriBatch)
+    assert pts.kind == "point" and pts.feature_count == 4 and pts.vertex_count == 2
+    assert pts.bounds == (450000.0, 6500000.0, 460000.0, 6510000.0)
+    assert read_esri_batch([None, {"x": None}], kind="point").bounds is None
+    assert pts.crs.authority_code == "EPSG:23031"
+    moved_pts = pts.transform(tfm)
+    assert moved_pts.within_area_of_use is True
+    assert moved_pts.crs.authority_code == "EPSG:4326"
+    shapely_pts = moved_pts.to_shapely()
+    assert shapely_pts[1] is None and shapely_pts[2] is None
+    assert 2.0 < shapely_pts[0].x < 2.2 and 58.6 < shapely_pts[0].y < 58.7
+
+    # Polygons with holes, empty features, and lenient mode
+    outer = [
+        [450000, 6500000],
+        [450000, 6510000],
+        [460000, 6510000],
+        [460000, 6500000],
+        [450000, 6500000],
+    ]
+    hole = [
+        [452000, 6502000],
+        [456000, 6502000],
+        [456000, 6506000],
+        [452000, 6506000],
+        [452000, 6502000],
+    ]
+    island = [
+        [453000, 6503000],
+        [453000, 6504000],
+        [454000, 6504000],
+        [454000, 6503000],
+        [453000, 6503000],
+    ]
+    polys = read_esri_batch(
+        [
+            {"rings": [outer, hole, island]},
+            None,
+            {"rings": [outer[::-1]]},
+            {"rings": []},
+        ],
+        crs="EPSG:23031",
+        rings="lenient",
+    )
+    assert polys.kind == "polygon" and polys.feature_count == 4
+    moved_polys = polys.transform(tfm)
+    assert moved_polys.within_area_of_use is True
+    geoms = moved_polys.to_shapely()
+    assert geoms[0].geom_type == "MultiPolygon" and len(geoms[0].geoms) == 2
+    assert len(geoms[0].geoms[0].interiors) == 1
+    assert geoms[1] is None and geoms[3] is None
+    assert geoms[2].geom_type == "Polygon"
+
+    # Polylines with M values carry M unchanged through transform
+    lines = read_esri_batch(
+        [{"paths": [[[450000, 6500000, 10.0], [460000, 6510000, 20.0]]], "hasM": True}],
+        crs="EPSG:23031",
+    )
+    moved_lines = lines.transform(tfm)
+    np.testing.assert_array_equal(moved_lines.coordinates[:, 2], [10.0, 20.0])
+    assert shapely.has_m(moved_lines.to_shapely()[0])
+
+    # CRS conflict raises GeometryError
+    with pytest.raises(GeometryError, match="not crs"):
+        read_esri_batch(
+            [{"x": 1, "y": 2, "spatialReference": {"wkid": 4326}}], crs="EPSG:23031"
+        )
+    with pytest.raises(GeometryError, match="expected point"):
+        read_esri_batch([{"x": 1, "y": 2}, {"paths": [[[0, 0], [1, 1]]]}])

@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 import shapely
 
-from geodetic_engine.geodesy import GeometryError, Transformation
+from geodetic_engine.geodesy import GeometryError, Transformation, cut_antimeridian
+from geodetic_engine.geodesy.geometry import cut_antimeridian as cut_from_geometry
 
 # UTM zone 60N has its central meridian at 177E: 800 km east of it, at 63N,
 # is east of the antimeridian.
@@ -162,3 +163,177 @@ def test_a_projected_target_is_never_cut() -> None:
 def test_antimeridian_is_one_of_its_choices(utm60: Transformation) -> None:
     with pytest.raises(ValueError, match="antimeridian"):
         utm60.transform_geometry(LINE, antimeridian="wrap")  # type: ignore[arg-type]
+
+
+# -- Public cut_antimeridian helper -------------------------------------------
+
+
+def test_cut_antimeridian_is_exported_and_splits_lines_and_polygons() -> None:
+    assert cut_antimeridian is cut_from_geometry
+
+    line = shapely.LineString([(175.0, 10.0), (-175.0, 10.0)])
+    split_line = cut_antimeridian(line)
+    assert split_line.geom_type == "MultiLineString"
+    west, east = (shapely.get_coordinates(part) for part in split_line.geoms)
+    assert (west[-1, 0], east[0, 0]) == (180.0, -180.0)
+    assert west[-1, 1] == east[0, 1] == 10.0
+
+    # Polygon crossing ±180° defaults to RFC 7946 CCW exteriors, CW holes.
+    poly_cw = shapely.Polygon(
+        [(170.0, 10.0), (170.0, 20.0), (-170.0, 20.0), (-170.0, 10.0), (170.0, 10.0)],
+        [[(175.0, 12.0), (-175.0, 12.0), (-175.0, 18.0), (175.0, 18.0), (175.0, 12.0)]],
+    )
+    split_poly = cut_antimeridian(poly_cw)
+    assert split_poly.geom_type == "MultiPolygon" and split_poly.is_valid
+    assert all(p.exterior.is_ccw for p in split_poly.geoms)
+    assert split_poly.area == pytest.approx(20.0 * 10.0 - 10.0 * 6.0)
+
+    # Unwrap -> split round-trip cuts already-unwrapped longitudes outside [-180, 180].
+    unwrapped = cut_antimeridian(poly_cw, mode="unwrap", orient="cw")
+    assert unwrapped.geom_type == "Polygon" and unwrapped.bounds[2] > 180.0
+    assert not unwrapped.exterior.is_ccw
+    resplit = cut_antimeridian(unwrapped, mode="split", orient="ccw")
+    assert resplit.geom_type == "MultiPolygon" and resplit.is_valid
+    assert resplit.area == pytest.approx(split_poly.area)
+    assert all(p.exterior.is_ccw for p in resplit.geoms)
+
+    # Unwrapped LineString splits across ±180° too.
+    unwrapped_line = shapely.LineString([(170.0, 5.0), (190.0, 5.0)])
+    split_unwrapped = cut_antimeridian(unwrapped_line, mode="split")
+    assert split_unwrapped.geom_type == "MultiLineString"
+    assert split_unwrapped.length == pytest.approx(20.0)
+
+
+def test_cut_antimeridian_polar_annulus_with_rotated_hole_and_world_band() -> None:
+    """Polar annulus subtracts holes across all sheets even when hole starts elsewhere."""
+    outer_70_cw = [
+        (-135.0, 70.0),
+        (135.0, 70.0),
+        (45.0, 70.0),
+        (-45.0, 70.0),
+        (-135.0, 70.0),
+    ]
+    hole_80_ccw = [
+        (-180.0, 80.0),
+        (-90.0, 80.0),
+        (0.0, 80.0),
+        (90.0, 80.0),
+        (180.0, 80.0),
+        (-180.0, 80.0),
+    ]
+    annulus = shapely.Polygon(outer_70_cw, [hole_80_ccw])
+    cut_annulus = cut_antimeridian(annulus)
+    assert cut_annulus.is_valid
+    assert cut_annulus.bounds == pytest.approx((-180.0, 70.0, 180.0, 80.0))
+    assert cut_annulus.area == pytest.approx(360.0 * 10.0)
+    assert cut_annulus.contains(shapely.Point(0.0, 75.0))
+    assert not cut_annulus.contains(shapely.Point(0.0, 85.0))
+    assert not cut_annulus.contains(shapely.Point(100.0, 85.0))
+
+    unwrapped_annulus = cut_antimeridian(annulus, mode="unwrap")
+    assert unwrapped_annulus.is_valid
+    assert unwrapped_annulus.area == pytest.approx(360.0 * 10.0)
+
+    # Broad polar annulus (5°N outer, 80°N polar hole) in CCW/CW winding.
+    broad_outer = [
+        (-135.0, 5.0),
+        (-45.0, 5.0),
+        (45.0, 5.0),
+        (135.0, 5.0),
+        (-135.0, 5.0),
+    ]
+    broad_hole = [
+        (-180.0, 80.0),
+        (90.0, 80.0),
+        (0.0, 80.0),
+        (-90.0, 80.0),
+        (-180.0, 80.0),
+    ]
+    cut_broad = cut_antimeridian(shapely.Polygon(broad_outer, [broad_hole]))
+    assert cut_broad.is_valid
+    assert cut_broad.bounds == pytest.approx((-180.0, 5.0, 180.0, 80.0))
+    assert cut_broad.area == pytest.approx(360.0 * 75.0)
+    assert cut_broad.contains(shapely.Point(0.0, 40.0))
+    assert not cut_broad.contains(shapely.Point(0.0, 85.0))
+
+    # Polar cap closing at 0°/360° with a non-polar hole crossing the 0° seam.
+    cap_0 = [(0.0, 60.0), (90.0, 79.0), (180.0, 85.0), (-90.0, 80.0), (0.0, 60.0)]
+    seam_hole = [
+        (-10.0, 70.0),
+        (10.0, 70.0),
+        (10.0, 85.0),
+        (-10.0, 85.0),
+        (-10.0, 70.0),
+    ]
+    seam_split = cut_antimeridian(shapely.Polygon(cap_0, [seam_hole]), mode="split")
+    seam_unwrapped = cut_antimeridian(
+        shapely.Polygon(cap_0, [seam_hole]), mode="unwrap"
+    )
+    assert seam_split.is_valid and seam_unwrapped.is_valid
+    assert seam_split.area == pytest.approx(seam_unwrapped.area)
+    assert not seam_split.contains(shapely.Point(0.0, 75.0))
+    assert seam_split.contains(shapely.Point(90.0, 85.0))
+
+    # Planar world band [-180, 180] is NOT collapsed, and cuts an antimeridian hole.
+    world = shapely.Polygon(
+        [
+            (-180.0, -80.0),
+            (180.0, -80.0),
+            (180.0, 80.0),
+            (-180.0, 80.0),
+            (-180.0, -80.0),
+        ]
+    )
+    kept_world = cut_antimeridian(world)
+    assert kept_world.geom_type == "Polygon" and kept_world.is_valid
+    assert kept_world.area == pytest.approx(360.0 * 160.0)
+    assert kept_world.exterior.is_ccw
+
+    am_hole = [
+        (175.0, -10.0),
+        (-175.0, -10.0),
+        (-175.0, 10.0),
+        (175.0, 10.0),
+        (175.0, -10.0),
+    ]
+    world_with_hole = cut_antimeridian(shapely.Polygon(world.exterior, [am_hole]))
+    assert world_with_hole.is_valid
+    assert world_with_hole.area == pytest.approx(360.0 * 160.0 - 10.0 * 20.0)
+
+
+def test_cut_antimeridian_batch_orient_crs_and_errors() -> None:
+    cw_box = shapely.Polygon([(0, 0), (0, 5), (5, 5), (5, 0), (0, 0)])
+    pt = shapely.Point(10, 60)
+    batch = cut_antimeridian([cw_box, None, pt, shapely.Polygon()], orient="ccw")
+    assert isinstance(batch, np.ndarray)
+    assert batch[0].exterior.is_ccw
+    assert batch[1] is None
+    assert batch[2].equals(pt)
+    assert batch[3].is_empty
+
+    assert cut_antimeridian(cw_box, orient=None).exterior.is_ccw is False
+    assert cut_antimeridian(None) is None
+
+    # Grad geographic CRS uses ±200 half-turn.
+    grad_line = shapely.LineString([(195.0, 50.0), (-195.0, 50.0)])
+    grad_cut = cut_antimeridian(grad_line, crs="EPSG:4807")
+    assert grad_cut.geom_type == "MultiLineString"
+    west, east = (shapely.get_coordinates(part) for part in grad_cut.geoms)
+    assert west[-1, 0] == pytest.approx(200.0)
+    assert east[0, 0] == pytest.approx(-200.0)
+
+    # Non-crossing M polygon preserves M under orient; crossing M line raises.
+    measured_ok = shapely.from_wkt("POLYGON M ((0 0 1, 0 5 2, 5 5 3, 5 0 4, 0 0 1))")
+    oriented_m = cut_antimeridian(measured_ok, orient="ccw")
+    assert shapely.has_m(oriented_m) and oriented_m.exterior.is_ccw
+
+    measured_cross = shapely.from_wkt("LINESTRING M (175 10 1, -175 10 2)")
+    with pytest.raises(GeometryError, match="M values"):
+        cut_antimeridian(measured_cross)
+
+    with pytest.raises(ValueError, match="geographic CRS"):
+        cut_antimeridian(cw_box, crs="EPSG:32631")
+    with pytest.raises(ValueError, match="mode"):
+        cut_antimeridian(cw_box, mode="wrap")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="orient"):
+        cut_antimeridian(cw_box, orient="left")  # type: ignore[arg-type]
