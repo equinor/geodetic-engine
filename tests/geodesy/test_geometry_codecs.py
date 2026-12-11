@@ -1475,3 +1475,76 @@ def test_esri_world_shell_hole_island_and_batch_edge_cases() -> None:
     # Standalone read_geometry still uses the embedded EPSG:4326 declared order.
     standalone, _ = read_geometry(pt_4326, axis_order="crs")
     assert standalone.coords[0] == (60.0, 10.0)
+
+
+def test_esri_exact_180_rect_explicit_pole_outer_and_multiturn_polar() -> None:
+    """Exact 180° rectangle stays non-polar; explicit pole outer & 500-turn polar work."""
+    rect_180 = [
+        [-90.0, -20.0],
+        [-90.0, 20.0],
+        [90.0, 20.0],
+        [90.0, -20.0],
+        [-90.0, -20.0],
+    ]
+    rect_hole = [
+        [-10.0, -5.0],
+        [10.0, -5.0],
+        [10.0, 5.0],
+        [-10.0, 5.0],
+        [-10.0, -5.0],
+    ]
+    am_outer = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [-170.0, 20.0],
+        [-170.0, 10.0],
+        [170.0, 10.0],
+    ]
+    g_180, _ = read_geometry(
+        {"rings": [rect_180, rect_hole, am_outer]}, crs="EPSG:4326"
+    )
+    assert g_180.geom_type == "MultiPolygon"
+    assert sorted(len(p.interiors) for p in g_180.geoms) == [0, 1]
+    assert read_esri_batch([{"rings": [rect_180]}], crs="EPSG:4326").bounds == (
+        pytest.approx((-90.0, -20.0, 90.0, 20.0))
+    )
+
+    # Explicitly pole-closed outer [-180..180, 60..90] holds CCW 80°N polar hole.
+    explicit_pole_outer = [
+        [-180.0, 60.0],
+        [-180.0, 90.0],
+        [180.0, 90.0],
+        [180.0, 60.0],
+        [-180.0, 60.0],
+    ]
+    polar_hole_80 = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [-180.0, 80.0],
+    ]
+    g_mix, _ = read_geometry(
+        {"rings": [explicit_pole_outer, polar_hole_80]}, crs="EPSG:4326"
+    )
+    assert g_mix.geom_type == "Polygon" and len(g_mix.interiors) == 1
+    b_mix = read_esri_batch(
+        [{"rings": [explicit_pole_outer, polar_hole_80]}], crs="EPSG:4326"
+    ).to_shapely()[0]
+    assert b_mix.geom_type == "Polygon" and len(b_mix.interiors) == 1
+
+    # 500-turn backtracking polar ring parses via sparse polar clipping.
+    ring: list[list[float]] = []
+    lon = 0.0
+    for step in range(1500):
+        ring.append([((lon + 180.0) % 360.0) - 180.0, 70.0 + 1e-3 * step])
+        lon += 120.0
+    for step in range(1497):
+        ring.append([((lon + 180.0) % 360.0) - 180.0, 75.0 + 1e-3 * step])
+        lon -= 120.0
+    ring.append(ring[0])
+    ring_cw = list(reversed(ring))
+    g_500, _ = read_geometry({"rings": [ring_cw]}, crs="EPSG:4326")
+    assert g_500.geom_type == "Polygon"
+    b_500 = read_esri_batch([{"rings": [ring_cw]}], crs="EPSG:4326").to_shapely()[0]
+    assert b_500.geom_type == "Polygon"

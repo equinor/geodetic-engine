@@ -349,6 +349,213 @@ def _polar_is_ccw(unwrapped: FloatArray, pole: float) -> bool:
     return (winding > 0.0) == (pole_lat > 0.0)
 
 
+_SPARSE_TILE_THRESHOLD: Final = 8
+
+
+def _clip_polar_sparse(
+    period: FloatArray,
+    x_lo: float,
+    x_hi: float,
+    pole: float,
+    pole_lat: float,
+    y_sign: float,
+    full: float,
+    window: shapely.Polygon,
+    *,
+    allow_approx_overlap: bool,
+) -> shapely.Geometry | None:
+    """O(N) sparse per-edge shift clipping for multi-turn polar rings.
+
+    Records only the shifts ``k`` where each edge overlaps ``(x_lo, x_hi)``
+    (at most 2 per wrapped edge), avoiding ``O(N * turns)`` dense tiling.
+    Returns ``None`` when seam crossings do not strictly alternate and the
+    caller should fall back to dense GEOS tiling (for moderate turn counts).
+    """
+    import shapely
+
+    m = len(period)
+    pts: list[tuple[float, float]] = []
+    for i in range(m):
+        pt = (float(period[i, 0]), float(period[i, 1]) * y_sign)
+        if not pts or pts[-1] != pt:
+            pts.append(pt)
+    m = len(pts)
+    if m < 3:
+        return shapely.Polygon()
+
+    eps = 1e-12 * (full / 360.0)
+
+    def _snap(x: float) -> float:
+        if abs(x - x_lo) <= eps:
+            return x_lo
+        if abs(x - x_hi) <= eps:
+            return x_hi
+        return x
+
+    hits_by_k: dict[int, list[int]] = {}
+    for i in range(m):
+        xa = pts[i][0]
+        xb = pts[0][0] + full if i + 1 == m else pts[i + 1][0]
+        e_lo = xa if xa <= xb else xb
+        e_hi = xb if xa <= xb else xa
+        k_start = math.floor((x_lo - eps - e_hi) / full) + 1
+        k_end = math.ceil((x_hi + eps - e_lo) / full) - 1
+        if k_end - k_start > _MAX_SHEETS:
+            raise GeometryError(
+                f"polar ring edge spans {k_end - k_start + 1} longitude sheets, "
+                f"exceeding the limit of {_MAX_SHEETS}"
+            )
+        for k in range(k_start, k_end + 1):
+            hits_by_k.setdefault(k, []).append(i)
+
+    arcs: list[list[tuple[float, float]]] = []
+    cur: list[tuple[float, float]] | None = None
+    for k in sorted(hits_by_k):
+        shift = full * k
+        for i in hits_by_k[k]:
+            xa_raw, ya = pts[i]
+            if i + 1 == m:
+                xb_raw, yb = pts[0][0] + full, pts[0][1]
+            else:
+                xb_raw, yb = pts[i + 1]
+            xa = _snap(xa_raw + shift)
+            xb = _snap(xb_raw + shift)
+            if xa == xb:
+                if x_lo < xa < x_hi and cur is not None and cur[-1] != (xb, yb):
+                    cur.append((xb, yb))
+                continue
+            t_lo = (x_lo - xa) / (xb - xa)
+            t_hi = (x_hi - xa) / (xb - xa)
+            t0 = max(0.0, min(t_lo, t_hi))
+            t1 = min(1.0, max(t_lo, t_hi))
+            if t1 <= t0:
+                continue
+            if t0 == 0.0:
+                p0 = (xa, ya)
+            else:
+                x0_raw = xa + t0 * (xb - xa)
+                x0 = x_lo if abs(x0_raw - x_lo) <= abs(x0_raw - x_hi) else x_hi
+                p0 = (x0, ya + t0 * (yb - ya))
+            if t1 == 1.0:
+                p1 = (xb, yb)
+            else:
+                x1_raw = xa + t1 * (xb - xa)
+                x1 = x_lo if abs(x1_raw - x_lo) <= abs(x1_raw - x_hi) else x_hi
+                p1 = (x1, ya + t1 * (yb - ya))
+            if cur is None:
+                cur = [p0, p1]
+            elif cur[-1] != p1:
+                cur.append(p1)
+            if p1[0] == x_lo or p1[0] == x_hi:
+                arcs.append(cur)
+                cur = None
+
+    if not arcs:
+        return shapely.Polygon()
+
+    # Exact O(N log N) seam stitching when arcs do not self-overlap across turns.
+    events: list[tuple[tuple[int, float, float, int], bool, int]] = []
+    for idx, arc in enumerate(arcs):
+        ex, ey = arc[0]
+        nx, ny = arc[1]
+        if ex == x_hi:
+            dx_e = x_hi - nx
+            e_key = (0, ey, (ny - ey) / dx_e if dx_e != 0.0 else 0.0, 1)
+        else:
+            dx_e = nx - x_lo
+            e_key = (1, -ey, -(ny - ey) / dx_e if dx_e != 0.0 else 0.0, 1)
+        events.append((e_key, True, idx))
+
+        fx, fy = arc[-1]
+        px, py = arc[-2]
+        if fx == x_hi:
+            dx_f = x_hi - px
+            f_key = (0, fy, (py - fy) / dx_f if dx_f != 0.0 else 0.0, 0)
+        else:
+            dx_f = px - x_lo
+            f_key = (1, -fy, -(py - fy) / dx_f if dx_f != 0.0 else 0.0, 0)
+        events.append((f_key, False, idx))
+
+    events.sort(key=lambda item: item[0])
+    alternates = len(events) % 2 == 0
+    next_arc: dict[int, tuple[int, bool]] = {}
+    if alternates:
+        for pos in range(0, len(events), 2):
+            f_key, f_is_entry, f_idx = events[pos]
+            e_key, e_is_entry, e_idx = events[pos + 1]
+            if f_is_entry or not e_is_entry:
+                alternates = False
+                break
+            next_arc[f_idx] = (e_idx, f_key[0] == 0 and e_key[0] == 1)
+
+    if alternates:
+        visited = [False] * len(arcs)
+        pieces: list[shapely.Geometry] = []
+        for start in range(len(arcs)):
+            if visited[start]:
+                continue
+            ring_out: list[tuple[float, float]] = []
+            cur_idx = start
+            while not visited[cur_idx]:
+                visited[cur_idx] = True
+                for pt in arcs[cur_idx]:
+                    if not ring_out or ring_out[-1] != pt:
+                        ring_out.append(pt)
+                nxt_idx, crosses_top = next_arc[cur_idx]
+                if crosses_top:
+                    for corner in ((x_hi, pole), (x_lo, pole)):
+                        if not ring_out or ring_out[-1] != corner:
+                            ring_out.append(corner)
+                cur_idx = nxt_idx
+            if len(ring_out) >= 3:
+                unmirrored = [(x, y * y_sign) for x, y in ring_out]
+                unmirrored.append(unmirrored[0])
+                poly = shapely.Polygon(unmirrored)
+                if not poly.is_empty:
+                    pieces.append(poly)
+        if not pieces:
+            return shapely.Polygon()
+        merged = (
+            pieces[0]
+            if len(pieces) == 1
+            else shapely.union_all(np.array(pieces, dtype=object))
+        )
+        return _overlay(shapely.intersection, merged, window)
+
+    if not allow_approx_overlap:
+        return None
+
+    # Self-overlapping multi-turn spiral: union per-arc strips/lobes via GEOS
+    # CascadedPolygonUnion in O(N log N) instead of quadratic tiling.
+    strips: list[shapely.Geometry] = []
+    for arc in arcs:
+        real_arc = [(x, y * y_sign) for x, y in arc]
+        sx, ex = real_arc[0][0], real_arc[-1][0]
+        strip: shapely.Geometry
+        if sx == x_lo and ex == x_hi:
+            strip = shapely.Polygon(
+                [*real_arc, (x_hi, pole_lat), (x_lo, pole_lat), real_arc[0]]
+            )
+        elif sx == x_hi and ex == x_lo:
+            strip = shapely.Polygon(
+                [*real_arc, (x_lo, pole_lat), (x_hi, pole_lat), real_arc[0]]
+            )
+        else:
+            strip = shapely.Polygon([*real_arc, real_arc[0]])
+        if not strip.is_empty:
+            if not strip.is_valid:
+                strip = shapely.make_valid(strip)
+            strips.append(strip)
+    if not strips:
+        return shapely.Polygon()
+    merged = (
+        strips[0]
+        if len(strips) == 1
+        else shapely.union_all(np.array(strips, dtype=object))
+    )
+    return _overlay(shapely.intersection, merged, window)
+
+
 def clip_polar_ring(
     unwrapped: FloatArray,
     x_lo: float,
@@ -359,11 +566,11 @@ def clip_polar_ring(
 ) -> shapely.Geometry:
     """Clip a pole-winding unwrapped ring to ``[x_lo, x_hi]`` through ``±pole``.
 
-    Tiles the open period from its global ``(min_x, pole-closest y)`` vertex to
-    its global ``(max_x, pole-closest y)`` vertex so the vertical closing edges
-    to ``±pole`` lie at the curve's x-extremes and never cross backtracking
-    lobes or bays. Produces identical valid geometry for every cyclic starting
-    vertex rotation and winding direction.
+    For normal polar rings, tiles the open period from its global
+    ``(min_x, pole-closest y)`` vertex to its global ``(max_x, pole-closest y)``
+    vertex and clips via GEOS. For multi-turn backtracking polar rings spanning
+    many sheets, uses O(N) sparse per-edge shift clipping so time and memory
+    stay linear in vertex count rather than quadratic in turn count.
     """
     import shapely
 
@@ -372,6 +579,8 @@ def clip_polar_ring(
     open_pts = ordered[:-1]
     if len(open_pts) < 2:
         return shapely.Polygon()
+    if not bool(np.isfinite(open_pts[:, :2]).all()):
+        raise GeometryError("polar ring contains non-finite coordinates")
     pole_lat = pole if float(open_pts[:, 1].mean()) >= 0.0 else -pole
     window = shapely.box(x_lo, -2.0 * pole, x_hi, 2.0 * pole)
 
@@ -405,9 +614,23 @@ def clip_polar_ring(
 
     p_min = float(period[0, 0])
     p_max = float(period[i_max, 0])
-    _require_bounded_span(p_min, p_max, full)
     k_lo = math.floor((x_lo - p_max) / full)
     k_hi = math.ceil((x_hi - p_min) / full)
+    if k_hi - k_lo > _SPARSE_TILE_THRESHOLD:
+        sparse = _clip_polar_sparse(
+            period,
+            x_lo,
+            x_hi,
+            pole,
+            pole_lat,
+            y_sign,
+            full,
+            window,
+            allow_approx_overlap=(k_hi - k_lo) > _MAX_SHEETS,
+        )
+        if sparse is not None:
+            return sparse
+    _require_bounded_span(p_min, p_max, full)
     if k_hi - k_lo > _MAX_SHEETS:
         raise GeometryError(
             f"polar ring requires {k_hi - k_lo + 1} longitude sheets, "

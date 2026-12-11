@@ -584,3 +584,42 @@ def test_cut_antimeridian_rejects_unbounded_multiturn_longitudes() -> None:
     ):
         with pytest.raises(GeometryError, match="full turns"):
             cut_antimeridian(geom)
+
+
+def test_cut_antimeridian_multiturn_polar_ring_and_offcentre_holes() -> None:
+    """Multi-turn backtracking polar rings clip sparsely in O(N); off-centre holes match."""
+    # 500 forward turns then 499 reverse turns (net +360°): sparse clipping.
+    ring: list[tuple[float, float]] = []
+    lon = 0.0
+    for step in range(1500):
+        ring.append((((lon + 180.0) % 360.0) - 180.0, 70.0 + 1e-3 * step))
+        lon += 120.0
+    for step in range(1497):
+        ring.append((((lon + 180.0) % 360.0) - 180.0, 75.0 + 1e-3 * step))
+        lon -= 120.0
+    ring.append(ring[0])
+    for mode in ("split", "unwrap"):
+        clipped = cut_antimeridian(shapely.Polygon(ring), mode=mode)
+        assert clipped.is_valid and not clipped.is_empty
+        assert clipped.contains(shapely.Point(10.0, 85.0))
+
+    # Wide antimeridian outer [150..-150] with off-centre holes on both sides of ±180°.
+    outer = [
+        (150.0, 10.0),
+        (150.0, 30.0),
+        (-150.0, 30.0),
+        (-150.0, 10.0),
+        (150.0, 10.0),
+    ]
+    hole_e = [
+        (-170.0, 15.0),
+        (-160.0, 15.0),
+        (-160.0, 25.0),
+        (-170.0, 25.0),
+        (-170.0, 15.0),
+    ]
+    hole_w = [(160.0, 15.0), (170.0, 15.0), (170.0, 25.0), (160.0, 25.0), (160.0, 15.0)]
+    expected = 60.0 * 20.0 - 2.0 * (10.0 * 10.0)
+    for mode in ("split", "unwrap"):
+        res = cut_antimeridian(shapely.Polygon(outer, [hole_e, hole_w]), mode=mode)
+        assert res.is_valid and res.area == pytest.approx(expected)
