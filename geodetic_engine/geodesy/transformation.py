@@ -58,9 +58,9 @@ from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
 from geodetic_engine.geodesy._extent import (
     check_columns_within_area,
+    extent_predicate,
     intersect_areas,
     operation_areas,
-    sample_extent_greenwich,
 )
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import (
@@ -610,10 +610,10 @@ class Transformation:
             )
         areas = operation_areas(self._applied)
         if extent is not None:
-            lons, lats = sample_extent_greenwich(self._source, extent)
+            covers = extent_predicate(self._source, extent)
             if not areas:
                 return None
-            return all(area.contains(lons, lats) for area in areas)
+            return all(covers(area) for area in areas)
         assert x is not None
         columns = _array_columns(self._source, x, y, z)
         return check_columns_within_area(self._applied, self._source, columns)
@@ -1419,7 +1419,7 @@ def available_operations(
     """
     source = CoordinateReferenceSystem.from_user_input(source_crs)
     target = CoordinateReferenceSystem.from_user_input(target_crs)
-    extent_sample = None if extent is None else sample_extent_greenwich(source, extent)
+    covers = None if extent is None else extent_predicate(source, extent)
     search = _Search(
         authority=authority,
         accuracy=accuracy,
@@ -1440,14 +1440,12 @@ def available_operations(
             for candidate in withheld
         ]
     all_candidates = (*candidates, *withheld)
-    if extent_sample is None:
+    if covers is None:
         return all_candidates
-    lons, lats = extent_sample
     return tuple(
         candidate
         for candidate in all_candidates
-        if candidate.area_of_use is not None
-        and candidate.area_of_use.contains(lons, lats)
+        if candidate.area_of_use is not None and covers(candidate.area_of_use)
     )
 
 

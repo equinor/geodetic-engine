@@ -124,44 +124,53 @@ def direct_crossings(
     """Identify antimeridian crossings directly from geographic longitudes.
 
     Used when no source transformation is available (for example, geometries
-    already in WGS 84). Every segment jumping more than ``half`` a turn is
-    taken as crossing the antimeridian, except:
+    already in WGS 84):
 
-    * full-turn (``±2 * half``) jumps on open lines; and
-    * full-turn jumps on closed rings that already contain a full-turn jump
-      on a non-closing edge (planar full-world bands such as ``[-180, 180]``).
+    * Parts that already contain longitudes outside ``[-half, half]`` are
+      already unwrapped and keep their supplied sheet displacement (no
+      wrapped-jump heuristic is applied).
+    * Wrapped parts mark segments jumping more than ``half`` a turn, except
+      full-turn (``±2 * half``) jumps on open lines and on planar full-world
+      bands (closed rings with zero net wrapped longitude winding).
+    * Pole-winding closed rings are recognized rotation-invariantly by net
+      wrapped longitude winding ``|Σ Δlon| > half``, so cyclic rotations that
+      move a ``±2 * half`` seam off the closing edge remain polar.
     """
     crossing = np.zeros(len(lon), dtype=np.bool_)
     if len(lon) < 2:
         return crossing
-    same = parts[1:] == parts[:-1]
-    abs_diff = np.abs(np.diff(lon))
-    jumps = np.flatnonzero(same & (abs_diff > half))
-    if not len(jumps):
-        return crossing
-
-    full_thresh = 2.0 * half - 1e-9
-    full_jumps = jumps[abs_diff[jumps] >= full_thresh]
-    if not len(full_jumps):
-        crossing[jumps] = True
-        return crossing
-
-    # Locate the last edge index of each part so closing edges can be told from
-    # interior edges on closed rings.
+    full = 2.0 * half
+    full_thresh = full - 1e-9
     n_parts = len(closed)
     bounds = np.searchsorted(parts, np.arange(n_parts + 1))
-    last_edge = bounds[1:] - 2
 
-    part_ids = parts[full_jumps]
-    is_closing = closed[part_ids] & (full_jumps == last_edge[part_ids])
-    # A ring with any non-closing full-turn jump is a planar world band.
-    band_parts = np.zeros(n_parts, dtype=np.bool_)
-    band_parts[part_ids[~is_closing]] = True
-
-    crossing[jumps] = True
-    # Drop all full-turn jumps on open lines and on planar world bands.
-    drop = full_jumps[(~is_closing) | band_parts[part_ids]]
-    crossing[drop] = False
+    for part_id in range(n_parts):
+        start = int(bounds[part_id])
+        end = int(bounds[part_id + 1])
+        if end - start < 2:
+            continue
+        part_lon = lon[start:end]
+        # Already-unwrapped parts carry explicit sheet offsets; never reinterpret
+        # wide steps (such as 0 -> 270) as wrapped jumps in the opposite direction.
+        if float(part_lon.min()) < -half or float(part_lon.max()) > half:
+            continue
+        raw_diffs = np.diff(part_lon)
+        abs_diff = np.abs(raw_diffs)
+        jumps = np.flatnonzero(abs_diff > half)
+        if not len(jumps):
+            continue
+        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
+        if not len(full_jumps):
+            crossing[start + jumps] = True
+            continue
+        is_polar = False
+        if closed[part_id]:
+            deltas = (raw_diffs + half) % full - half
+            deltas = np.where(raw_diffs == half, half, deltas)
+            is_polar = abs(float(np.sum(deltas))) > half
+        crossing[start + jumps] = True
+        if not is_polar:
+            crossing[start + full_jumps] = False
     return crossing
 
 
@@ -217,6 +226,8 @@ def cut(
         if outside:
             rows, turned = _fold_to_sheets(rows, turned, half)
         pieces = [shapely.LineString(piece) for piece in _cut_line(rows, turned, half)]
+        if not pieces:
+            return shapely.LineString()
         return pieces[0] if len(pieces) == 1 else shapely.MultiLineString(pieces)
     if isinstance(geometry, shapely.Polygon):
         rings = [next(lines) for _ in range(1 + len(geometry.interiors))]
@@ -280,14 +291,18 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
                 share = (cut_x - before[0]) / (after[0] - before[0])
                 exit_ = before + share * (after - before)
                 exit_[0] = edge
-                current.append(exit_)
-                pieces.append(np.array(current))
+                if not np.array_equal(exit_, current[-1]):
+                    current.append(exit_)
+                if len(current) > 1:
+                    pieces.append(np.array(current))
                 entry = exit_.copy()
                 entry[0] = -edge
                 current = [entry]
-        current.append(rows[index])
-    pieces.append(np.array(current))
-    return [piece for piece in pieces if len(piece) > 1]
+        if not np.array_equal(rows[index], current[-1]):
+            current.append(rows[index])
+    if len(current) > 1:
+        pieces.append(np.array(current))
+    return pieces
 
 
 def _cut_polygon(

@@ -79,6 +79,7 @@ from geodetic_engine.geodesy._esri import (
     EsriRings,
     esri_reference,
     from_esri,
+    is_geographic_degrees,
     read_esri_batch,
     to_esri,
 )
@@ -213,10 +214,10 @@ def read_geometry(
             ``axis_order="crs"`` then, and used for geographic-degree Esri
             polygon unwrapping when the geometry omits ``spatialReference``.
         esri_rings: How Esri JSON polygon rings are classified: ``"strict"``
-            (default) raises :class:`GeometryError` on unenclosed
-            counterclockwise rings or degenerate rings/paths; ``"lenient"``
-            treats unenclosed counterclockwise rings as outer rings and drops
-            degenerate rings/paths.
+            (default) raises :class:`~geodetic_engine.geodesy.GeometryError` on
+            unenclosed counterclockwise rings or degenerate rings/paths;
+            ``"lenient"`` treats unenclosed counterclockwise rings as outer
+            rings and drops degenerate rings/paths.
 
     Returns:
         The geometry, ``xy``, and the CRS it is in: the one it states (an
@@ -427,10 +428,63 @@ def cut_antimeridian(
 
     single = geometry is None or isinstance(geometry, shapely.Geometry)
     array = _objects([geometry] if single else list(geometry))
+    srids = shapely.get_srid(array)
     out = _cut_direct(array, mode, half, pole)
+    if mode == "split":
+        out = _normalize_split_points(out, half)
     if orient is not None:
         out = shapely.orient_polygons(out, exterior_cw=orient == "cw")
+    if np.any(srids):
+        out = shapely.set_srid(out, srids)
     return out[0] if single else out
+
+
+def _wrap_lon_coords(coordinates: FloatArray, half: float) -> FloatArray:
+    """Fold x coordinates (column 0) into ``[-half, half]``, keeping ``+half``."""
+    full = 2.0 * half
+    out = coordinates.copy()
+    lon = coordinates[:, 0]
+    wrapped = (lon + half) % full - half
+    out[:, 0] = np.where((wrapped == -half) & (lon > 0.0), half, wrapped)
+    return out
+
+
+def _normalize_split_points(geometries: ObjectArray, half: float) -> ObjectArray:
+    """Fold out-of-range Point and MultiPoint longitudes into ``[-half, half]``."""
+    kinds = shapely.get_type_id(geometries)
+    point_like = np.flatnonzero(
+        ((kinds == 0) | (kinds == 4)) & ~shapely.is_empty(geometries)
+    )
+    collections = np.flatnonzero((kinds == 7) & ~shapely.is_empty(geometries))
+    out = geometries
+    copied = False
+
+    if len(point_like):
+        coords, owner = shapely.get_coordinates(
+            geometries[point_like], return_index=True
+        )
+        outside = (coords[:, 0] < -half) | (coords[:, 0] > half)
+        if outside.any():
+            targets = point_like[np.unique(owner[outside])]
+            out = geometries.copy()
+            copied = True
+            out[targets] = _map_coordinates(
+                out[targets],
+                lambda c, _z, _m: _wrap_lon_coords(c, half),
+            )
+
+    if len(collections):
+        for idx in collections.tolist():
+            geom = out[idx]
+            assert isinstance(geom, shapely.GeometryCollection)
+            parts = _objects(list(geom.geoms))
+            normalized = _normalize_split_points(parts, half)
+            if normalized is not parts:
+                if not copied:
+                    out = geometries.copy()
+                    copied = True
+                out[idx] = shapely.GeometryCollection(list(normalized))
+    return out
 
 
 def _cut_direct(
@@ -480,6 +534,7 @@ def _cut_direct(
 
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
     has_z = shapely.has_z(line_array)
+    has_m = shapely.has_m(line_array)
     per_line = [
         (
             l_rows[bounds[n] : bounds[n + 1], : 3 if has_z[n] else 2],
@@ -492,6 +547,7 @@ def _cut_direct(
     start = 0
     for local_idx, count in enumerate(counts.tolist()):
         mine = per_line[start : start + count]
+        mine_m = has_m[start : start + count]
         start += count
         needs_cut = any(line_turns.any() for _, line_turns in mine) or (
             mode == "split"
@@ -502,7 +558,7 @@ def _cut_direct(
         if not needs_cut:
             continue
         orig_idx = int(suspects[local_idx])
-        if shapely.has_m(out[orig_idx]):
+        if bool(mine_m.any()):
             raise GeometryError(
                 f"geometry {orig_idx} crosses the antimeridian and has M "
                 "values, which cutting or unwrapping it would lose"
@@ -1560,7 +1616,11 @@ def _encode(
     if format == "geojson":
         return [geojson_object(geometry) for geometry in geometries]
     reference = None if crs is None else esri_reference(crs)
-    return [to_esri(geometry, reference) for geometry in geometries]
+    geo_deg = is_geographic_degrees(crs)
+    return [
+        to_esri(geometry, reference, geographic_degrees=geo_deg)
+        for geometry in geometries
+    ]
 
 
 def _wkt(geometries: ObjectArray) -> list[str | None]:

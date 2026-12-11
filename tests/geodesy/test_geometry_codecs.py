@@ -800,3 +800,97 @@ def test_read_esri_batch_and_transform() -> None:
         )
     with pytest.raises(GeometryError, match="expected point"):
         read_esri_batch([{"x": 1, "y": 2}, {"paths": [[[0, 0], [1, 1]]]}])
+
+
+def test_esri_polar_hole_cyclic_rotations_in_single_and_batch() -> None:
+    """Every cyclic rotation of a polar hole (including seam off closing edge) stays a hole."""
+    outer_70_cw = [
+        [-135.0, 70.0],
+        [135.0, 70.0],
+        [45.0, 70.0],
+        [-45.0, 70.0],
+        [-135.0, 70.0],
+    ]
+    hole_verts = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [180.0, 80.0],
+    ]
+    for start in range(len(hole_verts)):
+        rotated = [*hole_verts[start:], *hole_verts[:start], hole_verts[start]]
+        single, _ = read_geometry({"rings": [outer_70_cw, rotated]}, crs="EPSG:4326")
+        assert single.geom_type == "Polygon" and len(single.interiors) == 1
+        batch = read_esri_batch([{"rings": [outer_70_cw, rotated]}], crs="EPSG:4326")
+        geom = batch.to_shapely()[0]
+        assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+
+
+def test_esri_wide_planar_degree_polygon_keeps_winding_and_holes() -> None:
+    """Wide planar geographic boxes ([-100..100]) stay exteriors with their holes."""
+    wide_cw = [
+        [-100.0, -20.0],
+        [-100.0, 20.0],
+        [100.0, 20.0],
+        [100.0, -20.0],
+        [-100.0, -20.0],
+    ]
+    hole_ccw = [
+        [-10.0, -5.0],
+        [10.0, -5.0],
+        [10.0, 5.0],
+        [-10.0, 5.0],
+        [-10.0, -5.0],
+    ]
+    for mode in ("strict", "lenient"):
+        alone, _ = read_geometry({"rings": [wide_cw]}, crs="EPSG:4326", esri_rings=mode)
+        assert alone.geom_type == "Polygon" and len(alone.interiors) == 0
+
+        with_hole, _ = read_geometry(
+            {"rings": [wide_cw, hole_ccw]}, crs="EPSG:4326", esri_rings=mode
+        )
+        assert with_hole.geom_type == "Polygon" and len(with_hole.interiors) == 1
+
+        batch = read_esri_batch(
+            [{"rings": [wide_cw]}, {"rings": [wide_cw, hole_ccw]}],
+            crs="EPSG:4326",
+            rings=mode,
+        )
+        geoms = batch.to_shapely()
+        assert geoms[0].geom_type == "Polygon" and len(geoms[0].interiors) == 0
+        assert geoms[1].geom_type == "Polygon" and len(geoms[1].interiors) == 1
+
+
+def test_esri_geographic_write_and_reread_round_trip() -> None:
+    """Geographic Esri export uses consistent geographic winding (2D and M)."""
+    outer_am = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [-170.0, 20.0],
+        [-170.0, 10.0],
+        [170.0, 10.0],
+    ]
+    hole_am = [
+        [175.0, 12.0],
+        [-175.0, 12.0],
+        [-175.0, 18.0],
+        [175.0, 18.0],
+        [175.0, 12.0],
+    ]
+    for raw in (
+        {"rings": [outer_am]},
+        {"rings": [outer_am, hole_am]},
+        {
+            "rings": [
+                [[*p, 1.0] for p in outer_am],
+                [[*p, 2.0] for p in hole_am],
+            ],
+            "hasM": True,
+        },
+    ):
+        geom, _ = read_geometry(raw, crs="EPSG:4326")
+        written = write_geometry(geom, "esrijson", crs="EPSG:4326")
+        reread, crs = read_geometry(written)
+        assert crs.authority_code == "EPSG:4326"
+        assert _same(reread, geom)

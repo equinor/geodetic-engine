@@ -383,3 +383,81 @@ def test_esri_batch_bounds_feeds_extent_operation_selection() -> None:
         Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
     )
     assert moved.within_area_of_use is True
+
+
+def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> None:
+    import pyproj
+
+    from geodetic_engine.geodesy import CoordinateReferenceSystem
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    # Analytic geographic longitude interval catches uncovered gaps between samples:
+    # AreaOfUse(10, -10, 0, 10) omits (0°, 10°), which 17 evenly spaced samples skip!
+    wgs84 = CoordinateReferenceSystem.from_user_input("EPSG:4326")
+    gap_area = AreaOfUse(10.0, -10.0, 0.0, 10.0, "Missing 0..10E")
+    assert extent_predicate(wgs84, (-180.0, -1.0, 180.0, 1.0))(gap_area) is False
+    assert extent_predicate(wgs84, (15.0, -1.0, 355.0, 1.0))(gap_area) is True
+    assert (
+        extent_predicate(wgs84, (-180.0, -1.0, 180.0, 1.0))(
+            AreaOfUse(-180.0, -90.0, 180.0, 90.0, "World")
+        )
+        is True
+    )
+
+    # 0..360° longitudes (181° == -179°) are normalized for Fiji's EPSG:15876 area.
+    fiji_ops = available_operations(
+        "EPSG:4720",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(181.0, -18.0, 181.5, -17.0),
+    )
+    assert "EPSG:15876" in _codes(fiji_ops)
+    fiji_tfm = Transformation("EPSG:4720", "EPSG:4326", operation="EPSG:15876")
+    assert fiji_tfm.within_area_of_use([181.0], [-18.0]) is True
+    assert fiji_tfm.within_area_of_use(extent=(181.0, -18.0, 181.5, -17.0)) is True
+
+    # 3D projected CRSs demote to 2D for horizontal extent and coverage checks.
+    ed50_utm31_3d = pyproj.CRS.from_epsg(23031).to_3d()
+    ops_3d = available_operations(
+        ed50_utm31_3d,
+        "EPSG:4979",
+        allow_ballpark=False,
+        extent=(450000.0, 6500000.0, 460000.0, 6510000.0),
+    )
+    assert "EPSG:1613" in _codes(ops_3d)
+    tfm_3d = Transformation(ed50_utm31_3d, "EPSG:4979", operation="EPSG:1613")
+    assert (
+        tfm_3d.within_area_of_use(extent=(450000.0, 6500000.0, 460000.0, 6510000.0))
+        is True
+    )
+    assert tfm_3d.within_area_of_use([450000.0], [6500000.0], [100.0]) is True
+    assert (
+        tfm_3d.transform_arrays([450000.0], [6500000.0], [100.0]).within_area_of_use
+        is True
+    )
+    # 3D WGS 84 UTM also evaluates without raising a width-validation error.
+    utm31_3d = pyproj.CRS.from_epsg(32631).to_3d()
+    available_operations(
+        utm31_3d, "EPSG:4979", extent=(450000.0, 6500000.0, 460000.0, 6510000.0)
+    )
+    assert (
+        Transformation("EPSG:4230", utm31_3d, operation="EPSG:1613")
+        .transform_arrays([2.5], [59.0], [100.0])
+        .within_area_of_use
+        is True
+    )
+
+    # NumPy integer and float32 scalars are accepted in extent; np.bool_ is refused.
+    int_bounds = np.array([450000, 6500000, 460000, 6510000], dtype=np.int64)
+    f32_bounds = np.array([450000.0, 6500000.0, 460000.0, 6510000.0], dtype=np.float32)
+    for bounds in (int_bounds, f32_bounds):
+        ops_np = available_operations(
+            "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=bounds
+        )
+        assert "EPSG:1613" in _codes(ops_np)
+    with pytest.raises(ValueError, match="finite numbers"):
+        available_operations(
+            "EPSG:4230",
+            "EPSG:4326",
+            extent=(np.bool_(True), 58.0, 3.0, 59.0),  # type: ignore[arg-type]
+        )

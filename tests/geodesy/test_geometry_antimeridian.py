@@ -337,3 +337,109 @@ def test_cut_antimeridian_batch_orient_crs_and_errors() -> None:
         cut_antimeridian(cw_box, mode="wrap")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="orient"):
         cut_antimeridian(cw_box, orient="left")  # type: ignore[arg-type]
+
+
+def test_cut_antimeridian_polar_rotations_unwrapped_seam_srid_and_points() -> None:
+    # Every cyclic rotation of the 80°N polar hole stays a polar hole.
+    outer_70_cw = [
+        (-135.0, 70.0),
+        (135.0, 70.0),
+        (45.0, 70.0),
+        (-45.0, 70.0),
+        (-135.0, 70.0),
+    ]
+    hole_verts = [
+        (-180.0, 80.0),
+        (-90.0, 80.0),
+        (0.0, 80.0),
+        (90.0, 80.0),
+        (180.0, 80.0),
+    ]
+    for start in range(len(hole_verts)):
+        rotated = [*hole_verts[start:], *hole_verts[:start], hole_verts[start]]
+        ann = cut_antimeridian(shapely.Polygon(outer_70_cw, [rotated]))
+        assert ann.is_valid
+        assert ann.area == pytest.approx(360.0 * 10.0)
+        assert not ann.contains(shapely.Point(0.0, 85.0))
+
+    # Already-unwrapped wide line (0 -> 270) splits at 180° (270° length, not 90°).
+    wide_line = shapely.LineString([(0.0, 5.0), (270.0, 5.0)])
+    split_wide = cut_antimeridian(wide_line, mode="split")
+    assert split_wide.geom_type == "MultiLineString" and split_wide.is_valid
+    assert split_wide.length == pytest.approx(270.0)
+    first, second = (shapely.get_coordinates(part) for part in split_wide.geoms)
+    assert first.tolist() == [[0.0, 5.0], [180.0, 5.0]]
+    assert second.tolist() == [[-180.0, 5.0], [-90.0, 5.0]]
+
+    wide_poly = shapely.Polygon(
+        [(0.0, 0.0), (270.0, 0.0), (270.0, 10.0), (0.0, 10.0), (0.0, 0.0)]
+    )
+    split_wide_poly = cut_antimeridian(wide_poly, mode="split")
+    assert split_wide_poly.geom_type == "MultiPolygon" and split_wide_poly.is_valid
+    assert split_wide_poly.area == pytest.approx(2700.0)
+
+    # Seam-starting and seam-ending lines emit no zero-length stubs.
+    seam_start = cut_antimeridian(shapely.LineString([(180.0, 0.0), (190.0, 0.0)]))
+    assert seam_start.geom_type == "LineString" and seam_start.is_valid
+    assert shapely.get_coordinates(seam_start).tolist() == [
+        [-180.0, 0.0],
+        [-170.0, 0.0],
+    ]
+
+    seam_end = cut_antimeridian(shapely.LineString([(190.0, 0.0), (180.0, 0.0)]))
+    assert seam_end.geom_type == "LineString" and seam_end.is_valid
+    assert shapely.get_coordinates(seam_end).tolist() == [[-170.0, 0.0], [-180.0, 0.0]]
+
+    seam_neg = cut_antimeridian(shapely.LineString([(-180.0, 0.0), (-190.0, 0.0)]))
+    assert seam_neg.geom_type == "LineString" and seam_neg.is_valid
+    assert shapely.get_coordinates(seam_neg).tolist() == [[180.0, 0.0], [170.0, 0.0]]
+
+    seam_mid = cut_antimeridian(
+        shapely.LineString([(170.0, 0.0), (180.0, 0.0), (190.0, 0.0)])
+    )
+    assert seam_mid.geom_type == "MultiLineString" and seam_mid.is_valid
+    assert seam_mid.length == pytest.approx(20.0)
+
+    # Input SRIDs are preserved on both cut and untouched geometries.
+    srid_line = shapely.set_srid(
+        shapely.LineString([(175.0, 10.0), (-175.0, 10.0)]), 4326
+    )
+    srid_pt = shapely.set_srid(shapely.Point(190.0, 5.0), 4326)
+    assert shapely.get_srid(cut_antimeridian(srid_line)) == 4326
+    srid_batch = cut_antimeridian([srid_line, srid_pt, None])
+    assert int(shapely.get_srid(srid_batch[0])) == 4326
+    assert int(shapely.get_srid(srid_batch[1])) == 4326
+    assert srid_batch[2] is None
+
+    # Out-of-range Points, MultiPoints, and Points in GeometryCollections fold in split mode.
+    assert cut_antimeridian(shapely.Point(190.0, 5.0), mode="split").coords[0] == (
+        -170.0,
+        5.0,
+    )
+    assert cut_antimeridian(shapely.Point(190.0, 5.0), mode="unwrap").coords[0] == (
+        190.0,
+        5.0,
+    )
+    pt_zm = shapely.from_wkt("POINT ZM (190 5 10 20)")
+    pt_zm_cut = cut_antimeridian(pt_zm, mode="split")
+    assert shapely.has_z(pt_zm_cut) and shapely.has_m(pt_zm_cut)
+    assert shapely.get_coordinates(
+        pt_zm_cut, include_z=True, include_m=True
+    ).tolist() == [[-170.0, 5.0, 10.0, 20.0]]
+    mp_cut = cut_antimeridian(
+        shapely.MultiPoint([(190.0, 5.0), (-190.0, 6.0), (10.0, 7.0)]), mode="split"
+    )
+    assert shapely.get_coordinates(mp_cut).tolist() == [
+        [-170.0, 5.0],
+        [170.0, 6.0],
+        [10.0, 7.0],
+    ]
+    gc = shapely.GeometryCollection(
+        [
+            shapely.Point(190.0, 5.0),
+            shapely.LineString([(175.0, 10.0), (-175.0, 10.0)]),
+        ]
+    )
+    gc_cut = cut_antimeridian(gc, mode="split")
+    assert gc_cut.geoms[0].coords[0] == (-170.0, 5.0)
+    assert gc_cut.geoms[1].geom_type == "MultiLineString"

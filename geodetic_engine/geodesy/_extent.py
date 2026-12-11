@@ -21,7 +21,8 @@ an arbitrary source or target CRS requires:
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+import numbers
+from collections.abc import Callable, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, Final, cast
 
@@ -82,12 +83,23 @@ def _same_datum_to_geog(
     return Transformation(src, dst)
 
 
+def _wrap_scalar_180(lon: float) -> float:
+    wrapped = (lon + 180.0) % 360.0 - 180.0
+    return 180.0 if wrapped == -180.0 and lon > 0.0 else wrapped
+
+
 def _geog_to_greenwich_degrees(
     geog: CoordinateReferenceSystem,
     lons: FloatArray,
     lats: FloatArray,
 ) -> tuple[FloatArray, FloatArray]:
-    """Convert geographic value-order ``(lon, lat)`` arrays to Greenwich degrees."""
+    """Convert geographic value-order ``(lon, lat)`` arrays to Greenwich degrees.
+
+    Preserves a zero-copy fast path when values are already in Greenwich
+    degrees within ``[-180, 180]``, while wrapping valid ``[-360, 360]``
+    longitudes (such as ``0..360°`` conventions) and non-Greenwich prime
+    meridians into ``[-180, 180]``.
+    """
     lon_axis, lat_axis = (geog.axes[idx] for idx in geog.value_axis_order[:2])
     lon_scale = math.degrees(lon_axis.unit_conversion_factor)
     if lon_axis.direction.lower() == "west":
@@ -99,17 +111,22 @@ def _geog_to_greenwich_degrees(
 
     unit_lon = math.isclose(lon_scale, 1.0, rel_tol=0.0, abs_tol=1e-12)
     unit_lat = math.isclose(lat_scale, 1.0, rel_tol=0.0, abs_tol=1e-12)
-    if unit_lon and unit_lat and pm_deg == 0.0:
-        return lons, lats
-
     out_lon = lons if unit_lon else lons * lon_scale
     out_lat = lats if unit_lat else lats * lat_scale
+
     if pm_deg != 0.0:
         shifted = out_lon + pm_deg
-        in_range = (out_lon >= -180.0) & (out_lon <= 180.0)
+        in_turn = (out_lon >= -360.0) & (out_lon <= 360.0)
         out_lon = cast(
-            "FloatArray", np.where(in_range, wrap_longitudes_180(shifted), shifted)
+            "FloatArray", np.where(in_turn, wrap_longitudes_180(shifted), shifted)
         )
+    elif len(out_lon) and bool(np.any((out_lon < -180.0) | (out_lon > 180.0))):
+        in_turn = (out_lon >= -360.0) & (out_lon <= 360.0)
+        if in_turn.any():
+            out_lon = cast(
+                "FloatArray",
+                np.where(in_turn, wrap_longitudes_180(out_lon), out_lon),
+            )
     return out_lon, out_lat
 
 
@@ -166,9 +183,14 @@ def columns_to_greenwich_degrees(
     if raw.is_projected:
         if len(columns) < 2 or raw.geodetic_crs is None:
             return None
-        geog_raw = raw.geodetic_crs.to_2d()
+        proj_2d = raw if len(raw.axis_info) == 2 else raw.to_2d()
+        geog_raw = (
+            proj_2d.geodetic_crs.to_2d()
+            if proj_2d.geodetic_crs is not None
+            else raw.geodetic_crs.to_2d()
+        )
         tfm = _same_datum_to_geog(
-            raw.to_json(), geog_raw.to_json(), database_identity()
+            proj_2d.to_json(), geog_raw.to_json(), database_identity()
         )
         res = tfm.transform_arrays(columns[0], columns[1])
         return _geog_to_greenwich_degrees(
@@ -186,6 +208,139 @@ def columns_to_greenwich_degrees(
             res.target_crs, res.columns[0], res.columns[1]
         )
     return None
+
+
+def _validate_extent(extent: Sequence[float]) -> tuple[float, float, float, float]:
+    if isinstance(extent, str | bytes) or len(extent) != 4:
+        raise ValueError(
+            "extent must be a 4-tuple (xmin, ymin, xmax, ymax) in source CRS "
+            "xy coordinates"
+        )
+    values: list[float] = []
+    for item in extent:
+        if isinstance(item, bool | np.bool_) or not isinstance(item, numbers.Real):
+            raise ValueError(f"extent values must be finite numbers, not {item!r}")
+        num = float(item)
+        if not math.isfinite(num):
+            raise ValueError(f"extent values must be finite numbers, not {item!r}")
+        values.append(num)
+    xmin, ymin, xmax, ymax = values
+    if ymin > ymax:
+        raise ValueError(f"extent ymin ({ymin}) must not exceed ymax ({ymax})")
+    return xmin, ymin, xmax, ymax
+
+
+def _geographic_extent_predicate(
+    geog: CoordinateReferenceSystem,
+    xmin: float,
+    ymin: float,
+    xmax: float,
+    ymax: float,
+) -> Callable[[AreaOfUse], bool]:
+    """Exact analytic coverage test for a geographic extent against ``AreaOfUse``."""
+    lon_axis, lat_axis = (geog.axes[idx] for idx in geog.value_axis_order[:2])
+    lon_scale = math.degrees(lon_axis.unit_conversion_factor)
+    west_positive = lon_axis.direction.lower() == "west"
+    if west_positive:
+        lon_scale = -lon_scale
+    lat_scale = math.degrees(lat_axis.unit_conversion_factor)
+    if lat_axis.direction.lower() == "south":
+        lat_scale = -lat_scale
+    pm_deg = _prime_meridian_degrees(geog.crs)
+
+    lat0 = ymin * lat_scale
+    lat1 = ymax * lat_scale
+    s_lat, n_lat = (lat0, lat1) if lat0 <= lat1 else (lat1, lat0)
+
+    if west_positive:
+        # West-positive increases westward, so [xmin, xmax] runs eastwards from
+        # xmax (western edge) to xmin (eastern edge).
+        w_deg = xmax * lon_scale
+        e_deg = xmin * lon_scale
+    else:
+        w_deg = xmin * lon_scale
+        e_deg = xmax * lon_scale
+
+    if abs(w_deg) > 360.0 or abs(e_deg) > 360.0:
+        return lambda _area: False
+
+    if w_deg <= e_deg:
+        b_span = e_deg - w_deg
+    else:
+        # Antimeridian-crossing geographic extent (xmin > xmax in east-positive).
+        b_span = (e_deg - w_deg) % 360.0
+        if b_span == 0.0:
+            b_span = 360.0
+
+    w_greenwich = _wrap_scalar_180(w_deg + pm_deg)
+    e_greenwich = _wrap_scalar_180(w_deg + pm_deg + b_span)
+
+    def _covers(area: AreaOfUse) -> bool:
+        if not (area.south <= s_lat and n_lat <= area.north):
+            return False
+        a_span = (
+            area.east - area.west
+            if area.west <= area.east
+            else 360.0 - (area.west - area.east)
+        )
+        if b_span == 0.0:
+            return area.contains(w_greenwich, s_lat)
+        if a_span >= 360.0 - 1e-12:
+            return True
+        if b_span >= 360.0 - 1e-12:
+            return False
+        if (
+            area.west <= area.east
+            and w_greenwich <= e_greenwich
+            and b_span < 360.0
+            and math.isclose(
+                e_greenwich - w_greenwich, b_span, rel_tol=0.0, abs_tol=1e-9
+            )
+        ):
+            return area.west <= w_greenwich and e_greenwich <= area.east
+        offset = (w_greenwich - area.west) % 360.0
+        return offset + b_span <= a_span + 1e-12
+
+    return _covers
+
+
+def extent_predicate(
+    crs: CoordinateReferenceSystem,
+    extent: Sequence[float],
+    *,
+    samples: int = _EXTENT_SAMPLES,
+) -> Callable[[AreaOfUse], bool]:
+    """Return a predicate testing whether an :class:`AreaOfUse` covers ``extent``.
+
+    Geographic CRSs are checked analytically over exact longitude and latitude
+    intervals (handling antimeridian and full-turn extents, ``0..360°``
+    longitudes, non-degree angular units, and non-Greenwich prime meridians).
+    Projected CRSs are densified across a ``samples``-by-``samples`` grid and
+    inverse-projected without changing datum so curved parallel extrema and
+    polar interiors are captured.
+
+    Raises:
+        ValueError: If ``extent`` is malformed, ``samples < 2``, or ``crs`` is
+            not a geographic or projected CRS (or compound CRS with one).
+    """
+    if samples < 2:
+        raise ValueError(f"samples must be at least 2, not {samples!r}")
+    xmin, ymin, xmax, ymax = _validate_extent(extent)
+    raw = _horizontal_raw(crs)
+    if not (raw.is_geographic or raw.is_projected):
+        raise ValueError(
+            f"extent requires a geographic or projected CRS, not {label(crs)}"
+        )
+    if raw.is_geographic:
+        geog = crs if raw is crs.crs else CoordinateReferenceSystem(raw, raw.name)
+        if longitude(geog) is None:
+            raise ValueError(
+                f"extent requires a geographic or projected CRS, not {label(crs)}"
+            )
+        return _geographic_extent_predicate(geog, xmin, ymin, xmax, ymax)
+
+    lons, lats = sample_extent_greenwich(crs, (xmin, ymin, xmax, ymax), samples=samples)
+    return lambda area: area.contains(lons, lats)
 
 
 def sample_extent_greenwich(
@@ -208,22 +363,7 @@ def sample_extent_greenwich(
     """
     if samples < 2:
         raise ValueError(f"samples must be at least 2, not {samples!r}")
-    if isinstance(extent, str | bytes) or len(extent) != 4:
-        raise ValueError(
-            "extent must be a 4-tuple (xmin, ymin, xmax, ymax) in source CRS "
-            "xy coordinates"
-        )
-    values: list[float] = []
-    for item in extent:
-        if isinstance(item, bool) or not isinstance(item, int | float):
-            raise ValueError(f"extent values must be finite numbers, not {item!r}")
-        num = float(item)
-        if not math.isfinite(num):
-            raise ValueError(f"extent values must be finite numbers, not {item!r}")
-        values.append(num)
-    xmin, ymin, xmax, ymax = values
-    if ymin > ymax:
-        raise ValueError(f"extent ymin ({ymin}) must not exceed ymax ({ymax})")
+    xmin, ymin, xmax, ymax = _validate_extent(extent)
 
     raw = _horizontal_raw(crs)
     if not (raw.is_geographic or raw.is_projected):
