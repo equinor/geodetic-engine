@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import chain, pairwise
@@ -1414,6 +1414,114 @@ def _flags(has_z: bool, has_m: bool) -> dict[str, Any]:
     return out
 
 
+# -- Circular geographic bounds helpers ---------------------------------------
+
+
+def _geographic_half_and_pole(
+    crs: CoordinateReferenceSystem | None,
+) -> tuple[float, float] | None:
+    """``(half_turn, pole_lat)`` in ``crs``'s own units if horizontally geographic."""
+    if crs is None:
+        return None
+    if crs.crs.is_compound:
+        sub = crs.crs.sub_crs_list[0]
+        return longitude(CoordinateReferenceSystem(sub, sub.name))
+    return longitude(crs)
+
+
+def _wrap_lon_half(value: float, half: float) -> float:
+    period = 2.0 * half
+    wrapped = (value + half) % period - half
+    if wrapped >= half:
+        return -half
+    return wrapped
+
+
+def _merge_intervals(
+    intervals: list[tuple[float, float]], eps: float
+) -> list[tuple[float, float]]:
+    if len(intervals) <= 1:
+        return intervals
+    intervals.sort()
+    merged: list[tuple[float, float]] = [intervals[0]]
+    for lo, hi in intervals[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi + eps:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _add_circular_span(
+    intervals: list[tuple[float, float]],
+    lo: float,
+    hi: float,
+    period: float,
+    eps: float,
+) -> bool:
+    """Append ``[lo, hi]`` mod ``period`` to ``intervals``; return True if full turn."""
+    if hi - lo >= period - eps:
+        return True
+    a = lo % period
+    if a >= period:
+        a = 0.0
+    b = hi % period
+    if b >= period:
+        b = 0.0
+    if a <= b:
+        intervals.append((a, b))
+    else:
+        intervals.append((a, period))
+        intervals.append((0.0, b))
+    return False
+
+
+def _circular_bounds_from_intervals(
+    intervals: list[tuple[float, float]],
+    full_circle: bool,
+    half: float,
+    min_y: float,
+    max_y: float,
+) -> tuple[float, float, float, float]:
+    period = 2.0 * half
+    eps = 1e-9 * (period / 360.0)
+    if full_circle or not intervals:
+        return (-half, min_y, half, max_y)
+    merged = _merge_intervals(intervals, eps)
+    if len(merged) == 1 and merged[0][1] - merged[0][0] >= period - eps:
+        return (-half, min_y, half, max_y)
+    m = len(merged)
+    if m >= 2 and merged[0][0] <= eps and merged[-1][1] >= period - eps:
+        best_gap = -1.0
+        best_i = 0
+        for i in range(m - 1):
+            gap = merged[i + 1][0] - merged[i][1]
+            if gap > best_gap:
+                best_gap = gap
+                best_i = i
+        start = merged[best_i + 1][0]
+        end = merged[best_i][1]
+    else:
+        best_gap = period + merged[0][0] - merged[-1][1]
+        best_i = m - 1
+        for i in range(m - 1):
+            gap = merged[i + 1][0] - merged[i][1]
+            if gap > best_gap:
+                best_gap = gap
+                best_i = i
+        start = merged[(best_i + 1) % m][0]
+        end = merged[best_i][1]
+    if best_gap <= eps:
+        return (-half, min_y, half, max_y)
+    lon_min = _wrap_lon_half(start, half)
+    lon_max = _wrap_lon_half(end, half)
+    if abs(lon_max + half) <= eps and end > eps and abs(lon_min - lon_max) > eps:
+        lon_max = half
+    return (lon_min, min_y, lon_max, max_y)
+
+
 # -- Ragged-array batch API ---------------------------------------------------
 
 
@@ -1467,16 +1575,283 @@ class EsriBatch:
 
     @property
     def bounds(self) -> tuple[float, float, float, float] | None:
-        """``(xmin, ymin, xmax, ymax)`` across all vertices, or ``None`` if empty."""
+        """CRS-aware ``(xmin, ymin, xmax, ymax)`` extent, or ``None`` if empty.
+
+        For projected or unspecified CRSs, returns the planar minimum and
+        maximum across all vertices. For geographic CRSs, returns the tightest
+        circular longitude span in the CRS's own angular units (with
+        ``xmin > xmax`` when the batch crosses the antimeridian, and full-turn
+        longitudes plus the enclosed pole latitude for pole-winding polygon
+        caps), suitable for passing directly to
+        :func:`~geodetic_engine.geodesy.available_operations` as ``extent=``.
+        """
         if len(self.coordinates) == 0:
             return None
         xs = self.coordinates[:, 0]
         ys = self.coordinates[:, 1]
-        return (
-            float(xs.min()),
-            float(ys.min()),
-            float(xs.max()),
-            float(ys.max()),
+        min_x = float(xs.min())
+        min_y = float(ys.min())
+        max_x = float(xs.max())
+        max_y = float(ys.max())
+        lon_info = _geographic_half_and_pole(self.crs)
+        if lon_info is None or not (
+            math.isfinite(min_x)
+            and math.isfinite(min_y)
+            and math.isfinite(max_x)
+            and math.isfinite(max_y)
+        ):
+            return (min_x, min_y, max_x, max_y)
+        half, pole = lon_info
+        # Fast path: all vertices inside [-half, half] within a span < half
+        # cannot jump > half, cannot wind around a pole, and have their unique
+        # largest circular gap outside [min_x, max_x].
+        if min_x >= -half and max_x <= half and (max_x - min_x) < half:
+            return (min_x, min_y, max_x, max_y)
+        return self._geographic_bounds(xs, min_y, max_y, half=half, pole=pole)
+
+    def _geographic_bounds(
+        self,
+        xs: FloatArray,
+        min_y: float,
+        max_y: float,
+        *,
+        half: float,
+        pole: float,
+    ) -> tuple[float, float, float, float]:
+        period = 2.0 * half
+        eps = 1e-9 * (period / 360.0)
+        if self.kind in ("point", "multipoint"):
+            x_mod = np.mod(xs, period)
+            x_mod = np.where(x_mod >= period, 0.0, x_mod)
+            x_mod.sort()
+            if len(x_mod) == 1:
+                lon = _wrap_lon_half(float(x_mod[0]), half)
+                return (lon, min_y, lon, max_y)
+            gaps = np.diff(x_mod)
+            wrap_gap = period + float(x_mod[0]) - float(x_mod[-1])
+            best_internal = int(np.argmax(gaps))
+            max_internal = float(gaps[best_internal])
+            if max_internal > wrap_gap:
+                best_gap = max_internal
+                start = float(x_mod[best_internal + 1])
+                end = float(x_mod[best_internal])
+            else:
+                best_gap = wrap_gap
+                start = float(x_mod[0])
+                end = float(x_mod[-1])
+            if best_gap <= eps:
+                return (-half, min_y, half, max_y)
+            lon_min = _wrap_lon_half(start, half)
+            lon_max = _wrap_lon_half(end, half)
+            if (
+                abs(lon_max + half) <= eps
+                and end > eps
+                and abs(lon_min - lon_max) > eps
+            ):
+                lon_max = half
+            return (lon_min, min_y, lon_max, max_y)
+
+        intervals: list[tuple[float, float]] = []
+        full_circle = False
+        xy_all = np.ascontiguousarray(self.coordinates[:, :2])
+
+        if self.kind == "polyline":
+            path_offsets = self.offsets[0]
+            for s, e in pairwise(path_offsets):
+                ps, pe = int(s), int(e)
+                if ps == pe:
+                    continue
+                px = xy_all[ps:pe, 0]
+                if len(px) == 1:
+                    _add_circular_span(
+                        intervals, float(px[0]), float(px[0]), period, eps
+                    )
+                    continue
+                p_min = float(px.min())
+                p_max = float(px.max())
+                raw_dx = np.diff(px)
+                if p_min < -half or p_max > half or float(np.abs(raw_dx).max()) <= half:
+                    if _add_circular_span(intervals, p_min, p_max, period, eps):
+                        full_circle = True
+                        break
+                else:
+                    deltas = (raw_dx + half) % period - half
+                    deltas = np.where(raw_dx == half, half, deltas)
+                    unw = px[0] + np.concatenate(
+                        (np.zeros(1, dtype=np.float64), np.cumsum(deltas))
+                    )
+                    if _add_circular_span(
+                        intervals, float(unw.min()), float(unw.max()), period, eps
+                    ):
+                        full_circle = True
+                        break
+            return _circular_bounds_from_intervals(
+                intervals, full_circle, half, min_y, max_y
+            )
+
+        # Polygon: evaluate each part from its exterior ring (and holes for
+        # polar-annulus pole exclusion and planar-vs-antimeridian disambiguation).
+        ring_offsets, part_offsets = self.offsets[0], self.offsets[1]
+        for p_start, p_end in pairwise(part_offsets):
+            r0, r_end = int(p_start), int(p_end)
+            if r0 == r_end:
+                continue
+            shell_xy = xy_all[int(ring_offsets[r0]) : int(ring_offsets[r0 + 1])]
+            if len(shell_xy) == 0:
+                continue
+            sx = shell_xy[:, 0]
+            raw_dx = np.diff(sx)
+            if len(raw_dx) == 0:
+                if not full_circle:
+                    full_circle = _add_circular_span(
+                        intervals, float(sx[0]), float(sx[0]), period, eps
+                    )
+                continue
+            deltas = (raw_dx + half) % period - half
+            deltas = np.where(raw_dx == half, half, deltas)
+            is_polar = abs(float(np.sum(deltas))) > half
+            if is_polar:
+                full_circle = True
+                # A polar annulus (with a pole-winding hole) excludes the pole.
+                has_polar_hole = False
+                for h_idx in range(r0 + 1, r_end):
+                    h_xy = xy_all[
+                        int(ring_offsets[h_idx]) : int(ring_offsets[h_idx + 1])
+                    ]
+                    if len(h_xy) >= 2:
+                        h_dx = np.diff(h_xy[:, 0])
+                        h_deltas = (h_dx + half) % period - half
+                        h_deltas = np.where(h_dx == half, half, h_deltas)
+                        if abs(float(np.sum(h_deltas))) > half:
+                            has_polar_hole = True
+                            break
+                if not has_polar_hole:
+                    if float(shell_xy[:, 1].mean()) >= 0.0:
+                        max_y = max(max_y, pole)
+                    else:
+                        min_y = min(min_y, -pole)
+                continue
+
+            if full_circle:
+                continue
+            s_min = float(sx.min())
+            s_max = float(sx.max())
+            max_abs_dx = float(np.abs(raw_dx).max())
+            if s_min < -half or s_max > half or max_abs_dx <= half:
+                full_circle = _add_circular_span(intervals, s_min, s_max, period, eps)
+                continue
+            if max_abs_dx >= period - eps:
+                full_circle = True
+                continue
+
+            # Non-polar ring inside [-half, half] with > half jump: preserve
+            # wide planar exteriors (e.g. [-100..100]) and unwrap antimeridian
+            # exteriors (e.g. [170..-170]).
+            use_planar = False
+            if r_end > r0 + 1:
+                shell_poly = shapely.Polygon(shell_xy)
+                use_planar = all(
+                    _safe_covers(
+                        shell_poly,
+                        shapely.Polygon(
+                            xy_all[int(ring_offsets[h]) : int(ring_offsets[h + 1])]
+                        ),
+                    )
+                    for h in range(r0 + 1, r_end)
+                )
+            else:
+                planar_a2 = float(
+                    _signed_areas2(
+                        shell_xy, np.array([0, len(shell_xy)], dtype=np.int64)
+                    )[0]
+                )
+                use_planar = planar_a2 < 0.0
+            if use_planar:
+                full_circle = _add_circular_span(intervals, s_min, s_max, period, eps)
+            else:
+                unw = sx[0] + np.concatenate(
+                    (np.zeros(1, dtype=np.float64), np.cumsum(deltas))
+                )
+                full_circle = _add_circular_span(
+                    intervals, float(unw.min()), float(unw.max()), period, eps
+                )
+
+        return _circular_bounds_from_intervals(
+            intervals, full_circle, half, min_y, max_y
+        )
+
+    @staticmethod
+    def merge_bounds(
+        extents: Iterable[tuple[float, float, float, float] | None],
+        *,
+        crs: object = None,
+    ) -> tuple[float, float, float, float] | None:
+        """Combine multiple ``(xmin, ymin, xmax, ymax)`` extents for ``crs``.
+
+        Useful when streaming features across multiple paged :class:`EsriBatch`
+        instances. For projected or unspecified CRSs, takes the planar envelope.
+        For geographic CRSs, merges longitude arcs on the circle (handling
+        antimeridian-crossing ``xmin > xmax`` extents, full-turn extents, and
+        non-degree angular units) so date-line layers keep their tight span.
+
+        Raises:
+            ValueError: If any non-``None`` extent does not have 4 values.
+        """
+        resolved_crs = (
+            None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
+        )
+        lon_info = _geographic_half_and_pole(resolved_crs)
+        items: list[tuple[float, float, float, float]] = []
+        for ext in extents:
+            if ext is None:
+                continue
+            if len(ext) != 4:
+                raise ValueError(
+                    f"each extent must be a 4-tuple (xmin, ymin, xmax, ymax), "
+                    f"got {len(ext)} values"
+                )
+            if any(isinstance(v, bool | np.bool_) for v in ext):
+                raise ValueError("extent coordinates must be numbers, not booleans")
+            items.append((float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3])))
+        if not items:
+            return None
+        min_y = min(e[1] for e in items)
+        max_y = max(e[3] for e in items)
+        if lon_info is None or any(
+            not (
+                math.isfinite(e[0])
+                and math.isfinite(e[1])
+                and math.isfinite(e[2])
+                and math.isfinite(e[3])
+            )
+            for e in items
+        ):
+            return (
+                min(e[0] for e in items),
+                min_y,
+                max(e[2] for e in items),
+                max_y,
+            )
+        half, _ = lon_info
+        period = 2.0 * half
+        eps = 1e-9 * (period / 360.0)
+        intervals: list[tuple[float, float]] = []
+        full_circle = False
+        for xmin, _, xmax, _ in items:
+            if xmin <= xmax:
+                if _add_circular_span(intervals, xmin, xmax, period, eps):
+                    full_circle = True
+                    break
+            else:
+                span = (xmax - xmin) % period
+                if span <= eps or span >= period - eps:
+                    full_circle = True
+                    break
+                if _add_circular_span(intervals, xmin, xmin + span, period, eps):
+                    full_circle = True
+                    break
+        return _circular_bounds_from_intervals(
+            intervals, full_circle, half, min_y, max_y
         )
 
     @property

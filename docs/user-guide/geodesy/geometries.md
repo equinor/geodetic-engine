@@ -239,8 +239,11 @@ For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
 sequence of Esri JSON geometries directly into one contiguous `float64`
 coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`),
-and `batch.transform(tfm)` runs `transform_arrays` without per-feature Shapely
-objects:
+`batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
+a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
+`available_operations(..., extent=...)` — including circular antimeridian spans
+and polar caps for geographic CRSs — and `batch.transform(tfm)` runs
+`transform_arrays` without per-feature Shapely objects:
 
 ```{code-cell} python
 from geodetic_engine.geodesy.geometry import read_esri_batch

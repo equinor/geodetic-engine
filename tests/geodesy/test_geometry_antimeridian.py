@@ -529,3 +529,46 @@ def test_cut_antimeridian_polar_ring_in_0_to_360_range() -> None:
     assert cap.contains(shapely.Point(0.0, 85.0))
     assert cap.contains(shapely.Point(179.0, 75.0))
     assert cap.contains(shapely.Point(-179.0, 75.0))
+
+
+def test_cut_antimeridian_polar_cap_with_antimeridian_crossing_hole() -> None:
+    """Non-polar holes straddling ±180° subtract cleanly from simple & backtracking polar caps."""
+    outer_60 = [
+        (-135.0, 60.0),
+        (-45.0, 60.0),
+        (45.0, 60.0),
+        (135.0, 60.0),
+        (-135.0, 60.0),
+    ]
+    hole_am = [
+        (170.0, 75.0),
+        (-170.0, 75.0),
+        (-170.0, 82.0),
+        (170.0, 82.0),
+        (170.0, 75.0),
+    ]
+    expected_simple = 360.0 * 30.0 - 20.0 * 7.0
+    for mode in ("split", "unwrap"):
+        res = cut_antimeridian(shapely.Polygon(outer_60, [hole_am]), mode=mode)
+        assert res.is_valid and res.area == pytest.approx(expected_simple)
+        assert res.contains(shapely.Point(0.0, 85.0))
+        assert not res.contains(shapely.Point(175.0, 78.0))
+        assert not res.contains(shapely.Point(-175.0, 78.0))
+
+    # Multi-piece backtracking polar outer with the same seam-straddling hole.
+    outer_bt = [
+        (0.0, 60.0),
+        (-90.0, 60.0),
+        (-160.0, 80.0),
+        (150.0, 75.0),
+        (-160.0, 70.0),
+        (120.0, 60.0),
+        (0.0, 60.0),
+    ]
+    split_bt = cut_antimeridian(shapely.Polygon(outer_bt, [hole_am]), mode="split")
+    unwrap_bt = cut_antimeridian(shapely.Polygon(outer_bt, [hole_am]), mode="unwrap")
+    assert split_bt.is_valid and unwrap_bt.is_valid
+    assert split_bt.area == pytest.approx(unwrap_bt.area)
+    assert split_bt.contains(shapely.Point(0.0, 85.0))
+    assert not split_bt.contains(shapely.Point(175.0, 78.0))
+    assert not split_bt.contains(shapely.Point(-175.0, 78.0))

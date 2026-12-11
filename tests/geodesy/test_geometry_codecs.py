@@ -1098,3 +1098,131 @@ def test_esri_mixed_wide_planar_dateline_and_polar_multipart() -> None:
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, _ = read_geometry(written)
         assert _same(reread, geom)
+
+
+def test_esri_batch_geographic_circular_and_polar_bounds() -> None:
+    """EsriBatch.bounds and merge_bounds compute circular spans and polar caps."""
+    from geodetic_engine.geodesy import available_operations
+
+    # Antimeridian-crossing geographic points yield tight (west > east) span.
+    pts = read_esri_batch(
+        [{"x": 179.0, "y": -18.0}, {"x": -179.5, "y": -16.0}], crs="EPSG:4326"
+    )
+    assert pts.bounds == pytest.approx((179.0, -18.0, -179.5, -16.0))
+    # Fiji EPSG:4720 -> EPSG:4326 selects regional operation using batch.bounds.
+    fiji_pts = read_esri_batch(
+        [{"x": 178.0, "y": -18.0}, {"x": -179.5, "y": -16.5}], crs="EPSG:4720"
+    )
+    assert fiji_pts.bounds == pytest.approx((178.0, -18.0, -179.5, -16.5))
+    ops = available_operations(
+        "EPSG:4720", "EPSG:4326", allow_ballpark=False, extent=fiji_pts.bounds
+    )
+    assert any(op.authority_code == "EPSG:15876" for op in ops)
+
+    # Antimeridian-crossing polyline vs. wide planar polygon.
+    line = read_esri_batch(
+        [{"paths": [[[175.0, 10.0], [-175.0, 12.0]]]}], crs="EPSG:4326"
+    )
+    assert line.bounds == pytest.approx((175.0, 10.0, -175.0, 12.0))
+
+    am_poly = read_esri_batch(
+        [
+            {
+                "rings": [
+                    [
+                        [170.0, 10.0],
+                        [170.0, 20.0],
+                        [-170.0, 20.0],
+                        [-170.0, 10.0],
+                        [170.0, 10.0],
+                    ]
+                ]
+            }
+        ],
+        crs="EPSG:4326",
+    )
+    assert am_poly.bounds == pytest.approx((170.0, 10.0, -170.0, 20.0))
+
+    wide_planar = read_esri_batch(
+        [
+            {
+                "rings": [
+                    [
+                        [-100.0, -20.0],
+                        [-100.0, 20.0],
+                        [100.0, 20.0],
+                        [100.0, -20.0],
+                        [-100.0, -20.0],
+                    ],
+                    [
+                        [-10.0, -5.0],
+                        [10.0, -5.0],
+                        [10.0, 5.0],
+                        [-10.0, 5.0],
+                        [-10.0, -5.0],
+                    ],
+                ]
+            }
+        ],
+        crs="EPSG:4326",
+    )
+    assert wide_planar.bounds == pytest.approx((-100.0, -20.0, 100.0, 20.0))
+
+    # North and south polar caps expand to ±90°; a polar annulus does not.
+    north_cap = [
+        [-135.0, 70.0],
+        [135.0, 70.0],
+        [45.0, 70.0],
+        [-45.0, 70.0],
+        [-135.0, 70.0],
+    ]
+    north_hole = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [180.0, 80.0],
+        [-180.0, 80.0],
+    ]
+    south_cap = [
+        [-135.0, -70.0],
+        [-45.0, -70.0],
+        [45.0, -70.0],
+        [135.0, -70.0],
+        [-135.0, -70.0],
+    ]
+    assert read_esri_batch([{"rings": [north_cap]}], crs="EPSG:4326").bounds == (
+        pytest.approx((-180.0, 70.0, 180.0, 90.0))
+    )
+    assert read_esri_batch([{"rings": [south_cap]}], crs="EPSG:4326").bounds == (
+        pytest.approx((-180.0, -90.0, 180.0, -70.0))
+    )
+    assert read_esri_batch(
+        [{"rings": [north_cap, north_hole]}], crs="EPSG:4326"
+    ).bounds == pytest.approx((-180.0, 70.0, 180.0, 80.0))
+
+    # Paged merge_bounds across antimeridian pages (degrees, grads, projected, empty).
+    p1 = read_esri_batch(
+        [{"x": 178.0, "y": 60.0}, {"x": 179.5, "y": 61.0}], crs="EPSG:4326"
+    )
+    p2 = read_esri_batch(
+        [{"x": -179.5, "y": 60.5}, {"x": -178.0, "y": 62.0}], crs="EPSG:4326"
+    )
+    assert EsriBatch.merge_bounds([p1.bounds, None, p2.bounds], crs="EPSG:4326") == (
+        pytest.approx((178.0, 60.0, -178.0, 62.0))
+    )
+    assert EsriBatch.merge_bounds(
+        [(198.0, 50.0, 199.0, 51.0), (-199.0, 50.5, -198.0, 52.0)], crs="EPSG:4807"
+    ) == pytest.approx((198.0, 50.0, -198.0, 52.0))
+    assert EsriBatch.merge_bounds(
+        [
+            (450000.0, 6500000.0, 460000.0, 6510000.0),
+            (455000.0, 6490000.0, 470000.0, 6520000.0),
+        ],
+        crs="EPSG:23031",
+    ) == pytest.approx((450000.0, 6490000.0, 470000.0, 6520000.0))
+    assert EsriBatch.merge_bounds([None], crs="EPSG:4326") is None
+    with pytest.raises(ValueError, match="4-tuple"):
+        EsriBatch.merge_bounds([(0.0, 1.0, 2.0)], crs="EPSG:4326")  # type: ignore[list-item]
+    with pytest.raises(ValueError, match="booleans"):
+        EsriBatch.merge_bounds([(True, 0.0, 1.0, 1.0)], crs="EPSG:4326")

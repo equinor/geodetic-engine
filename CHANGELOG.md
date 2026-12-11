@@ -27,11 +27,11 @@ All notable changes to this project are documented here. The format follows
   `Transformation.transform_geometry`, and `Transformation.transform_geometries`
   to promote unenclosed counterclockwise Esri rings to outer rings and skip
   degenerate rings/paths (#73).
-- `read_esri_batch` and `EsriBatch` (with vectorized `bounds`, `transform`,
-  `within_area_of_use`, and `to_shapely`) in `geodetic_engine.geodesy.geometry`
-  for reading and transforming homogeneous Esri JSON geometry batches directly
-  as contiguous `float64` coordinates and `int64` ragged offsets without
-  per-feature Shapely wrapper overhead (#73).
+- `read_esri_batch` and `EsriBatch` (with CRS-aware `bounds`, `merge_bounds`,
+  `transform`, `within_area_of_use`, and `to_shapely`) in
+  `geodetic_engine.geodesy.geometry` for reading and transforming homogeneous
+  Esri JSON geometry batches directly as contiguous `float64` coordinates and
+  `int64` ragged offsets without per-feature Shapely wrapper overhead (#73).
 - `WellTrajectory.to_geographic_arrays()` gives the positions in another CRS
   as one NumPy array per value, with the values and the provenance of
   `to_geographic()` and without a Python tuple for every point. For 100 000
