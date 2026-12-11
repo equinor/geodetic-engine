@@ -643,3 +643,68 @@ def test_cut_antimeridian_multiturn_polar_ring_and_offcentre_holes() -> None:
     for mode in ("split", "unwrap"):
         res = cut_antimeridian(shapely.Polygon(outer, [hole_e, hole_w]), mode=mode)
         assert res.is_valid and res.area == pytest.approx(expected)
+
+
+def test_cut_antimeridian_multiturn_jump_densification_invariance_and_3d_polar() -> (
+    None
+):
+    """Multi-turn explicit jumps stay non-polar; densification preserves pole; XYZ keeps Z."""
+    # 1. Explicit 720° segment is not a single-turn seam return.
+    wide_720 = shapely.Polygon([(0.0, 0.0), (720.0, 0.0), (300.0, 10.0), (0.0, 0.0)])
+    unw_720 = cut_antimeridian(wide_720, mode="unwrap")
+    assert unw_720.is_valid and unw_720.area == pytest.approx(3600.0)
+
+    # 2. Densifying a collinear edge must NOT flip the selected pole.
+    coarse = [
+        (-135.0, 80.0),
+        (-45.0, -10.0),
+        (45.0, -10.0),
+        (135.0, 80.0),
+        (-135.0, 80.0),
+    ]
+    dense_edge = [(-45.0 + 90.0 * k / 20.0, -10.0) for k in range(1, 20)]
+    dense = [
+        (-135.0, 80.0),
+        (-45.0, -10.0),
+        *dense_edge,
+        (45.0, -10.0),
+        (135.0, 80.0),
+        (-135.0, 80.0),
+    ]
+    cap_coarse = cut_antimeridian(shapely.Polygon(coarse))
+    cap_dense = cut_antimeridian(shapely.Polygon(dense))
+    assert cap_coarse.is_valid and cap_dense.is_valid
+    assert cap_coarse.contains(shapely.Point(0.0, 85.0))
+    assert cap_dense.contains(shapely.Point(0.0, 85.0))
+    assert cap_dense.area == pytest.approx(cap_coarse.area)
+
+    # 3. Bounded multi-turn XYZ polar ring (12 turns > sparse threshold 8, <= 64)
+    # stays on the height-preserving dense path; huge 500-turn XYZ raises GeometryError.
+    ring_12_z: list[tuple[float, float, float]] = []
+    lon = 0.0
+    for step in range(36):
+        ring_12_z.append(
+            (((lon + 180.0) % 360.0) - 180.0, 70.0 + 0.01 * step, 100.0 + step)
+        )
+        lon += 120.0
+    for step in range(33):
+        ring_12_z.append(
+            (((lon + 180.0) % 360.0) - 180.0, 75.0 + 0.01 * step, 200.0 + step)
+        )
+        lon -= 120.0
+    ring_12_z.append(ring_12_z[0])
+    for mode in ("split", "unwrap"):
+        c_z = cut_antimeridian(shapely.Polygon(ring_12_z), mode=mode)
+        assert c_z.is_valid and shapely.has_z(c_z)
+
+    ring_500_z: list[tuple[float, float, float]] = []
+    lon = 0.0
+    for step in range(1500):
+        ring_500_z.append((((lon + 180.0) % 360.0) - 180.0, 70.0 + 1e-3 * step, 50.0))
+        lon += 120.0
+    for step in range(1497):
+        ring_500_z.append((((lon + 180.0) % 360.0) - 180.0, 75.0 + 1e-3 * step, 50.0))
+        lon -= 120.0
+    ring_500_z.append(ring_500_z[0])
+    with pytest.raises(GeometryError, match="full turns"):
+        cut_antimeridian(shapely.Polygon(ring_500_z))

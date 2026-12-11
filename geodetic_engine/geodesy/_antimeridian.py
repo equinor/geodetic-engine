@@ -156,20 +156,22 @@ def direct_crossings(
         jumps = np.flatnonzero(abs_diff > half)
         if not len(jumps):
             continue
-        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
+        full_tol = full - full_thresh
+        single_turn_jumps = jumps[np.abs(abs_diff[jumps] - full) <= full_tol]
         already_unwrapped = (
             float(part_lon.min()) < -half or float(part_lon.max()) > half
         )
         if already_unwrapped:
             # Already-unwrapped parts carry explicit sheet offsets: never
-            # reinterpret wide segments (such as 0 -> 270 in an unwrapped
-            # triangle) as wrapped jumps in the opposite direction. Only
-            # full-turn seam returns (such as 360 -> 0 in a 0..360° polar ring)
-            # wrap as zero-delta seam steps.
-            if closed[part_id] and len(full_jumps):
-                unwrapped_deltas = np.where(abs_diff >= full_thresh, 0.0, raw_diffs)
+            # reinterpret wide segments (such as 0 -> 270 or 0 -> 720) as
+            # wrapped jumps. Only single-turn seam returns (such as 360 -> 0 in
+            # a 0..360° polar ring) wrap as zero-delta seam steps.
+            if closed[part_id] and len(single_turn_jumps):
+                unwrapped_deltas = np.where(
+                    np.abs(abs_diff - full) <= full_tol, 0.0, raw_diffs
+                )
                 if abs(float(np.sum(unwrapped_deltas))) > half:
-                    crossing[start + full_jumps] = True
+                    crossing[start + single_turn_jumps] = True
             continue
         is_polar = False
         if closed[part_id]:
@@ -177,8 +179,8 @@ def direct_crossings(
             deltas = np.where(raw_diffs == half, half, deltas)
             is_polar = abs(float(np.sum(deltas))) > half
         crossing[start + jumps] = True
-        if not is_polar and len(full_jumps):
-            crossing[start + full_jumps] = False
+        if not is_polar and len(single_turn_jumps):
+            crossing[start + single_turn_jumps] = False
     return crossing
 
 
@@ -348,10 +350,30 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
     return pieces
 
 
+def polar_pole_latitude(unwrapped: FloatArray, pole: float) -> float:
+    """Pole ``±pole`` chosen by the arc-length-weighted mean latitude.
+
+    Computes ``∫ y ds / ∫ ds`` along the closed unwrapped ring using Euclidean
+    edge lengths ``ds = hypot(Δx, Δy)``. Because every weight ``ds >= 0``,
+    the result is invariant to cyclic vertex rotations, repeated closing
+    vertices, and collinear edge densification, and always lies within the
+    ring's latitude range even on multi-turn backtracking spirals.
+    """
+    xs = unwrapped[:, 0]
+    ys = unwrapped[:, 1]
+    ds = np.hypot(np.diff(xs), np.diff(ys))
+    total = float(np.sum(ds))
+    if total == 0.0:
+        open_ys = ys[:-1] if len(ys) > 1 else ys
+        return pole if float(open_ys.mean()) >= 0.0 else -pole
+    avg_y = float(np.sum(0.5 * (ys[:-1] + ys[1:]) * ds)) / total
+    return pole if avg_y >= 0.0 else -pole
+
+
 def _polar_is_ccw(unwrapped: FloatArray, pole: float) -> bool:
     """Exact winding of a once-winding unwrapped polar ring (rotation-invariant)."""
     winding = float(unwrapped[-1, 0] - unwrapped[0, 0])
-    pole_lat = pole if float(unwrapped[:-1, 1].mean()) >= 0.0 else -pole
+    pole_lat = polar_pole_latitude(unwrapped, pole)
     return (winding > 0.0) == (pole_lat > 0.0)
 
 
@@ -587,7 +609,7 @@ def clip_polar_ring(
         return shapely.Polygon()
     if not bool(np.isfinite(open_pts[:, :2]).all()):
         raise GeometryError("polar ring contains non-finite coordinates")
-    pole_lat = pole if float(open_pts[:, 1].mean()) >= 0.0 else -pole
+    pole_lat = polar_pole_latitude(ordered, pole)
     window = shapely.box(x_lo, -2.0 * pole, x_hi, 2.0 * pole)
 
     # Multi-winding ring fallback (unusual; once-winding is |span| == full).
@@ -622,7 +644,10 @@ def clip_polar_ring(
     p_max = float(period[i_max, 0])
     k_lo = math.floor((x_lo - p_max) / full)
     k_hi = math.ceil((x_hi - p_min) / full)
-    if k_hi - k_lo > _SPARSE_TILE_THRESHOLD:
+    # Sparse polar clipping is 2D; keep XYZ rings on the height-preserving dense
+    # path when bounded (and reject huge multi-turn XYZ rings rather than
+    # silently dropping Z values).
+    if period.shape[1] == 2 and k_hi - k_lo > _SPARSE_TILE_THRESHOLD:
         sparse = _clip_polar_sparse(
             period,
             x_lo,
@@ -803,7 +828,7 @@ def _ring(
     out[off, 0] = rows[off, 0] + full * (turned[off] - sheet)
     winding = int(turned[-1] - turned[0])
     if winding:
-        latitude = pole if rows[:, 1].max() + rows[:, 1].min() > 0 else -pole
+        latitude = polar_pole_latitude(out, pole)
         last, first = out[-1].copy(), out[0].copy()
         last[1] = first[1] = latitude
         out = np.vstack([out, last, first, out[0]])

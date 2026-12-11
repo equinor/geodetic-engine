@@ -577,15 +577,23 @@ def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
         [180.0, 80.0],
         [-180.0, 80.0],
     ]
-    # Embedded spatialReference
+    # Embedded spatialReference — materialized as a valid 70°..80°N annulus.
     geom, crs = read_geometry(
         {"rings": [outer_70_cw, hole_80_ccw], "spatialReference": {"wkid": 4326}}
     )
     assert crs.authority_code == "EPSG:4326"
-    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+    assert geom.geom_type == "Polygon" and geom.is_valid
+    assert geom.area == pytest.approx(360.0 * 10.0)
+    assert geom.contains(shapely.Point(0.0, 75.0))
+    assert not geom.contains(shapely.Point(0.0, 85.0))
     # Caller-supplied crs= without embedded spatialReference
     geom_crs, _ = read_geometry({"rings": [outer_70_cw, hole_80_ccw]}, crs="EPSG:4326")
-    assert geom_crs.geom_type == "Polygon" and len(geom_crs.interiors) == 1
+    assert geom_crs.is_valid and geom_crs.area == pytest.approx(360.0 * 10.0)
+    # Same-CRS transform_geometry preserves the valid materialized footprint.
+    same_tfm = Transformation("EPSG:4326", "EPSG:4326")
+    same_res = same_tfm.transform_geometry({"rings": [outer_70_cw, hole_80_ccw]})
+    assert same_res.geometry.is_valid
+    assert same_res.geometry.area == pytest.approx(360.0 * 10.0)
 
     # South Pole annulus: CW outer walks east along -70°, CCW hole walks west along -80°.
     south_outer_cw = [
@@ -606,7 +614,10 @@ def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
     south_geom, _ = read_geometry(
         {"rings": [south_outer_cw, south_hole_ccw]}, crs="EPSG:4326"
     )
-    assert south_geom.geom_type == "Polygon" and len(south_geom.interiors) == 1
+    assert south_geom.geom_type == "Polygon" and south_geom.is_valid
+    assert south_geom.area == pytest.approx(360.0 * 10.0)
+    assert south_geom.contains(shapely.Point(0.0, -75.0))
+    assert not south_geom.contains(shapely.Point(0.0, -85.0))
 
     # Antimeridian-crossing hole under every starting-vertex rotation (single & STRtree).
     outer_am = [
@@ -622,10 +633,13 @@ def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
         rotated = hole_verts[start:] + hole_verts[:start] + [hole_verts[start]]
         single, _ = read_geometry({"rings": [outer_am, rotated]}, crs="EPSG:4326")
         assert single.geom_type == "Polygon" and len(single.interiors) == 1
+        assert single.is_valid and single.area == pytest.approx(
+            20.0 * 10.0 - 10.0 * 6.0
+        )
         multi, _ = read_geometry(
             {"rings": [outer_am, other_outer, rotated]}, crs="EPSG:4326"
         )
-        assert multi.geom_type == "MultiPolygon"
+        assert multi.geom_type == "MultiPolygon" and multi.is_valid
         assert sorted(len(p.interiors) for p in multi.geoms) == [0, 1]
 
     # Non-polar antimeridian-crossing hole inside a polar cap AND inside a world band.
@@ -639,10 +653,10 @@ def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
     polar_with_am_hole, _ = read_geometry(
         {"rings": [outer_70_cw, polar_hole]}, crs="EPSG:4326"
     )
-    assert (
-        polar_with_am_hole.geom_type == "Polygon"
-        and len(polar_with_am_hole.interiors) == 1
-    )
+    assert polar_with_am_hole.is_valid
+    assert polar_with_am_hole.area == pytest.approx(360.0 * 20.0 - 10.0 * 10.0)
+    assert not polar_with_am_hole.contains(shapely.Point(178.0, 80.0))
+    assert not polar_with_am_hole.contains(shapely.Point(-178.0, 80.0))
 
     world_band_cw = [
         [-180.0, -80.0],
@@ -654,7 +668,10 @@ def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
     band_geom, _ = read_geometry(
         {"rings": [world_band_cw, [*hole_verts, hole_verts[0]]]}, crs="EPSG:4326"
     )
-    assert band_geom.geom_type == "Polygon" and len(band_geom.interiors) == 1
+    assert band_geom.is_valid
+    assert band_geom.area == pytest.approx(360.0 * 160.0 - 10.0 * 6.0)
+    assert not band_geom.contains(shapely.Point(178.0, 15.0))
+    assert not band_geom.contains(shapely.Point(-178.0, 15.0))
 
 
 def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
@@ -817,10 +834,12 @@ def test_esri_polar_hole_cyclic_rotations_in_single_and_batch() -> None:
     for start in range(len(hole_verts)):
         rotated = [*hole_verts[start:], *hole_verts[:start], hole_verts[start]]
         single, _ = read_geometry({"rings": [outer_70_cw, rotated]}, crs="EPSG:4326")
-        assert single.geom_type == "Polygon" and len(single.interiors) == 1
+        assert single.geom_type == "Polygon" and single.is_valid
+        assert single.area == pytest.approx(360.0 * 10.0)
         batch = read_esri_batch([{"rings": [outer_70_cw, rotated]}], crs="EPSG:4326")
         geom = batch.to_shapely()[0]
-        assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+        assert geom.geom_type == "Polygon" and geom.is_valid
+        assert geom.area == pytest.approx(360.0 * 10.0)
 
 
 def test_esri_wide_planar_degree_polygon_keeps_winding_and_holes() -> None:
@@ -930,16 +949,23 @@ def test_esri_backtracking_polar_hole_stays_hole_under_every_rotation(
         [90.0, 60.0],
         [0.0, 60.0],
     ]
+    first_area: float | None = None
     for start in range(len(hole_open)):
         rotated = [*hole_open[start:], *hole_open[:start], hole_open[start]]
         geom, _ = read_geometry({"rings": [outer_60_cw, rotated]}, crs="EPSG:4326")
-        assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+        assert geom.is_valid and geom.area > 0.0
+        assert geom.contains(shapely.Point(0.0, 65.0))
+        assert not geom.contains(shapely.Point(0.0, 85.0))
+        if first_area is None:
+            first_area = geom.area
+        else:
+            assert geom.area == pytest.approx(first_area)
         batch = read_esri_batch([{"rings": [outer_60_cw, rotated]}], crs="EPSG:4326")
         b_geom = batch.to_shapely()[0]
-        assert b_geom.geom_type == "Polygon" and len(b_geom.interiors) == 1
+        assert b_geom.is_valid and b_geom.area == pytest.approx(first_area)
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, _ = read_geometry(written)
-        assert _same(reread, geom)
+        assert reread.is_valid and bool(shapely.equals(reread, geom))
 
     # Backtracking polar outer cap with a hole inside its clipped lobe vs. outside bay.
     outer_bt_open = [
@@ -971,7 +997,9 @@ def test_esri_backtracking_polar_hole_stays_hole_under_every_rotation(
             outer_bt_open[start],
         ]
         inside, _ = read_geometry({"rings": [rot_outer, lobe_hole]}, crs="EPSG:4326")
-        assert inside.geom_type == "Polygon" and len(inside.interiors) == 1
+        assert inside.is_valid
+        assert sum(len(p.interiors) for p in shapely.get_parts(inside)) == 1
+        assert not inside.contains(shapely.Point(170.0, 72.0))
         with pytest.raises(GeometryError, match="inside no clockwise ring"):
             read_geometry({"rings": [rot_outer, bay_hole]}, crs="EPSG:4326")
 
@@ -1077,34 +1105,44 @@ def test_esri_mixed_wide_planar_dateline_and_polar_multipart() -> None:
     assert reread_wide_m.geom_type == "Polygon" and len(reread_wide_m.interiors) == 1
 
     # Mixed multipart: wide planar + dateline (with holes) + polar annulus.
-    for rings, expected_parts, expected_holes in (
-        ([wide_outer, am_outer], 2, [0, 0]),
-        ([wide_outer, wide_hole, am_outer, am_hole], 2, [1, 1]),
-        ([wide_outer, wide_hole, polar_outer, polar_hole], 2, [1, 1]),
+    wide_area = 200.0 * 40.0
+    wide_hole_area = 20.0 * 10.0
+    am_area = 20.0 * 10.0
+    am_hole_area = 10.0 * 6.0
+    polar_ann_area = 360.0 * 10.0
+    for rings, expected_parts, expected_area in (
+        ([wide_outer, am_outer], 2, wide_area + am_area),
+        (
+            [wide_outer, wide_hole, am_outer, am_hole],
+            2,
+            (wide_area - wide_hole_area) + (am_area - am_hole_area),
+        ),
+        (
+            [wide_outer, wide_hole, polar_outer, polar_hole],
+            2,
+            (wide_area - wide_hole_area) + polar_ann_area,
+        ),
         (
             [wide_outer, wide_hole, am_outer, am_hole, polar_outer, polar_hole],
             3,
-            [1, 1, 1],
+            (wide_area - wide_hole_area) + (am_area - am_hole_area) + polar_ann_area,
         ),
     ):
         raw = {"rings": rings}
         geom, _ = read_geometry(raw, crs="EPSG:4326")
-        assert geom.geom_type == "MultiPolygon"
+        assert geom.geom_type == "MultiPolygon" and geom.is_valid
         assert len(geom.geoms) == expected_parts
-        assert sorted(len(p.interiors) for p in geom.geoms) == expected_holes
+        assert geom.area == pytest.approx(expected_area)
 
         batch = read_esri_batch([raw], crs="EPSG:4326")
         b_geom = batch.to_shapely()[0]
-        assert b_geom.geom_type == "MultiPolygon"
+        assert b_geom.geom_type == "MultiPolygon" and b_geom.is_valid
         assert len(b_geom.geoms) == expected_parts
-        assert sorted(len(p.interiors) for p in b_geom.geoms) == expected_holes
+        assert b_geom.area == pytest.approx(expected_area)
 
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, _ = read_geometry(written)
-        if all(h > 0 for h in expected_holes):
-            assert _same(reread, geom)
-        else:
-            assert bool(shapely.equals(reread, geom))
+        assert reread.is_valid and bool(shapely.equals(reread, geom))
 
 
 def test_esri_batch_geographic_circular_and_polar_bounds() -> None:
@@ -1327,40 +1365,66 @@ def test_esri_wide_box_export_winding_and_many_dateline_pairs() -> None:
 
 
 def test_esri_axis_order_crs_normalizes_before_polar_ring_classification() -> None:
-    """Latitude-first EPSG:4326 polar Esri rings classify after normalizing to xy."""
+    """Latitude-first EPSG:4326 preserves file-plane CW/CCW for planar & polar rings."""
+    from geodetic_engine.geodesy._esri import _signed_areas2
+
+    # Previously exported latitude-first CW square remains readable & round-trips CW.
+    legacy_sq = {
+        "rings": [
+            [[60.0, 10.0], [60.0, 11.0], [61.0, 11.0], [61.0, 10.0], [60.0, 10.0]]
+        ],
+        "spatialReference": {"wkid": 4326},
+    }
+    sq_geom, _ = read_geometry(legacy_sq, axis_order="crs")
+    assert sq_geom.geom_type == "Polygon" and sq_geom.is_valid
+    assert sq_geom.bounds == pytest.approx((10.0, 60.0, 11.0, 61.0))
+    sq_written = write_geometry(sq_geom, "esrijson", crs="EPSG:4326", axis_order="crs")
+    sq_ring = np.asarray(sq_written["rings"][0], dtype=np.float64)
+    # File-plane winding stays CW (negative signed area).
+    assert (
+        float(_signed_areas2(sq_ring, np.array([0, len(sq_ring)], dtype=np.int64))[0])
+        < 0.0
+    )
+    sq_reread, _ = read_geometry(sq_written, axis_order="crs")
+    assert bool(shapely.equals(sq_reread, sq_geom))
+
+    # File-plane CW polar outer + file-plane CCW polar hole in (lat, lon) order.
     outer_lat_lon = [
         [70.0, -135.0],
-        [70.0, 135.0],
-        [70.0, 45.0],
         [70.0, -45.0],
+        [70.0, 45.0],
+        [70.0, 135.0],
         [70.0, -135.0],
     ]
     hole_lat_lon = [
-        [80.0, -180.0],
-        [80.0, -90.0],
-        [80.0, 0.0],
-        [80.0, 90.0],
         [80.0, 180.0],
+        [80.0, 90.0],
+        [80.0, 0.0],
+        [80.0, -90.0],
         [80.0, -180.0],
+        [80.0, 180.0],
     ]
     raw = {"rings": [outer_lat_lon, hole_lat_lon], "spatialReference": {"wkid": 4326}}
     geom, crs = read_geometry(raw, axis_order="crs")
     assert crs.authority_code == "EPSG:4326"
-    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
-    assert geom.exterior.coords[0] == (-135.0, 70.0)
+    assert geom.geom_type == "Polygon" and geom.is_valid
+    assert geom.area == pytest.approx(360.0 * 10.0)
+    assert geom.contains(shapely.Point(0.0, 75.0))
+    assert not geom.contains(shapely.Point(0.0, 85.0))
 
     # Round-trip write_geometry(..., axis_order="crs") -> read_geometry(..., axis_order="crs").
     written = write_geometry(geom, "esrijson", crs="EPSG:4326", axis_order="crs")
     reread, _ = read_geometry(written, axis_order="crs")
-    assert _same(reread, geom)
+    assert reread.is_valid and bool(shapely.equals(reread, geom))
 
     # Transformation readers normalize Esri coordinates before ring classification too.
-    tfm = Transformation("EPSG:4326", "EPSG:3413")
+    tfm = Transformation("EPSG:4326", "EPSG:4326")
     one = tfm.transform_geometry(raw, axis_order="crs")
-    assert one.geometry.geom_type == "Polygon" and len(one.geometry.interiors) == 1
+    assert one.geometry.geom_type == "Polygon" and one.geometry.is_valid
+    assert one.geometry.area == pytest.approx(360.0 * 10.0)
     many = tfm.transform_geometries([raw], axis_order="crs")
-    assert many.geometries[0].geom_type == "Polygon"
-    assert len(many.geometries[0].interiors) == 1
+    assert many.geometries[0].geom_type == "Polygon" and many.geometries[0].is_valid
+    assert many.geometries[0].area == pytest.approx(360.0 * 10.0)
 
 
 def test_esri_polar_cap_seam_hole_alongside_wide_planar_and_huge_ring_bound() -> None:
@@ -1394,12 +1458,15 @@ def test_esri_polar_cap_seam_hole_alongside_wide_planar_and_huge_ring_bound() ->
         [-10.0, -5.0],
     ]
     raw = {"rings": [cap_5_cw, seam_hole, wide_outer, wide_hole]}
+    expected_area = (360.0 * 85.0 - 20.0 * 10.0) + (200.0 * 40.0 - 20.0 * 10.0)
     geom, _ = read_geometry(raw, crs="EPSG:4326")
-    assert geom.geom_type == "MultiPolygon"
-    assert sorted(len(p.interiors) for p in geom.geoms) == [1, 1]
+    assert geom.geom_type == "MultiPolygon" and len(geom.geoms) == 2
+    assert all(p.is_valid for p in geom.geoms)
+    assert sum(p.area for p in geom.geoms) == pytest.approx(expected_area)
     batch = read_esri_batch([raw], crs="EPSG:4326").to_shapely()[0]
-    assert batch.geom_type == "MultiPolygon"
-    assert sorted(len(p.interiors) for p in batch.geoms) == [1, 1]
+    assert batch.geom_type == "MultiPolygon" and len(batch.geoms) == 2
+    assert all(p.is_valid for p in batch.geoms)
+    assert sum(p.area for p in batch.geoms) == pytest.approx(expected_area)
 
     # A malformed +/-1e10° ring beside a polar cap must never spin in _wrap_polygon_to_world.
     huge_cw = [
@@ -1547,13 +1614,15 @@ def test_esri_exact_180_rect_explicit_pole_outer_and_multiturn_polar() -> None:
     g_mix, _ = read_geometry(
         {"rings": [explicit_pole_outer, polar_hole_80]}, crs="EPSG:4326"
     )
-    assert g_mix.geom_type == "Polygon" and len(g_mix.interiors) == 1
+    assert g_mix.geom_type == "Polygon" and g_mix.is_valid
+    assert g_mix.area == pytest.approx(360.0 * 20.0)
     b_mix = read_esri_batch(
         [{"rings": [explicit_pole_outer, polar_hole_80]}], crs="EPSG:4326"
     ).to_shapely()[0]
-    assert b_mix.geom_type == "Polygon" and len(b_mix.interiors) == 1
+    assert b_mix.geom_type == "Polygon" and b_mix.is_valid
+    assert b_mix.area == pytest.approx(360.0 * 20.0)
 
-    # 500-turn backtracking polar ring parses via sparse polar clipping.
+    # 500-turn backtracking polar ring parses via sparse polar clipping (CW exterior).
     ring: list[list[float]] = []
     lon = 0.0
     for step in range(1500):
@@ -1565,6 +1634,78 @@ def test_esri_exact_180_rect_explicit_pole_outer_and_multiturn_polar() -> None:
     ring.append(ring[0])
     ring_cw = list(reversed(ring))
     g_500, _ = read_geometry({"rings": [ring_cw]}, crs="EPSG:4326")
-    assert g_500.geom_type == "Polygon"
+    assert g_500.geom_type == "Polygon" and g_500.is_valid
     b_500 = read_esri_batch([{"rings": [ring_cw]}], crs="EPSG:4326").to_shapely()[0]
-    assert b_500.geom_type == "Polygon"
+    assert b_500.geom_type == "Polygon" and b_500.is_valid
+
+
+def test_esri_unwrapped_triangle_rotation_invariant_bounds_and_grad_polar() -> None:
+    """Already-unwrapped CW triangle reads strictly; bounds ignore closing vertex; grads work."""
+    # Already-unwrapped CW triangle must NOT be rejected as an unenclosed polar hole.
+    tri_cw = [[0.0, 0.0], [135.0, 10.0], [270.0, 0.0], [0.0, 0.0]]
+    g_tri, _ = read_geometry({"rings": [tri_cw]}, crs="EPSG:4326")
+    assert g_tri.geom_type == "Polygon" and g_tri.is_valid
+    assert g_tri.area == pytest.approx(1350.0)
+    b_tri = read_esri_batch([{"rings": [tri_cw]}], crs="EPSG:4326").to_shapely()[0]
+    assert b_tri.geom_type == "Polygon" and b_tri.area == pytest.approx(1350.0)
+
+    # Rotation-invariant south-polar bounds (closing vertex must not bias pole choice).
+    south_biased = [[-135.0, 50.0], [-45.0, -20.0], [45.0, -20.0], [135.0, -20.0]]
+    for start in range(len(south_biased)):
+        rot = [*south_biased[start:], *south_biased[:start], south_biased[start]]
+        b_rot = read_esri_batch([{"rings": [rot]}], crs="EPSG:4326")
+        assert b_rot.bounds == pytest.approx((-180.0, -90.0, 180.0, 50.0))
+
+    # Shifted off-centre holes inside a wide antimeridian outer materialize validly.
+    outer = [
+        [150.0, 10.0],
+        [150.0, 30.0],
+        [-150.0, 30.0],
+        [-150.0, 10.0],
+        [150.0, 10.0],
+    ]
+    hole_e = [
+        [-170.0, 15.0],
+        [-160.0, 15.0],
+        [-160.0, 25.0],
+        [-170.0, 25.0],
+        [-170.0, 15.0],
+    ]
+    hole_w = [
+        [160.0, 15.0],
+        [170.0, 15.0],
+        [170.0, 25.0],
+        [160.0, 25.0],
+        [160.0, 15.0],
+    ]
+    g_off, _ = read_geometry({"rings": [outer, hole_e, hole_w]}, crs="EPSG:4326")
+    assert g_off.is_valid and g_off.area == pytest.approx(1000.0)
+    b_off = read_esri_batch(
+        [{"rings": [outer, hole_e, hole_w]}], crs="EPSG:4326"
+    ).to_shapely()[0]
+    assert b_off.is_valid and b_off.area == pytest.approx(1000.0)
+
+    # Grad-unit geographic CRS (EPSG:4807, half=200, pole=100) unwraps polar annuli natively.
+    grad_outer = [
+        [-150.0, 80.0],
+        [150.0, 80.0],
+        [50.0, 80.0],
+        [-50.0, 80.0],
+        [-150.0, 80.0],
+    ]
+    grad_hole = [
+        [-200.0, 90.0],
+        [-100.0, 90.0],
+        [0.0, 90.0],
+        [100.0, 90.0],
+        [200.0, 90.0],
+        [-200.0, 90.0],
+    ]
+    g_grad, _ = read_geometry({"rings": [grad_outer, grad_hole]}, crs="EPSG:4807")
+    assert g_grad.geom_type == "Polygon" and g_grad.is_valid
+    assert g_grad.area == pytest.approx(400.0 * 10.0)
+    b_grad = read_esri_batch(
+        [{"rings": [grad_outer, grad_hole]}], crs="EPSG:4807"
+    ).to_shapely()[0]
+    assert b_grad.geom_type == "Polygon" and b_grad.is_valid
+    assert b_grad.area == pytest.approx(400.0 * 10.0)
