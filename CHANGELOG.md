@@ -32,6 +32,11 @@ All notable changes to this project are documented here. The format follows
   for reading and transforming homogeneous Esri JSON geometry batches directly
   as contiguous `float64` coordinates and `int64` ragged offsets without
   per-feature Shapely wrapper overhead (#73).
+- `WellTrajectory.to_geographic_arrays()` gives the positions in another CRS
+  as one NumPy array per value, with the values and the provenance of
+  `to_geographic()` and without a Python tuple for every point. For 100 000
+  points it takes a sixth of the time of
+  `to_geographic().coordinates.to_numpy()` (#71).
 
 ### Changed
 
@@ -42,6 +47,33 @@ All notable changes to this project are documented here. The format follows
   `spatialReference` or caller-supplied `crs` is geographic in degrees, polygon
   rings unwrap across `±180°`, close pole-winding caps/holes through `±90°`,
   and test `±360°` hole shifts and polar/world-band overhangs (#73).
+- The default well trajectory method, `AzimuthalEquidistant`, computes a
+  trajectory about ten times as fast, and `interpolate()` and `resample()`
+  take under a millisecond where each took as long as computing it. A well
+  in WGS 84 / UTM zone 31N takes 12 ms to compute where it took 130 ms, and
+  one in ETRS89 / UTM zone 32N 33 ms where it took 300 ms. The projection at
+  the wellhead is no longer looked for among the CRSs the database defines,
+  which it cannot be one of, and it is built on a geographic CRS that PROJ
+  reads without searching the database for each member of its datum
+  ensemble. Its conversion to the trajectory CRS is resolved once and kept
+  for the 128 wellheads last worked at, so another survey from the same
+  wellhead finds it resolved too. The positions and their provenance are
+  unchanged; `local_crs.definition`, the PROJJSON the projection is built
+  from, now states the ids of a datum ensemble's members (#71).
+- `ENU` and `LMP` resolve the conversion from the geographic CRS to the
+  trajectory CRS once for the CRS, where every trajectory, `interpolate()`
+  and `resample()` resolved it again. The last two take about half a
+  millisecond where they took 2 ms in WGS 84 / UTM zone 31N and 9 ms in
+  ETRS89 / UTM zone 32N (#71).
+- Well trajectory placement, `projection_factors()` and bin grid matching
+  transform their points as arrays, without a Python tuple for every point.
+  Resampling a well to 100 000 points takes 45 to 65 ms where it took 100 to
+  240 ms, and the factors at as many points 70 ms where they took 125 ms
+  (#71).
+- `length_unit()` and `angle_unit()` read a unit once for each way it is
+  written, and give the same `Unit` from then on. A trajectory whose units
+  were given as OSDU persistableReferences parsed their JSON again for every
+  array it converted (#71).
 
 ### Fixed
 

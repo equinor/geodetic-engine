@@ -1,9 +1,11 @@
 """Transformations shared by conversions that resolve the same one again.
 
 Private to the package, used by :mod:`geodetic_engine.geojson`, which resolves
-a transformation for each document it converts. Resolving one takes PROJ
-milliseconds, as long as converting thousands of positions, so a service
-converting many small documents between the same CRSs resolves it once.
+a transformation for each document it converts, and by
+:mod:`geodetic_engine.welltrajectory`, which converts each trajectory to its
+CRS. Resolving one takes PROJ milliseconds, as long as converting thousands of
+positions, so a service converting many small documents between the same
+CRSs, or placing many wells in one, resolves it once.
 """
 
 from __future__ import annotations

@@ -358,6 +358,61 @@ def test_the_depth_counts_in_a_datum_shift_that_rotates() -> None:
     assert none.coordinates.to_numpy().shape == (0, 3)
 
 
+@pytest.mark.parametrize("heights", [True, False])
+def test_positions_move_as_arrays_as_they_do_as_tuples(heights: bool) -> None:
+    """One array per value, without a tuple per point: the same values, in the
+    same order, with the same provenance."""
+    trajectory = compute_trajectory(
+        SURVEY, (500000.0, 6600000.0, 30.0), "EPSG:23031", z_unit="ft"
+    ).resample(250.0)
+
+    arrays = trajectory.to_geographic_arrays(operation="EPSG:1612", heights=heights)
+    tuples = trajectory.to_geographic(operation="EPSG:1612", heights=heights)
+
+    assert len(arrays.columns) == 2 + heights
+    assert arrays.count == len(trajectory)
+    assert np.array_equal(arrays.to_numpy(), tuples.coordinates.to_numpy())
+    provenance = tuples.to_json_dict()
+    del provenance["coordinates"]
+    assert arrays.metadata_json_dict() == provenance
+    none = trajectory.interpolate([]).to_geographic_arrays(
+        operation="EPSG:1612", heights=heights
+    )
+    assert none.to_numpy().shape == (0, 2 + heights)
+    with pytest.raises(AmbiguousOperationError):
+        trajectory.to_geographic_arrays(heights=heights)
+
+
+def test_to_geographic_arrays_reuses_a_2d_source_crs_without_reidentifying_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 2D trajectory CRS was already resolved; to_2d() would rebuild it via
+    WKT and trigger another database lookup on custom or ensemble CRSs."""
+    custom_wkt = (
+        'PROJCS["Custom_TM",GEOGCS["ED50",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],PRIMEM["Greenwich",0],'
+        'UNIT["degree",0.017453292519948967]],PROJECTION["Transverse_Mercator"],'
+        'PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",4.5],'
+        'PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],'
+        'PARAMETER["false_northing",0],UNIT["metre",1]]'
+    )
+    trajectory = compute_trajectory(
+        SURVEY, (500000.0, 6650000.0, 25.0), custom_wkt, north="TN"
+    )
+    identified: list[str] = []
+    to_authority = CRS.to_authority
+
+    def recorded(crs: CRS, *args: object, **options: object) -> object:
+        identified.append(crs.name)
+        return to_authority(crs, *args, **options)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(CRS, "to_authority", recorded)
+    result = trajectory.to_geographic_arrays(operation="EPSG:1613")
+
+    assert result.count == len(trajectory)
+    assert "Custom_TM" not in identified
+
+
 def test_a_time_dependent_datum_shift_needs_the_coordinate_epoch() -> None:
     trajectory = compute_trajectory(SURVEY, (500000.0, 7000000.0), "EPSG:7852")
 

@@ -9,7 +9,9 @@ distinguishes a model from a mistake.
 
 from __future__ import annotations
 
-from typing import get_args
+import json
+from dataclasses import replace
+from typing import Any, get_args
 
 import numpy as np
 import pytest
@@ -17,6 +19,8 @@ from pyproj import CRS, Transformer
 
 from geodetic_engine.geodesy import (
     CoordinateOutOfRangeError,
+    CoordinateReferenceSystem,
+    Transformation,
     TransformationFailedError,
     UnsupportedCRSError,
     projection_factors,
@@ -28,7 +32,11 @@ from geodetic_engine.welltrajectory import (
     compute_trajectory,
     length_factor,
 )
-from geodetic_engine.welltrajectory.methods import PLACEMENTS, MethodName
+from geodetic_engine.welltrajectory.methods import (
+    PLACEMENTS,
+    MethodName,
+    azimuthal_equidistant,
+)
 
 UTM31N = "EPSG:32631"
 ON_CENTRAL_MERIDIAN = (500000.0, 6650000.0)  # 3 E, about 60 N
@@ -248,6 +256,106 @@ def test_the_azimuthal_projection_is_reported_as_the_local_crs() -> None:
     assert trajectory.local_crs is not None
     assert trajectory.local_crs.crs.datum == trajectory.frame.geographic_crs.crs.datum
     assert "Azimuthal Equidistant" in trajectory.local_crs.name
+
+
+def test_the_azimuthal_projection_is_not_looked_for_in_the_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """It is made for the wellhead, so no database defines it, and to identify
+    it PROJ compares it with every projected CRS it knows."""
+    identified = []
+    to_authority = CRS.to_authority
+
+    def recorded(crs: CRS, *args: Any, **options: Any) -> Any:
+        identified.append(crs.name)
+        return to_authority(crs, *args, **options)
+
+    monkeypatch.setattr(CRS, "to_authority", recorded)
+    azimuthal_equidistant._resolved.cache_clear()
+    trajectory = compute_trajectory(
+        Survey([0, 1000], [0, 30], [0, 0]), (512345.0, 6612345.0), UTM31N, north="TN"
+    )
+
+    assert trajectory.local_crs is not None
+    assert trajectory.local_crs.name not in identified
+
+
+@pytest.mark.parametrize("crs", [UTM31N, "EPSG:25832"])
+def test_the_azimuthal_projection_names_no_ensemble_member_without_its_id(
+    crs: str,
+) -> None:
+    """PROJ searches the database by name for each member of a datum ensemble
+    that states no id, every time it reads the projection: see
+    docs/workarounds.md."""
+    frame = LocalFrame.at(crs, *ON_CENTRAL_MERIDIAN, 0.0)
+
+    stated = json.loads(azimuthal_equidistant.local_crs(frame).srs)["base_crs"]
+
+    members = stated.get("datum_ensemble", {}).get("members", [])
+    assert members
+    assert all("id" in member for member in members)
+
+
+def test_another_survey_from_a_wellhead_is_placed_by_the_same_conversion() -> None:
+    """The projection at a wellhead, and its conversion to the CRS, are
+    resolved once for the wellhead, not once for each trajectory from it."""
+    survey = Survey([0, 1000, 2000], [0, 30, 60], [0, 45, 90])
+    trajectory = compute_trajectory(survey, OFF_CENTRAL_MERIDIAN, UTM31N, north="TN")
+
+    sidetrack = compute_trajectory(
+        Survey([0, 500], [0, 10], [270, 270]), OFF_CENTRAL_MERIDIAN, UTM31N, north="TN"
+    )
+    elsewhere = compute_trajectory(survey, ON_CENTRAL_MERIDIAN, UTM31N, north="TN")
+
+    assert sidetrack.local_crs is trajectory.local_crs
+    assert trajectory.resample(100.0).local_crs is trajectory.local_crs
+    assert elsewhere.local_crs is not trajectory.local_crs
+
+
+def test_a_conversion_kept_for_a_wellhead_is_kept_for_its_crs() -> None:
+    """Two frames at one latitude and longitude, on one datum, are placed each
+    in its own CRS, whichever was placed first."""
+    offsets = np.array([[0.0, 0.0, 0.0], [300.0, 400.0, 1000.0]])
+    zone_31 = LocalFrame.at(UTM31N, *OFF_CENTRAL_MERIDIAN, 0.0)
+    zone_32 = replace(
+        zone_31,
+        horizontal_crs=CoordinateReferenceSystem.from_user_input("EPSG:32632"),
+    )
+
+    in_31 = azimuthal_equidistant.place(offsets, zone_31)
+    in_32 = azimuthal_equidistant.place(offsets, zone_32)
+
+    between = Transformer.from_crs(UTM31N, "EPSG:32632", always_xy=True)
+    assert in_32.xy == pytest.approx(
+        np.column_stack(between.transform(*in_31.xy.T)), abs=1e-6
+    )
+    assert in_32.xy[0] != pytest.approx(in_31.xy[0], abs=1.0)
+
+
+@pytest.mark.parametrize("method", list(Method))
+def test_points_asked_of_a_trajectory_resolve_no_conversion_again(
+    method: Method, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Resolving a conversion takes PROJ longer than running it over a well."""
+    survey = Survey([0, 1000, 2000], [0, 30, 60], [0, 45, 90])
+    trajectory = compute_trajectory(
+        survey, OFF_CENTRAL_MERIDIAN, UTM31N, north="TN", method=method
+    )
+    resolved = []
+    resolve = Transformation.__init__
+
+    def recorded(transformation: Transformation, *args: Any, **options: Any) -> None:
+        resolved.append(args)
+        resolve(transformation, *args, **options)
+
+    monkeypatch.setattr(Transformation, "__init__", recorded)
+
+    between = trajectory.interpolate([500.0, 1500.0])
+    every = trajectory.resample(100.0)
+
+    assert not resolved
+    assert len(between) == 2
+    assert len(every) > len(trajectory)
 
 
 @pytest.mark.parametrize(

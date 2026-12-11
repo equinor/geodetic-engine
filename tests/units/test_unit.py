@@ -289,6 +289,20 @@ def test_metres_are_written_as_the_service_writes_them() -> None:
     assert length_unit("m").reference() == SERVICE_METRE
 
 
+def test_a_unit_is_read_once_for_each_way_it_is_written() -> None:
+    """A caller holding a unit as text reads it for every value it converts,
+    and a payload is JSON to parse."""
+    assert length_unit(CATALOGUE_FOOT) is length_unit(CATALOGUE_FOOT)
+    assert length_unit("ft") is length_unit("ft")
+    assert length_unit("FT").symbol == "FT"
+    assert length_unit(" ft ").symbol == "ft"
+    assert angle_unit(CATALOGUE_DEGREE) is angle_unit(CATALOGUE_DEGREE)
+    # Read as a length, it is no more an angle the next time it is asked for.
+    for _ in range(2):
+        with pytest.raises(UnitError, match="angle unit"):
+            angle_unit(CATALOGUE_FOOT)
+
+
 def test_the_payload_is_not_compared() -> None:
     assert length_unit(SERVICE_METRE) == length_unit("m")
     assert hash(length_unit(SERVICE_METRE)) == hash(length_unit("m"))

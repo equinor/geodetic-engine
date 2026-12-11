@@ -361,6 +361,8 @@ datum shift that rotates needs at depth (`heights=False` leaves it out), and
 takes the `coordinate_epoch` a time-dependent operation reads. The third value
 it returns is that elevation as the operation leaves it, not a height on the
 target datum: a shift between 2D CRSs such as EPSG:1612 carries it unchanged.
+`to_geographic_arrays()` gives the same positions and provenance as one NumPy
+array per value, without a tuple per point, for a trajectory of many points.
 
 ## Example data
 

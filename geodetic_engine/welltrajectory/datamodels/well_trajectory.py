@@ -10,6 +10,7 @@ import pandas as pd
 from numpy.typing import ArrayLike, NDArray
 
 from geodetic_engine.geodesy import (
+    ArrayTransformationResult,
     CoordinateReferenceSystem,
     ProjectionFactors,
     Transformation,
@@ -237,13 +238,14 @@ class WellTrajectory:
                 transformed.
 
         Returns:
-            The positions and their provenance. With ``heights``, each point
-            has a third value: the elevation as the operation leaves it, which
-            is no ellipsoidal height on the target datum. A datum shift
-            between two 2D CRSs, such as EPSG:1612, carries it through
-            unchanged; an operation that does change it, such as a
-            time-dependent one, changes it as if it were an ellipsoidal
-            height.
+            The positions and their provenance, one tuple per point; see
+            :meth:`to_geographic_arrays` for one array per value instead.
+            With ``heights``, each point has a third value: the elevation as
+            the operation leaves it, which is no ellipsoidal height on the
+            target datum. A datum shift between two 2D CRSs, such as
+            EPSG:1612, carries it through unchanged; an operation that does
+            change it, such as a time-dependent one, changes it as if it were
+            an ellipsoidal height.
 
         Raises:
             AmbiguousOperationError: If the CRSs are on different datums and
@@ -251,13 +253,39 @@ class WellTrajectory:
             MissingCoordinateEpochError: If the operation reads a coordinate
                 epoch and none was given.
         """
-        source = self.crs.crs.to_2d()
+        return self.to_geographic_arrays(
+            target, operation, coordinate_epoch=coordinate_epoch, heights=heights
+        ).to_result()
+
+    def to_geographic_arrays(
+        self,
+        target: Any = "EPSG:4326",
+        operation: Any = None,
+        *,
+        coordinate_epoch: float | None = None,
+        heights: bool = True,
+    ) -> ArrayTransformationResult:
+        """Positions in another CRS, as one array per value.
+
+        What :meth:`to_geographic` gives, to the last bit and with the same
+        provenance, without a Python tuple for every point: several times
+        faster for a trajectory of many points, such as a resampled one. The
+        arguments, and what is raised, are :meth:`to_geographic`'s.
+
+        Returns:
+            The positions and their provenance. Its ``columns`` are the first
+            values, the second and, with ``heights``, the elevations as the
+            operation leaves them;
+            :meth:`~geodetic_engine.geodesy.ArrayTransformationResult.to_numpy`
+            gives them as one row per point.
+        """
+        source: Any = self.crs if self.crs.dimension == 2 else self.crs.crs.to_2d()
         transformation = Transformation(source, target, operation=operation)
         columns = [self.x, self.y]
         if heights:
             columns.append(self.z * length_factor(self.z_unit))
-        return transformation.transform(
-            np.column_stack(columns), coordinate_epoch=coordinate_epoch
+        return transformation.transform_arrays(
+            *columns, coordinate_epoch=coordinate_epoch
         )
 
     def to_dataframe(self) -> pd.DataFrame:
