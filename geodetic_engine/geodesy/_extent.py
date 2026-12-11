@@ -444,7 +444,8 @@ def _projected_interior_poles(
         if math.isfinite(b_lat) and abs(b_lat) >= 89.9999:
             extra_lons.append(b_lon if math.isfinite(b_lon) else 0.0)
             extra_lats.append(90.0 if b_lat > 0.0 else -90.0)
-            covers_pole = True
+            if xmin < px < xmax and ymin < py < ymax:
+                covers_pole = True
     return extra_lons, extra_lats, covers_pole
 
 
@@ -671,26 +672,39 @@ def extent_predicate(
 
     lons_2d = lons.reshape(len(gy), len(gx))
     lats_2d = lats.reshape(len(gy), len(gx))
-    extra_lons, extra_lats, covers_pole, refined_ok = _refine_projected_extrema(
-        crs, xmin, ymin, xmax, ymax, gx, gy, lons_2d, lats_2d
+    extra_lons, extra_lats, covers_interior_pole, refined_ok = (
+        _refine_projected_extrema(crs, xmin, ymin, xmax, ymax, gx, gy, lons_2d, lats_2d)
     )
     if not refined_ok:
         return lambda _area: False
     all_lons = np.concatenate((lons, extra_lons)) if len(extra_lons) else lons
     all_lats = np.concatenate((lats, extra_lats)) if len(extra_lats) else lats
 
-    # Build continuous longitude intervals across every adjacent row and column
-    # edge of the projected grid so narrow uncovered longitude gaps between
-    # sample points (e.g. AreaOfUse(10, -10, 0, 10) vs. global EPSG:3857) are
-    # never missed.
+    # Longitude is degenerate at ±90°: check pole samples by latitude only, and
+    # skip grid edges touching a pole (meridians into a pole span 0° longitude).
+    pole_tol = 90.0 - 1e-9
+    pole_mask = np.abs(all_lats) >= pole_tol
+    non_pole_lons = all_lons[~pole_mask]
+    non_pole_lats = all_lats[~pole_mask]
+    pole_lats = all_lats[pole_mask]
+
+    # Build continuous longitude intervals across every adjacent non-pole row
+    # and column edge of the projected grid so narrow uncovered longitude gaps
+    # between sample points (e.g. AreaOfUse(10, -10, 0, 10) vs. global
+    # EPSG:3857) are never missed.
+    pole_2d = np.abs(lats_2d) >= pole_tol
     e0_parts: list[FloatArray] = []
     e1_parts: list[FloatArray] = []
     if len(gx) > 1:
-        e0_parts.append(lons_2d[:, :-1].ravel())
-        e1_parts.append(lons_2d[:, 1:].ravel())
+        keep_h = ~(pole_2d[:, :-1] | pole_2d[:, 1:])
+        if keep_h.any():
+            e0_parts.append(lons_2d[:, :-1][keep_h])
+            e1_parts.append(lons_2d[:, 1:][keep_h])
     if len(gy) > 1:
-        e0_parts.append(lons_2d[:-1, :].ravel())
-        e1_parts.append(lons_2d[1:, :].ravel())
+        keep_v = ~(pole_2d[:-1, :] | pole_2d[1:, :])
+        if keep_v.any():
+            e0_parts.append(lons_2d[:-1, :][keep_v])
+            e1_parts.append(lons_2d[1:, :][keep_v])
     if e0_parts:
         e0 = np.concatenate(e0_parts)
         e1 = np.concatenate(e1_parts)
@@ -702,14 +716,18 @@ def extent_predicate(
         edge_span = np.empty(0, dtype=np.float64)
 
     def _covers_projected(area: AreaOfUse) -> bool:
-        if not area.contains(all_lons, all_lats):
+        if len(pole_lats) and not bool(
+            np.all((area.south <= pole_lats) & (pole_lats <= area.north))
+        ):
+            return False
+        if len(non_pole_lons) and not area.contains(non_pole_lons, non_pole_lats):
             return False
         a_span = (
             area.east - area.west
             if area.west <= area.east
             else 360.0 - (area.west - area.east)
         )
-        if covers_pole and a_span < 360.0 - 1e-12:
+        if covers_interior_pole and a_span < 360.0 - 1e-12:
             return False
         if a_span >= 360.0 - 1e-12 or len(edge_start) == 0:
             return True

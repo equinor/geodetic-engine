@@ -38,6 +38,7 @@ from geodetic_engine.geodesy._crs_tools import (
     longitude,
     same_crs,
 )
+from geodetic_engine.geodesy._extent import check_columns_within_area
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
     linestring_wkb,
@@ -195,17 +196,19 @@ def from_esri(
     crs: CoordinateReferenceSystem | None = None,
     rings: EsriRings = "strict",
     axis_order: Literal["xy", "crs"] = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
 ) -> tuple[shapely.Geometry, CoordinateReferenceSystem | None]:
     """Parse one Esri JSON geometry directly into a Shapely geometry."""
     stated = spatial_reference(data.get("spatialReference"))
     effective_crs = stated if stated is not None else crs
+    perm_crs = order_crs if order_crs is not None else effective_crs
     if "curvePaths" in data or "curveRings" in data:
         raise GeometryError("curved geometries are not supported")
     if "x" in data:
         has_z = data.get("z") is not None
         has_m = data.get("m") is not None
         perm = (
-            _coord_permutation(effective_crs, has_z=has_z, has_m=has_m, to_values=True)
+            _coord_permutation(perm_crs, has_z=has_z, has_m=has_m, to_values=True)
             if axis_order == "crs"
             else None
         )
@@ -214,7 +217,7 @@ def from_esri(
     has_m = bool(data.get("hasM"))
     width = 2 + has_z + has_m
     perm = (
-        _coord_permutation(effective_crs, has_z=has_z, has_m=has_m, to_values=True)
+        _coord_permutation(perm_crs, has_z=has_z, has_m=has_m, to_values=True)
         if axis_order == "crs"
         else None
     )
@@ -898,12 +901,30 @@ def _pair_feature_rings(
                 work_areas2[idx] = geo_areas2[idx]
 
     # Step 2: Unwrap planar-CW jumping rings whose geo-CCW form is enclosed by
-    # another exterior (e.g. a dateline hole inside a dateline/polar/world outer).
+    # another exterior (e.g. a dateline hole inside a dateline/polar/world
+    # outer), excluding planar islands that sit inside an already-classified
+    # planar-CCW hole (such as world shell + planar hole + wide CW island).
     step2_cands = [
         idx
         for idx in jumping_nonpolar
         if planar_areas2[idx] < 0.0 and geo_areas2[idx] > 0.0
     ]
+    if step2_cands:
+        p_hole_ids = np.flatnonzero((~polar_flags) & (work_areas2 > 0.0))
+        if len(p_hole_ids):
+            planar_islands = _find_enclosed_by_tree(
+                step2_cands,
+                np.array([planar_polys[idx] for idx in step2_cands], dtype=object),
+                np.array(
+                    [abs(float(planar_areas2[idx])) for idx in step2_cands],
+                    dtype=np.float64,
+                ),
+                p_hole_ids,
+                work_polys[p_hole_ids],
+                work_areas2[p_hole_ids],
+                allow_shifts=False,
+            )
+            step2_cands = [idx for idx in step2_cands if idx not in planar_islands]
     if step2_cands:
         all_outer_ids = np.flatnonzero(work_areas2 < 0.0)
         if len(all_outer_ids):
@@ -1460,7 +1481,13 @@ def _polygon_flip_flags(
             ]
         return [geo_areas2[0] > 0.0, *(a < 0.0 for a in geo_areas2[1:])]
 
-    return [bool(planar_areas2[0] > 0.0)]
+    # Single-ring polygon with a >180° jump: keep whichever clockwise
+    # orientation (planar-CW for wide boxes like [-100..100], or geographic-CW
+    # for dateline polygons like [170..-170]) the ring already carries so both
+    # Esri interpretations round-trip losslessly with their circular bounds.
+    if planar_areas2[0] < 0.0 or geo_areas2[0] < 0.0:
+        return [False]
+    return [True]
 
 
 def _polygon_rings_out(
@@ -2016,10 +2043,14 @@ class EsriBatch:
 
     @property
     def within_area_of_use(self) -> bool | None:
-        """Whether all transformed coordinates lie in the operation's area of use."""
+        """Whether all current spatial coordinates lie in the operation's area."""
         if self.provenance is None:
             return None
-        return self.provenance.within_area_of_use
+        width = 3 if self.has_z else 2
+        columns = tuple(self.coordinates[:, axis] for axis in range(width))
+        return check_columns_within_area(
+            self.provenance.operation, self.provenance.target_crs, columns
+        )
 
     def transform(
         self,
@@ -2271,6 +2302,8 @@ def read_esri_batch(
     detected_kind: EsriKind | None = kind
     has_z: bool | None = None
     has_m: bool | None = None
+    empty_z = False
+    empty_m = False
     stated_crs: CoordinateReferenceSystem | None = None
 
     for index, raw in enumerate(geometries):
@@ -2332,6 +2365,9 @@ def read_esri_batch(
                         f"geometry {index} has different Z/M dimensions than "
                         "earlier geometries in the batch"
                     )
+            else:
+                empty_z = empty_z or item.get("z") is not None or bool(item.get("hasZ"))
+                empty_m = empty_m or item.get("m") is not None or bool(item.get("hasM"))
         else:
             iz = bool(item.get("hasZ"))
             im = bool(item.get("hasM"))
@@ -2346,8 +2382,8 @@ def read_esri_batch(
 
     resolved_crs = stated_crs if stated_crs is not None else given_crs
     final_kind: EsriKind = detected_kind or "point"
-    final_z = bool(has_z)
-    final_m = bool(has_m)
+    final_z = empty_z if has_z is None else has_z
+    final_m = empty_m if has_m is None else has_m
     width = 2 + final_z + final_m
 
     if final_kind == "point":

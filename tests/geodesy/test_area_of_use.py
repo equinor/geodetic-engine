@@ -623,3 +623,25 @@ def test_projected_extent_catches_subgrid_latitude_peak_between_columns() -> Non
         "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=inside
     )
     assert "EPSG:1613" in _codes(ops_in)
+
+
+def test_projected_extent_boundary_vs_interior_pole() -> None:
+    """Boundary poles do not require 360° longitude; strictly interior poles do."""
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    polar = CoordinateReferenceSystem.from_user_input("EPSG:3413")
+    # Single point at the North Pole (0, 0) lies inside any area reaching 90°N.
+    pole_pt = extent_predicate(polar, (0.0, 0.0, 0.0, 0.0))
+    assert pole_pt(AreaOfUse(-90.0, 80.0, 180.0, 90.0, "270 deg polar")) is True
+    assert pole_pt(AreaOfUse(10.0, 80.0, 100.0, 90.0, "90 deg polar")) is True
+    assert pole_pt(AreaOfUse(-180.0, 0.0, 180.0, 85.0, "misses pole")) is False
+
+    # Quadrant touching the North Pole at its corner spans 90° (45°E..135°E in 3413).
+    quad = extent_predicate(polar, (0.0, 0.0, 100000.0, 100000.0))
+    assert quad(AreaOfUse(40.0, 85.0, 140.0, 90.0, "quadrant")) is True
+    assert quad(AreaOfUse(-180.0, 85.0, 0.0, 90.0, "wrong hemisphere")) is False
+
+    # Extent strictly enclosing the North Pole requires all 360° of longitude.
+    enclosed = extent_predicate(polar, (-100000.0, -100000.0, 100000.0, 100000.0))
+    assert enclosed(AreaOfUse(-90.0, 80.0, 180.0, 90.0, "270 deg polar")) is False
+    assert enclosed(AreaOfUse(-180.0, 80.0, 180.0, 90.0, "full polar")) is True

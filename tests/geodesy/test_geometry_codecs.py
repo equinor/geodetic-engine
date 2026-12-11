@@ -874,25 +874,26 @@ def test_esri_geographic_write_and_reread_round_trip() -> None:
         [175.0, 18.0],
         [175.0, 12.0],
     ]
-    for raw, exact in (
-        ({"rings": [outer_am]}, False),
-        ({"rings": [outer_am, hole_am]}, True),
-        (
-            {
-                "rings": [
-                    [[*p, 1.0] for p in outer_am],
-                    [[*p, 2.0] for p in hole_am],
-                ],
-                "hasM": True,
-            },
-            True,
-        ),
+    for raw in (
+        {"rings": [outer_am]},
+        {"rings": [outer_am, hole_am]},
+        {
+            "rings": [
+                [[*p, 1.0] for p in outer_am],
+                [[*p, 2.0] for p in hole_am],
+            ],
+            "hasM": True,
+        },
     ):
         geom, _ = read_geometry(raw, crs="EPSG:4326")
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, crs = read_geometry(written)
         assert crs.authority_code == "EPSG:4326"
-        assert _same(reread, geom) if exact else bool(shapely.equals(reread, geom))
+        assert _same(reread, geom)
+        # Circular bounds stay 20° across the dateline (never flipped to 340°).
+        assert read_esri_batch([written]).bounds == pytest.approx(
+            (170.0, 10.0, -170.0, 20.0)
+        )
 
 
 @pytest.mark.parametrize(
@@ -1262,20 +1263,38 @@ def test_esri_empty_path_members_and_empty_batch_width_validation() -> None:
 
 
 def test_esri_wide_box_export_winding_and_many_dateline_pairs() -> None:
-    """Wide planar Shapely box exports clockwise; many dateline pairs scale cleanly."""
+    """Wide planar boxes preserve planar CW export; many dateline pairs scale cleanly."""
     from geodetic_engine.geodesy._esri import _signed_areas2
 
     wide = shapely.box(-100.0, -20.0, 100.0, 20.0)
-    written = write_geometry(wide, "esrijson", crs="EPSG:4326")
-    ring = np.asarray(written["rings"][0], dtype=np.float64)
+    # Without a geographic CRS, planar export always orients CCW boxes CW.
+    written_plain = write_geometry(wide, "esrijson")
+    ring_plain = np.asarray(written_plain["rings"][0], dtype=np.float64)
     assert (
-        float(_signed_areas2(ring, np.array([0, len(ring)], dtype=np.int64))[0]) < 0.0
+        float(
+            _signed_areas2(ring_plain, np.array([0, len(ring_plain)], dtype=np.int64))[
+                0
+            ]
+        )
+        < 0.0
     )
-    # Valid in both geographic and CRS-less strict readers, preserving footprint.
-    reread_geo, _ = read_geometry(written)
-    reread_plain, _ = read_geometry({"rings": written["rings"]})
-    assert bool(shapely.equals(reread_geo, wide))
-    assert bool(shapely.equals(reread_plain, wide))
+    # With EPSG:4326, a planar-CW wide exterior and a holed wide box both emit
+    # planar-CW exteriors and preserve their (-100..100) circular bounds.
+    wide_cw = shapely.orient_polygons(wide, exterior_cw=True)
+    written_cw = write_geometry(wide_cw, "esrijson", crs="EPSG:4326")
+    assert read_esri_batch([written_cw]).bounds == pytest.approx(
+        (-100.0, -20.0, 100.0, 20.0)
+    )
+    wide_holed = wide.difference(shapely.box(-10.0, -5.0, 10.0, 5.0))
+    written_holed = write_geometry(wide_holed, "esrijson", crs="EPSG:4326")
+    ring_h = np.asarray(written_holed["rings"][0], dtype=np.float64)
+    assert (
+        float(_signed_areas2(ring_h, np.array([0, len(ring_h)], dtype=np.int64))[0])
+        < 0.0
+    )
+    assert read_esri_batch([written_holed]).bounds == pytest.approx(
+        (-100.0, -20.0, 100.0, 20.0)
+    )
 
     # 300 disjoint dateline outer+hole pairs classify and pair via STRtree.
     rings: list[list[list[float]]] = []
@@ -1392,3 +1411,67 @@ def test_esri_polar_cap_seam_hole_alongside_wide_planar_and_huge_ring_bound() ->
     ]
     mp, _ = read_geometry({"rings": [cap_5_cw, huge_cw]}, crs="EPSG:4326")
     assert mp.geom_type == "MultiPolygon" and len(mp.geoms) == 2
+
+
+def test_esri_world_shell_hole_island_and_batch_edge_cases() -> None:
+    """World shell + hole + wide CW island stays 2 parts; batch mutation/empty Z/M & CRS84."""
+    world_cw = [
+        [-180.0, -80.0],
+        [-180.0, 80.0],
+        [180.0, 80.0],
+        [180.0, -80.0],
+        [-180.0, -80.0],
+    ]
+    hole_ccw = [
+        [-150.0, -60.0],
+        [150.0, -60.0],
+        [150.0, 60.0],
+        [-150.0, 60.0],
+        [-150.0, -60.0],
+    ]
+    island_cw = [
+        [-100.0, -20.0],
+        [-100.0, 20.0],
+        [100.0, 20.0],
+        [100.0, -20.0],
+        [-100.0, -20.0],
+    ]
+    raw = {"rings": [world_cw, hole_ccw, island_cw]}
+    geom, _ = read_geometry(raw, crs="EPSG:4326")
+    assert geom.geom_type == "MultiPolygon" and len(geom.geoms) == 2
+    assert sorted(len(p.interiors) for p in geom.geoms) == [0, 1]
+    batch_geom = read_esri_batch([raw], crs="EPSG:4326").to_shapely()[0]
+    assert batch_geom.geom_type == "MultiPolygon" and len(batch_geom.geoms) == 2
+    assert sorted(len(p.interiors) for p in batch_geom.geoms) == [0, 1]
+
+    # Editing EsriBatch.coordinates updates within_area_of_use live (excluding M).
+    pts_m = read_esri_batch(
+        [{"x": 450000.0, "y": 6500000.0, "m": 999.0}], crs="EPSG:23031"
+    )
+    tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    moved = pts_m.transform(tfm)
+    assert moved.within_area_of_use is True
+    moved.coordinates[0, 0] = 80.0
+    assert moved.within_area_of_use is False
+    moved.coordinates[0, 0] = 2.5
+    assert moved.within_area_of_use is True
+
+    # All-empty point batches infer Z/M dimensions from empty points.
+    empty_z = read_esri_batch([{"x": None, "z": 1.0}], crs="EPSG:4979")
+    assert empty_z.has_z is True and empty_z.has_m is False
+    assert empty_z.coordinates.shape == (0, 3)
+    moved_empty_z = empty_z.transform(Transformation("EPSG:4979", "EPSG:4979"))
+    assert moved_empty_z.coordinates.shape == (0, 3)
+    empty_zm = read_esri_batch([{"x": None, "z": 1.0, "m": 2.0}], crs="EPSG:4979")
+    assert empty_zm.has_z is True and empty_zm.has_m is True
+    assert empty_zm.coordinates.shape == (0, 4)
+
+    # Transformation with OGC:CRS84 source and embedded wkid=4326 uses OGC:CRS84 order.
+    pt_4326 = {"x": 10.0, "y": 60.0, "spatialReference": {"wkid": 4326}}
+    crs84_to_utm = Transformation("OGC:CRS84", "EPSG:32632")
+    res_crs = crs84_to_utm.transform_geometry(pt_4326, axis_order="crs")
+    res_xy = crs84_to_utm.transform_geometry(pt_4326, axis_order="xy")
+    assert res_crs.geometry.coords[0] == pytest.approx(res_xy.geometry.coords[0])
+    # Standalone read_geometry still uses the embedded EPSG:4326 declared order.
+    standalone, _ = read_geometry(pt_4326, axis_order="crs")
+    assert standalone.coords[0] == (60.0, 10.0)
