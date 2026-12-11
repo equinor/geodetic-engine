@@ -20,7 +20,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from itertools import pairwise
+from itertools import chain, pairwise
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
@@ -68,6 +68,7 @@ _WKB_POLYGON: Final = 3
 _WKB_MULTI_POINT: Final = 4
 _CHUNK: Final = 1 << 20
 _WORLD_WINDOW: Final = shapely.box(-180.0, -90.0, 180.0, 90.0)
+_BOOL_TYPES: Final = frozenset({bool, np.bool_})
 
 
 def is_geographic_degrees(crs: CoordinateReferenceSystem | None) -> bool:
@@ -236,11 +237,10 @@ def _esri_point(data: Mapping[str, Any]) -> shapely.Geometry:
     has_z = data.get("z") is not None
     has_m = data.get("m") is not None
     x = data.get("x")
-    y = data.get("y")
-    if _is_empty_coord(x) or _is_empty_coord(y):
+    if _is_empty_coord(x):
         return _empty_geometry(_WKB_POINT, has_z=has_z, has_m=has_m)
     vx = _number(x)
-    vy = _number(y)
+    vy = _number(data.get("y"))
     if not has_m:
         if has_z:
             return shapely.Point(vx, vy, _number(data["z"]))
@@ -633,37 +633,37 @@ def _ring_jump_flags(xy: FloatArray, offsets: OffsetArray) -> NDArray[np.bool_]:
     return np.maximum.reduceat(diffs, offsets[:-1]) > 180.0
 
 
-def _has_nested_jumping_outer(
-    xy: FloatArray,
-    offsets: OffsetArray,
-    groups: list[tuple[int, list[int]]],
-    jump_flags: NDArray[np.bool_],
+def _ring_is_enclosed(
+    candidate: shapely.Geometry,
+    candidate_area: float,
+    outers: list[tuple[int, shapely.Geometry, float, bool]],
+    *,
+    skip_index: int,
+    allow_shifts: bool,
 ) -> bool:
-    """Whether a ``>180°``-jumping planar CW ring sits directly inside another CW ring.
-
-    Detects an antimeridian-crossing hole (which looks planar-CW) lying inside a
-    full-world planar band without an intervening hole.
-    """
-    if len(groups) < 2:
+    """Whether ``candidate`` lies inside any outer ring in ``outers``."""
+    if not outers:
         return False
-    outers = [outer for outer, _ in groups]
-    jumping = [idx for idx, outer in enumerate(outers) if jump_flags[outer]]
-    if not jumping:
-        return False
-    ring_count = len(offsets) - 1
-    polys = shapely.from_ragged_array(
-        shapely.GeometryType.POLYGON,
-        xy,
-        (offsets, np.arange(ring_count + 1, dtype=np.int64)),
-    )
-    outer_polys = polys[outers]
-    areas = np.abs(_signed_areas2(xy, offsets))[outers]
-    tree = shapely.STRtree(outer_polys)
-    q_idx, o_idx = tree.query(outer_polys[jumping], predicate="covered_by")
-    for q_pos, o_pos in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
-        j_pos = jumping[q_pos]
-        if j_pos != o_pos and areas[o_pos] > areas[j_pos]:
-            return True
+    shifts = (0.0, 360.0, -360.0) if allow_shifts else (0.0,)
+    c_min_x, _, c_max_x, _ = shapely.bounds(candidate)
+    overhang = float(c_min_x) < -180.0 or float(c_max_x) > 180.0
+    wrapped: shapely.Geometry | None = None
+    for o_idx, o_poly, o_area, o_world_span in outers:
+        if o_idx == skip_index or o_area <= candidate_area:
+            continue
+        for shift in shifts:
+            q = (
+                candidate
+                if shift == 0.0
+                else _shift_x(np.array([candidate], dtype=object), shift)[0]
+            )
+            if _safe_covers(o_poly, q):
+                return True
+        if allow_shifts and overhang and o_world_span:
+            if wrapped is None:
+                wrapped = _wrap_polygon_to_world(candidate)
+            if wrapped is not None and _safe_covers(o_poly, wrapped):
+                return True
     return False
 
 
@@ -675,14 +675,21 @@ def _pair_feature_rings(
     geographic_degrees: bool,
     strict: bool,
 ) -> list[tuple[int, list[int]]]:
-    """Classify and pair one polygon feature's rings, preserving valid planar boxes.
+    """Classify and pair one polygon feature's rings per component.
 
-    For geographic-degree CRSs with ``>180°`` longitude jumps, pole-winding
-    rings use geographic unwrapping + polar closure directly; otherwise planar
-    classification/pairing is tried first so wide planar polygons (such as
-    ``[-100..100]``) keep their winding and holes, falling back to geographic
-    unwrapping when planar leaves unenclosed rings or an antimeridian-crossing
-    hole nested inside a world-spanning exterior.
+    For geographic-degree CRSs with ``>180°`` longitude jumps, resolves planar
+    versus geographic interpretation per ring so mixed multipart features
+    (combining wide planar boxes such as ``[-100..100]`` with dateline
+    exteriors or polar caps) all classify and pair cleanly:
+
+    * pole-winding rings (``|Σ Δlon| > 180°``) always clip periodically via
+      :func:`clip_polar_ring`;
+    * non-jumping rings have identical planar and geographic geometry;
+    * planar-CCW jumping rings stay planar when enclosed by a planar-CW outer,
+      otherwise unwrap geographically (e.g. a dateline exterior); and
+    * planar-CW jumping rings stay planar (e.g. a wide ``[-100..100]`` box)
+      unless their geographic-CCW unwrapping is enclosed by another exterior
+      (e.g. a dateline hole inside a dateline, polar, or world-band exterior).
     """
     ring_count = len(offsets) - 1
     zeros = np.zeros(ring_count, dtype=np.bool_)
@@ -720,63 +727,103 @@ def _pair_feature_rings(
         return groups
 
     geo_xy, geo_offsets, polar_flags = _prepare_geographic_rings(xy, offsets)
-    if polar_flags.any():
-        groups, first_bad, _ = _try_pair_rings(
-            geo_xy,
-            geo_offsets,
-            orig_indices,
-            geographic_degrees=True,
-            polar_flags=polar_flags,
-            strict=strict,
-        )
-        if strict and first_bad is not None:
-            raise GeometryError(
-                f"ring {first_bad} runs counterclockwise, which makes it a hole, "
-                "but it is inside no clockwise ring"
-            )
-        return groups
+    planar_areas2 = _signed_areas2(xy, offsets)
 
-    planar_groups, planar_bad, planar_unenclosed = _try_pair_rings(
+    work_polys: ObjectArray = np.empty(ring_count, dtype=object)
+    work_areas2 = np.empty(ring_count, dtype=np.float64)
+    planar_polys: dict[int, shapely.Geometry] = {}
+    geo_polys: dict[int, shapely.Geometry] = {}
+    geo_areas2: dict[int, float] = {}
+
+    for idx in range(ring_count):
+        ps, pe = int(offsets[idx]), int(offsets[idx + 1])
+        p_ring = xy[ps:pe]
+        if polar_flags[idx]:
+            gs, ge = int(geo_offsets[idx]), int(geo_offsets[idx + 1])
+            g_ring = geo_xy[gs:ge]
+            clipped = clip_polar_ring(g_ring, -180.0, 180.0, 90.0, full=360.0)
+            work_polys[idx] = clipped
+            sign = 2.0 if _polar_ring_is_ccw(g_ring) else -2.0
+            work_areas2[idx] = sign * float(shapely.area(clipped))
+        elif not jump_flags[idx]:
+            work_polys[idx] = shapely.Polygon(p_ring)
+            work_areas2[idx] = float(planar_areas2[idx])
+        else:
+            p_poly = shapely.Polygon(p_ring)
+            planar_polys[idx] = p_poly
+            gs, ge = int(geo_offsets[idx]), int(geo_offsets[idx + 1])
+            g_ring = geo_xy[gs:ge]
+            geo_polys[idx] = shapely.Polygon(g_ring)
+            geo_areas2[idx] = float(
+                _signed_areas2(g_ring, np.array([0, len(g_ring)], dtype=np.int64))[0]
+            )
+            # Start provisionally with planar geometry.
+            work_polys[idx] = p_poly
+            work_areas2[idx] = float(planar_areas2[idx])
+
+    jumping_nonpolar = [
+        idx for idx in range(ring_count) if jump_flags[idx] and not polar_flags[idx]
+    ]
+
+    # Step 1: Unwrap planar-CCW jumping rings unless enclosed by a planar-CW outer.
+    planar_outers: list[tuple[int, shapely.Geometry, float, bool]] = [
+        (idx, work_polys[idx], abs(float(work_areas2[idx])), False)
+        for idx in range(ring_count)
+        if not polar_flags[idx] and work_areas2[idx] < 0.0
+    ]
+    for idx in jumping_nonpolar:
+        if planar_areas2[idx] <= 0.0:
+            continue
+        if geo_areas2[idx] < 0.0 and not _ring_is_enclosed(
+            planar_polys[idx],
+            abs(float(planar_areas2[idx])),
+            planar_outers,
+            skip_index=idx,
+            allow_shifts=False,
+        ):
+            work_polys[idx] = geo_polys[idx]
+            work_areas2[idx] = geo_areas2[idx]
+
+    # Step 2: Unwrap planar-CW jumping rings whose geo-CCW form is enclosed by
+    # another exterior (e.g. a dateline hole inside a dateline/polar/world outer).
+    all_outers: list[tuple[int, shapely.Geometry, float, bool]] = []
+    for idx in range(ring_count):
+        if work_areas2[idx] < 0.0:
+            poly = work_polys[idx]
+            min_x, _, max_x, _ = shapely.bounds(poly)
+            world_span = bool(
+                polar_flags[idx]
+                or (float(min_x) <= -180.0 + 1e-9 and float(max_x) >= 180.0 - 1e-9)
+            )
+            all_outers.append((idx, poly, abs(float(work_areas2[idx])), world_span))
+    for idx in jumping_nonpolar:
+        if planar_areas2[idx] >= 0.0 or geo_areas2[idx] <= 0.0:
+            continue
+        if _ring_is_enclosed(
+            geo_polys[idx],
+            geo_areas2[idx],
+            all_outers,
+            skip_index=idx,
+            allow_shifts=True,
+        ):
+            work_polys[idx] = geo_polys[idx]
+            work_areas2[idx] = geo_areas2[idx]
+
+    groups, first_bad, _ = _try_pair_rings(
         xy,
         offsets,
-        orig_indices,
-        geographic_degrees=False,
-        polar_flags=zeros,
-        strict=strict,
-    )
-    nested_jump = planar_unenclosed == 0 and _has_nested_jumping_outer(
-        xy, offsets, planar_groups, jump_flags
-    )
-    if planar_unenclosed == 0 and not nested_jump:
-        return planar_groups
-
-    geo_groups, geo_bad, geo_unenclosed = _try_pair_rings(
-        geo_xy,
-        geo_offsets,
         orig_indices,
         geographic_degrees=True,
         polar_flags=polar_flags,
         strict=strict,
+        prebuilt=(work_polys, work_areas2),
     )
-    planar_holes = sum(len(holes) for _, holes in planar_groups)
-    geo_holes = sum(len(holes) for _, holes in geo_groups)
-    prefer_geo = geo_unenclosed < planar_unenclosed or (
-        nested_jump and geo_unenclosed == 0 and geo_holes > planar_holes
-    )
-    if prefer_geo:
-        if strict and geo_bad is not None:
-            raise GeometryError(
-                f"ring {geo_bad} runs counterclockwise, which makes it a hole, "
-                "but it is inside no clockwise ring"
-            )
-        return geo_groups
-
-    if strict and planar_bad is not None:
+    if strict and first_bad is not None:
         raise GeometryError(
-            f"ring {planar_bad} runs counterclockwise, which makes it a hole, "
+            f"ring {first_bad} runs counterclockwise, which makes it a hole, "
             "but it is inside no clockwise ring"
         )
-    return planar_groups
+    return groups
 
 
 def _try_pair_rings(
@@ -787,18 +834,17 @@ def _try_pair_rings(
     geographic_degrees: bool,
     polar_flags: NDArray[np.bool_],
     strict: bool,
+    prebuilt: tuple[ObjectArray, FloatArray] | None = None,
 ) -> tuple[list[tuple[int, list[int]]], int | None, int]:
     """Pair holes with outers, returning groups and unenclosed ring info."""
     ring_count = len(work_offsets) - 1
-    has_polar = bool(polar_flags.any())
     prebuilt_polys: ObjectArray | None = None
 
-    if not has_polar:
+    if prebuilt is not None:
+        prebuilt_polys, areas2 = prebuilt
+    elif not bool(polar_flags.any()):
         areas2 = _signed_areas2(work_xy, work_offsets)
     else:
-        # Clip polar rings periodically into [-180, 180] via GEOS so even
-        # backtracking polar lobes/bays stay valid, non-overhanging, and
-        # invariant to starting-vertex rotations.
         prebuilt_polys = np.empty(ring_count, dtype=object)
         areas2 = np.empty(ring_count, dtype=np.float64)
         for idx in range(ring_count):
@@ -1200,34 +1246,75 @@ def _multilinestring_paths(
             cast("list[list[float]]", coords[int(s) : int(e)].tolist())
             for s, e in pairwise(line_offsets)
         ]
-    return [_positions(part, has_z, has_m) for part in geometry.geoms]
+    return [
+        _positions(part, has_z, has_m) for part in geometry.geoms if not part.is_empty
+    ]
 
 
-def _ring_winding_areas2(
-    xy: FloatArray,
-    ring_offsets: NDArray[np.integer[Any]],
+def _polygon_flip_flags(
+    ring_xys: list[FloatArray],
+    planar_areas2: FloatArray,
     *,
     geographic_degrees: bool,
-) -> FloatArray:
-    """Signed ``2 * area`` per ring using geographic unwrapping when appropriate."""
+) -> list[bool]:
+    """Whether each ring ``[shell, *holes]`` must be reversed for Esri JSON.
+
+    Uses planar winding whenever the polygon has no ``>180°`` jumps or forms a
+    valid planar shell-covering-holes polygon (matching the reader's
+    per-component classification for wide planar boxes such as ``[-100..100]``),
+    and geographic winding for polar, world-band, and antimeridian polygons.
+    """
     if not geographic_degrees:
-        return _signed_areas2(xy, ring_offsets)
-    offsets64 = np.asarray(ring_offsets, dtype=np.int64)
-    work_xy, work_offsets, polar_flags = _prepare_geographic_rings(xy, offsets64)
-    if not polar_flags.any():
-        return _signed_areas2(work_xy, work_offsets)
-    ring_count = len(work_offsets) - 1
-    areas2 = np.empty(ring_count, dtype=np.float64)
-    for idx in range(ring_count):
-        s, e = int(work_offsets[idx]), int(work_offsets[idx + 1])
-        ring_xy = work_xy[s:e]
-        if polar_flags[idx]:
-            areas2[idx] = 1.0 if _polar_ring_is_ccw(ring_xy) else -1.0
+        return [
+            bool(planar_areas2[0] > 0.0),
+            *(bool(a < 0.0) for a in planar_areas2[1:].tolist()),
+        ]
+    has_jump = any(
+        len(r) >= 2 and bool(np.any(np.abs(np.diff(r[:, 0])) > 180.0)) for r in ring_xys
+    )
+    if not has_jump:
+        return [
+            bool(planar_areas2[0] > 0.0),
+            *(bool(a < 0.0) for a in planar_areas2[1:].tolist()),
+        ]
+
+    worked = [_unwrap_ring(r) for r in ring_xys]
+    polar_flags = [p for _, p in worked]
+    geo_areas2: list[float] = []
+    for w_ring, is_polar in worked:
+        if is_polar:
+            geo_areas2.append(1.0 if _polar_ring_is_ccw(w_ring) else -1.0)
         else:
-            areas2[idx] = float(
-                _signed_areas2(ring_xy, np.array([0, len(ring_xy)], dtype=np.int64))[0]
+            geo_areas2.append(
+                float(
+                    _signed_areas2(w_ring, np.array([0, len(w_ring)], dtype=np.int64))[
+                        0
+                    ]
+                )
             )
-    return areas2
+
+    shell_xy = ring_xys[0]
+    shell_is_world_band = not polar_flags[0] and bool(
+        np.any(np.abs(np.diff(shell_xy[:, 0])) >= 360.0 - 1e-9)
+    )
+    if any(polar_flags) or shell_is_world_band:
+        return [geo_areas2[0] > 0.0, *(a < 0.0 for a in geo_areas2[1:])]
+
+    if len(ring_xys) > 1:
+        shell_poly = shapely.Polygon(shell_xy)
+        if all(_safe_covers(shell_poly, shapely.Polygon(h)) for h in ring_xys[1:]):
+            return [
+                bool(planar_areas2[0] > 0.0),
+                *(bool(a < 0.0) for a in planar_areas2[1:].tolist()),
+            ]
+        return [geo_areas2[0] > 0.0, *(a < 0.0 for a in geo_areas2[1:])]
+
+    # Single-ring polygon with >180° jump: keep whichever orientation (planar or
+    # geographic) is already CW so both wide planar boxes and dateline polygons
+    # round-trip through write_geometry -> read_geometry without reversal.
+    if planar_areas2[0] < 0.0 or geo_areas2[0] < 0.0:
+        return [False]
+    return [True]
 
 
 def _polygon_rings_out(
@@ -1251,38 +1338,63 @@ def _polygon_rings_out(
         _, coords, offsets = shapely.to_ragged_array(polygons, include_z=has_z)
         ring_offsets, poly_offsets = offsets[0], offsets[1]
         ring_count = len(ring_offsets) - 1
-        is_exterior = np.zeros(ring_count, dtype=np.bool_)
-        is_exterior[poly_offsets[:-1]] = True
-        areas2 = _ring_winding_areas2(
-            np.ascontiguousarray(coords[:, :2]),
-            ring_offsets,
-            geographic_degrees=geographic_degrees,
-        )
-        # Exterior must be CW (areas2 <= 0); hole must be CCW (areas2 >= 0).
-        flip = np.where(is_exterior, areas2 > 0.0, areas2 < 0.0)
-        rings: list[list[list[float]]] = []
-        for idx in range(ring_count):
-            s, e = int(ring_offsets[idx]), int(ring_offsets[idx + 1])
-            ring_arr = coords[s:e]
-            if flip[idx]:
-                ring_arr = ring_arr[::-1]
-            rings.append(cast("list[list[float]]", ring_arr.tolist()))
-        return rings
+        xy = np.ascontiguousarray(coords[:, :2])
+        planar_areas2 = _signed_areas2(xy, ring_offsets)
+        if (
+            not geographic_degrees
+            or not _ring_jump_flags(xy, np.asarray(ring_offsets, dtype=np.int64)).any()
+        ):
+            is_exterior = np.zeros(ring_count, dtype=np.bool_)
+            is_exterior[poly_offsets[:-1]] = True
+            flip = np.where(is_exterior, planar_areas2 > 0.0, planar_areas2 < 0.0)
+            rings: list[list[list[float]]] = []
+            for idx in range(ring_count):
+                s, e = int(ring_offsets[idx]), int(ring_offsets[idx + 1])
+                ring_arr = coords[s:e]
+                if flip[idx]:
+                    ring_arr = ring_arr[::-1]
+                rings.append(cast("list[list[float]]", ring_arr.tolist()))
+            return rings
+
+        rings_geo: list[list[list[float]]] = []
+        for p_start, p_end in pairwise(poly_offsets):
+            rs, re = int(p_start), int(p_end)
+            ring_xys = [
+                xy[int(ring_offsets[r]) : int(ring_offsets[r + 1])]
+                for r in range(rs, re)
+            ]
+            flips = _polygon_flip_flags(
+                ring_xys, planar_areas2[rs:re], geographic_degrees=True
+            )
+            for local_i, r in enumerate(range(rs, re)):
+                s, e = int(ring_offsets[r]), int(ring_offsets[r + 1])
+                ring_arr = coords[s:e]
+                if flips[local_i]:
+                    ring_arr = ring_arr[::-1]
+                rings_geo.append(cast("list[list[float]]", ring_arr.tolist()))
+        return rings_geo
 
     rings_m: list[list[list[float]]] = []
     for polygon in polygons:
-        for number, ring in enumerate([polygon.exterior, *polygon.interiors]):
-            coords = shapely.get_coordinates(ring, include_z=has_z, include_m=True)
-            area2 = float(
-                _ring_winding_areas2(
-                    np.ascontiguousarray(coords[:, :2]),
-                    np.array([0, len(coords)], dtype=np.int64),
-                    geographic_degrees=geographic_degrees,
-                )[0]
-            )
-            if (number == 0 and area2 > 0.0) or (number > 0 and area2 < 0.0):
-                coords = coords[::-1]
-            rings_m.append(cast("list[list[float]]", coords.tolist()))
+        poly_coords = [
+            shapely.get_coordinates(ring, include_z=has_z, include_m=True)
+            for ring in (polygon.exterior, *polygon.interiors)
+        ]
+        ring_xys = [np.ascontiguousarray(c[:, :2]) for c in poly_coords]
+        planar_a2 = np.array(
+            [
+                float(_signed_areas2(r, np.array([0, len(r)], dtype=np.int64))[0])
+                for r in ring_xys
+            ],
+            dtype=np.float64,
+        )
+        flips = _polygon_flip_flags(
+            ring_xys, planar_a2, geographic_degrees=geographic_degrees
+        )
+        for coords_arr, should_flip in zip(poly_coords, flips, strict=True):
+            if should_flip:
+                coords_arr = coords_arr[::-1]
+            rings_m.append(cast("list[list[float]]", coords_arr.tolist()))
     return rings_m
 
 
@@ -1669,7 +1781,7 @@ def read_esri_batch(
                 f"geometry {index} is {item_kind}, expected {detected_kind}"
             )
         if item_kind == "point":
-            if not (_is_empty_coord(item.get("x")) or _is_empty_coord(item.get("y"))):
+            if not _is_empty_coord(item.get("x")):
                 iz = item.get("z") is not None
                 im = item.get("m") is not None
                 if has_z is None:
@@ -1759,7 +1871,7 @@ def _batch_points(
     for index, item in enumerate(items):
         if item is not None:
             x, y = item.get("x"), item.get("y")
-            if not (_is_empty_coord(x) or _is_empty_coord(y)):
+            if not _is_empty_coord(x):
                 try:
                     vx, vy = _number(x), _number(y)
                     if has_z and has_m:
@@ -2201,7 +2313,12 @@ def _coords_2d(items: list[Any], width: int) -> FloatArray:
         raw = np.asarray(items)
     except ValueError:
         return _coords_2d_slow(items, width)
-    if raw.ndim == 2 and raw.shape[1] == width and raw.dtype.kind in ("f", "i", "u"):
+    if (
+        raw.ndim == 2
+        and raw.shape[1] == width
+        and raw.dtype.kind in ("f", "i", "u")
+        and _BOOL_TYPES.isdisjoint(map(type, chain.from_iterable(items)))
+    ):
         arr = np.ascontiguousarray(raw, dtype=np.float64)
         if np.isfinite(arr).all():
             return arr
@@ -2229,7 +2346,7 @@ def _array(value: object) -> list[Any]:
 
 
 def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
+    if isinstance(value, bool | np.bool_) or not isinstance(value, int | float):
         raise GeometryError(f"{value!r} is not a number")
     number = float(value)
     if not math.isfinite(number):

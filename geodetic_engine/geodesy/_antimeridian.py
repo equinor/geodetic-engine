@@ -151,26 +151,27 @@ def direct_crossings(
         if end - start < 2:
             continue
         part_lon = lon[start:end]
-        # Already-unwrapped parts carry explicit sheet offsets; never reinterpret
-        # wide steps (such as 0 -> 270) as wrapped jumps in the opposite direction.
-        if float(part_lon.min()) < -half or float(part_lon.max()) > half:
-            continue
         raw_diffs = np.diff(part_lon)
         abs_diff = np.abs(raw_diffs)
         jumps = np.flatnonzero(abs_diff > half)
         if not len(jumps):
-            continue
-        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
-        if not len(full_jumps):
-            crossing[start + jumps] = True
             continue
         is_polar = False
         if closed[part_id]:
             deltas = (raw_diffs + half) % full - half
             deltas = np.where(raw_diffs == half, half, deltas)
             is_polar = abs(float(np.sum(deltas))) > half
+        # Already-unwrapped non-polar parts carry explicit sheet offsets; never
+        # reinterpret wide steps (such as 0 -> 270) as wrapped jumps in the
+        # opposite direction. Pole-winding rings (including 0..360° rings) still
+        # mark their seam jumps so polar closure runs.
+        if not is_polar and (
+            float(part_lon.min()) < -half or float(part_lon.max()) > half
+        ):
+            continue
+        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
         crossing[start + jumps] = True
-        if not is_polar:
+        if not is_polar and len(full_jumps):
             crossing[start + full_jumps] = False
     return crossing
 

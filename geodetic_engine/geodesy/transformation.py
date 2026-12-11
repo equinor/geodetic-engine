@@ -614,7 +614,11 @@ class Transformation:
             if not areas:
                 return None
             return all(covers(area) for area in areas)
-        assert x is not None
+        if x is None:
+            raise ValueError(
+                "x must be provided when supplying source coordinates to "
+                "within_area_of_use"
+            )
         columns = _array_columns(self._source, x, y, z)
         return check_columns_within_area(self._applied, self._source, columns)
 

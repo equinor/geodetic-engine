@@ -192,10 +192,9 @@ def columns_to_greenwich_degrees(
         tfm = _same_datum_to_geog(
             proj_2d.to_json(), geog_raw.to_json(), database_identity()
         )
-        res = tfm.transform_arrays(columns[0], columns[1])
-        return _geog_to_greenwich_degrees(
-            res.target_crs, res.columns[0], res.columns[1]
-        )
+        rows = np.column_stack((columns[0], columns[1]))
+        out_cols, _ = tfm._transform_marking_failures(rows, None)
+        return _geog_to_greenwich_degrees(tfm.target_crs, out_cols[0], out_cols[1])
     if raw.is_geocentric:
         if len(columns) < 3:
             return None
@@ -203,10 +202,9 @@ def columns_to_greenwich_degrees(
         if geog_3d is None:
             return None
         tfm = _same_datum_to_geog(raw.to_json(), geog_3d.to_json(), database_identity())
-        res = tfm.transform_arrays(columns[0], columns[1], columns[2])
-        return _geog_to_greenwich_degrees(
-            res.target_crs, res.columns[0], res.columns[1]
-        )
+        rows = np.column_stack((columns[0], columns[1], columns[2]))
+        out_cols, _ = tfm._transform_marking_failures(rows, None)
+        return _geog_to_greenwich_degrees(tfm.target_crs, out_cols[0], out_cols[1])
     return None
 
 
@@ -341,8 +339,68 @@ def extent_predicate(
             )
         return _geographic_extent_predicate(geog, xmin, ymin, xmax, ymax)
 
-    lons, lats = sample_extent_greenwich(crs, (xmin, ymin, xmax, ymax), samples=samples)
-    return lambda area: area.contains(lons, lats)
+    if xmin > xmax:
+        raise ValueError(f"extent xmin ({xmin}) must not exceed xmax ({xmax})")
+    gx = (
+        np.linspace(xmin, xmax, samples, dtype=np.float64)
+        if xmax > xmin
+        else np.array([xmin], dtype=np.float64)
+    )
+    gy = (
+        np.linspace(ymin, ymax, samples, dtype=np.float64)
+        if ymax > ymin
+        else np.array([ymin], dtype=np.float64)
+    )
+    xx, yy = np.meshgrid(gx, gy)
+    xs = np.ascontiguousarray(xx.ravel(), dtype=np.float64)
+    ys = np.ascontiguousarray(yy.ravel(), dtype=np.float64)
+    converted = columns_to_greenwich_degrees(crs, (xs, ys))
+    if converted is None:
+        raise ValueError(
+            f"extent requires a geographic or projected CRS, not {label(crs)}"
+        )
+    lons, lats = converted
+    if not (bool(np.isfinite(lons).all()) and bool(np.isfinite(lats).all())):
+        return lambda _area: False
+
+    # Build continuous longitude intervals across every adjacent row and column
+    # edge of the projected grid so narrow uncovered longitude gaps between
+    # sample points (e.g. AreaOfUse(10, -10, 0, 10) vs. global EPSG:3857) are
+    # never missed.
+    lons_2d = lons.reshape(len(gy), len(gx))
+    e0_parts: list[FloatArray] = []
+    e1_parts: list[FloatArray] = []
+    if len(gx) > 1:
+        e0_parts.append(lons_2d[:, :-1].ravel())
+        e1_parts.append(lons_2d[:, 1:].ravel())
+    if len(gy) > 1:
+        e0_parts.append(lons_2d[:-1, :].ravel())
+        e1_parts.append(lons_2d[1:, :].ravel())
+    if e0_parts:
+        e0 = np.concatenate(e0_parts)
+        e1 = np.concatenate(e1_parts)
+        delta = (e1 - e0 + 180.0) % 360.0 - 180.0
+        edge_start = np.where(delta >= 0.0, e0, e1)
+        edge_span = np.abs(delta)
+    else:
+        edge_start = np.empty(0, dtype=np.float64)
+        edge_span = np.empty(0, dtype=np.float64)
+
+    def _covers_projected(area: AreaOfUse) -> bool:
+        if not area.contains(lons, lats):
+            return False
+        a_span = (
+            area.east - area.west
+            if area.west <= area.east
+            else 360.0 - (area.west - area.east)
+        )
+        if a_span >= 360.0 - 1e-12 or len(edge_start) == 0:
+            return True
+        offsets = (edge_start - area.west) % 360.0
+        offsets = np.where(360.0 - offsets <= 1e-12, 0.0, offsets)
+        return bool(np.all(offsets + edge_span <= a_span + 1e-12))
+
+    return _covers_projected
 
 
 def sample_extent_greenwich(

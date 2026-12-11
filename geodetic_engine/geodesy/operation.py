@@ -491,6 +491,10 @@ class AreaOfUse:
         lon_b, lat_b = np.broadcast_arrays(lon_arr, lat_arr)
         if self.west <= self.east:
             in_lon = (self.west <= lon_b) & (lon_b <= self.east)
+            if self.west == -180.0:
+                in_lon = in_lon | (lon_b == 180.0)
+            if self.east == 180.0:
+                in_lon = in_lon | (lon_b == -180.0)
         else:
             in_lon = ((self.west <= lon_b) & (lon_b <= 180.0)) | (
                 (lon_b >= -180.0) & (lon_b <= self.east)
@@ -527,7 +531,11 @@ class AreaOfUse:
             if not (self.south <= y <= self.north):
                 return False
             if self.west <= self.east:
-                return self.west <= x <= self.east
+                if self.west <= x <= self.east:
+                    return True
+                return (self.west == -180.0 and x == 180.0) or (
+                    self.east == 180.0 and x == -180.0
+                )
             return (self.west <= x <= 180.0) or (-180.0 <= x <= self.east)
         return bool(np.all(self.contains_points(lon, lat)))
 

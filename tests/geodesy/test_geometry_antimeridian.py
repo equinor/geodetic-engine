@@ -511,3 +511,21 @@ def test_cut_antimeridian_backtracking_polar_rings_are_rotation_invariant() -> N
             shapely.Polygon(outer_60_cw, [rot_hole]), mode="unwrap"
         )
         assert ann_unw.is_valid and ann_unw.area == pytest.approx(expected_net)
+
+
+def test_cut_antimeridian_polar_ring_in_0_to_360_range() -> None:
+    """Polar rings parameterized in 0..360° still detect pole winding and close."""
+    ring_0_360 = [
+        (0.0, 70.0),
+        (90.0, 70.0),
+        (180.0, 70.0),
+        (270.0, 70.0),
+        (360.0, 70.0),
+        (0.0, 70.0),
+    ]
+    cap = cut_antimeridian(shapely.Polygon(ring_0_360))
+    assert not cap.is_empty and cap.is_valid
+    assert cap.area == pytest.approx(360.0 * 20.0)
+    assert cap.contains(shapely.Point(0.0, 85.0))
+    assert cap.contains(shapely.Point(179.0, 75.0))
+    assert cap.contains(shapely.Point(-179.0, 75.0))

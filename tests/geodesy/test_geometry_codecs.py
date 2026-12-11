@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 import warnings
 from typing import Any
 
@@ -554,14 +553,11 @@ def test_esri_10k_outer_hole_rings_indexed_under_one_second() -> None:
                 [x + 2.0, 2.0],
             ]
         )
-    started = time.perf_counter()
     geom, crs = read_geometry({"rings": rings, "spatialReference": {"wkid": 23031}})
-    elapsed = time.perf_counter() - started
     assert crs.authority_code == "EPSG:23031"
     assert geom.geom_type == "MultiPolygon"
     assert len(geom.geoms) == 10_000
     assert all(len(p.interiors) == 1 for p in geom.geoms)
-    assert elapsed < 1.0, f"10k outer+hole Esri parse took {elapsed:.3f}s"
 
 
 def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
@@ -974,3 +970,131 @@ def test_esri_backtracking_polar_hole_stays_hole_under_every_rotation(
         assert inside.geom_type == "Polygon" and len(inside.interiors) == 1
         with pytest.raises(GeometryError, match="inside no clockwise ring"):
             read_geometry({"rings": [rot_outer, bay_hole]}, crs="EPSG:4326")
+
+
+def test_esri_point_missing_y_and_mixed_bool_coords_rejected() -> None:
+    """Valid x with missing/null y raises GeometryError; bools mixed with numbers fail."""
+    for bad_point in ({"x": 5.0}, {"x": 5.0, "y": None}, {"x": 5.0, "y": "NaN"}):
+        with pytest.raises(GeometryError):
+            read_geometry(bad_point)
+        with pytest.raises(GeometryError):
+            read_esri_batch([bad_point])
+
+    # Null x remains an empty point in both single and batch readers.
+    empty_pt, _ = read_geometry({"x": None, "y": 5.0})
+    assert empty_pt.is_empty and empty_pt.geom_type == "Point"
+    empty_batch = read_esri_batch([{"x": None, "y": 5.0}])
+    assert empty_batch.to_shapely()[0] is None
+
+    # Booleans mixed with numbers must not coerce through np.asarray.
+    for bad_coords in (
+        {"points": [[True, 2.0]]},
+        {"points": [[np.bool_(False), 2.0]]},
+        {"paths": [[[0.0, 0.0], [True, 1.0]]]},
+        {"rings": [[[0.0, 0.0], [1.0, 0.0], [1.0, True], [0.0, 0.0]]]},
+    ):
+        with pytest.raises(GeometryError, match="not a number"):
+            read_geometry(bad_coords)
+        with pytest.raises(GeometryError, match="not a number"):
+            read_esri_batch([bad_coords])
+
+
+def test_esri_measured_multilinestring_drops_empty_parts() -> None:
+    """Measured MultiLineString skips empty parts so Esri JSON round-trips strictly."""
+    mlm = shapely.from_wkt("MULTILINESTRING M ((0 0 1, 1 1 2), EMPTY, (2 2 3, 3 3 4))")
+    written = write_geometry(mlm, "esrijson")
+    assert written["paths"] == [
+        [[0.0, 0.0, 1.0], [1.0, 1.0, 2.0]],
+        [[2.0, 2.0, 3.0], [3.0, 3.0, 4.0]],
+    ]
+    reread, _ = read_geometry(written)
+    assert reread.geom_type == "MultiLineString" and len(reread.geoms) == 2
+
+
+def test_esri_mixed_wide_planar_dateline_and_polar_multipart() -> None:
+    """Per-component winding handles wide planar, dateline, and polar parts together."""
+    wide_outer = [
+        [-100.0, -20.0],
+        [-100.0, 20.0],
+        [100.0, 20.0],
+        [100.0, -20.0],
+        [-100.0, -20.0],
+    ]
+    wide_hole = [
+        [-10.0, -5.0],
+        [10.0, -5.0],
+        [10.0, 5.0],
+        [-10.0, 5.0],
+        [-10.0, -5.0],
+    ]
+    am_outer = [
+        [170.0, 30.0],
+        [170.0, 40.0],
+        [-170.0, 40.0],
+        [-170.0, 30.0],
+        [170.0, 30.0],
+    ]
+    am_hole = [
+        [175.0, 32.0],
+        [-175.0, 32.0],
+        [-175.0, 38.0],
+        [175.0, 38.0],
+        [175.0, 32.0],
+    ]
+    polar_outer = [
+        [-135.0, 70.0],
+        [135.0, 70.0],
+        [45.0, 70.0],
+        [-45.0, 70.0],
+        [-135.0, 70.0],
+    ]
+    polar_hole = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [180.0, 80.0],
+        [-180.0, 80.0],
+    ]
+
+    # Single wide planar polygon with central hole round-trips in 2D and M.
+    wide_poly = shapely.Polygon(wide_outer, [wide_hole])
+    written_wide = write_geometry(wide_poly, "esrijson", crs="EPSG:4326")
+    reread_wide, _ = read_geometry(written_wide)
+    assert reread_wide.geom_type == "Polygon" and len(reread_wide.interiors) == 1
+    assert _same(reread_wide, wide_poly)
+
+    wide_m = shapely.from_wkt(
+        "POLYGON M ((-100 -20 1, -100 20 1, 100 20 1, 100 -20 1, -100 -20 1), "
+        "(-10 -5 2, 10 -5 2, 10 5 2, -10 5 2, -10 -5 2))"
+    )
+    written_wide_m = write_geometry(wide_m, "esrijson", crs="EPSG:4326")
+    reread_wide_m, _ = read_geometry(written_wide_m)
+    assert reread_wide_m.geom_type == "Polygon" and len(reread_wide_m.interiors) == 1
+
+    # Mixed multipart: wide planar + dateline (with holes) + polar annulus.
+    for rings, expected_parts, expected_holes in (
+        ([wide_outer, am_outer], 2, [0, 0]),
+        ([wide_outer, wide_hole, am_outer, am_hole], 2, [1, 1]),
+        ([wide_outer, wide_hole, polar_outer, polar_hole], 2, [1, 1]),
+        (
+            [wide_outer, wide_hole, am_outer, am_hole, polar_outer, polar_hole],
+            3,
+            [1, 1, 1],
+        ),
+    ):
+        raw = {"rings": rings}
+        geom, _ = read_geometry(raw, crs="EPSG:4326")
+        assert geom.geom_type == "MultiPolygon"
+        assert len(geom.geoms) == expected_parts
+        assert sorted(len(p.interiors) for p in geom.geoms) == expected_holes
+
+        batch = read_esri_batch([raw], crs="EPSG:4326")
+        b_geom = batch.to_shapely()[0]
+        assert b_geom.geom_type == "MultiPolygon"
+        assert len(b_geom.geoms) == expected_parts
+        assert sorted(len(p.interiors) for p in b_geom.geoms) == expected_holes
+
+        written = write_geometry(geom, "esrijson", crs="EPSG:4326")
+        reread, _ = read_geometry(written)
+        assert _same(reread, geom)

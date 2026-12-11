@@ -9,6 +9,7 @@ import pytest
 
 from geodetic_engine.geodesy import (
     AreaOfUse,
+    CoordinateReferenceSystem,
     Transformation,
     available_operations,
 )
@@ -477,3 +478,59 @@ def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> No
             "EPSG:4326",
             extent=(np.bool_(True), 58.0, 3.0, 59.0),  # type: ignore[arg-type]
         )
+
+
+def test_area_of_use_antimeridian_seam_equivalence() -> None:
+    """±180° is equivalent on areas whose west or east boundary lies on the seam."""
+    east_seam = AreaOfUse(170.0, -10.0, 180.0, 10.0, "east seam")
+    assert east_seam.contains(-180.0, 0.0) is True
+    assert east_seam.contains(180.0, 0.0) is True
+    assert east_seam.contains_points(
+        [-180.0, 180.0, 169.0], [0.0, 0.0, 0.0]
+    ).tolist() == [
+        True,
+        True,
+        False,
+    ]
+    west_seam = AreaOfUse(-180.0, -10.0, -170.0, 10.0, "west seam")
+    assert west_seam.contains(180.0, 0.0) is True
+    assert west_seam.contains(-180.0, 0.0) is True
+    assert west_seam.contains_points(
+        [180.0, -180.0, -169.0], [0.0, 0.0, 0.0]
+    ).tolist() == [
+        True,
+        True,
+        False,
+    ]
+    interior = AreaOfUse(170.0, -10.0, 179.0, 10.0, "not on seam")
+    assert interior.contains(-180.0, 0.0) is False
+
+
+def test_projected_extent_detects_narrow_longitude_gap_between_samples() -> None:
+    """Continuous projected grid edges catch uncovered gaps narrower than sample step."""
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    merc = CoordinateReferenceSystem.from_user_input("EPSG:3857")
+    covers = extent_predicate(
+        merc, (-20037508.342789244, -100000.0, 20037508.342789244, 100000.0)
+    )
+    # 0..10°E gap falls strictly between the 22.5° columns of a 17x17 grid.
+    assert covers(AreaOfUse(10.0, -10.0, 0.0, 10.0, "narrow gap")) is False
+    assert covers(AreaOfUse(-180.0, -10.0, 180.0, 10.0, "full band")) is True
+
+
+def test_within_area_of_use_unconvertible_coords_and_missing_x() -> None:
+    """Unconvertible projected/geocentric points return False; missing x raises ValueError."""
+    tfm_proj = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    assert tfm_proj.within_area_of_use(x=[np.nan], y=[6500000.0]) is False
+    assert (
+        tfm_proj.within_area_of_use(x=[450000.0, np.nan], y=[6500000.0, 6500000.0])
+        is False
+    )
+
+    tfm_geoc = Transformation("EPSG:4978", "EPSG:4230", operation="EPSG:1613")
+    assert tfm_geoc.within_area_of_use(x=[np.nan], y=[0.0], z=[0.0]) is False
+
+    tfm_geog = Transformation("EPSG:4230", "EPSG:4326", operation="EPSG:1613")
+    with pytest.raises(ValueError, match="x must be provided"):
+        tfm_geog.within_area_of_use(y=[59.0])
