@@ -1470,7 +1470,29 @@ def _polygon_flip_flags(
         np.any(np.abs(np.diff(shell_xy[:, 0])) >= 360.0 - 1e-9)
     )
     if any(polar_flags) or shell_is_world_band:
-        return [geo_areas2[0] > 0.0, *(a < 0.0 for a in geo_areas2[1:])]
+        shell_flip = bool(geo_areas2[0] > 0.0)
+        hole_flips: list[bool] = []
+        for idx in range(1, len(ring_xys)):
+            if polar_flags[idx]:
+                hole_flips.append(geo_areas2[idx] < 0.0)
+                continue
+            h_xy = ring_xys[idx]
+            h_jump = len(h_xy) >= 2 and bool(
+                np.any(np.abs(np.diff(h_xy[:, 0])) > 180.0)
+            )
+            if not h_jump:
+                hole_flips.append(bool(planar_areas2[idx] < 0.0))
+            elif shell_is_world_band and planar_areas2[0] > 0.0:
+                # OGC-oriented (CCW) world-band shell with a wide planar hole:
+                # flip the planar-CW hole to Esri planar-CCW alongside the shell.
+                hole_flips.append(bool(planar_areas2[idx] < 0.0))
+            elif planar_areas2[idx] > 0.0 or geo_areas2[idx] > 0.0:
+                # Preserve whichever CCW interpretation (wide planar hole such as
+                # [-150..150] or dateline hole such as [175..-175]) the hole has.
+                hole_flips.append(False)
+            else:
+                hole_flips.append(True)
+        return [shell_flip, *hole_flips]
 
     if len(ring_xys) > 1:
         shell_poly = shapely.Polygon(shell_xy)
@@ -1894,9 +1916,17 @@ class EsriBatch:
                         intervals, float(sx[0]), float(sx[0]), period, eps
                     )
                 continue
-            deltas = (raw_dx + half) % period - half
-            deltas = np.where(raw_dx == half, half, deltas)
-            is_polar = abs(float(np.sum(deltas))) > half
+            s_min = float(sx.min())
+            s_max = float(sx.max())
+            abs_dx = np.abs(raw_dx)
+            if s_min < -half or s_max > half:
+                unw_deltas = np.where(abs_dx >= period - eps, 0.0, raw_dx)
+                is_polar = abs(float(np.sum(unw_deltas))) > half
+                deltas = unw_deltas
+            else:
+                deltas = (raw_dx + half) % period - half
+                deltas = np.where(raw_dx == half, half, deltas)
+                is_polar = abs(float(np.sum(deltas))) > half
             if is_polar:
                 full_circle = True
                 # A polar annulus (with a pole-winding hole) excludes the pole.
@@ -1906,9 +1936,13 @@ class EsriBatch:
                         int(ring_offsets[h_idx]) : int(ring_offsets[h_idx + 1])
                     ]
                     if len(h_xy) >= 2:
-                        h_dx = np.diff(h_xy[:, 0])
-                        h_deltas = (h_dx + half) % period - half
-                        h_deltas = np.where(h_dx == half, half, h_deltas)
+                        h_x = h_xy[:, 0]
+                        h_dx = np.diff(h_x)
+                        if float(h_x.min()) < -half or float(h_x.max()) > half:
+                            h_deltas = np.where(np.abs(h_dx) >= period - eps, 0.0, h_dx)
+                        else:
+                            h_deltas = (h_dx + half) % period - half
+                            h_deltas = np.where(h_dx == half, half, h_deltas)
                         if abs(float(np.sum(h_deltas))) > half:
                             has_polar_hole = True
                             break
@@ -1921,9 +1955,7 @@ class EsriBatch:
 
             if full_circle:
                 continue
-            s_min = float(sx.min())
-            s_max = float(sx.max())
-            max_abs_dx = float(np.abs(raw_dx).max())
+            max_abs_dx = float(abs_dx.max())
             if s_min < -half or s_max > half or max_abs_dx <= half:
                 full_circle = _add_circular_span(intervals, s_min, s_max, period, eps)
                 continue

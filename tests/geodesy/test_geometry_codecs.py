@@ -1444,6 +1444,26 @@ def test_esri_world_shell_hole_island_and_batch_edge_cases() -> None:
     assert batch_geom.geom_type == "MultiPolygon" and len(batch_geom.geoms) == 2
     assert sorted(len(p.interiors) for p in batch_geom.geoms) == [0, 1]
 
+    # Write/read round-trip preserves the 300° planar hole and the separate island.
+    written_world = write_geometry(geom, "esrijson", crs="EPSG:4326")
+    reread_world, _ = read_geometry(written_world)
+    assert reread_world.geom_type == "MultiPolygon" and len(reread_world.geoms) == 2
+    assert sorted(len(p.interiors) for p in reread_world.geoms) == [0, 1]
+    assert _same(reread_world, geom)
+    batch_reread = read_esri_batch([written_world]).to_shapely()[0]
+    assert batch_reread.geom_type == "MultiPolygon" and len(batch_reread.geoms) == 2
+    assert sorted(len(p.interiors) for p in batch_reread.geoms) == [0, 1]
+
+    # OGC-oriented (CCW) Shapely world box minus wide 300° planar hole also exports
+    # with CW shell and CCW planar hole so rereading keeps the exact footprint.
+    ogc_world = shapely.box(-180.0, -80.0, 180.0, 80.0).difference(
+        shapely.box(-150.0, -60.0, 150.0, 60.0)
+    )
+    ogc_written = write_geometry(ogc_world, "esrijson", crs="EPSG:4326")
+    ogc_reread, _ = read_geometry(ogc_written)
+    assert ogc_reread.geom_type == "Polygon" and len(ogc_reread.interiors) == 1
+    assert bool(shapely.equals(ogc_reread, ogc_world))
+
     # Editing EsriBatch.coordinates updates within_area_of_use live (excluding M).
     pts_m = read_esri_batch(
         [{"x": 450000.0, "y": 6500000.0, "m": 999.0}], crs="EPSG:23031"

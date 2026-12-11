@@ -156,20 +156,26 @@ def direct_crossings(
         jumps = np.flatnonzero(abs_diff > half)
         if not len(jumps):
             continue
+        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
+        already_unwrapped = (
+            float(part_lon.min()) < -half or float(part_lon.max()) > half
+        )
+        if already_unwrapped:
+            # Already-unwrapped parts carry explicit sheet offsets: never
+            # reinterpret wide segments (such as 0 -> 270 in an unwrapped
+            # triangle) as wrapped jumps in the opposite direction. Only
+            # full-turn seam returns (such as 360 -> 0 in a 0..360° polar ring)
+            # wrap as zero-delta seam steps.
+            if closed[part_id] and len(full_jumps):
+                unwrapped_deltas = np.where(abs_diff >= full_thresh, 0.0, raw_diffs)
+                if abs(float(np.sum(unwrapped_deltas))) > half:
+                    crossing[start + full_jumps] = True
+            continue
         is_polar = False
         if closed[part_id]:
             deltas = (raw_diffs + half) % full - half
             deltas = np.where(raw_diffs == half, half, deltas)
             is_polar = abs(float(np.sum(deltas))) > half
-        # Already-unwrapped non-polar parts carry explicit sheet offsets; never
-        # reinterpret wide steps (such as 0 -> 270) as wrapped jumps in the
-        # opposite direction. Pole-winding rings (including 0..360° rings) still
-        # mark their seam jumps so polar closure runs.
-        if not is_polar and (
-            float(part_lon.min()) < -half or float(part_lon.max()) > half
-        ):
-            continue
-        full_jumps = jumps[abs_diff[jumps] >= full_thresh]
         crossing[start + jumps] = True
         if not is_polar and len(full_jumps):
             crossing[start + full_jumps] = False

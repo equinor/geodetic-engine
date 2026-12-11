@@ -530,6 +530,26 @@ def test_cut_antimeridian_polar_ring_in_0_to_360_range() -> None:
     assert cap.contains(shapely.Point(179.0, 75.0))
     assert cap.contains(shapely.Point(-179.0, 75.0))
 
+    # Cyclic rotation of 0..360° polar ring (seam off closing edge) also closes.
+    rotated_0_360 = [
+        (90.0, 70.0),
+        (180.0, 70.0),
+        (270.0, 70.0),
+        (360.0, 70.0),
+        (0.0, 70.0),
+        (90.0, 70.0),
+    ]
+    cap_rot = cut_antimeridian(shapely.Polygon(rotated_0_360))
+    assert cap_rot.is_valid and cap_rot.area == pytest.approx(360.0 * 20.0)
+
+    # Explicit already-unwrapped triangle [(0, 0), (270, 0), (135, 10), (0, 0)]
+    # must NOT be classified as polar; cutting preserves its 1350 deg^2 area.
+    unw_tri = shapely.Polygon([(0.0, 0.0), (270.0, 0.0), (135.0, 10.0), (0.0, 0.0)])
+    for mode in ("split", "unwrap"):
+        tri_cut = cut_antimeridian(unw_tri, mode=mode)
+        assert tri_cut.is_valid and tri_cut.area == pytest.approx(1350.0)
+        assert not tri_cut.contains(shapely.Point(0.0, 85.0))
+
 
 def test_cut_antimeridian_polar_cap_with_antimeridian_crossing_hole() -> None:
     """Non-polar holes straddling ±180° subtract cleanly from simple & backtracking polar caps."""
