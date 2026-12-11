@@ -279,7 +279,7 @@ class WellTrajectory:
             :meth:`~geodetic_engine.geodesy.ArrayTransformationResult.to_numpy`
             gives them as one row per point.
         """
-        source = self.crs.crs.to_2d()
+        source: Any = self.crs if self.crs.dimension == 2 else self.crs.crs.to_2d()
         transformation = Transformation(source, target, operation=operation)
         columns = [self.x, self.y]
         if heights:

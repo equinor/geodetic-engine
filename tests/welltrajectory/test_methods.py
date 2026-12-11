@@ -271,7 +271,7 @@ def test_the_azimuthal_projection_is_not_looked_for_in_the_database(
         return to_authority(crs, *args, **options)
 
     monkeypatch.setattr(CRS, "to_authority", recorded)
-    # A wellhead no other test places, so that its projection is made here.
+    azimuthal_equidistant._resolved.cache_clear()
     trajectory = compute_trajectory(
         Survey([0, 1000], [0, 30], [0, 0]), (512345.0, 6612345.0), UTM31N, north="TN"
     )
@@ -280,16 +280,19 @@ def test_the_azimuthal_projection_is_not_looked_for_in_the_database(
     assert trajectory.local_crs.name not in identified
 
 
-def test_the_azimuthal_projection_names_no_ensemble_member_without_its_id() -> None:
+@pytest.mark.parametrize("crs", [UTM31N, "EPSG:25832"])
+def test_the_azimuthal_projection_names_no_ensemble_member_without_its_id(
+    crs: str,
+) -> None:
     """PROJ searches the database by name for each member of a datum ensemble
     that states no id, every time it reads the projection: see
-    docs/workarounds.md. Where PROJ reads the datum as no ensemble, there is
-    no member to state one."""
-    frame = LocalFrame.at(UTM31N, *ON_CENTRAL_MERIDIAN, 0.0)
+    docs/workarounds.md."""
+    frame = LocalFrame.at(crs, *ON_CENTRAL_MERIDIAN, 0.0)
 
     stated = json.loads(azimuthal_equidistant.local_crs(frame).srs)["base_crs"]
 
     members = stated.get("datum_ensemble", {}).get("members", [])
+    assert members
     assert all("id" in member for member in members)
 
 
