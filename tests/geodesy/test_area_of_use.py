@@ -404,7 +404,7 @@ def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> No
         is True
     )
 
-    # 0..360° longitudes (181° == -179°) are normalized for Fiji's EPSG:15876 area.
+    # 0..360° longitudes (181° == -179°, 355..359° == -5..-1°) normalize cleanly.
     fiji_ops = available_operations(
         "EPSG:4720",
         "EPSG:4326",
@@ -412,9 +412,25 @@ def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> No
         extent=(181.0, -18.0, 181.5, -17.0),
     )
     assert "EPSG:15876" in _codes(fiji_ops)
+    fiji_straddle = available_operations(
+        "EPSG:4720",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(179.0, -20.0, 181.0, -16.0),
+    )
+    assert "EPSG:15876" in _codes(fiji_straddle)
+    ed50_360 = available_operations(
+        "EPSG:4230",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(355.0, 56.0, 359.0, 62.0),
+    )
+    assert "EPSG:1311" in _codes(ed50_360)
     fiji_tfm = Transformation("EPSG:4720", "EPSG:4326", operation="EPSG:15876")
     assert fiji_tfm.within_area_of_use([181.0], [-18.0]) is True
     assert fiji_tfm.within_area_of_use(extent=(181.0, -18.0, 181.5, -17.0)) is True
+    # Tiny float-rounding undershoot at area.west does not wrap offset to ~360°.
+    assert extent_predicate(wgs84, (10.0 - 1e-14, -1.0, 20.0, 1.0))(gap_area) is True
 
     # 3D projected CRSs demote to 2D for horizontal extent and coverage checks.
     ed50_utm31_3d = pyproj.CRS.from_epsg(23031).to_3d()

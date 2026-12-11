@@ -299,6 +299,8 @@ def _geographic_extent_predicate(
         ):
             return area.west <= w_greenwich and e_greenwich <= area.east
         offset = (w_greenwich - area.west) % 360.0
+        if 360.0 - offset <= 1e-12:
+            offset = 0.0
         return offset + b_span <= a_span + 1e-12
 
     return _covers

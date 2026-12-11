@@ -25,6 +25,7 @@ a document that crosses the antimeridian.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -305,6 +306,89 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
     return pieces
 
 
+def _polar_is_ccw(unwrapped: FloatArray, pole: float) -> bool:
+    """Exact winding of a once-winding unwrapped polar ring (rotation-invariant)."""
+    winding = float(unwrapped[-1, 0] - unwrapped[0, 0])
+    pole_lat = pole if float(unwrapped[:-1, 1].mean()) >= 0.0 else -pole
+    return (winding > 0.0) == (pole_lat > 0.0)
+
+
+def clip_polar_ring(
+    unwrapped: FloatArray,
+    x_lo: float,
+    x_hi: float,
+    pole: float,
+    *,
+    full: float,
+) -> shapely.Geometry:
+    """Clip a pole-winding unwrapped ring to ``[x_lo, x_hi]`` through ``±pole``.
+
+    Tiles the open period from its global ``(min_x, pole-closest y)`` vertex to
+    its global ``(max_x, pole-closest y)`` vertex so the vertical closing edges
+    to ``±pole`` lie at the curve's x-extremes and never cross backtracking
+    lobes or bays. Produces identical valid geometry for every cyclic starting
+    vertex rotation and winding direction.
+    """
+    import shapely
+
+    span = float(unwrapped[-1, 0] - unwrapped[0, 0])
+    ordered = unwrapped[::-1] if span < 0.0 else unwrapped
+    open_pts = ordered[:-1]
+    if len(open_pts) < 2:
+        return shapely.Polygon()
+    pole_lat = pole if float(open_pts[:, 1].mean()) >= 0.0 else -pole
+    window = shapely.box(x_lo, -2.0 * pole, x_hi, 2.0 * pole)
+
+    # Multi-winding ring fallback (unusual; once-winding is |span| == full).
+    if abs(abs(span) - full) > 1e-6 * full:
+        right_top = ordered[-1].copy()
+        right_top[1] = pole_lat
+        left_top = ordered[0].copy()
+        left_top[1] = pole_lat
+        closed = np.vstack([ordered, right_top, left_top, ordered[0]])
+        return _overlay(shapely.intersection, shapely.Polygon(closed), window)
+
+    y_sign = 1.0 if pole_lat >= 0.0 else -1.0
+    xs = open_pts[:, 0]
+    ys_pole = open_pts[:, 1] * y_sign
+    min_x = float(xs.min())
+    min_candidates = np.flatnonzero(xs == min_x)
+    i_min = int(min_candidates[int(np.argmax(ys_pole[min_candidates]))])
+    if i_min > 0:
+        prefix = open_pts[:i_min].copy()
+        prefix[:, 0] += full
+        period = np.vstack([open_pts[i_min:], prefix])
+    else:
+        period = open_pts.copy()
+
+    p_xs = period[:, 0]
+    p_ys_pole = period[:, 1] * y_sign
+    max_x = float(p_xs.max())
+    max_candidates = np.flatnonzero(p_xs == max_x)
+    i_max = int(max_candidates[int(np.argmax(p_ys_pole[max_candidates]))])
+
+    p_min = float(period[0, 0])
+    p_max = float(period[i_max, 0])
+    k_lo = math.floor((x_lo - p_max) / full)
+    k_hi = math.ceil((x_hi - p_min) / full)
+    chunks: list[FloatArray] = []
+    for k in range(k_lo, k_hi + 1):
+        shifted = period.copy()
+        shifted[:, 0] += full * k
+        chunks.append(shifted)
+    tail = period[: i_max + 1].copy()
+    tail[:, 0] += full * (k_hi + 1)
+    chunks.append(tail)
+    tiled = np.vstack(chunks)
+
+    right_top = tiled[-1].copy()
+    right_top[1] = pole_lat
+    left_top = tiled[0].copy()
+    left_top[1] = pole_lat
+    closed = np.vstack([tiled, right_top, left_top, tiled[0]])
+    return _overlay(shapely.intersection, shapely.Polygon(closed), window)
+
+
 def _cut_polygon(
     rings: list[Line], mode: Antimeridian, half: float, pole: float
 ) -> shapely.Geometry:
@@ -313,25 +397,41 @@ def _cut_polygon(
 
     full = 2 * half
     shell_rows, shell_turns = rings[0]
-    unwrapped = _ring(shell_rows, shell_turns, 0, full, pole)
-    ccw = bool(shapely.is_ccw(shapely.LinearRing(unwrapped[:, :2])))
+    shell_polar = int(shell_turns[-1] - shell_turns[0]) != 0
+    if shell_polar:
+        shell_unw = _unwrapped(shell_rows, shell_turns, half)
+        ccw = _polar_is_ccw(shell_unw, pole)
+    else:
+        unwrapped = _ring(shell_rows, shell_turns, 0, full, pole)
+        ccw = bool(shapely.is_ccw(shapely.LinearRing(unwrapped[:, :2])))
     if mode == "unwrap":
-        shell = shapely.Polygon(unwrapped)
-        s_low, s_high = float(unwrapped[:, 0].min()), float(unwrapped[:, 0].max())
+        if shell_polar:
+            s_low = float(shell_unw[:, 0].min())
+            s_high = s_low + full
+            shell_geom: shapely.Geometry = clip_polar_ring(
+                shell_unw, s_low, s_high, pole, full=full
+            )
+        else:
+            shell_geom = shapely.Polygon(unwrapped)
+            s_low, s_high = float(unwrapped[:, 0].min()), float(unwrapped[:, 0].max())
         holes: list[shapely.Geometry] = []
         for rows, turned in rings[1:]:
-            h_base = _ring(rows, turned, 0, full, pole)
-            h_low, h_high = float(h_base[:, 0].min()), float(h_base[:, 0].max())
-            lo = int(np.floor((s_low - h_high) / full))
-            hi = int(np.ceil((s_high - h_low) / full))
-            for shift in range(lo, hi + 1):
-                if shift == 0:
-                    holes.append(shapely.Polygon(h_base))
-                else:
-                    holes.append(
-                        shapely.Polygon(_ring(rows, turned + shift, 0, full, pole))
-                    )
-        area = _difference(shell, holes)
+            if int(turned[-1] - turned[0]) != 0:
+                hole_unw = _unwrapped(rows, turned, half)
+                holes.append(clip_polar_ring(hole_unw, s_low, s_high, pole, full=full))
+            else:
+                h_base = _ring(rows, turned, 0, full, pole)
+                h_low, h_high = float(h_base[:, 0].min()), float(h_base[:, 0].max())
+                lo = int(np.floor((s_low - h_high) / full))
+                hi = int(np.ceil((s_high - h_low) / full))
+                for shift in range(lo, hi + 1):
+                    if shift == 0:
+                        holes.append(shapely.Polygon(h_base))
+                    else:
+                        holes.append(
+                            shapely.Polygon(_ring(rows, turned + shift, 0, full, pole))
+                        )
+        area = _difference(shell_geom, holes)
     else:
         window = shapely.box(-half, -2 * pole, half, 2 * pole)
         shell_in_window = _ring_in_window(shell_rows, shell_turns, half, pole, window)
@@ -368,6 +468,23 @@ def _ring_in_window(
     import shapely
 
     full = 2 * half
+    if int(turned[-1] - turned[0]) != 0:
+        clipped = clip_polar_ring(
+            _unwrapped(rows, turned, half), -half, half, pole, full=full
+        )
+        polar_pieces = [
+            part
+            for part in shapely.get_parts(clipped)
+            if isinstance(part, shapely.Polygon) and not part.is_empty
+        ]
+        if not polar_pieces:
+            return None
+        return (
+            polar_pieces[0]
+            if len(polar_pieces) == 1
+            else shapely.MultiPolygon(polar_pieces)
+        )
+
     base = _ring(rows, turned, 0, full, pole)
     low, high = float(base[:, 0].min()), float(base[:, 0].max())
     sheets = range(

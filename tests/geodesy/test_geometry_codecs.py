@@ -894,3 +894,83 @@ def test_esri_geographic_write_and_reread_round_trip() -> None:
         reread, crs = read_geometry(written)
         assert crs.authority_code == "EPSG:4326"
         assert _same(reread, geom)
+
+
+@pytest.mark.parametrize(
+    "hole_open",
+    [
+        # Backtracks across 180° (touches seam at 70°N and crosses at 80°N).
+        [
+            [0.0, 70.0],
+            [90.0, 70.0],
+            [180.0, 70.0],
+            [90.0, 75.0],
+            [180.0, 80.0],
+            [-90.0, 80.0],
+        ],
+        # Backtracks strictly across ±180° into two clipped pieces.
+        [
+            [0.0, 70.0],
+            [120.0, 70.0],
+            [-160.0, 70.0],
+            [150.0, 75.0],
+            [-160.0, 80.0],
+            [-90.0, 80.0],
+        ],
+    ],
+)
+def test_esri_backtracking_polar_hole_stays_hole_under_every_rotation(
+    hole_open: list[list[float]],
+) -> None:
+    """Backtracking polar holes clip periodically into [-180, 180] without overhangs."""
+    outer_60_cw = [
+        [0.0, 60.0],
+        [-90.0, 60.0],
+        [-180.0, 60.0],
+        [90.0, 60.0],
+        [0.0, 60.0],
+    ]
+    for start in range(len(hole_open)):
+        rotated = [*hole_open[start:], *hole_open[:start], hole_open[start]]
+        geom, _ = read_geometry({"rings": [outer_60_cw, rotated]}, crs="EPSG:4326")
+        assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+        batch = read_esri_batch([{"rings": [outer_60_cw, rotated]}], crs="EPSG:4326")
+        b_geom = batch.to_shapely()[0]
+        assert b_geom.geom_type == "Polygon" and len(b_geom.interiors) == 1
+        written = write_geometry(geom, "esrijson", crs="EPSG:4326")
+        reread, _ = read_geometry(written)
+        assert _same(reread, geom)
+
+    # Backtracking polar outer cap with a hole inside its clipped lobe vs. outside bay.
+    outer_bt_open = [
+        [0.0, 60.0],
+        [-90.0, 60.0],
+        [-160.0, 80.0],
+        [150.0, 75.0],
+        [-160.0, 70.0],
+        [120.0, 60.0],
+    ]
+    lobe_hole = [
+        [168.0, 71.5],
+        [172.0, 71.5],
+        [172.0, 72.5],
+        [168.0, 72.5],
+        [168.0, 71.5],
+    ]
+    bay_hole = [
+        [-175.0, 71.0],
+        [-165.0, 71.0],
+        [-165.0, 73.0],
+        [-175.0, 73.0],
+        [-175.0, 71.0],
+    ]
+    for start in range(len(outer_bt_open)):
+        rot_outer = [
+            *outer_bt_open[start:],
+            *outer_bt_open[:start],
+            outer_bt_open[start],
+        ]
+        inside, _ = read_geometry({"rings": [rot_outer, lobe_hole]}, crs="EPSG:4326")
+        assert inside.geom_type == "Polygon" and len(inside.interiors) == 1
+        with pytest.raises(GeometryError, match="inside no clockwise ring"):
+            read_geometry({"rings": [rot_outer, bay_hole]}, crs="EPSG:4326")

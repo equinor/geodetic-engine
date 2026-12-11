@@ -29,6 +29,7 @@ from numpy.typing import NDArray
 from shapely.errors import GEOSException
 
 from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
+from geodetic_engine.geodesy._antimeridian import clip_polar_ring
 from geodetic_engine.geodesy._crs_tools import (
     compound,
     integer_code,
@@ -586,13 +587,15 @@ def _prepare_geographic_rings(
 
 
 def _unwrap_ring(ring: FloatArray) -> tuple[FloatArray, bool]:
-    """Unwrap one closed geographic-degree ring; close pole-winding rings via ±90°.
+    """Unwrap one closed geographic-degree ring; flag pole-winding rings.
 
     Distinguishes pole-winding rings from planar full-world bands using
     rotation-invariant longitude winding (sum of wrapped edge deltas): a
     pole-winding ring accumulates ``±360°`` regardless of which vertex it
     starts on, while a planar world band accumulates ``0°`` and carries
-    ``±360°`` edges.
+    ``±360°`` edges. Pole-winding rings are returned unwrapped (with their
+    ``±360°`` closing span intact) for periodic GEOS clipping via
+    :func:`~geodetic_engine.geodesy._antimeridian.clip_polar_ring`.
     """
     raw_diffs = np.diff(ring[:, 0])
     deltas = (raw_diffs + 180.0) % 360.0 - 180.0
@@ -602,14 +605,7 @@ def _unwrap_ring(ring: FloatArray) -> tuple[FloatArray, bool]:
         unwrapped = ring.copy()
         np.cumsum(deltas, out=unwrapped[1:, 0])
         unwrapped[1:, 0] += ring[0, 0]
-        aligned = _align_polar_to_180(unwrapped)
-        pole_lat = 90.0 if float(aligned[:, 1].mean()) >= 0.0 else -90.0
-        closed = np.empty((len(aligned) + 3, 2), dtype=np.float64)
-        closed[: len(aligned)] = aligned
-        closed[-3] = (aligned[-1, 0], pole_lat)
-        closed[-2] = (aligned[0, 0], pole_lat)
-        closed[-1] = aligned[0]
-        return closed, True
+        return unwrapped, True
     if np.any(np.abs(raw_diffs) >= 360.0 - 1e-9):
         return ring, False
     unwrapped = ring.copy()
@@ -619,55 +615,11 @@ def _unwrap_ring(ring: FloatArray) -> tuple[FloatArray, bool]:
     return unwrapped, False
 
 
-def _align_polar_to_180(pts: FloatArray) -> FloatArray:
-    """Re-cut an unwrapped ``±360°`` pole-winding ring at ``[-180, 180]``."""
-    decreasing = bool(pts[-1, 0] < pts[0, 0])
-    ordered = pts[::-1].copy() if decreasing else pts.copy()
-    x0 = float(ordered[0, 0])
-    span = float(ordered[-1, 0] - x0)
-    shift = math.floor((-180.0 - x0) / 360.0) * 360.0
-    ordered[:, 0] += shift
-
-    if abs(float(ordered[0, 0]) - (-180.0)) <= 1e-9:
-        aligned = ordered.copy()
-        aligned[0, 0] = -180.0
-        aligned[-1, 0] = -180.0 + span
-    elif abs(float(ordered[-1, 0]) - (-180.0)) <= 1e-9:
-        aligned = np.empty_like(ordered)
-        aligned[0] = (-180.0, ordered[-1, 1])
-        aligned[1:-1, 0] = ordered[1:-1, 0] + 360.0
-        aligned[1:-1, 1] = ordered[1:-1, 1]
-        aligned[-1] = (-180.0 + span, ordered[-1, 1])
-    else:
-        cut_idx: int | None = None
-        y_cut = float(ordered[0, 1])
-        for i in range(len(ordered) - 1):
-            x_a, y_a = float(ordered[i, 0]), float(ordered[i, 1])
-            x_b, y_b = float(ordered[i + 1, 0]), float(ordered[i + 1, 1])
-            if x_a <= -180.0 <= x_b or x_b <= -180.0 <= x_a:
-                cut_idx = i
-                if x_b == x_a:
-                    y_cut = y_a
-                else:
-                    y_cut = y_a + ((-180.0 - x_a) / (x_b - x_a)) * (y_b - y_a)
-                break
-        if cut_idx is None:
-            aligned = ordered
-        else:
-            out: list[tuple[float, float]] = [(-180.0, y_cut)]
-            for row in ordered[cut_idx + 1 :]:
-                point = (float(row[0]), float(row[1]))
-                if point != out[-1]:
-                    out.append(point)
-            for row in ordered[1 : cut_idx + 1]:
-                point = (float(row[0]) + 360.0, float(row[1]))
-                if point != out[-1]:
-                    out.append(point)
-            end_pt = (-180.0 + span, y_cut)
-            if end_pt != out[-1]:
-                out.append(end_pt)
-            aligned = np.array(out, dtype=np.float64)
-    return aligned[::-1].copy() if decreasing else aligned
+def _polar_ring_is_ccw(unwrapped: FloatArray) -> bool:
+    """Exact rotation-invariant winding sign of an unwrapped polar ring."""
+    winding = float(unwrapped[-1, 0] - unwrapped[0, 0])
+    pole_lat = 90.0 if float(unwrapped[:-1, 1].mean()) >= 0.0 else -90.0
+    return (winding > 0.0) == (pole_lat > 0.0)
 
 
 def _ring_jump_flags(xy: FloatArray, offsets: OffsetArray) -> NDArray[np.bool_]:
@@ -838,7 +790,32 @@ def _try_pair_rings(
 ) -> tuple[list[tuple[int, list[int]]], int | None, int]:
     """Pair holes with outers, returning groups and unenclosed ring info."""
     ring_count = len(work_offsets) - 1
-    areas2 = _signed_areas2(work_xy, work_offsets)
+    has_polar = bool(polar_flags.any())
+    prebuilt_polys: ObjectArray | None = None
+
+    if not has_polar:
+        areas2 = _signed_areas2(work_xy, work_offsets)
+    else:
+        # Clip polar rings periodically into [-180, 180] via GEOS so even
+        # backtracking polar lobes/bays stay valid, non-overhanging, and
+        # invariant to starting-vertex rotations.
+        prebuilt_polys = np.empty(ring_count, dtype=object)
+        areas2 = np.empty(ring_count, dtype=np.float64)
+        for idx in range(ring_count):
+            s, e = int(work_offsets[idx]), int(work_offsets[idx + 1])
+            ring_xy = work_xy[s:e]
+            if polar_flags[idx]:
+                clipped = clip_polar_ring(ring_xy, -180.0, 180.0, 90.0, full=360.0)
+                prebuilt_polys[idx] = clipped
+                sign = 2.0 if _polar_ring_is_ccw(ring_xy) else -2.0
+                areas2[idx] = sign * float(shapely.area(clipped))
+            else:
+                prebuilt_polys[idx] = shapely.Polygon(ring_xy)
+                areas2[idx] = float(
+                    _signed_areas2(
+                        ring_xy, np.array([0, len(ring_xy)], dtype=np.int64)
+                    )[0]
+                )
 
     if strict:
         is_outer = areas2 <= 0.0
@@ -862,10 +839,14 @@ def _try_pair_rings(
     if len(outer_idx) == 0:
         return [], orig_indices[int(hole_idx[0])], len(hole_idx)
 
-    all_polys = shapely.from_ragged_array(
-        shapely.GeometryType.POLYGON,
-        work_xy,
-        (work_offsets, np.arange(ring_count + 1, dtype=np.int64)),
+    all_polys = (
+        prebuilt_polys
+        if prebuilt_polys is not None
+        else shapely.from_ragged_array(
+            shapely.GeometryType.POLYGON,
+            work_xy,
+            (work_offsets, np.arange(ring_count + 1, dtype=np.int64)),
+        )
     )
     outer_polys = all_polys[outer_idx]
     hole_polys = all_polys[hole_idx]
@@ -1232,8 +1213,21 @@ def _ring_winding_areas2(
     if not geographic_degrees:
         return _signed_areas2(xy, ring_offsets)
     offsets64 = np.asarray(ring_offsets, dtype=np.int64)
-    work_xy, work_offsets, _ = _prepare_geographic_rings(xy, offsets64)
-    return _signed_areas2(work_xy, work_offsets)
+    work_xy, work_offsets, polar_flags = _prepare_geographic_rings(xy, offsets64)
+    if not polar_flags.any():
+        return _signed_areas2(work_xy, work_offsets)
+    ring_count = len(work_offsets) - 1
+    areas2 = np.empty(ring_count, dtype=np.float64)
+    for idx in range(ring_count):
+        s, e = int(work_offsets[idx]), int(work_offsets[idx + 1])
+        ring_xy = work_xy[s:e]
+        if polar_flags[idx]:
+            areas2[idx] = 1.0 if _polar_ring_is_ccw(ring_xy) else -1.0
+        else:
+            areas2[idx] = float(
+                _signed_areas2(ring_xy, np.array([0, len(ring_xy)], dtype=np.int64))[0]
+            )
+    return areas2
 
 
 def _polygon_rings_out(

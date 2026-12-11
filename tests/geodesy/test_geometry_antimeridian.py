@@ -443,3 +443,71 @@ def test_cut_antimeridian_polar_rotations_unwrapped_seam_srid_and_points() -> No
     gc_cut = cut_antimeridian(gc, mode="split")
     assert gc_cut.geoms[0].coords[0] == (-170.0, 5.0)
     assert gc_cut.geoms[1].geom_type == "MultiLineString"
+
+
+def test_cut_antimeridian_backtracking_polar_rings_are_rotation_invariant() -> None:
+    """Backtracking polar caps and holes clip identically under every cyclic rotation."""
+    straddling = [
+        (0.0, 70.0),
+        (120.0, 70.0),
+        (-160.0, 70.0),
+        (150.0, 75.0),
+        (-160.0, 80.0),
+        (-90.0, 80.0),
+    ]
+    touching = [
+        (0.0, 70.0),
+        (90.0, 70.0),
+        (180.0, 70.0),
+        (90.0, 75.0),
+        (180.0, 80.0),
+        (-90.0, 80.0),
+    ]
+    outer_bt = [
+        (0.0, 60.0),
+        (-90.0, 60.0),
+        (-160.0, 80.0),
+        (150.0, 75.0),
+        (-160.0, 70.0),
+        (120.0, 60.0),
+    ]
+    south_bt = [(x, -y) for x, y in straddling]
+
+    for verts, expected_area in (
+        (touching, 5400.0),
+        (straddling, 5800.0),
+        (outer_bt, 9450.0),
+        (south_bt, 5800.0),
+    ):
+        ref_split = None
+        for start in range(len(verts)):
+            rot = [*verts[start:], *verts[:start], verts[start]]
+            poly = shapely.Polygon(rot)
+            split = cut_antimeridian(poly, mode="split")
+            assert split.is_valid and split.area == pytest.approx(expected_area)
+            if ref_split is None:
+                ref_split = split
+            else:
+                assert shapely.equals(split, ref_split)
+            unwrapped = cut_antimeridian(poly, mode="unwrap")
+            assert unwrapped.is_valid and unwrapped.area == pytest.approx(expected_area)
+
+    # Polar annulus with a backtracking hole gives exact net area under every rotation.
+    outer_60_cw = [
+        (0.0, 60.0),
+        (-90.0, 60.0),
+        (-180.0, 60.0),
+        (90.0, 60.0),
+        (0.0, 60.0),
+    ]
+    expected_net = 360.0 * 30.0 - 5800.0
+    for start in range(len(straddling)):
+        rot_hole = [*straddling[start:], *straddling[:start], straddling[start]]
+        ann_split = cut_antimeridian(shapely.Polygon(outer_60_cw, [rot_hole]))
+        assert ann_split.is_valid and ann_split.area == pytest.approx(expected_net)
+        assert ann_split.contains(shapely.Point(0.0, 65.0))
+        assert not ann_split.contains(shapely.Point(0.0, 85.0))
+        ann_unw = cut_antimeridian(
+            shapely.Polygon(outer_60_cw, [rot_hole]), mode="unwrap"
+        )
+        assert ann_unw.is_valid and ann_unw.area == pytest.approx(expected_net)
