@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 
 import numpy as np
@@ -534,3 +535,91 @@ def test_within_area_of_use_unconvertible_coords_and_missing_x() -> None:
     tfm_geog = Transformation("EPSG:4230", "EPSG:4326", operation="EPSG:1613")
     with pytest.raises(ValueError, match="x must be provided"):
         tfm_geog.within_area_of_use(y=[59.0])
+
+
+def test_geographic_extent_exact_inclusive_boundary_and_lat_north_lon_west() -> None:
+    """Inclusive AreaOfUse bounds are not rejected by modulo drift; (N, W) axes work."""
+    from geodetic_engine.geodesy._extent import (
+        columns_to_greenwich_degrees,
+        extent_predicate,
+    )
+
+    # Exact AreaOfUse(1.37, 56.08, 10.81, 62.01) must match without 10.81 drift.
+    north_sea = AreaOfUse(1.37, 56.08, 10.81, 62.01, "North Sea")
+    ed50 = CoordinateReferenceSystem.from_user_input("EPSG:4230")
+    assert extent_predicate(ed50, (1.37, 56.08, 10.81, 62.01))(north_sea) is True
+    ops = available_operations(
+        "EPSG:4230",
+        "EPSG:4326",
+        allow_ballpark=False,
+        extent=(1.37, 56.08, 10.81, 62.01),
+    )
+    assert "EPSG:1613" in _codes(ops)
+
+    # Latitude-north, longitude-west geographic CRS (value_axis_order == (0, 1)).
+    nw_projjson = {
+        "type": "GeographicCRS",
+        "name": "WGS 84 (Lat N, Lon W)",
+        "datum": {
+            "type": "GeodeticReferenceFrame",
+            "name": "World Geodetic System 1984",
+            "ellipsoid": {
+                "name": "WGS 84",
+                "semi_major_axis": 6378137,
+                "inverse_flattening": 298.257223563,
+            },
+        },
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [
+                {
+                    "name": "Geodetic latitude",
+                    "abbreviation": "Lat",
+                    "direction": "north",
+                    "unit": "degree",
+                },
+                {
+                    "name": "Geodetic longitude",
+                    "abbreviation": "Lon",
+                    "direction": "west",
+                    "unit": "degree",
+                },
+            ],
+        },
+    }
+    nw_crs = CoordinateReferenceSystem.from_user_input(json.dumps(nw_projjson))
+    converted = columns_to_greenwich_degrees(
+        nw_crs,
+        (np.array([50.0], dtype=np.float64), np.array([5.0], dtype=np.float64)),
+    )
+    assert converted is not None
+    assert converted[0].tolist() == pytest.approx([-5.0])
+    assert converted[1].tolist() == pytest.approx([50.0])
+
+    # Extent (lat_min=49, lon_w_min=4, lat_max=51, lon_w_max=6) -> [-6°E..-4°E, 49..51°N].
+    covers_nw = extent_predicate(nw_crs, (49.0, 4.0, 51.0, 6.0))
+    assert covers_nw(AreaOfUse(-7.0, 48.0, -3.0, 52.0, "UK west")) is True
+    assert covers_nw(AreaOfUse(3.0, 48.0, 7.0, 52.0, "wrong hemisphere")) is False
+
+
+def test_projected_extent_catches_subgrid_latitude_peak_between_columns() -> None:
+    """Boundary extremum refinement catches EPSG:23031 central-meridian latitude bulge."""
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    utm31 = CoordinateReferenceSystem.from_user_input("EPSG:23031")
+    north_sea = AreaOfUse(1.37, 56.08, 10.81, 62.01, "North Sea")
+    # At x=500000, y=6875460.527 reaches ~62.01001°N > 62.01°N between coarse columns.
+    bulging = (430000.0, 6874460.527, 560000.0, 6875460.527)
+    assert extent_predicate(utm31, bulging)(north_sea) is False
+    ops_out = available_operations(
+        "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=bulging
+    )
+    assert "EPSG:1613" not in _codes(ops_out)
+
+    # Shifting 10 m south keeps even the x=500000 peak strictly inside <= 62.01°N.
+    inside = (430000.0, 6874450.0, 560000.0, 6875450.0)
+    assert extent_predicate(utm31, inside)(north_sea) is True
+    ops_in = available_operations(
+        "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=inside
+    )
+    assert "EPSG:1613" in _codes(ops_in)

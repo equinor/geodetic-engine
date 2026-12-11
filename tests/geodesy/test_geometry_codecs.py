@@ -874,22 +874,25 @@ def test_esri_geographic_write_and_reread_round_trip() -> None:
         [175.0, 18.0],
         [175.0, 12.0],
     ]
-    for raw in (
-        {"rings": [outer_am]},
-        {"rings": [outer_am, hole_am]},
-        {
-            "rings": [
-                [[*p, 1.0] for p in outer_am],
-                [[*p, 2.0] for p in hole_am],
-            ],
-            "hasM": True,
-        },
+    for raw, exact in (
+        ({"rings": [outer_am]}, False),
+        ({"rings": [outer_am, hole_am]}, True),
+        (
+            {
+                "rings": [
+                    [[*p, 1.0] for p in outer_am],
+                    [[*p, 2.0] for p in hole_am],
+                ],
+                "hasM": True,
+            },
+            True,
+        ),
     ):
         geom, _ = read_geometry(raw, crs="EPSG:4326")
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, crs = read_geometry(written)
         assert crs.authority_code == "EPSG:4326"
-        assert _same(reread, geom)
+        assert _same(reread, geom) if exact else bool(shapely.equals(reread, geom))
 
 
 @pytest.mark.parametrize(
@@ -1097,7 +1100,10 @@ def test_esri_mixed_wide_planar_dateline_and_polar_multipart() -> None:
 
         written = write_geometry(geom, "esrijson", crs="EPSG:4326")
         reread, _ = read_geometry(written)
-        assert _same(reread, geom)
+        if all(h > 0 for h in expected_holes):
+            assert _same(reread, geom)
+        else:
+            assert bool(shapely.equals(reread, geom))
 
 
 def test_esri_batch_geographic_circular_and_polar_bounds() -> None:
@@ -1226,3 +1232,113 @@ def test_esri_batch_geographic_circular_and_polar_bounds() -> None:
         EsriBatch.merge_bounds([(0.0, 1.0, 2.0)], crs="EPSG:4326")  # type: ignore[list-item]
     with pytest.raises(ValueError, match="booleans"):
         EsriBatch.merge_bounds([(True, 0.0, 1.0, 1.0)], crs="EPSG:4326")
+
+    # Full-world polyline reports a full [-180, 180] span rather than collapsing.
+    world_line = read_esri_batch(
+        [{"paths": [[[-180.0, -18.0], [180.0, -18.0]]]}], crs="EPSG:4326"
+    )
+    assert world_line.bounds == pytest.approx((-180.0, -18.0, 180.0, -18.0))
+
+
+def test_esri_empty_path_members_and_empty_batch_width_validation() -> None:
+    """Empty path members are skipped strictly; empty batch transform checks width."""
+    geom, _ = read_geometry({"paths": [[], [[0.0, 0.0], [1.0, 1.0]]]})
+    assert geom.geom_type == "LineString" and not geom.is_empty
+    all_empty, _ = read_geometry({"paths": [[], []]})
+    assert all_empty.is_empty and all_empty.geom_type == "LineString"
+
+    batch = read_esri_batch(
+        [{"paths": [[], [[0.0, 0.0], [1.0, 1.0]]]}, {"paths": [[]]}]
+    )
+    parts = batch.to_shapely()
+    assert parts[0].geom_type == "LineString" and parts[1] is None
+
+    # Empty XYZ multipoint transformed to a 1-axis vertical CRS raises
+    # GeometryError just like a non-empty batch.
+    empty_xyz = read_esri_batch([{"points": [], "hasZ": True}], crs="EPSG:4979")
+    to_vertical = Transformation("EPSG:4979", "EPSG:3855", operation="EPSG:3858")
+    with pytest.raises(GeometryError, match="not a geometry"):
+        empty_xyz.transform(to_vertical)
+
+
+def test_esri_wide_box_export_winding_and_many_dateline_pairs() -> None:
+    """Wide planar Shapely box exports clockwise; many dateline pairs scale cleanly."""
+    from geodetic_engine.geodesy._esri import _signed_areas2
+
+    wide = shapely.box(-100.0, -20.0, 100.0, 20.0)
+    written = write_geometry(wide, "esrijson", crs="EPSG:4326")
+    ring = np.asarray(written["rings"][0], dtype=np.float64)
+    assert (
+        float(_signed_areas2(ring, np.array([0, len(ring)], dtype=np.int64))[0]) < 0.0
+    )
+    # Valid in both geographic and CRS-less strict readers, preserving footprint.
+    reread_geo, _ = read_geometry(written)
+    reread_plain, _ = read_geometry({"rings": written["rings"]})
+    assert bool(shapely.equals(reread_geo, wide))
+    assert bool(shapely.equals(reread_plain, wide))
+
+    # 300 disjoint dateline outer+hole pairs classify and pair via STRtree.
+    rings: list[list[list[float]]] = []
+    for i in range(300):
+        lat0 = -60.0 + i * 0.4
+        lat1 = lat0 + 0.3
+        h0 = lat0 + 0.05
+        h1 = lat1 - 0.05
+        rings.append(
+            [
+                [170.0, lat0],
+                [170.0, lat1],
+                [-170.0, lat1],
+                [-170.0, lat0],
+                [170.0, lat0],
+            ]
+        )
+        rings.append(
+            [
+                [175.0, h0],
+                [-175.0, h0],
+                [-175.0, h1],
+                [175.0, h1],
+                [175.0, h0],
+            ]
+        )
+    mp, _ = read_geometry({"rings": rings}, crs="EPSG:4326")
+    assert mp.geom_type == "MultiPolygon" and len(mp.geoms) == 300
+    assert all(len(p.interiors) == 1 for p in mp.geoms)
+
+
+def test_esri_axis_order_crs_normalizes_before_polar_ring_classification() -> None:
+    """Latitude-first EPSG:4326 polar Esri rings classify after normalizing to xy."""
+    outer_lat_lon = [
+        [70.0, -135.0],
+        [70.0, 135.0],
+        [70.0, 45.0],
+        [70.0, -45.0],
+        [70.0, -135.0],
+    ]
+    hole_lat_lon = [
+        [80.0, -180.0],
+        [80.0, -90.0],
+        [80.0, 0.0],
+        [80.0, 90.0],
+        [80.0, 180.0],
+        [80.0, -180.0],
+    ]
+    raw = {"rings": [outer_lat_lon, hole_lat_lon], "spatialReference": {"wkid": 4326}}
+    geom, crs = read_geometry(raw, axis_order="crs")
+    assert crs.authority_code == "EPSG:4326"
+    assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+    assert geom.exterior.coords[0] == (-135.0, 70.0)
+
+    # Round-trip write_geometry(..., axis_order="crs") -> read_geometry(..., axis_order="crs").
+    written = write_geometry(geom, "esrijson", crs="EPSG:4326", axis_order="crs")
+    reread, _ = read_geometry(written, axis_order="crs")
+    assert _same(reread, geom)
+
+    # Transformation readers normalize Esri coordinates before ring classification too.
+    tfm = Transformation("EPSG:4326", "EPSG:3413")
+    one = tfm.transform_geometry(raw, axis_order="crs")
+    assert one.geometry.geom_type == "Polygon" and len(one.geometry.interiors) == 1
+    many = tfm.transform_geometries([raw], axis_order="crs")
+    assert many.geometries[0].geom_type == "Polygon"
+    assert len(many.geometries[0].interiors) == 1

@@ -241,15 +241,20 @@ def read_geometry(
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("esri_rings", esri_rings, ESRI_RINGS)
     given = None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
-    geometry, stated = _read(
-        value, format, _Srids(srid_authority), crs=given, esri_rings=esri_rings
+    geometry, stated, already_xy = _read(
+        value,
+        format,
+        _Srids(srid_authority),
+        crs=given,
+        esri_rings=esri_rings,
+        axis_order=axis_order,
     )
     if stated is not None and given is not None and not same_crs(stated, given):
         raise GeometryError(
             f"the geometry states {label(stated)}, not crs, {label(given)}"
         )
     known = stated if stated is not None else given
-    if axis_order == "crs" and geometry is not None:
+    if axis_order == "crs" and geometry is not None and not already_xy:
         geometry = _permute(_objects([geometry]), _require_crs(known), True)[0]
     return geometry, known
 
@@ -787,8 +792,12 @@ def _transform(
         items: list[object] = [values]
     else:
         items, container, stated_all = _items(values)
-    geometries, stated = _read_all(
-        items, srid_authority, crs=source, esri_rings=esri_rings
+    geometries, stated, already_xy = _read_all(
+        items,
+        srid_authority,
+        crs=source,
+        esri_rings=esri_rings,
+        axis_order=axis_order,
     )
     _require_source(stated, source)
     if stated_all is not None and not same_crs(stated_all, source):
@@ -797,7 +806,9 @@ def _transform(
             f"is from {label(source)}"
         )
     if axis_order == "crs":
-        geometries = _permute(geometries, source, True)
+        need_perm = np.flatnonzero(~already_xy)
+        if len(need_perm):
+            geometries[need_perm] = _permute(geometries[need_perm], source, True)
     if densify is not None:
         geometries = _densify(geometries, densify, segments, source)
     moved, provenance = _apply(transformation, geometries, coordinate_epoch)
@@ -875,7 +886,8 @@ def _read_all(
     *,
     crs: CoordinateReferenceSystem | None = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None]]:
+    axis_order: AxisOrder = "xy",
+) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None], NDArray[np.bool_]]:
     """Read a batch, each encoding in one Shapely call.
 
     A batch that fails is read again item by item, which names the first item
@@ -883,7 +895,9 @@ def _read_all(
     """
     srids = _Srids(srid_authority)
     try:
-        batch = _read_batch(items, srids, crs=crs, esri_rings=esri_rings)
+        batch = _read_batch(
+            items, srids, crs=crs, esri_rings=esri_rings, axis_order=axis_order
+        )
     except Exception:
         # Whatever failed, the item-by-item read below raises it, named.
         batch = None
@@ -891,16 +905,23 @@ def _read_all(
         return batch
     geometries: list[shapely.Geometry | None] = []
     stated: list[CoordinateReferenceSystem | None] = []
+    already_xy = np.zeros(len(items), dtype=np.bool_)
     for index, item in enumerate(items):
         try:
-            geometry, item_crs = _read(
-                item, None, srids, crs=crs, esri_rings=esri_rings
+            geometry, item_crs, item_xy = _read(
+                item,
+                None,
+                srids,
+                crs=crs,
+                esri_rings=esri_rings,
+                axis_order=axis_order,
             )
         except (GeometryError, TypeError) as error:
             raise type(error)(f"geometry {index}: {error}") from error
         geometries.append(geometry)
         stated.append(item_crs)
-    return _objects(geometries), stated
+        already_xy[index] = item_xy
+    return _objects(geometries), stated, already_xy
 
 
 def _read_batch(
@@ -909,12 +930,14 @@ def _read_batch(
     *,
     crs: CoordinateReferenceSystem | None = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None]]:
+    axis_order: AxisOrder = "xy",
+) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None], NDArray[np.bool_]]:
     """:func:`_read_all` for a batch: one Shapely call per encoding."""
     count = len(items)
     geometries = np.empty(count, dtype=object)
     # The SRID each item states, by its encoding or its geometry; 0 for none.
     srid = np.zeros(count, dtype=np.int64)
+    already_xy = np.zeros(count, dtype=np.bool_)
     from_geometry: list[int] = []
     wkb_at: list[int] = []
     wkb: list[bytes | str] = []
@@ -939,8 +962,12 @@ def _read_batch(
                 wkt_at.append(index)
                 wkt.append(match.group(2))
             elif text.startswith("{"):
-                geometries[index], stated[index] = _detect(
-                    item, srids, crs=crs, esri_rings=esri_rings
+                geometries[index], stated[index], already_xy[index] = _detect(
+                    item,
+                    srids,
+                    crs=crs,
+                    esri_rings=esri_rings,
+                    axis_order=axis_order,
                 )
             elif _HEX.match(text) and not len(text) % 2:
                 wkb_at.append(index)
@@ -949,8 +976,12 @@ def _read_batch(
                 wkt_at.append(index)
                 wkt.append(text)
         else:
-            geometries[index], stated[index] = _detect(
-                item, srids, crs=crs, esri_rings=esri_rings
+            geometries[index], stated[index], already_xy[index] = _detect(
+                item,
+                srids,
+                crs=crs,
+                esri_rings=esri_rings,
+                axis_order=axis_order,
             )
     if wkb:
         geometries[wkb_at] = shapely.from_wkb(np.array(wkb, dtype=object))
@@ -961,7 +992,7 @@ def _read_batch(
         srid[from_geometry] = shapely.get_srid(geometries[from_geometry])
     for index in np.flatnonzero(srid).tolist():
         stated[index] = srids(int(srid[index]))
-    return _objects(list(geometries)), stated
+    return _objects(list(geometries)), stated, already_xy
 
 
 def _require_source(
@@ -1581,6 +1612,20 @@ def _encode(
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("byte_order", byte_order, tuple(_BYTE_ORDERS))
     geometries = _round(geometries, decimals, grid_size, validate)
+    if format == "esrijson":
+        resolved_crs = _require_crs(crs) if axis_order == "crs" else crs
+        reference = None if resolved_crs is None else esri_reference(resolved_crs)
+        geo_deg = is_geographic_degrees(resolved_crs)
+        return [
+            to_esri(
+                geometry,
+                reference,
+                geographic_degrees=geo_deg,
+                crs=resolved_crs,
+                axis_order=axis_order,
+            )
+            for geometry in geometries
+        ]
     if axis_order == "crs":
         geometries = _permute(geometries, _require_crs(crs), False)
     order = _BYTE_ORDERS[byte_order]
@@ -1613,14 +1658,7 @@ def _encode(
                 include_srid=True,
             )
         )
-    if format == "geojson":
-        return [geojson_object(geometry) for geometry in geometries]
-    reference = None if crs is None else esri_reference(crs)
-    geo_deg = is_geographic_degrees(crs)
-    return [
-        to_esri(geometry, reference, geographic_degrees=geo_deg)
-        for geometry in geometries
-    ]
+    return [geojson_object(geometry) for geometry in geometries]
 
 
 def _wkt(geometries: ObjectArray) -> list[str | None]:
@@ -1706,12 +1744,15 @@ def _read(
     *,
     crs: CoordinateReferenceSystem | None = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
-    """A geometry and the CRS it states, read from ``value``."""
+    axis_order: AxisOrder = "xy",
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
+    """A geometry, the CRS it states, and whether ``axis_order`` was already applied."""
     if value is None:
-        return None, None
+        return None, None, False
     if format is None:
-        return _detect(value, srids, crs=crs, esri_rings=esri_rings)
+        return _detect(
+            value, srids, crs=crs, esri_rings=esri_rings, axis_order=axis_order
+        )
     _require_choice("format", format, FORMATS)
     if format in ("wkt", "ewkt"):
         text = _text(value, format)
@@ -1722,25 +1763,29 @@ def _read(
                     "the text starts with an SRID, which makes it EWKT; read "
                     "it with format='ewkt'"
                 )
-            return _from_ewkt(match, srids)
+            geom, stated = _from_ewkt(match, srids)
+            return geom, stated, False
         if format == "ewkt":
             raise GeometryError("EWKT starts with SRID=<code>;")
-        return _from_wkt(text), None
+        return _from_wkt(text), None, False
     if format in ("wkb", "ewkb"):
         if not isinstance(value, bytes | bytearray | memoryview):
             raise TypeError(f"{format} is bytes, not {type(value).__name__}")
-        return _from_wkb(bytes(value), srids)
+        geom, stated = _from_wkb(bytes(value), srids)
+        return geom, stated, False
     if format in ("wkb_hex", "ewkb_hex"):
         text = _text(value, format)
         if not _HEX.match(text) or len(text) % 2:
             raise GeometryError(f"{format} is an even number of hex digits")
-        return _from_wkb(text, srids)
+        geom, stated = _from_wkb(text, srids)
+        return geom, stated, False
     data = _json(value) if isinstance(value, str | bytes | bytearray) else value
     if not isinstance(data, Mapping):
         raise TypeError(f"{format} is a JSON object, not {type(data).__name__}")
     if format == "geojson":
-        return _from_geojson(data), None
-    return from_esri(data, crs=crs, rings=esri_rings)
+        return _from_geojson(data), None, False
+    geom, stated = from_esri(data, crs=crs, rings=esri_rings, axis_order=axis_order)
+    return geom, stated, axis_order == "crs"
 
 
 def _detect(
@@ -1749,25 +1794,31 @@ def _detect(
     *,
     crs: CoordinateReferenceSystem | None = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
+    axis_order: AxisOrder = "xy",
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
     if isinstance(value, shapely.Geometry):
-        return value, srids(int(shapely.get_srid(value)))
+        return value, srids(int(shapely.get_srid(value))), False
     if isinstance(value, bytes | bytearray | memoryview):
-        return _from_wkb(bytes(value), srids)
+        geom, stated = _from_wkb(bytes(value), srids)
+        return geom, stated, False
     if isinstance(value, str):
         text = value.strip()
         if (match := _EWKT.match(text)) is not None:
-            return _from_ewkt(match, srids)
+            geom, stated = _from_ewkt(match, srids)
+            return geom, stated, False
         if text.startswith("{"):
-            return _from_json(_json(text), crs=crs, esri_rings=esri_rings)
+            return _from_json(
+                _json(text), crs=crs, esri_rings=esri_rings, axis_order=axis_order
+            )
         if _HEX.match(text) and not len(text) % 2:
-            return _from_wkb(text, srids)
-        return _from_wkt(text), None
+            geom, stated = _from_wkb(text, srids)
+            return geom, stated, False
+        return _from_wkt(text), None, False
     if isinstance(value, Mapping):
-        return _from_json(value, crs=crs, esri_rings=esri_rings)
+        return _from_json(value, crs=crs, esri_rings=esri_rings, axis_order=axis_order)
     interface = getattr(value, "__geo_interface__", None)
     if isinstance(interface, Mapping):
-        return _from_geojson(interface), None
+        return _from_geojson(interface), None, False
     raise TypeError(
         "a geometry is WKT, WKB, GeoJSON, Esri JSON, a Shapely geometry or "
         f"has a __geo_interface__, not {type(value).__name__}"
@@ -1779,11 +1830,13 @@ def _from_json(
     *,
     crs: CoordinateReferenceSystem | None = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
+    axis_order: AxisOrder = "xy",
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
     if "type" in data:
-        return _from_geojson(data), None
+        return _from_geojson(data), None, False
     if any(key in data for key in _ESRI_KEYS):
-        return from_esri(data, crs=crs, rings=esri_rings)
+        geom, stated = from_esri(data, crs=crs, rings=esri_rings, axis_order=axis_order)
+        return geom, stated, axis_order == "crs"
     raise GeometryError(
         "a JSON geometry is a GeoJSON geometry object, with a type, or an Esri "
         "JSON geometry, with x, points, paths or rings"

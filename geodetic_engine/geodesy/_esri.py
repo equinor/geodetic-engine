@@ -31,6 +31,7 @@ from shapely.errors import GEOSException
 from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
 from geodetic_engine.geodesy._antimeridian import clip_polar_ring
 from geodetic_engine.geodesy._crs_tools import (
+    axis_permutation,
     compound,
     integer_code,
     label,
@@ -168,23 +169,61 @@ def esri_reference(crs: CoordinateReferenceSystem) -> dict[str, Any]:
     return {"wkt": text}
 
 
+def _coord_permutation(
+    crs: CoordinateReferenceSystem | None,
+    *,
+    has_z: bool,
+    has_m: bool,
+    to_values: bool,
+) -> list[int] | None:
+    """Column permutation between declared CRS order and ``xy`` value order."""
+    if crs is None:
+        raise ValueError("axis_order='crs' needs the CRS whose declared order it is")
+    spatial = 3 if has_z else 2
+    columns = axis_permutation(crs, spatial, to_values=to_values)
+    if has_m:
+        columns = [*columns, spatial]
+    if columns == list(range(len(columns))):
+        return None
+    return columns
+
+
 def from_esri(
     data: Mapping[str, Any],
     *,
     crs: CoordinateReferenceSystem | None = None,
     rings: EsriRings = "strict",
+    axis_order: Literal["xy", "crs"] = "xy",
 ) -> tuple[shapely.Geometry, CoordinateReferenceSystem | None]:
     """Parse one Esri JSON geometry directly into a Shapely geometry."""
     stated = spatial_reference(data.get("spatialReference"))
+    effective_crs = stated if stated is not None else crs
     if "curvePaths" in data or "curveRings" in data:
         raise GeometryError("curved geometries are not supported")
     if "x" in data:
-        return _esri_point(data), stated
+        has_z = data.get("z") is not None
+        has_m = data.get("m") is not None
+        perm = (
+            _coord_permutation(effective_crs, has_z=has_z, has_m=has_m, to_values=True)
+            if axis_order == "crs"
+            else None
+        )
+        return _esri_point(data, perm=perm), stated
     has_z = bool(data.get("hasZ"))
     has_m = bool(data.get("hasM"))
     width = 2 + has_z + has_m
+    perm = (
+        _coord_permutation(effective_crs, has_z=has_z, has_m=has_m, to_values=True)
+        if axis_order == "crs"
+        else None
+    )
     if "points" in data:
-        return _esri_multipoint(data["points"], width, has_z=has_z, has_m=has_m), stated
+        return (
+            _esri_multipoint(
+                data["points"], width, has_z=has_z, has_m=has_m, perm=perm
+            ),
+            stated,
+        )
     if "paths" in data:
         return (
             _esri_polyline(
@@ -193,11 +232,11 @@ def from_esri(
                 has_z=has_z,
                 has_m=has_m,
                 strict=rings == "strict",
+                perm=perm,
             ),
             stated,
         )
     if "rings" in data:
-        effective_crs = stated if stated is not None else crs
         return (
             _esri_polygon(
                 data["rings"],
@@ -206,6 +245,7 @@ def from_esri(
                 has_m=has_m,
                 geographic_degrees=is_geographic_degrees(effective_crs),
                 strict=rings == "strict",
+                perm=perm,
             ),
             stated,
         )
@@ -213,6 +253,8 @@ def from_esri(
         xmin, ymin, xmax, ymax = (
             _number(data.get(key)) for key in ("xmin", "ymin", "xmax", "ymax")
         )
+        if perm is not None and perm[:2] == [1, 0]:
+            xmin, ymin, xmax, ymax = ymin, xmin, ymax, xmax
         return shapely.box(xmin, ymin, xmax, ymax), stated
     raise GeometryError("an Esri JSON geometry has x, points, paths or rings")
 
@@ -233,22 +275,25 @@ def _empty_geometry(kind: int, *, has_z: bool, has_m: bool) -> shapely.Geometry:
     )
 
 
-def _esri_point(data: Mapping[str, Any]) -> shapely.Geometry:
+def _esri_point(
+    data: Mapping[str, Any], *, perm: list[int] | None = None
+) -> shapely.Geometry:
     has_z = data.get("z") is not None
     has_m = data.get("m") is not None
     x = data.get("x")
     if _is_empty_coord(x):
         return _empty_geometry(_WKB_POINT, has_z=has_z, has_m=has_m)
-    vx = _number(x)
-    vy = _number(data.get("y"))
-    if not has_m:
-        if has_z:
-            return shapely.Point(vx, vy, _number(data["z"]))
-        return shapely.Point(vx, vy)
-    values = [vx, vy]
+    values = [_number(x), _number(data.get("y"))]
     if has_z:
         values.append(_number(data["z"]))
-    values.append(_number(data["m"]))
+    if has_m:
+        values.append(_number(data["m"]))
+    if perm is not None:
+        values = [values[idx] for idx in perm]
+    if not has_m:
+        if has_z:
+            return shapely.Point(values[0], values[1], values[2])
+        return shapely.Point(values[0], values[1])
     arr = np.array(values, dtype=np.float64)
     return cast(
         "shapely.Geometry",
@@ -257,12 +302,19 @@ def _esri_point(data: Mapping[str, Any]) -> shapely.Geometry:
 
 
 def _esri_multipoint(
-    raw: object, width: int, *, has_z: bool, has_m: bool
+    raw: object,
+    width: int,
+    *,
+    has_z: bool,
+    has_m: bool,
+    perm: list[int] | None = None,
 ) -> shapely.Geometry:
     items = _array(raw)
     if not items:
         return _empty_geometry(_WKB_MULTI_POINT, has_z=has_z, has_m=has_m)
     coords = _coords_2d(items, width)
+    if perm is not None:
+        coords = np.ascontiguousarray(coords[:, perm])
     if not has_m:
         offsets = (np.array([0, len(coords)], dtype=np.int64),)
         return cast(
@@ -284,8 +336,9 @@ def _esri_polyline(
     has_z: bool,
     has_m: bool,
     strict: bool,
+    perm: list[int] | None = None,
 ) -> shapely.Geometry:
-    coords, offsets = _parse_paths(raw, width, strict=strict)
+    coords, offsets = _parse_paths(raw, width, strict=strict, perm=perm)
     count = len(offsets) - 1
     if count == 0:
         return _empty_geometry(_WKB_LINE_STRING, has_z=has_z, has_m=has_m)
@@ -311,7 +364,11 @@ def _esri_polyline(
 
 
 def _parse_paths(
-    raw: object, width: int, *, strict: bool
+    raw: object,
+    width: int,
+    *,
+    strict: bool,
+    perm: list[int] | None = None,
 ) -> tuple[FloatArray, OffsetArray]:
     raw_paths = _array(raw)
     if not raw_paths:
@@ -322,14 +379,7 @@ def _parse_paths(
         pts = _array(path)
         n = len(pts)
         if n == 0:
-            if strict and len(raw_paths) == 1:
-                return (
-                    np.empty((0, width), dtype=np.float64),
-                    np.zeros(1, dtype=np.int64),
-                )
-            if not strict:
-                continue
-            raise GeometryError("not a valid path: empty path inside MultiLineString")
+            continue
         if n < 2:
             if not strict:
                 continue
@@ -340,6 +390,8 @@ def _parse_paths(
         return np.empty((0, width), dtype=np.float64), np.zeros(1, dtype=np.int64)
     flat = [pt for path in kept for pt in path]
     coords = _coords_2d(flat, width)
+    if perm is not None:
+        coords = np.ascontiguousarray(coords[:, perm])
     offsets = np.empty(len(lengths) + 1, dtype=np.int64)
     offsets[0] = 0
     np.cumsum(np.asarray(lengths, dtype=np.int64), out=offsets[1:])
@@ -354,12 +406,14 @@ def _esri_polygon(
     has_m: bool,
     geographic_degrees: bool,
     strict: bool,
+    perm: list[int] | None = None,
 ) -> shapely.Geometry:
     coords, ring_offsets, poly_offsets = _parse_polygon_rings(
         raw,
         width,
         geographic_degrees=geographic_degrees,
         strict=strict,
+        perm=perm,
     )
     poly_count = len(poly_offsets) - 1
     if poly_count == 0:
@@ -406,6 +460,7 @@ def _parse_polygon_rings(
     *,
     geographic_degrees: bool,
     strict: bool,
+    perm: list[int] | None = None,
 ) -> tuple[FloatArray, OffsetArray, OffsetArray]:
     """Parse Esri rings into grouped ``(coords, ring_offsets, poly_offsets)``.
 
@@ -441,6 +496,8 @@ def _parse_polygon_rings(
 
     flat = [pt for ring in kept_rings for pt in ring]
     orig_coords = _coords_2d(flat, width)
+    if perm is not None:
+        orig_coords = np.ascontiguousarray(orig_coords[:, perm])
     orig_lengths = np.asarray(lengths, dtype=np.int64)
     orig_offsets = np.empty(len(lengths) + 1, dtype=np.int64)
     orig_offsets[0] = 0
@@ -633,38 +690,87 @@ def _ring_jump_flags(xy: FloatArray, offsets: OffsetArray) -> NDArray[np.bool_]:
     return np.maximum.reduceat(diffs, offsets[:-1]) > 180.0
 
 
-def _ring_is_enclosed(
-    candidate: shapely.Geometry,
-    candidate_area: float,
-    outers: list[tuple[int, shapely.Geometry, float, bool]],
+def _find_enclosed_by_tree(
+    cand_ids: list[int],
+    cand_polys: ObjectArray,
+    cand_areas: FloatArray,
+    outer_ids: NDArray[np.intp],
+    outer_polys: ObjectArray,
+    outer_areas: FloatArray,
     *,
-    skip_index: int,
-    allow_shifts: bool,
-) -> bool:
-    """Whether ``candidate`` lies inside any outer ring in ``outers``."""
-    if not outers:
-        return False
-    shifts = (0.0, 360.0, -360.0) if allow_shifts else (0.0,)
-    c_min_x, _, c_max_x, _ = shapely.bounds(candidate)
-    overhang = float(c_min_x) < -180.0 or float(c_max_x) > 180.0
-    wrapped: shapely.Geometry | None = None
-    for o_idx, o_poly, o_area, o_world_span in outers:
-        if o_idx == skip_index or o_area <= candidate_area:
-            continue
-        for shift in shifts:
-            q = (
-                candidate
-                if shift == 0.0
-                else _shift_x(np.array([candidate], dtype=object), shift)[0]
-            )
-            if _safe_covers(o_poly, q):
-                return True
-        if allow_shifts and overhang and o_world_span:
-            if wrapped is None:
-                wrapped = _wrap_polygon_to_world(candidate)
-            if wrapped is not None and _safe_covers(o_poly, wrapped):
-                return True
-    return False
+    outer_world_span: NDArray[np.bool_] | None = None,
+    allow_shifts: bool = False,
+) -> set[int]:
+    """Return candidate ring IDs enclosed by a strictly larger outer in O(N log N)."""
+    if not cand_ids or len(outer_ids) == 0:
+        return set()
+    enclosed: set[int] = set()
+    tree = shapely.STRtree(outer_polys)
+
+    def _query(
+        queries: ObjectArray,
+        query_pos: list[int],
+        target_tree: shapely.STRtree,
+        target_ids: NDArray[np.intp],
+        target_polys: ObjectArray,
+        target_areas: FloatArray,
+    ) -> None:
+        if len(queries) == 0:
+            return
+        q_idx, o_idx = target_tree.query(queries)
+        for q_i, o_i in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
+            pos = query_pos[q_i]
+            cid = cand_ids[pos]
+            if cid in enclosed:
+                continue
+            oid = int(target_ids[o_i])
+            if oid == cid or float(target_areas[o_i]) <= float(cand_areas[pos]):
+                continue
+            if _safe_covers(target_polys[o_i], queries[q_i]):
+                enclosed.add(cid)
+
+    all_pos = list(range(len(cand_ids)))
+    _query(cand_polys, all_pos, tree, outer_ids, outer_polys, outer_areas)
+
+    if allow_shifts:
+        for shift in (360.0, -360.0):
+            rem = [pos for pos in all_pos if cand_ids[pos] not in enclosed]
+            if not rem:
+                break
+            shifted = _shift_x(cand_polys[rem], shift)
+            _query(shifted, rem, tree, outer_ids, outer_polys, outer_areas)
+
+        if outer_world_span is not None and bool(outer_world_span.any()):
+            rem = [pos for pos in all_pos if cand_ids[pos] not in enclosed]
+            if rem:
+                rem_bounds = shapely.bounds(cand_polys[rem])
+                wrapped_polys: list[shapely.Geometry] = []
+                wrapped_pos: list[int] = []
+                for local_i, pos in enumerate(rem):
+                    if (
+                        float(rem_bounds[local_i, 0]) < -180.0
+                        or float(rem_bounds[local_i, 2]) > 180.0
+                    ):
+                        wrapped = _wrap_polygon_to_world(cand_polys[pos])
+                        if wrapped is not None:
+                            wrapped_polys.append(wrapped)
+                            wrapped_pos.append(pos)
+                if wrapped_polys:
+                    ws_idx = np.flatnonzero(outer_world_span)
+                    ws_ids = outer_ids[ws_idx]
+                    ws_polys = outer_polys[ws_idx]
+                    ws_areas = outer_areas[ws_idx]
+                    ws_tree = shapely.STRtree(ws_polys)
+                    _query(
+                        np.array(wrapped_polys, dtype=object),
+                        wrapped_pos,
+                        ws_tree,
+                        ws_ids,
+                        ws_polys,
+                        ws_areas,
+                    )
+
+    return enclosed
 
 
 def _pair_feature_rings(
@@ -766,48 +872,59 @@ def _pair_feature_rings(
     ]
 
     # Step 1: Unwrap planar-CCW jumping rings unless enclosed by a planar-CW outer.
-    planar_outers: list[tuple[int, shapely.Geometry, float, bool]] = [
-        (idx, work_polys[idx], abs(float(work_areas2[idx])), False)
-        for idx in range(ring_count)
-        if not polar_flags[idx] and work_areas2[idx] < 0.0
+    step1_cands = [
+        idx
+        for idx in jumping_nonpolar
+        if planar_areas2[idx] > 0.0 and geo_areas2[idx] < 0.0
     ]
-    for idx in jumping_nonpolar:
-        if planar_areas2[idx] <= 0.0:
-            continue
-        if geo_areas2[idx] < 0.0 and not _ring_is_enclosed(
-            planar_polys[idx],
-            abs(float(planar_areas2[idx])),
-            planar_outers,
-            skip_index=idx,
+    if step1_cands:
+        p_outer_ids = np.flatnonzero((~polar_flags) & (work_areas2 < 0.0))
+        enclosed_s1 = _find_enclosed_by_tree(
+            step1_cands,
+            np.array([planar_polys[idx] for idx in step1_cands], dtype=object),
+            np.array(
+                [abs(float(planar_areas2[idx])) for idx in step1_cands],
+                dtype=np.float64,
+            ),
+            p_outer_ids,
+            work_polys[p_outer_ids],
+            np.abs(work_areas2[p_outer_ids]),
             allow_shifts=False,
-        ):
-            work_polys[idx] = geo_polys[idx]
-            work_areas2[idx] = geo_areas2[idx]
+        )
+        for idx in step1_cands:
+            if idx not in enclosed_s1:
+                work_polys[idx] = geo_polys[idx]
+                work_areas2[idx] = geo_areas2[idx]
 
     # Step 2: Unwrap planar-CW jumping rings whose geo-CCW form is enclosed by
     # another exterior (e.g. a dateline hole inside a dateline/polar/world outer).
-    all_outers: list[tuple[int, shapely.Geometry, float, bool]] = []
-    for idx in range(ring_count):
-        if work_areas2[idx] < 0.0:
-            poly = work_polys[idx]
-            min_x, _, max_x, _ = shapely.bounds(poly)
-            world_span = bool(
-                polar_flags[idx]
-                or (float(min_x) <= -180.0 + 1e-9 and float(max_x) >= 180.0 - 1e-9)
+    step2_cands = [
+        idx
+        for idx in jumping_nonpolar
+        if planar_areas2[idx] < 0.0 and geo_areas2[idx] > 0.0
+    ]
+    if step2_cands:
+        all_outer_ids = np.flatnonzero(work_areas2 < 0.0)
+        if len(all_outer_ids):
+            outer_polys_s2 = work_polys[all_outer_ids]
+            outer_bounds_s2 = shapely.bounds(outer_polys_s2)
+            outer_ws = polar_flags[all_outer_ids] | (
+                (outer_bounds_s2[:, 0] <= -180.0 + 1e-9)
+                & (outer_bounds_s2[:, 2] >= 180.0 - 1e-9)
             )
-            all_outers.append((idx, poly, abs(float(work_areas2[idx])), world_span))
-    for idx in jumping_nonpolar:
-        if planar_areas2[idx] >= 0.0 or geo_areas2[idx] <= 0.0:
-            continue
-        if _ring_is_enclosed(
-            geo_polys[idx],
-            geo_areas2[idx],
-            all_outers,
-            skip_index=idx,
-            allow_shifts=True,
-        ):
-            work_polys[idx] = geo_polys[idx]
-            work_areas2[idx] = geo_areas2[idx]
+            enclosed_s2 = _find_enclosed_by_tree(
+                step2_cands,
+                np.array([geo_polys[idx] for idx in step2_cands], dtype=object),
+                np.array([geo_areas2[idx] for idx in step2_cands], dtype=np.float64),
+                all_outer_ids,
+                outer_polys_s2,
+                np.abs(work_areas2[all_outer_ids]),
+                outer_world_span=outer_ws,
+                allow_shifts=True,
+            )
+            for idx in enclosed_s2:
+                work_polys[idx] = geo_polys[idx]
+                work_areas2[idx] = geo_areas2[idx]
 
     groups, first_bad, _ = _try_pair_rings(
         xy,
@@ -971,22 +1088,27 @@ def _try_pair_rings(
         )
         overhanging_holes = np.flatnonzero((~hole_polar) & hole_overhang)
         if len(world_span_outers) and len(overhanging_holes):
-            order = world_span_outers[np.argsort(outer_area[world_span_outers])]
+            wrapped_polys: list[shapely.Geometry] = []
+            wrapped_locals: list[int] = []
             for h_local in overhanging_holes.tolist():
                 wrapped = _wrap_polygon_to_world(hole_polys[h_local])
-                if wrapped is None:
-                    continue
-                h_a = float(hole_area[h_local])
-                for o_local in order.tolist():
+                if wrapped is not None:
+                    wrapped_polys.append(wrapped)
+                    wrapped_locals.append(h_local)
+            if wrapped_polys:
+                ws_polys = outer_polys[world_span_outers]
+                ws_tree = shapely.STRtree(ws_polys)
+                wrapped_arr = np.array(wrapped_polys, dtype=object)
+                q_idx, o_idx = ws_tree.query(wrapped_arr)
+                for q_i, o_i in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
+                    h_local = wrapped_locals[q_i]
+                    o_local = int(world_span_outers[o_i])
                     o_a = float(outer_area[o_local])
-                    if o_a >= best_area[h_local]:
-                        break
-                    if o_a <= h_a:
+                    if o_a <= float(hole_area[h_local]) or o_a >= best_area[h_local]:
                         continue
-                    if _safe_covers(outer_polys[o_local], wrapped):
+                    if _safe_covers(ws_polys[o_i], wrapped_arr[q_i]):
                         best_area[h_local] = o_a
                         best_outer[h_local] = o_local
-                        break
 
     # Fallback for unmatched holes (e.g. slightly self-touching / protruding
     # real-world rings): test a strictly interior point with strict area check.
@@ -1190,18 +1312,25 @@ def to_esri(
     reference: dict[str, Any] | None,
     *,
     geographic_degrees: bool = False,
+    crs: CoordinateReferenceSystem | None = None,
+    axis_order: Literal["xy", "crs"] = "xy",
 ) -> dict[str, Any] | None:
     """Write a Shapely geometry as an Esri JSON geometry object."""
     if geometry is None:
         return None
     has_z = bool(shapely.has_z(geometry))
     has_m = bool(shapely.has_m(geometry))
+    perm = (
+        _coord_permutation(crs, has_z=has_z, has_m=has_m, to_values=False)
+        if axis_order == "crs"
+        else None
+    )
     out: dict[str, Any]
     if isinstance(geometry, shapely.Point):
         if geometry.is_empty:
             out = {"x": None}
         else:
-            values = _positions(geometry, has_z, has_m)[0]
+            values = _positions(geometry, has_z, has_m, perm=perm)[0]
             out = {"x": values[0], "y": values[1]}
             if has_z:
                 out["z"] = values[2]
@@ -1210,16 +1339,22 @@ def to_esri(
     else:
         out = _flags(has_z, has_m)
         if isinstance(geometry, shapely.MultiPoint):
-            out["points"] = _positions(geometry, has_z, has_m)
+            out["points"] = _positions(geometry, has_z, has_m, perm=perm)
         elif isinstance(geometry, shapely.LineString | shapely.LinearRing):
             out["paths"] = (
-                [] if geometry.is_empty else [_positions(geometry, has_z, has_m)]
+                []
+                if geometry.is_empty
+                else [_positions(geometry, has_z, has_m, perm=perm)]
             )
         elif isinstance(geometry, shapely.MultiLineString):
-            out["paths"] = _multilinestring_paths(geometry, has_z, has_m)
+            out["paths"] = _multilinestring_paths(geometry, has_z, has_m, perm=perm)
         elif isinstance(geometry, shapely.Polygon | shapely.MultiPolygon):
             out["rings"] = _polygon_rings_out(
-                geometry, has_z, has_m, geographic_degrees=geographic_degrees
+                geometry,
+                has_z,
+                has_m,
+                geographic_degrees=geographic_degrees,
+                perm=perm,
             )
         else:
             raise GeometryError(
@@ -1232,7 +1367,11 @@ def to_esri(
 
 
 def _multilinestring_paths(
-    geometry: shapely.MultiLineString, has_z: bool, has_m: bool
+    geometry: shapely.MultiLineString,
+    has_z: bool,
+    has_m: bool,
+    *,
+    perm: list[int] | None = None,
 ) -> list[list[list[float]]]:
     if geometry.is_empty:
         return []
@@ -1241,13 +1380,17 @@ def _multilinestring_paths(
         if not parts:
             return []
         _, coords, offsets = shapely.to_ragged_array(parts, include_z=has_z)
+        if perm is not None:
+            coords = np.ascontiguousarray(coords[:, perm])
         line_offsets = offsets[0]
         return [
             cast("list[list[float]]", coords[int(s) : int(e)].tolist())
             for s, e in pairwise(line_offsets)
         ]
     return [
-        _positions(part, has_z, has_m) for part in geometry.geoms if not part.is_empty
+        _positions(part, has_z, has_m, perm=perm)
+        for part in geometry.geoms
+        if not part.is_empty
     ]
 
 
@@ -1259,10 +1402,11 @@ def _polygon_flip_flags(
 ) -> list[bool]:
     """Whether each ring ``[shell, *holes]`` must be reversed for Esri JSON.
 
-    Uses planar winding whenever the polygon has no ``>180°`` jumps or forms a
-    valid planar shell-covering-holes polygon (matching the reader's
-    per-component classification for wide planar boxes such as ``[-100..100]``),
-    and geographic winding for polar, world-band, and antimeridian polygons.
+    Uses geographic winding for polar caps, full-world bands, and antimeridian
+    polygons whose holes only fit when unwrapped; uses planar clockwise/CCW
+    winding for all other polygons (including single-ring wide planar polygons
+    such as ``shapely.box(-100, -20, 100, 20)``) so exteriors are always emitted
+    clockwise with their intended planar footprint.
     """
     if not geographic_degrees:
         return [
@@ -1309,12 +1453,7 @@ def _polygon_flip_flags(
             ]
         return [geo_areas2[0] > 0.0, *(a < 0.0 for a in geo_areas2[1:])]
 
-    # Single-ring polygon with >180° jump: keep whichever orientation (planar or
-    # geographic) is already CW so both wide planar boxes and dateline polygons
-    # round-trip through write_geometry -> read_geometry without reversal.
-    if planar_areas2[0] < 0.0 or geo_areas2[0] < 0.0:
-        return [False]
-    return [True]
+    return [bool(planar_areas2[0] > 0.0)]
 
 
 def _polygon_rings_out(
@@ -1323,6 +1462,7 @@ def _polygon_rings_out(
     has_m: bool,
     *,
     geographic_degrees: bool = False,
+    perm: list[int] | None = None,
 ) -> list[list[list[float]]]:
     """Polygon rings as Esri JSON requires: exteriors clockwise, holes CCW."""
     if geometry.is_empty:
@@ -1340,6 +1480,7 @@ def _polygon_rings_out(
         ring_count = len(ring_offsets) - 1
         xy = np.ascontiguousarray(coords[:, :2])
         planar_areas2 = _signed_areas2(xy, ring_offsets)
+        out_coords = coords if perm is None else np.ascontiguousarray(coords[:, perm])
         if (
             not geographic_degrees
             or not _ring_jump_flags(xy, np.asarray(ring_offsets, dtype=np.int64)).any()
@@ -1350,7 +1491,7 @@ def _polygon_rings_out(
             rings: list[list[list[float]]] = []
             for idx in range(ring_count):
                 s, e = int(ring_offsets[idx]), int(ring_offsets[idx + 1])
-                ring_arr = coords[s:e]
+                ring_arr = out_coords[s:e]
                 if flip[idx]:
                     ring_arr = ring_arr[::-1]
                 rings.append(cast("list[list[float]]", ring_arr.tolist()))
@@ -1368,7 +1509,7 @@ def _polygon_rings_out(
             )
             for local_i, r in enumerate(range(rs, re)):
                 s, e = int(ring_offsets[r]), int(ring_offsets[r + 1])
-                ring_arr = coords[s:e]
+                ring_arr = out_coords[s:e]
                 if flips[local_i]:
                     ring_arr = ring_arr[::-1]
                 rings_geo.append(cast("list[list[float]]", ring_arr.tolist()))
@@ -1394,14 +1535,22 @@ def _polygon_rings_out(
         for coords_arr, should_flip in zip(poly_coords, flips, strict=True):
             if should_flip:
                 coords_arr = coords_arr[::-1]
+            if perm is not None:
+                coords_arr = np.ascontiguousarray(coords_arr[:, perm])
             rings_m.append(cast("list[list[float]]", coords_arr.tolist()))
     return rings_m
 
 
 def _positions(
-    geometry: shapely.Geometry, has_z: bool, has_m: bool
+    geometry: shapely.Geometry,
+    has_z: bool,
+    has_m: bool,
+    *,
+    perm: list[int] | None = None,
 ) -> list[list[float]]:
     coordinates = shapely.get_coordinates(geometry, include_z=has_z, include_m=has_m)
+    if perm is not None:
+        coordinates = np.ascontiguousarray(coordinates[:, perm])
     return cast("list[list[float]]", coordinates.tolist())
 
 
@@ -1670,7 +1819,11 @@ class EsriBatch:
                 p_min = float(px.min())
                 p_max = float(px.max())
                 raw_dx = np.diff(px)
-                if p_min < -half or p_max > half or float(np.abs(raw_dx).max()) <= half:
+                max_abs_dx = float(np.abs(raw_dx).max())
+                if max_abs_dx >= period - eps:
+                    full_circle = True
+                    break
+                if p_min < -half or p_max > half or max_abs_dx <= half:
                     if _add_circular_span(intervals, p_min, p_max, period, eps):
                         full_circle = True
                         break
@@ -1891,6 +2044,12 @@ class EsriBatch:
             prov = transformation.transform_arrays(
                 empty_in, coordinate_epoch=coordinate_epoch
             )
+            if len(prov.columns) != width:
+                raise GeometryError(
+                    f"{label(transformation.target_crs)} gives "
+                    f"{len(prov.columns)} values per position for {width} "
+                    "given, which is not a geometry"
+                )
             return replace(
                 self,
                 coordinates=self.coordinates.copy(),
@@ -2311,13 +2470,7 @@ def _batch_polylines(
                 for path in raw_paths:
                     pts = _array(path)
                     if len(pts) == 0:
-                        if strict and len(raw_paths) == 1:
-                            continue
-                        if not strict:
-                            continue
-                        raise GeometryError(
-                            "not a valid path: empty path inside MultiLineString"
-                        )
+                        continue
                     if len(pts) < 2:
                         if not strict:
                             continue
