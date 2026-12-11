@@ -207,7 +207,7 @@ def projection_factors(
     if horizontal.is_projected and not geographic:
         # Same datum at both ends, so this is only the projection's inverse.
         transformation = Transformation(horizontal, geographic_crs)
-        lonlat = transformation.transform(points).coordinates.to_numpy()
+        lonlat = transformation.transform_arrays(points).to_numpy()
 
     angular_units = np.array(
         [

@@ -6,6 +6,7 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Final, Literal
 from urllib.parse import unquote
 
@@ -154,6 +155,18 @@ def angle_unit(value: str) -> Unit:
 def _read(value: str, quantity: Literal["length", "angle"]) -> Unit:
     if not isinstance(value, str) or not value.strip():
         raise UnitError(f"a {quantity} unit is a non-empty string, not {value!r}")
+    return _parsed(value, quantity)
+
+
+@lru_cache(maxsize=256)
+def _parsed(value: str, quantity: Literal["length", "angle"]) -> Unit:
+    """Read a unit once for each way it is written.
+
+    A caller holding a unit as text reads it again for every value it
+    converts, and a payload is JSON to parse each time. What is read depends
+    on the text alone, and a unit is immutable, so the one read is given back.
+    A text that is no unit is refused every time.
+    """
     text = value.strip()
     if looks_like_reference(text):
         return _from_payload(text, quantity)

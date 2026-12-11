@@ -358,6 +358,31 @@ def test_the_depth_counts_in_a_datum_shift_that_rotates() -> None:
     assert none.coordinates.to_numpy().shape == (0, 3)
 
 
+@pytest.mark.parametrize("heights", [True, False])
+def test_positions_move_as_arrays_as_they_do_as_tuples(heights: bool) -> None:
+    """One array per value, without a tuple per point: the same values, in the
+    same order, with the same provenance."""
+    trajectory = compute_trajectory(
+        SURVEY, (500000.0, 6600000.0, 30.0), "EPSG:23031", z_unit="ft"
+    ).resample(250.0)
+
+    arrays = trajectory.to_geographic_arrays(operation="EPSG:1612", heights=heights)
+    tuples = trajectory.to_geographic(operation="EPSG:1612", heights=heights)
+
+    assert len(arrays.columns) == 2 + heights
+    assert arrays.count == len(trajectory)
+    assert np.array_equal(arrays.to_numpy(), tuples.coordinates.to_numpy())
+    provenance = tuples.to_json_dict()
+    del provenance["coordinates"]
+    assert arrays.metadata_json_dict() == provenance
+    none = trajectory.interpolate([]).to_geographic_arrays(
+        operation="EPSG:1612", heights=heights
+    )
+    assert none.to_numpy().shape == (0, 2 + heights)
+    with pytest.raises(AmbiguousOperationError):
+        trajectory.to_geographic_arrays(heights=heights)
+
+
 def test_a_time_dependent_datum_shift_needs_the_coordinate_epoch() -> None:
     trajectory = compute_trajectory(SURVEY, (500000.0, 7000000.0), "EPSG:7852")
 
