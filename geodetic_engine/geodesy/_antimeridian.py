@@ -33,7 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from geodetic_engine.geodesy._failures import failing_rows
-from geodetic_engine.geodesy.errors import GeodesyError
+from geodetic_engine.geodesy.errors import GeodesyError, GeometryError
 
 if TYPE_CHECKING:
     import shapely
@@ -255,12 +255,41 @@ def cut(
     return geometry
 
 
+_MAX_SHEETS: Final = 64
+
+
+def _require_bounded_span(low: float, high: float, full: float) -> None:
+    """Reject non-finite or wildly multi-turn longitudes before sheet tiling."""
+    if not (math.isfinite(low) and math.isfinite(high)):
+        raise GeometryError("antimeridian cutting requires finite longitudes")
+    if high - low > _MAX_SHEETS * full:
+        turns_spanned = math.ceil((high - low) / full)
+        raise GeometryError(
+            f"longitude span covers {turns_spanned} full turns, exceeding the "
+            f"limit of {_MAX_SHEETS}; check that coordinates are geographic, "
+            "not projected"
+        )
+
+
 def _fold_to_sheets(
     rows: FloatArray, turned: IndexArray, half: float
 ) -> tuple[FloatArray, IndexArray]:
     """Fold already-unwrapped longitudes into ``[-half, half]`` + sheet turns."""
     full = 2.0 * half
     unwrapped = rows[:, 0] + full * turned
+    if not bool(np.isfinite(unwrapped).all()):
+        raise GeometryError("antimeridian cutting requires finite longitudes")
+    if len(unwrapped):
+        _require_bounded_span(float(unwrapped.min()), float(unwrapped.max()), full)
+    # Shift relative to the first sheet so large constant offsets never overflow intp.
+    base_sheet = (
+        math.floor((float(unwrapped[0]) + half) / full) if len(unwrapped) else 0
+    )
+    if abs(base_sheet) > 1_000_000:
+        raise GeometryError(
+            f"longitude magnitude {float(unwrapped[0]):.3g} is far outside a "
+            "geographic range; check that coordinates are geographic, not projected"
+        )
     sheet = np.where(unwrapped == half, 0, np.floor((unwrapped + half) / full)).astype(
         np.intp
     )
@@ -283,6 +312,12 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
     for index in range(1, len(rows)):
         delta_turn = int(turned[index] - turned[index - 1])
         if delta_turn:
+            if abs(delta_turn) > _MAX_SHEETS:
+                raise GeometryError(
+                    f"segment crosses {abs(delta_turn)} antimeridian turns, "
+                    f"exceeding the limit of {_MAX_SHEETS}; check that "
+                    "coordinates are geographic, not projected"
+                )
             step_sign = 1 if delta_turn > 0 else -1
             before = rows[index - 1].copy()
             after = rows[index].copy()
@@ -370,8 +405,14 @@ def clip_polar_ring(
 
     p_min = float(period[0, 0])
     p_max = float(period[i_max, 0])
+    _require_bounded_span(p_min, p_max, full)
     k_lo = math.floor((x_lo - p_max) / full)
     k_hi = math.ceil((x_hi - p_min) / full)
+    if k_hi - k_lo > _MAX_SHEETS:
+        raise GeometryError(
+            f"polar ring requires {k_hi - k_lo + 1} longitude sheets, "
+            f"exceeding the limit of {_MAX_SHEETS}"
+        )
     chunks: list[FloatArray] = []
     for k in range(k_lo, k_hi + 1):
         shifted = period.copy()
@@ -423,8 +464,15 @@ def _cut_polygon(
             else:
                 h_base = _ring(rows, turned, 0, full, pole)
                 h_low, h_high = float(h_base[:, 0].min()), float(h_base[:, 0].max())
+                _require_bounded_span(h_low, h_high, full)
+                _require_bounded_span(s_low, s_high, full)
                 lo = int(np.floor((s_low - h_high) / full))
                 hi = int(np.ceil((s_high - h_low) / full))
+                if hi - lo > _MAX_SHEETS:
+                    raise GeometryError(
+                        f"hole subtraction requires {hi - lo + 1} longitude "
+                        f"sheets, exceeding the limit of {_MAX_SHEETS}"
+                    )
                 for shift in range(lo, hi + 1):
                     if shift == 0:
                         holes.append(shapely.Polygon(h_base))
@@ -488,10 +536,15 @@ def _ring_in_window(
 
     base = _ring(rows, turned, 0, full, pole)
     low, high = float(base[:, 0].min()), float(base[:, 0].max())
-    sheets = range(
-        int(np.floor((low + half) / full)),
-        int(np.floor((high + half) / full)) + 1,
-    )
+    _require_bounded_span(low, high, full)
+    lo_sheet = math.floor((low + half) / full)
+    hi_sheet = math.floor((high + half) / full)
+    if hi_sheet - lo_sheet > _MAX_SHEETS:
+        raise GeometryError(
+            f"polygon ring spans {hi_sheet - lo_sheet + 1} longitude sheets, "
+            f"exceeding the limit of {_MAX_SHEETS}"
+        )
+    sheets = range(lo_sheet, hi_sheet + 1)
     pieces: list[shapely.Polygon] = []
     for sheet in sheets:
         ring_k = base if sheet == 0 else _ring(rows, turned, sheet, full, pole)

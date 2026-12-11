@@ -572,3 +572,15 @@ def test_cut_antimeridian_polar_cap_with_antimeridian_crossing_hole() -> None:
     assert split_bt.contains(shapely.Point(0.0, 85.0))
     assert not split_bt.contains(shapely.Point(175.0, 78.0))
     assert not split_bt.contains(shapely.Point(-175.0, 78.0))
+
+
+def test_cut_antimeridian_rejects_unbounded_multiturn_longitudes() -> None:
+    """Wildly multi-turn or accidental projected coordinates fail fast instead of OOMing."""
+    for geom in (
+        shapely.LineString([(-1e10, 0.0), (1e10, 0.0)]),
+        shapely.LineString([(-20_037_508.0, 0.0), (20_037_508.0, 0.0)]),
+        shapely.box(-1e10, -20.0, 1e10, 20.0),
+        shapely.box(-20_037_508.0, -10.0, 20_037_508.0, 10.0),
+    ):
+        with pytest.raises(GeometryError, match="full turns"):
+            cut_antimeridian(geom)

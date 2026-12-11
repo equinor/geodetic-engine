@@ -1342,3 +1342,53 @@ def test_esri_axis_order_crs_normalizes_before_polar_ring_classification() -> No
     many = tfm.transform_geometries([raw], axis_order="crs")
     assert many.geometries[0].geom_type == "Polygon"
     assert len(many.geometries[0].interiors) == 1
+
+
+def test_esri_polar_cap_seam_hole_alongside_wide_planar_and_huge_ring_bound() -> None:
+    """Polar cap + seam hole pairs cleanly beside a wide planar box; huge rings stay bounded."""
+    cap_5_cw = [
+        [-180.0, 5.0],
+        [90.0, 5.0],
+        [0.0, 5.0],
+        [-90.0, 5.0],
+        [-180.0, 5.0],
+    ]
+    seam_hole = [
+        [170.0, 50.0],
+        [-170.0, 50.0],
+        [-170.0, 60.0],
+        [170.0, 60.0],
+        [170.0, 50.0],
+    ]
+    wide_outer = [
+        [-100.0, -20.0],
+        [-100.0, 20.0],
+        [100.0, 20.0],
+        [100.0, -20.0],
+        [-100.0, -20.0],
+    ]
+    wide_hole = [
+        [-10.0, -5.0],
+        [10.0, -5.0],
+        [10.0, 5.0],
+        [-10.0, 5.0],
+        [-10.0, -5.0],
+    ]
+    raw = {"rings": [cap_5_cw, seam_hole, wide_outer, wide_hole]}
+    geom, _ = read_geometry(raw, crs="EPSG:4326")
+    assert geom.geom_type == "MultiPolygon"
+    assert sorted(len(p.interiors) for p in geom.geoms) == [1, 1]
+    batch = read_esri_batch([raw], crs="EPSG:4326").to_shapely()[0]
+    assert batch.geom_type == "MultiPolygon"
+    assert sorted(len(p.interiors) for p in batch.geoms) == [1, 1]
+
+    # A malformed +/-1e10° ring beside a polar cap must never spin in _wrap_polygon_to_world.
+    huge_cw = [
+        [-1e10, -20.0],
+        [-1e10, 20.0],
+        [1e10, 20.0],
+        [1e10, -20.0],
+        [-1e10, -20.0],
+    ]
+    mp, _ = read_geometry({"rings": [cap_5_cw, huge_cw]}, crs="EPSG:4326")
+    assert mp.geom_type == "MultiPolygon" and len(mp.geoms) == 2

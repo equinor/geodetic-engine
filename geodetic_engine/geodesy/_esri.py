@@ -70,6 +70,7 @@ _WKB_MULTI_POINT: Final = 4
 _CHUNK: Final = 1 << 20
 _WORLD_WINDOW: Final = shapely.box(-180.0, -90.0, 180.0, 90.0)
 _BOOL_TYPES: Final = frozenset({bool, np.bool_})
+_MAX_WRAP_SHIFTS: Final = 8
 
 
 def is_geographic_degrees(crs: CoordinateReferenceSystem | None) -> bool:
@@ -1218,8 +1219,14 @@ def _shift_x(geoms: ObjectArray, shift: float) -> ObjectArray:
 def _wrap_polygon_to_world(polygon: shapely.Geometry) -> shapely.Geometry | None:
     """Clip ``polygon`` across every ``360°`` shift overlapping ``[-180, 180]``."""
     min_x, _, max_x, _ = shapely.bounds(polygon)
+    if not (math.isfinite(float(min_x)) and math.isfinite(float(max_x))):
+        return None
+    if float(max_x) - float(min_x) > _MAX_WRAP_SHIFTS * 360.0:
+        return None
     k_lo = math.floor((-180.0 - float(max_x)) / 360.0)
     k_hi = math.ceil((180.0 - float(min_x)) / 360.0)
+    if k_hi - k_lo > _MAX_WRAP_SHIFTS:
+        return None
     pieces: list[shapely.Geometry] = []
     for k in range(k_lo, k_hi + 1):
         shift = 360.0 * k
