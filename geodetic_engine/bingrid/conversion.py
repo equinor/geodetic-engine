@@ -391,8 +391,8 @@ def point_scale_factor(
         )
     centre = (
         Transformation(base, geographic)
-        .transform(corners.coordinates.mean(axis=0, keepdims=True))
-        .coordinates.to_numpy()[0]
+        .transform_arrays(corners.coordinates.mean(axis=0, keepdims=True))
+        .to_numpy()[0]
     )
     # Proj's factors take degrees from the CRS's own prime meridian, on its datum.
     longitude, latitude = centre * math.degrees(

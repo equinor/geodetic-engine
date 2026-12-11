@@ -10,14 +10,15 @@ import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from geodetic_engine.geodesy import (
+    ArrayTransformationResult,
     CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
     ProjectionFactors,
-    Transformation,
     TransformationFailedError,
     TransformationResult,
     projection_factors,
 )
+from geodetic_engine.geodesy._shared import shared_transformation
 
 type FloatArray = NDArray[np.float64]
 
@@ -138,11 +139,12 @@ def from_geographic(
     if not frame.factors.projected:
         _require_in_range(values, frame.geographic_crs)
         return Placement(xy=values, operations=operations, pipelines=pipelines)
-    result = Transformation(frame.geographic_crs, frame.horizontal_crs).transform(
-        values
-    )
+    # One conversion serves every well in the CRS, and every point asked of a
+    # trajectory afterwards: resolving it takes longer than running it.
+    conversion = shared_transformation(frame.geographic_crs, frame.horizontal_crs)
+    result = conversion.transform_arrays(values)
     return Placement(
-        xy=result.coordinates.to_numpy(),
+        xy=result.to_numpy(),
         operations=(
             *operations,
             f"converted from {frame.geographic_crs.name} to "
@@ -152,7 +154,9 @@ def from_geographic(
     )
 
 
-def pipelines_of(result: TransformationResult) -> tuple[str, ...]:
+def pipelines_of(
+    result: TransformationResult | ArrayTransformationResult,
+) -> tuple[str, ...]:
     """The pipeline a transformation ran, if PROJ can write it as one."""
     return () if result.pipeline is None else (result.pipeline,)
 

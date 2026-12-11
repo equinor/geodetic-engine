@@ -32,6 +32,7 @@ Each issue links to its full entry below.
 | [PROJJSON drops nested identifiers and unit codes](#projjson-drops-nested-identifiers-and-unit-codes) | Reads the codes from pyproj's sub-objects instead |
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
+| [A datum ensemble is read slowly once its members have lost their ids](#a-datum-ensemble-is-read-slowly-once-its-members-have-lost-their-ids) | Builds a wellhead's projection on a geographic CRS that states them |
 | [Build configuration](#build-configuration) | Builds PROJ and pyproj from source so the pinned database is used |
 
 **PROJ data**
@@ -573,6 +574,51 @@ Upstream
 
 Remove when
 : Permanent; PROJ returns one row per usage by design.
+
+### A datum ensemble is read slowly once its members have lost their ids
+
+Symptom
+: PROJ takes 10 ms to read a projected CRS built on WGS 84 from PROJJSON, and
+  80 ms to read one built on ETRS89, against under 1 ms for one on a datum
+  that is no ensemble, such as ED50. Every `Transformer` built from or to
+  such a CRS takes as long again. The `AzimuthalEquidistant` well trajectory
+  method builds one projection, and one transformation from it, for each
+  wellhead.
+
+Cause
+: PROJ reads each member of a PROJJSON datum ensemble from the database by
+  its `id`, and searches every datum by name for a member that states none
+  (`JSONParser::buildDatumEnsemble`). pyproj's `CRS.to_2d()` and
+  `CRS.geodetic_crs` rebuild the CRS they return from WKT, which states no
+  member ids, so the PROJJSON of a CRS that has been through either names
+  its members without them. pyproj builds a `Transformer` from the text each
+  CRS was built from, not from the CRS itself, so PROJ reads the ensemble
+  again for every transformation.
+
+What the package does
+: `AzimuthalEquidistant` builds its projection on the geographic CRS read
+  back from its own PROJJSON. PROJ exports the members it found with their
+  ids, so the projection's definition states them, and PROJ reads it, and
+  resolves transformations from it, without the search. The PROJJSON PROJ
+  exports is kept for each geographic CRS and database, so the search is
+  made once. The projection is the same CRS either way, with the same
+  PROJJSON and WKT.
+
+Code
+: `_base` in
+  `geodetic_engine/welltrajectory/methods/azimuthal_equidistant.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: `pyproj.crs.ProjectedCRS` builds a projection on
+  `CRS("EPSG:4258").to_2d()` as fast as on that CRS read back with
+  `CRS.from_json(crs.to_json())`. `local_crs()` can then build on the
+  frame's geographic CRS as it is.
+  `test_the_azimuthal_projection_names_no_ensemble_member_without_its_id` in
+  `tests/welltrajectory/test_methods.py` covers what the workaround does.
+  The first still takes 80 ms and the second under 1 ms.
 
 ### Build configuration
 

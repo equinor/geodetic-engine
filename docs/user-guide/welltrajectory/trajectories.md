@@ -249,6 +249,20 @@ change:
 trajectory.to_geographic().coordinates.to_numpy()
 ```
 
+{meth}`~geodetic_engine.welltrajectory.WellTrajectory.to_geographic_arrays`
+takes the same arguments and gives the same positions, with the same
+provenance, as an {class}`~geodetic_engine.geodesy.ArrayTransformationResult`:
+one NumPy array per value instead of a tuple per point. Use it for a
+trajectory of many points, such as a resampled one, where making the tuples
+takes several times as long as transforming the points:
+
+```{code-cell} python
+dense = trajectory.resample(0.5)
+in_wgs84 = dense.to_geographic_arrays()
+print(in_wgs84.count, "points in", len(in_wgs84.columns), "arrays")
+in_wgs84.to_numpy()[:3]
+```
+
 From ED50 it does, and a datum change has to be named, exactly as for
 {class}`~geodetic_engine.geodesy.Transformation`:
 

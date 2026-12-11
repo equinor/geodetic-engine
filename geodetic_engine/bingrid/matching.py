@@ -205,7 +205,7 @@ def match_bin_grid(
         modelled = grid.parameters.to_map(dataset.numbers)
         if not same_crs:
             converted = Transformation(unbound_crs(grid.crs), unbound_crs(working))
-            modelled = converted.transform(modelled).coordinates.to_numpy()
+            modelled = converted.transform_arrays(modelled).to_numpy()
         offsets = modelled - dataset.coordinates
         distance = float(np.hypot(offsets[:, 0], offsets[:, 1]).max())
         if distance <= tolerance:
