@@ -645,3 +645,52 @@ def test_projected_extent_boundary_vs_interior_pole() -> None:
     enclosed = extent_predicate(polar, (-100000.0, -100000.0, 100000.0, 100000.0))
     assert enclosed(AreaOfUse(-90.0, 80.0, 180.0, 90.0, "270 deg polar")) is False
     assert enclosed(AreaOfUse(-180.0, 80.0, 180.0, 90.0, "full polar")) is True
+
+
+def test_intersect_areas_supports_antimeridian_crossing_boxes() -> None:
+    """intersect_areas returns a single box for circular intersections when representable."""
+    from geodetic_engine.geodesy._extent import intersect_areas
+
+    fiji = AreaOfUse(177.0, -21.0, -177.0, -15.0, "Fiji")
+    world = AreaOfUse(-180.0, -90.0, 180.0, 90.0, "World")
+    wider = AreaOfUse(175.0, -25.0, -175.0, -10.0, "SW Pacific")
+    west_side = AreaOfUse(170.0, -30.0, 180.0, 0.0, "West of seam")
+    east_side = AreaOfUse(-180.0, -30.0, -170.0, 0.0, "East of seam")
+
+    inter_world = intersect_areas([fiji, world])
+    assert inter_world is not None
+    assert (
+        inter_world.west,
+        inter_world.south,
+        inter_world.east,
+        inter_world.north,
+    ) == (
+        177.0,
+        -21.0,
+        -177.0,
+        -15.0,
+    )
+    inter_self = intersect_areas([fiji, fiji])
+    assert inter_self is not None and inter_self.bounds == fiji.bounds
+    inter_wider = intersect_areas([fiji, wider])
+    assert inter_wider is not None and inter_wider.bounds == fiji.bounds
+    inter_west = intersect_areas([fiji, west_side])
+    assert inter_west is not None and inter_west.bounds == (177.0, -21.0, 180.0, -15.0)
+    inter_east = intersect_areas([fiji, east_side])
+    assert inter_east is not None and inter_east.bounds == (
+        -180.0,
+        -21.0,
+        -177.0,
+        -15.0,
+    )
+
+    # Disconnected two-piece intersection cannot be represented as one AreaOfUse.
+    assert (
+        intersect_areas(
+            [
+                AreaOfUse(100.0, -10.0, -100.0, 10.0, "crossing"),
+                AreaOfUse(-120.0, -10.0, 120.0, 10.0, "wide"),
+            ]
+        )
+        is None
+    )

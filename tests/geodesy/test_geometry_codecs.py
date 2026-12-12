@@ -1316,13 +1316,21 @@ def test_esri_wide_box_export_winding_and_many_dateline_pairs() -> None:
         )
         < 0.0
     )
-    # With EPSG:4326, a planar-CW wide exterior and a holed wide box both emit
-    # planar-CW exteriors and preserve their (-100..100) circular bounds.
-    wide_cw = shapely.orient_polygons(wide, exterior_cw=True)
-    written_cw = write_geometry(wide_cw, "esrijson", crs="EPSG:4326")
-    assert read_esri_batch([written_cw]).bounds == pytest.approx(
-        (-100.0, -20.0, 100.0, 20.0)
-    )
+    # With EPSG:4326, both CCW and CW wide planar boxes emit clockwise exteriors
+    # and preserve their exact 8000 deg^2 (-100..100) footprint independently of
+    # input winding.
+    for variant in (wide, shapely.orient_polygons(wide, exterior_cw=True)):
+        written_w = write_geometry(variant, "esrijson", crs="EPSG:4326")
+        ring_w = np.asarray(written_w["rings"][0], dtype=np.float64)
+        assert (
+            float(_signed_areas2(ring_w, np.array([0, len(ring_w)], dtype=np.int64))[0])
+            < 0.0
+        )
+        reread_w, _ = read_geometry(written_w)
+        assert reread_w.is_valid and reread_w.area == pytest.approx(8000.0)
+        assert read_esri_batch([written_w]).bounds == pytest.approx(
+            (-100.0, -20.0, 100.0, 20.0)
+        )
     wide_holed = wide.difference(shapely.box(-10.0, -5.0, 10.0, 5.0))
     written_holed = write_geometry(wide_holed, "esrijson", crs="EPSG:4326")
     ring_h = np.asarray(written_holed["rings"][0], dtype=np.float64)
@@ -1709,3 +1717,178 @@ def test_esri_unwrapped_triangle_rotation_invariant_bounds_and_grad_polar() -> N
     ).to_shapely()[0]
     assert b_grad.geom_type == "Polygon" and b_grad.is_valid
     assert b_grad.area == pytest.approx(400.0 * 10.0)
+
+
+def test_esri_measured_polar_rejected_strict_protrusion_xyz_shift_and_nw_bounds() -> (
+    None
+):
+    """Measured polar overlay raises; strict rejects protruding holes; Z/shifts/bounds hold."""
+    # 1. Measured polar annulus requires overlay and must raise in single & batch.
+    outer_70_m = [
+        [-135.0, 70.0, 1.0],
+        [135.0, 70.0, 1.0],
+        [45.0, 70.0, 1.0],
+        [-45.0, 70.0, 1.0],
+        [-135.0, 70.0, 1.0],
+    ]
+    hole_80_m = [
+        [-180.0, 80.0, 2.0],
+        [-90.0, 80.0, 2.0],
+        [0.0, 80.0, 2.0],
+        [90.0, 80.0, 2.0],
+        [180.0, 80.0, 2.0],
+        [-180.0, 80.0, 2.0],
+    ]
+    polar_m_raw = {"rings": [outer_70_m, hole_80_m], "hasM": True}
+    for mode in ("strict", "lenient"):
+        with pytest.raises(GeometryError, match="M values"):
+            read_geometry(polar_m_raw, crs="EPSG:4326", esri_rings=mode)
+        with pytest.raises(GeometryError, match="M values"):
+            read_esri_batch([polar_m_raw], crs="EPSG:4326", rings=mode)
+
+    # 2. Partially protruding CCW ring fails in strict mode (no interior-point pass).
+    sq_0_10 = [[0.0, 0.0], [0.0, 10.0], [10.0, 10.0], [10.0, 0.0], [0.0, 0.0]]
+    protruding = [[4.0, 3.0], [12.0, 3.0], [12.0, 7.0], [4.0, 7.0], [4.0, 3.0]]
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_geometry({"rings": [sq_0_10, protruding]})
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_esri_batch([{"rings": [sq_0_10, protruding]}])
+
+    # 3. Shifted 3D XYZ hole inside a polar/world-spanning polygon preserves Z.
+    outer_70_z = [
+        [-135.0, 70.0, 10.0],
+        [135.0, 70.0, 10.0],
+        [45.0, 70.0, 10.0],
+        [-45.0, 70.0, 10.0],
+        [-135.0, 70.0, 10.0],
+    ]
+    shifted_hole_z = [
+        [350.0, 75.0, 25.0],
+        [370.0, 75.0, 25.0],
+        [370.0, 80.0, 25.0],
+        [350.0, 80.0, 25.0],
+        [350.0, 75.0, 25.0],
+    ]
+    z_geom, _ = read_geometry(
+        {"rings": [outer_70_z, shifted_hole_z], "hasZ": True}, crs="EPSG:4326"
+    )
+    assert z_geom.is_valid and shapely.has_z(z_geom)
+    assert z_geom.area == pytest.approx(360.0 * 20.0 - 20.0 * 5.0)
+    z_coords = shapely.get_coordinates(z_geom, include_z=True)
+    assert bool(np.isfinite(z_coords[:, 2]).all())
+
+    # 4. Already-unwrapped CW shell [170..190] + CCW hole [-185..-175] (no >180° jump)
+    # shifts the hole cleanly in EsriBatch.to_shapely (both 2D and M).
+    shell_unw = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [190.0, 20.0],
+        [190.0, 10.0],
+        [170.0, 10.0],
+    ]
+    hole_shifted = [
+        [-185.0, 12.0],
+        [-175.0, 12.0],
+        [-175.0, 18.0],
+        [-185.0, 18.0],
+        [-185.0, 12.0],
+    ]
+    b_unw = read_esri_batch(
+        [{"rings": [shell_unw, hole_shifted]}], crs="EPSG:4326"
+    ).to_shapely()[0]
+    assert b_unw.is_valid and len(b_unw.interiors) == 1
+    assert b_unw.area == pytest.approx(20.0 * 10.0 - 10.0 * 6.0)
+
+    b_unw_m = read_esri_batch(
+        [
+            {
+                "rings": [
+                    [[*p, 1.0] for p in shell_unw],
+                    [[*p, 2.0] for p in hole_shifted],
+                ],
+                "hasM": True,
+            }
+        ],
+        crs="EPSG:4326",
+    ).to_shapely()[0]
+    assert b_unw_m.is_valid and shapely.has_m(b_unw_m) and len(b_unw_m.interiors) == 1
+    assert b_unw_m.area == pytest.approx(20.0 * 10.0 - 10.0 * 6.0)
+
+    # 5. Explicitly pole-closed shell + polar hole bounds end at 80°N (not 90°N),
+    # and explicit pole outer + antimeridian seam hole pairs cleanly.
+    explicit_pole_outer = [
+        [-180.0, 60.0],
+        [-180.0, 90.0],
+        [180.0, 90.0],
+        [180.0, 60.0],
+        [-180.0, 60.0],
+    ]
+    polar_hole_80 = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [-180.0, 80.0],
+    ]
+    b_ann = read_esri_batch(
+        [{"rings": [explicit_pole_outer, polar_hole_80]}], crs="EPSG:4326"
+    )
+    assert b_ann.bounds == pytest.approx((-180.0, 60.0, 180.0, 80.0))
+
+    seam_hole_70 = [
+        [170.0, 70.0],
+        [-170.0, 70.0],
+        [-170.0, 80.0],
+        [170.0, 80.0],
+        [170.0, 70.0],
+    ]
+    g_es, _ = read_geometry(
+        {"rings": [explicit_pole_outer, seam_hole_70]}, crs="EPSG:4326"
+    )
+    assert g_es.is_valid and g_es.area == pytest.approx(360.0 * 30.0 - 20.0 * 10.0)
+    assert not g_es.contains(shapely.Point(175.0, 75.0))
+    assert not g_es.contains(shapely.Point(-175.0, 75.0))
+
+    # 6. Latitude-north / longitude-west geographic CRS computes circular bounds
+    # in value order (lat, lon_west) across both bounds and merge_bounds.
+    nw_projjson = json.dumps(
+        {
+            "type": "GeographicCRS",
+            "name": "WGS 84 (Lat N, Lon W)",
+            "datum": {
+                "type": "GeodeticReferenceFrame",
+                "name": "World Geodetic System 1984",
+                "ellipsoid": {
+                    "name": "WGS 84",
+                    "semi_major_axis": 6378137,
+                    "inverse_flattening": 298.257223563,
+                },
+            },
+            "coordinate_system": {
+                "subtype": "ellipsoidal",
+                "axis": [
+                    {
+                        "name": "Geodetic latitude",
+                        "abbreviation": "Lat",
+                        "direction": "north",
+                        "unit": "degree",
+                    },
+                    {
+                        "name": "Geodetic longitude",
+                        "abbreviation": "Lon",
+                        "direction": "west",
+                        "unit": "degree",
+                    },
+                ],
+            },
+        }
+    )
+    nw_crs = CoordinateReferenceSystem.from_user_input(nw_projjson)
+    nw_batch = read_esri_batch(
+        [{"x": 50.0, "y": 179.0}, {"x": 52.0, "y": -179.0}], crs=nw_crs
+    )
+    assert nw_batch.bounds == pytest.approx((50.0, 179.0, 52.0, -179.0))
+    merged_nw = EsriBatch.merge_bounds(
+        [(50.0, 178.0, 51.0, 179.5), (50.5, -179.5, 52.0, -178.0)], crs=nw_crs
+    )
+    assert merged_nw == pytest.approx((50.0, 178.0, 52.0, -178.0))

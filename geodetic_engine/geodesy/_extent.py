@@ -835,20 +835,93 @@ def sample_extent_greenwich(
     return converted
 
 
+def _area_lon_segments(area: AreaOfUse) -> list[tuple[float, float]]:
+    """Longitude intervals of ``area`` shifted onto ``[0, 360]``."""
+    if area.west <= area.east:
+        return [(area.west + 180.0, area.east + 180.0)]
+    return [(0.0, area.east + 180.0), (area.west + 180.0, 360.0)]
+
+
+def _merge_lon_segments(
+    segments: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if len(segments) <= 1:
+        return segments
+    segments.sort()
+    merged: list[tuple[float, float]] = [segments[0]]
+    for lo, hi in segments[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            if hi > prev_hi:
+                merged[-1] = (prev_lo, hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
 def intersect_areas(areas: Sequence[AreaOfUse]) -> AreaOfUse | None:
-    """Intersection of non-antimeridian areas, or ``None`` if disjoint/ambiguous."""
+    """Common :class:`AreaOfUse` box across ``areas``, or ``None`` if disjoint/split.
+
+    Handles antimeridian-crossing areas (``west > east``) by intersecting
+    circular longitude intervals and returning an :class:`AreaOfUse` whenever
+    the intersection is representable as a single bounding box (whether
+    standard or antimeridian-crossing). Returns ``None`` when the intersection
+    is empty or splits into multiple disconnected longitude spans.
+    """
     if not areas:
         return None
     if len(areas) == 1:
         return areas[0]
-    if any(area.west > area.east for area in areas):
-        return None
-    west = max(area.west for area in areas)
     south = max(area.south for area in areas)
-    east = min(area.east for area in areas)
     north = min(area.north for area in areas)
-    if west > east or south > north:
+    if south > north:
         return None
+
+    segments = _area_lon_segments(areas[0])
+    for area in areas[1:]:
+        next_segs = _area_lon_segments(area)
+        inter: list[tuple[float, float]] = []
+        for a0, a1 in segments:
+            for b0, b1 in next_segs:
+                lo = max(a0, b0)
+                hi = min(a1, b1)
+                if lo <= hi:
+                    inter.append((lo, hi))
+        segments = _merge_lon_segments(inter)
+        if not segments:
+            # Check whether every area still shares the ±180° seam meridian.
+            if all(
+                (a.west > a.east) or (a.west == -180.0) or (a.east == 180.0)
+                for a in areas
+            ):
+                west, east = -180.0, -180.0
+                names = tuple(dict.fromkeys(a.name for a in areas if a.name))
+                return AreaOfUse(
+                    west=west,
+                    south=south,
+                    east=east,
+                    north=north,
+                    name=" ∩ ".join(names),
+                )
+            return None
+
+    if len(segments) == 1:
+        west = segments[0][0] - 180.0
+        east = segments[0][1] - 180.0
+    elif len(segments) == 2 and segments[0][0] == 0.0 and segments[1][1] == 360.0:
+        b = segments[0][1]
+        a = segments[1][0]
+        if b == 0.0 and a == 360.0:
+            west, east = -180.0, -180.0
+        elif b == 0.0:
+            west, east = a - 180.0, 180.0
+        elif a == 360.0:
+            west, east = -180.0, b - 180.0
+        else:
+            west, east = a - 180.0, b - 180.0
+    else:
+        return None
+
     names = tuple(dict.fromkeys(area.name for area in areas if area.name))
     return AreaOfUse(
         west=west,
