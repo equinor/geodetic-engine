@@ -11,6 +11,7 @@ import pytest
 import shapely
 from hypothesis import given
 from hypothesis import strategies as st
+from pyproj.transformer import TransformerGroup
 
 from geodetic_engine.geodesy import (
     CoordinateOutOfRangeError,
@@ -1166,11 +1167,13 @@ def test_esri_batch_geographic_circular_and_polar_bounds() -> None:
     )
     assert any(op.authority_code == "EPSG:15876" for op in ops)
 
-    # Antimeridian-crossing polyline vs. wide planar polygon.
+    # Straight paths keep the long edge; explicit unwrapped paths cross the seam.
     line = read_esri_batch(
         [{"paths": [[[175.0, 10.0], [-175.0, 12.0]]]}], crs="EPSG:4326"
     )
-    assert line.bounds == pytest.approx((175.0, 10.0, -175.0, 12.0))
+    assert line.bounds == pytest.approx((-175.0, 10.0, 175.0, 12.0))
+    narrow = read_esri_batch([{"paths": [[[175, 10], [185, 12]]]}], crs=4326)
+    assert narrow.bounds == (175, 10, -175, 12)
 
     am_poly = read_esri_batch(
         [
@@ -2045,6 +2048,67 @@ def test_fiji_datum_change_keeps_polygon_longitudes_continuous(holed: bool) -> N
         assert geoms[i].is_valid and geoms[i].equals(expected)
         assert geoms[i].area == pytest.approx(1.64 if holed else 2, abs=1e-5)
     assert moved.bounds[0] > moved.bounds[2]
+
+
+@pytest.mark.parametrize("east", [171, 181])
+def test_projection_seam_in_source_prime_meridian(east: int) -> None:
+    source = "+proj=longlat +datum=WGS84 +pm=10 +type=crs"
+    rotation = TransformerGroup(source, 3857).transformers[0].operations[0]
+    transform = Transformation(source, 3857, operation=rotation)
+    raw = {"rings": [[[169, 10], [169, 20], [east, 20], [east, 10], [169, 10]]]}
+    expected = (
+        Transformation(4326, 3857)
+        .transform_geometry(shapely.box(179, 10, east + 10, 20))
+        .geometry
+    )
+    batch = read_esri_batch([raw], crs=source)
+    for result in (
+        transform.transform_geometry(raw).geometry,
+        batch.transform(transform).to_shapely()[0],
+    ):
+        assert result.geom_type == "MultiPolygon"
+        assert result.area == pytest.approx(expected.area)
+        assert result.bounds == pytest.approx(expected.bounds)
+
+
+def test_nonzero_projection_meridian_keeps_both_sides_of_seam() -> None:
+    transform = Transformation(4326, "+proj=merc +lon_0=10 +datum=WGS84 +type=crs")
+    raw = {"rings": [[[185, 10], [185, 20], [195, 20], [195, 10], [185, 10]]]}
+    batch = read_esri_batch([raw], crs=4326)
+    for result in (
+        transform.transform_geometry(raw).geometry,
+        batch.transform(transform).to_shapely()[0],
+    ):
+        assert len(result.geoms) == 2
+        for part in result.geoms:
+            assert part.bounds[2] - part.bounds[0] == pytest.approx(556597.454)
+
+
+def test_polar_first_vertex_does_not_hide_projection_seam() -> None:
+    transform = Transformation(4326, "+proj=sinu +datum=WGS84 +type=crs")
+    ring = [[170, 90], [190, 90], [190, 80], [170, 80]]
+    inputs = [{"rings": [ring[i:] + ring[: i + 1]]} for i in (0, 2)]
+    expected = transform.transform_geometry(inputs[1]).geometry
+    assert expected.geom_type == "MultiPolygon"
+    assert transform.transform_geometry(inputs[0]).geometry.equals(expected)
+    for raw in inputs:
+        assert (
+            read_esri_batch([raw], crs=4326)
+            .transform(transform)
+            .to_shapely()[0]
+            .equals(expected)
+        )
+
+
+def test_invalid_latitude_cannot_be_clipped_away() -> None:
+    transform = Transformation(4326, 3857)
+    raw = {"rings": [[[170, 200], [170, 210], [190, 210], [190, 200], [170, 200]]]}
+    with pytest.raises(CoordinateOutOfRangeError, match="geometry 1, ring 0, vertex 0"):
+        transform.transform_geometries([None, raw])
+    with pytest.raises(
+        CoordinateOutOfRangeError, match="feature 1, part 0, ring 0, vertex 0"
+    ):
+        read_esri_batch([None, raw], crs=4326).transform(transform)
 
 
 def test_project_dateline_polygon_only_across_a_projection_seam() -> None:

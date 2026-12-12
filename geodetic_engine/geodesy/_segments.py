@@ -46,9 +46,32 @@ VERTEX_CHUNK: Final = 1 << 14
 
 
 def vertex_batches(
-    transformation: Transformation, rows: FloatArray, epoch: float | None
+    transformation: Transformation,
+    rows: FloatArray,
+    epoch: float | None,
+    locate: Callable[[int], str],
 ) -> Iterator[ArrayTransformationResult]:
     """Transform spatial columns in bounded blocks, including an empty width probe."""
+    start = 0
+    try:
+        for result in _blocks(transformation, rows, epoch):
+            yield result
+            start += result.count
+    except TransformationFailedError as error:
+        row, failed = error.point, error
+        if row is None or not start <= row < len(rows):
+            failure = first_failure(
+                transformation, rows[start : start + VERTEX_CHUNK], epoch
+            )
+            if failure is None:
+                raise
+            row, failed = start + failure.index, failure.error
+        raise relocated(failed, locate(row)) from error
+
+
+def _blocks(
+    transformation: Transformation, rows: FloatArray, epoch: float | None
+) -> Iterator[ArrayTransformationResult]:
     batches: Iterable[ArrayTransformationResult]
     if len(rows) <= VERTEX_CHUNK:
         batches = (transformation.transform_arrays(rows, coordinate_epoch=epoch),)
@@ -108,20 +131,21 @@ class Refinement:
         parts: IndexArray,
         transformation: Transformation,
         epoch: float | None,
-        locate: Callable[[int], str] | None = None,
-    ) -> tuple[FloatArray, IndexArray]:
+        locate: Callable[[int, bool], str],
+    ) -> tuple[FloatArray, IndexArray, FloatArray, ArrayTransformationResult]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
         active = np.flatnonzero(parts[1:] == parts[:-1])
-        if self.max_error is None or not len(active):
-            return rows, parts
+        assert self.max_error is not None
         target = transformation.target_crs
         axes = _geographic_horizontal_axes(target)
         if axes is None and not target.crs.is_projected:
             raise GeometryError("max_error requires a geographic or projected target")
         chunk = VERTEX_CHUNK
+        provenance: ArrayTransformationResult | None = None
 
         def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
-            xy = np.empty((len(points), 2))
+            nonlocal provenance
+            xy = np.empty_like(points)
             for start in range(0, len(points), chunk):
                 block = points[start : start + chunk]
                 # Geometry collections pad missing heights with NaN.
@@ -135,29 +159,32 @@ class Refinement:
                     values = block[selection, :width]
                     if not len(values):
                         continue
-                    try:
-                        cols = transformation.transform_arrays(
-                            values, coordinate_epoch=epoch
-                        ).columns
-                    except TransformationFailedError as error:
-                        row, failed = error.point, error
-                        if row is None or not 0 <= row < len(values):
-                            failure = first_failure(transformation, values, epoch)
-                            if failure is None:
-                                raise
-                            row, failed = failure.index, failure.error
+
+                    def location(
+                        row: int,
+                        selection: IndexArray | slice = selection,
+                        start: int = start,
+                    ) -> str:
                         if not isinstance(selection, slice):
                             row = int(selection[row])
                         row += start
                         if edges is not None:
-                            row = int(edges[row])
-                        path = locate(row) if locate else f"point {row}"
-                        if edges is not None:
-                            path += ", midpoint on outgoing segment"
-                        raise relocated(failed, path) from error
+                            return (
+                                locate(int(edges[row]), True)
+                                + ", midpoint on outgoing segment"
+                            )
+                        return locate(row, False)
+
+                    block_result = next(
+                        vertex_batches(transformation, values, epoch, location)
+                    )
+                    provenance = provenance or block_result
+                    cols = block_result.columns
                     dest = xy[start : start + len(block)]
                     dest[selection, 0] = cols[0]
                     dest[selection, 1] = cols[1]
+                    if xy.shape[1] == 3:
+                        dest[selection, 2] = cols[2] if width == 3 else np.nan
             return xy
 
         xy = project(rows)
@@ -172,8 +199,8 @@ class Refinement:
                 a = active[start : start + chunk]
                 source = sources[start : start + chunk]
                 mid = project(0.5 * rows[a] + 0.5 * rows[a + 1], source)
-                delta = xy[a + 1] - xy[a]
-                error = mid - xy[a] - 0.5 * delta
+                delta = xy[a + 1, :2] - xy[a, :2]
+                error = mid[:, :2] - xy[a, :2] - 0.5 * delta
                 if axes is not None:
                     col, axis, _, _ = axes
                     half = math.pi / axis.unit_conversion_factor
@@ -213,7 +240,8 @@ class Refinement:
             left += np.arange(len(left))
             active = np.column_stack((left, left + 1)).ravel()
             sources = np.repeat(np.concatenate(parents), 2)
-        return rows, parts
+        assert provenance is not None
+        return rows, parts, xy, provenance
 
 
 def densify_rows(

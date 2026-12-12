@@ -22,6 +22,7 @@ from geodetic_engine.geodesy import (
     TransformationFailedError,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK
 from geodetic_engine.geodesy.geometry import (
     EsriBatch,
     GeometryResult,
@@ -41,6 +42,98 @@ def ed50_to_utm() -> Transformation:
 
 def _flat(geometry: Any, include_z: bool = False) -> np.ndarray:
     return shapely.get_coordinates(geometry, include_z=include_z)
+
+
+def test_adaptive_projection_reuses_xyz_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transform = Transformation(4326, 3857)
+    path = [[2, 60, 5], [2, 70, 7]]
+    batch = read_esri_batch([{"paths": [path], "hasZ": True}], crs=4326)
+    expected = transform.transform_arrays(
+        [[2, 60, 5], [2, 65, 6], [2, 70, 7]]
+    ).to_numpy()
+    calls = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.extend(columns[1])
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    single = transform.transform_geometry(shapely.LineString(path), max_error=100000)
+    np.testing.assert_array_equal(_flat(single.geometry, True), expected)
+    assert sorted(calls) == [60, 62.5, 65, 67.5, 70]
+    calls.clear()
+    moved = batch.transform(transform, max_error=100000)
+    assert sorted(calls) == [60, 62.5, 65, 67.5, 70]
+    np.testing.assert_array_equal(moved.coordinates, expected)
+    assert moved.provenance is not None
+    moved.coordinates[0, 0] = 0
+    np.testing.assert_array_equal(moved.provenance.to_numpy(), expected)
+
+
+def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    transform = Transformation(4720, 4326, operation="EPSG:15876")
+    raw = {"rings": [[[179, -18], [179, -17], [181, -17], [181, -18], [179, -18]]]}
+    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=4720)
+    sizes = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    moved = batch.transform(transform)
+    assert max(sizes) <= VERTEX_CHUNK
+    assert sum(sizes) == batch.vertex_count + 2 * batch.feature_count
+    assert np.ptp(moved.coordinates[:, 0]) == pytest.approx(2)
+
+
+def test_esri_failures_identify_original_feature_and_part() -> None:
+    transform = Transformation(4326, 32631)
+    batch = read_esri_batch(
+        [None, {"paths": [[[2, 60], [3, 60]], [[80, 0], [132, 0]]]}], crs=4326
+    )
+    with pytest.raises(
+        TransformationFailedError, match=r"feature 1, part 1, vertex 0 .*midpoint"
+    ):
+        batch.transform(transform, max_error=1000)
+    points = read_esri_batch(
+        [{"points": [[2, 60]] * VERTEX_CHUNK}, None, {"points": [[3, 60], [93, 0]]}],
+        crs=4326,
+    )
+    with pytest.raises(TransformationFailedError, match="feature 2, vertex 1"):
+        points.transform(transform)
+
+
+@pytest.mark.parametrize(
+    "longitude,latitude,feature,vertex",
+    [(-170, 20, 1, 2), (-180, 20, 1, 1), (-175, 20, 1, 1), (3, 60, 3, 3)],
+)
+def test_esri_failure_after_seam_split(
+    monkeypatch: pytest.MonkeyPatch,
+    longitude: int,
+    latitude: int,
+    feature: int,
+    vertex: int,
+) -> None:
+    crossing = {"rings": [[[170, 10], [170, 20], [190, 20], [190, 10], [170, 10]]]}
+    local = {"rings": [[[2, 60], [2, 61], [3, 61], [3, 60], [2, 60]]]}
+    batch = read_esri_batch([None, crossing, None, local], crs=4326)
+    transform = Transformation(4326, 3857)
+    execute = Transformation._execute
+
+    def fail(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.any((columns[0] == longitude) & (columns[1] == latitude)):
+            raise TransformationFailedError("unprojectable position")
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", fail)
+    path = f"feature {feature}, part 0, ring 0, vertex {vertex}"
+    with pytest.raises(TransformationFailedError, match=path):
+        batch.transform(transform, max_error=100000 if longitude == -175 else None)
 
 
 def test_adaptive_midpoint_accuracy_and_batch_boundaries() -> None:

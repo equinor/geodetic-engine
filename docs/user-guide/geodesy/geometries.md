@@ -192,7 +192,8 @@ edge by default. Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Measured
 lines and polygons cannot be densified. If a midpoint fails to transform, the
-error identifies the starting vertex of its original source segment.
+error identifies the starting vertex of its original source segment. The
+final geometry reuses projected endpoints and accepted midpoints, including Z.
 
 Ring orientation is kept as transformed by default, which follows the
 standards: neither Simple Features nor RFC 7946 rejects either winding. A
@@ -213,7 +214,9 @@ Esri JSON alike. A ring round a pole, as a polar projection draws one, is
 closed along the antimeridian through the pole. Splitting follows the target
 longitude axis even for latitude-first, west-positive coordinates. Before
 projection across a discontinuous seam, unwrapped polygons inside nested
-geometry collections are split just like standalone polygons.
+geometry collections are split just like standalone polygons. The seam is
+located relative to the source prime meridian and the projection's central
+meridian. Source coordinates are range-checked before clipping.
 
 ```{code-cell} python
 utm60 = Transformation("EPSG:32660", "EPSG:4326")
@@ -271,8 +274,11 @@ coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.ge
 `batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
 a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
 `available_operations(..., extent=...)` — including circular antimeridian spans
-and polar caps for geographic CRSs. `batch.transform(tfm)` transforms large
-inputs in blocks of 16,384 vertices. This bounds temporary projection buffers,
+and polar caps for geographic CRSs. Polyline bounds cover straight segments:
+175° to −175° passes through Greenwich; use 175° to 185° for the short path.
+`batch.transform(tfm)` reports failed coordinates by feature, part, ring and
+vertex as applicable. It transforms large inputs and checks seam midpoints in
+blocks of at most 16,384 positions. This bounds temporary projection buffers,
 not total memory: the output coordinates and independent provenance columns
 still scale with the vertex count. For projections such as Web Mercator, unwrapped
 polygons crossing the seam are split before projection. Only affected parts

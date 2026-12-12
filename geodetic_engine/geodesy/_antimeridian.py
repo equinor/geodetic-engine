@@ -33,6 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from geodetic_engine.geodesy._failures import failing_rows
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK
 from geodetic_engine.geodesy.errors import GeodesyError, GeometryError
 
 if TYPE_CHECKING:
@@ -83,6 +84,13 @@ def crossing_edges(
     """Return only jumps whose source midpoint confirms a seam crossing."""
     if not len(candidates):
         return candidates
+    if len(candidates) > VERTEX_CHUNK:
+        return np.concatenate(
+            [
+                crossing_edges(lon, candidates[i : i + VERTEX_CHUNK], middle)
+                for i in range(0, len(candidates), VERTEX_CHUNK)
+            ]
+        )
     mid = middle(candidates)
     low = np.minimum(lon[candidates], lon[candidates + 1])
     high = np.maximum(lon[candidates], lon[candidates + 1])
@@ -399,7 +407,7 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
                 entry = exit_.copy()
                 entry[0] = -edge
                 current = [entry]
-        if not np.array_equal(rows[index], current[-1]):
+        if not delta_turn or not np.array_equal(rows[index], current[-1]):
             current.append(rows[index])
     if len(current) > 1:
         pieces.append(np.array(current))

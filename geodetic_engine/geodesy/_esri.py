@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from itertools import chain, pairwise
@@ -49,9 +49,11 @@ from geodetic_engine.geodesy._crs_tools import (
 )
 from geodetic_engine.geodesy._extent import (
     _geographic_horizontal_axes,
+    _horizontal_raw,
+    _prime_meridian_degrees,
     check_columns_within_area,
 )
-from geodetic_engine.geodesy._failures import failing_rows
+from geodetic_engine.geodesy._failures import failing_rows, relocated
 from geodetic_engine.geodesy._segments import Refinement, vertex_batches
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
@@ -69,6 +71,7 @@ from geodetic_engine.geodesy.errors import (
     UnresolvableCRSError,
 )
 from geodetic_engine.geodesy.result import ArrayTransformationResult
+from geodetic_engine.geodesy.transformation import _require_in_range
 
 if TYPE_CHECKING:
     from geodetic_engine.geodesy.transformation import Transformation
@@ -1923,13 +1926,33 @@ def _circular_bounds(
 def _sheet_offsets(low: FloatArray, high: FloatArray, half: float) -> FloatArray:
     """Longitude offsets to subtract per polygon, or NaN for a seam crossing."""
     full = 2 * half
-    # Preserve out-of-range input for the transformation's axis validation.
-    offsets = np.zeros_like(low)
-    valid = (low >= -full) & (high <= full)
-    offsets[valid & ((low < -half) | (high > half))] = np.nan
-    offsets[valid & (low >= half)] = full
-    offsets[valid & (high <= -half)] = -full
-    return offsets
+    offsets = np.rint((low + high) / (2 * full)) * full
+    return np.where(
+        (low - offsets >= -half) & (high - offsets <= half), offsets, np.nan
+    )
+
+
+def _projection_center(transformation: Transformation, half: float) -> float:
+    """Projection central meridian in source longitude units and direction."""
+    source = transformation.source_crs
+    target = _horizontal_raw(transformation.target_crs)
+    center = _prime_meridian_degrees(target) - _prime_meridian_degrees(
+        _horizontal_raw(source)
+    )
+    conversion = target.coordinate_operation
+    if conversion is not None:
+        for param in conversion.params:
+            if param.code in ("8802", "8822", "8812"):
+                center += math.degrees(
+                    float(param.value) * param.unit_conversion_factor
+                )
+                break
+    if not center:
+        return 0.0
+    axes = _geographic_horizontal_axes(source)
+    if axes and axes[1].direction.lower() == "west":
+        center = -center
+    return ((center + 180) % 360 - 180) * half / 180
 
 
 def _projection_seam(
@@ -1937,11 +1960,14 @@ def _projection_seam(
     position: FloatArray,
     axis_info: tuple[int, float, float],
     coordinate_epoch: float | None,
-) -> bool:
-    """Check the actual operation: e.g. Web Mercator splits, UTM zone 60 does not."""
+    center: float,
+) -> float | None:
+    """Return the usable half-width of a split projection, or None if continuous."""
     col, half, pole = axis_info
     ends = np.tile(position, (2, 1))
-    ends[:, col] = (-half, half)
+    ends[:, col] = (center - half, center + half)
+    if math.isclose(abs(position[1 - col]), pole):
+        ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
     try:
         columns = transformation.transform_arrays(
             ends, coordinate_epoch=coordinate_epoch
@@ -1952,15 +1978,28 @@ def _projection_seam(
         ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
         columns, failed = failing_rows(transformation, ends, coordinate_epoch)
         if failed.any():
-            return False
-    return any(
-        not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7) for a, b in columns[:2]
-    )
+            return None
+    if any(not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7) for a, b in columns[:2]):
+        return half
+    if center:
+        # PROJ can normalize both exact endpoints onto the same side before
+        # subtracting a nonzero central meridian. Stay just inside its wrap
+        # tolerance, and distinguish a map-width jump from local variation.
+        inner = half * (1 - 1e-12)
+        ends[:, col] = (center - inner, center + inner)
+        columns, failed = failing_rows(transformation, ends, coordinate_epoch)
+        if not failed.any() and any(
+            not math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-3) for a, b in columns[:2]
+        ):
+            return inner
+    return None
 
 
 def _split_unwrapped_polygon(
     polygon: shapely.Polygon | shapely.MultiPolygon,
     axis_info: tuple[int, float, float],
+    center: float,
+    width: float,
 ) -> shapely.Geometry:
     """Split explicitly unwrapped rings without reinterpreting wide planar edges."""
     col, half, pole = axis_info
@@ -1969,6 +2008,8 @@ def _split_unwrapped_polygon(
             "splitting a polygon at the projection seam would lose M values"
         )
     geom = _swap_xy_geom(polygon) if col else polygon
+    if center:
+        geom = _shift_x(np.array([geom], dtype=object), -center)[0]
     rings = shapely.get_rings(shapely.get_parts(geom))
     lines = (
         (
@@ -1979,6 +2020,10 @@ def _split_unwrapped_polygon(
     )
     result = cut(geom, lines, "split", half, pole)
     assert result is not None
+    if center:
+        coords = shapely.get_coordinates(result, include_z=bool(shapely.has_z(result)))
+        coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
+        result = shapely.set_coordinates(result, coords)
     return _swap_xy_geom(result) if col else result
 
 
@@ -2083,19 +2128,6 @@ class EsriBatch:
             starts = offsets[:-1]
             low = np.minimum.reduceat(lons, starts)
             high = np.maximum.reduceat(lons, starts)
-            if self.kind == "polyline":
-                for i in np.flatnonzero(
-                    (high - low > half) & (low >= -half) & (high <= half)
-                ):
-                    path = lons[offsets[i] : offsets[i + 1]]
-                    if np.any(np.abs(np.diff(path)) >= 2 * half - 1e-9):
-                        return (
-                            (-half, min_lat, half, max_lat)
-                            if lon_col == 0
-                            else (min_lat, -half, max_lat, half)
-                        )
-                    unfolded = np.unwrap(path, period=2 * half)
-                    low[i], high[i] = unfolded.min(), unfolded.max()
         west, south, east, north = _circular_bounds(low, high, half, min_lat, max_lat)
         return (
             (west, south, east, north) if lon_col == 0 else (south, west, north, east)
@@ -2174,8 +2206,75 @@ class EsriBatch:
             self.provenance.operation, self.provenance.target_crs, columns
         )
 
+    def _location(self, row: int) -> str:
+        """Walk the ragged offsets bottom-up only when a vertex fails."""
+        index = row
+        local = []
+        for offsets in self.offsets:
+            owner = int(np.searchsorted(offsets, index, side="right")) - 1
+            local.append(index - int(offsets[owner]))
+            index = owner
+        names = (
+            ("vertex", "ring", "part") if self.kind == "polygon" else ("vertex", "part")
+        )
+        steps = [f"{name} {value}" for name, value in zip(names, local, strict=False)]
+        return ", ".join([f"feature {index}", *reversed(steps)]) + f" (point {row})"
+
+    def _source_location(
+        self,
+        source: EsriBatch,
+        row: int,
+        splits: list[tuple[int, int]],
+        crs: CoordinateReferenceSystem,
+        midpoint: bool,
+    ) -> str:
+        """Undo part expansion and ring reordering at a projection seam."""
+        if not splits:
+            return self._location(row)
+        rings, parts, _ = source.offsets
+        part = int(np.searchsorted(rings[parts], row, side="right")) - 1
+        local = row - rings[parts[part]]
+        original, polygons, _ = self.offsets
+        for split, count in splits:
+            if part < split:
+                break
+            if part < split + count:
+                info = _geographic_axis_info(crs)
+                assert info is not None
+                col, half, _ = info
+                start, stop = original[polygons[split : split + 2]]
+                position = source.coordinates[row, :2]
+                if midpoint:
+                    position = (position + source.coordinates[row + 1, :2]) / 2
+                delta = self.coordinates[start:stop, :2] - position
+                delta[:, col] -= np.rint(delta[:, col] / (2 * half)) * (2 * half)
+                match = np.flatnonzero(np.all(np.abs(delta) < 1e-10, axis=1))
+                if len(match):
+                    return self._location(int(start + match[0]))
+                # An inserted seam vertex belongs to the edge that intersects it.
+                edge = np.diff(self.coordinates[start:stop, :2], axis=0)
+                squared = np.sum(edge * edge, axis=1)
+                fraction = np.divide(
+                    -np.sum(delta[:-1] * edge, axis=1),
+                    squared,
+                    out=np.zeros_like(squared),
+                    where=squared > 0,
+                )
+                nearest = delta[:-1] + np.clip(fraction, 0, 1)[:, None] * edge
+                distance = np.sum(nearest * nearest, axis=1)
+                distance[
+                    original[polygons[split] + 1 : polygons[split + 1]] - start - 1
+                ] = np.inf
+                location = self._location(int(start + np.argmin(distance)))
+                return location if midpoint else location + ", inserted seam position"
+            part -= count - 1
+        return self._location(int(original[polygons[part]] + local))
+
     def _projection_source(
-        self, transformation: Transformation, coordinate_epoch: float | None
+        self,
+        transformation: Transformation,
+        coordinate_epoch: float | None,
+        splits: list[tuple[int, int]],
     ) -> EsriBatch:
         if self.kind != "polygon" or not transformation.target_crs.crs.is_projected:
             return self
@@ -2183,14 +2282,23 @@ class EsriBatch:
         if info is None:
             return self
         col, half, _ = info
+        center = _projection_center(transformation, half)
         lon = self.coordinates[:, col]
-        if not len(lon) or (lon.min() >= -half and lon.max() <= half):
+        if not len(lon) or (lon.min() >= center - half and lon.max() <= center + half):
             return self
+        try:
+            _require_in_range(
+                transformation.source_crs, tuple(self.coordinates[:, :2].T)
+            )
+        except TransformationFailedError as error:
+            if error.point is None:
+                raise
+            raise relocated(error, self._location(error.point)) from error
         rings, parts, _ = self.offsets
         starts = rings[parts]
         offsets = _sheet_offsets(
-            np.minimum.reduceat(lon, starts[:-1]),
-            np.maximum.reduceat(lon, starts[:-1]),
+            np.minimum.reduceat(lon, starts[:-1]) - center,
+            np.maximum.reduceat(lon, starts[:-1]) - center,
             half,
         )
         affected = np.flatnonzero(np.isnan(offsets))
@@ -2200,20 +2308,30 @@ class EsriBatch:
             coords = self.coordinates.copy()
             coords[:, col] -= np.repeat(offsets, np.diff(starts))
             source = replace(self, coordinates=coords)
-        if not len(affected) or not _projection_seam(
+        if not len(affected):
+            return source
+        width = _projection_seam(
             transformation,
             self.coordinates[starts[affected[0]], : 3 if self.has_z else 2],
             info,
             coordinate_epoch,
-        ):
+            center,
+        )
+        if width is None:
             return source
-        return source._cut_parts(affected, info)
+        return source._cut_parts(
+            affected, info, center=center, width=width, splits=splits
+        )
 
     def _cut_parts(
         self,
         affected: NDArray[np.intp],
         info: tuple[int, float, float],
         shift: NDArray[np.intp] | None = None,
+        *,
+        center: float = 0,
+        width: float = math.inf,
+        splits: list[tuple[int, int]] | None = None,
     ) -> EsriBatch:
         """Repack only split parts, copying intervening coordinate runs as blocks."""
         if self.has_m:
@@ -2240,9 +2358,14 @@ class EsriBatch:
             lines = []
             for a, b in pairwise(rings[start : end + 1]):
                 path = self.coordinates[a:b]
+                if center:
+                    path = path.copy()
+                    path[:, col] -= center
                 steps = np.zeros(b - a, dtype=np.intp) if shift is None else shift[a:b]
                 lines.append((_swap_xy_coords(path) if col else path, steps))
             pieces = shapely.get_parts(_cut_polygon(lines, "split", half, pole))
+            if splits is not None:
+                splits.append((part, len(pieces)))
             feature_counts[np.searchsorted(features, part, side="right") - 1] += (
                 len(pieces) - 1
             )
@@ -2250,6 +2373,8 @@ class EsriBatch:
             if not len(pieces):
                 continue
             _, coords, offsets = shapely.to_ragged_array(pieces, include_z=self.has_z)
+            if center:
+                coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
             chunks.append(_swap_xy_coords(coords) if col else coords)
             lengths.append(np.diff(offsets[0]))
             counts.append(np.diff(offsets[1]))
@@ -2309,7 +2434,14 @@ class EsriBatch:
                 f"from {label(transformation.source_crs)}"
             )
         width = 3 if self.has_z else 2
-        source = self._projection_source(transformation, coordinate_epoch)
+        splits: list[tuple[int, int]] = []
+        source = self._projection_source(transformation, coordinate_epoch, splits)
+
+        def locate(row: int, midpoint: bool = False) -> str:
+            return self._source_location(
+                source, row, splits, transformation.source_crs, midpoint
+            )
+
         budget.reserve(source.vertex_count)
         if (
             max_error is not None
@@ -2320,9 +2452,10 @@ class EsriBatch:
                 raise GeometryError("geometries with M values cannot be densified")
             lengths = np.diff(source.offsets[0])
             ids = np.repeat(np.arange(len(lengths), dtype=np.intp), lengths)
-            refined, owners = budget.refine(
-                source.coordinates, ids, transformation, coordinate_epoch
+            refined, owners, moved, metadata = budget.refine(
+                source.coordinates, ids, transformation, coordinate_epoch, locate
             )
+            prov = replace(metadata, columns=tuple(column.copy() for column in moved.T))
             if refined is not source.coordinates:
                 source = replace(
                     source,
@@ -2332,11 +2465,39 @@ class EsriBatch:
                         *source.offsets[1:],
                     ),
                 )
-        rows = source.coordinates[:, :width]
-        moved = np.empty_like(source.coordinates)
+        else:
+            moved, prov = source._project(transformation, coordinate_epoch, locate)
+        result = replace(
+            source,
+            coordinates=moved,
+            crs=transformation.target_crs,
+            provenance=prov,
+        )
+        if source.vertex_count and self.kind == "polygon":
+            info = _geographic_axis_info(transformation.target_crs)
+            if info is not None:
+                result = _unwrap_geographic_parts(
+                    result,
+                    source.coordinates[:, :width],
+                    transformation,
+                    coordinate_epoch,
+                    info,
+                )
+        budget.check(result.vertex_count)
+        return result
+
+    def _project(
+        self,
+        transformation: Transformation,
+        coordinate_epoch: float | None,
+        locate: Callable[[int], str],
+    ) -> tuple[FloatArray, ArrayTransformationResult]:
+        width = 3 if self.has_z else 2
+        rows = self.coordinates[:, :width]
+        moved = np.empty_like(self.coordinates)
         prov = None
         start = 0
-        for block in vertex_batches(transformation, rows, coordinate_epoch):
+        for block in vertex_batches(transformation, rows, coordinate_epoch, locate):
             if prov is None:
                 # Keep provenance independent of rows unwrapped or clipped below.
                 prov = block
@@ -2350,23 +2511,10 @@ class EsriBatch:
                 if prov is not block:
                     prov.columns[axis][start:stop] = column
             if self.has_m:
-                moved[start:stop, -1] = source.coordinates[start:stop, -1]
+                moved[start:stop, -1] = self.coordinates[start:stop, -1]
             start = stop
         assert prov is not None
-        result = replace(
-            source,
-            coordinates=moved,
-            crs=transformation.target_crs,
-            provenance=prov,
-        )
-        if len(rows) and self.kind == "polygon":
-            info = _geographic_axis_info(transformation.target_crs)
-            if info is not None:
-                result = _unwrap_geographic_parts(
-                    result, rows, transformation, coordinate_epoch, info
-                )
-        budget.check(result.vertex_count)
-        return result
+        return moved, prov
 
     def to_shapely(self) -> NDArray[np.object_]:
         """Materialize one Shapely geometry (or ``None`` for empty) per feature."""

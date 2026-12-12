@@ -78,6 +78,7 @@ from geodetic_engine.geodesy._esri import (
     EsriKind,
     EsriRings,
     _geographic_axis_info,
+    _projection_center,
     _projection_seam,
     _sheet_offsets,
     _split_unwrapped_polygon,
@@ -88,7 +89,6 @@ from geodetic_engine.geodesy._esri import (
     to_esri,
 )
 from geodetic_engine.geodesy._failures import (
-    first_failure,
     probe,
     relocated,
 )
@@ -96,7 +96,6 @@ from geodetic_engine.geodesy._geojson_objects import geojson_object
 from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
-    VERTEX_CHUNK,
     Refinement,
     Segments,
     densify_rows,
@@ -112,6 +111,7 @@ from geodetic_engine.geodesy.errors import (
     TransformationFailedError,
 )
 from geodetic_engine.geodesy.result import ArrayTransformationResult
+from geodetic_engine.geodesy.transformation import _require_in_range
 
 if TYPE_CHECKING:
     from geodetic_engine.geodesy.transformation import Transformation
@@ -843,11 +843,23 @@ def _transform(
             _split_projection_seam(geometries, transformation, info, coordinate_epoch)
     if budget.max_vertices is not None:
         budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+    projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
     if densify is not None or max_error is not None:
         geometries = _densify(
-            geometries, densify, segments, transformation, coordinate_epoch, budget
+            geometries,
+            densify,
+            segments,
+            transformation,
+            coordinate_epoch,
+            budget,
+            projected,
         )
-    moved, provenance = _apply(transformation, geometries, coordinate_epoch)
+    if projected:
+        moved, provenance = _apply_refined(
+            transformation, geometries, coordinate_epoch, projected
+        )
+    else:
+        moved, provenance = _apply(transformation, geometries, coordinate_epoch)
     if antimeridian is not None:
         moved = _wrap(moved, geometries, transformation, coordinate_epoch, antimeridian)
     if budget.max_vertices is not None:
@@ -882,14 +894,20 @@ def _split_projection_seam(
     """Split unwrapped polygons in place, probing the operation only once."""
     col, half, _ = info
     polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
+    if not len(polygons):
+        return
     bounds = shapely.bounds(geometries[polygons])
-    outside = polygons[(bounds[:, col] < -half) | (bounds[:, col + 2] > half)]
+    center = _projection_center(transformation, half)
+    outside = polygons[
+        (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
+    ]
     if not len(outside):
         return
-    seam: bool | None = None
+    seam: float | None = None
+    checked = False
 
     def split_member(geom: shapely.Geometry) -> shapely.Geometry:
-        nonlocal seam
+        nonlocal seam, checked
         if isinstance(geom, shapely.GeometryCollection | shapely.MultiPolygon):
             members = list(geom.geoms)
             updated = [split_member(part) for part in members]
@@ -904,10 +922,10 @@ def _split_projection_seam(
         if not isinstance(geom, shapely.Polygon):
             return geom
         limits = geom.bounds
-        if not (limits[col] < -half or limits[col + 2] > half):
+        if not (limits[col] < center - half or limits[col + 2] > center + half):
             return geom
         offset = _sheet_offsets(
-            np.array([limits[col]]), np.array([limits[col + 2]]), half
+            np.array([limits[col] - center]), np.array([limits[col + 2] - center]), half
         )[0]
         if offset == 0:
             return geom
@@ -919,12 +937,25 @@ def _split_projection_seam(
             return cast(
                 "shapely.Polygon", _replace(_objects([geom]), rows, has_z, has_m)[0]
             )
-        if seam is None:
+        if not checked:
             vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
-            seam = _projection_seam(transformation, vertex, info, epoch)
-        return _split_unwrapped_polygon(geom, info) if seam else geom
+            seam = _projection_seam(transformation, vertex, info, epoch, center)
+            checked = True
+        return (
+            _split_unwrapped_polygon(geom, info, center, seam)
+            if seam is not None
+            else geom
+        )
 
     for index in outside:
+        rows = shapely.get_coordinates(geometries[index])
+        try:
+            _require_in_range(transformation.source_crs, tuple(rows.T))
+        except TransformationFailedError as error:
+            if error.point is None:
+                raise
+            path = _locate(geometries, np.array([index]), error.point)
+            raise relocated(error, path) from error
         geometries[index] = split_member(geometries[index])
 
 
@@ -1182,23 +1213,17 @@ def _transform_rows(
     """Transform rows in place, resolving geometry ownership only on failure."""
     start = 0
     try:
-        for result in vertex_batches(transformation, rows, coordinate_epoch):
+        for result in vertex_batches(
+            transformation,
+            rows,
+            coordinate_epoch,
+            lambda row: _locate(geometries, members, row, origins),
+        ):
             stop = start + result.count
             for axis, column in enumerate(result.columns):
                 rows[start:stop, axis] = column
             start = stop
         return result
-    except TransformationFailedError as error:
-        row, failed = error.point, error
-        if row is None or not 0 <= row < len(rows):
-            # Successfully written rows are now in the target CRS.
-            failure = first_failure(
-                transformation, rows[start : start + VERTEX_CHUNK], coordinate_epoch
-            )
-            if failure is None:
-                raise
-            row, failed = start + failure.index, failure.error
-        raise relocated(failed, _locate(geometries, members, row, origins)) from error
     except ValueError as error:
         if isinstance(error, GeodesyError):
             raise
@@ -1388,6 +1413,67 @@ def _permute(
     return _map_coordinates(geometries, change)
 
 
+def _apply_refined(
+    transformation: Transformation,
+    geometries: ObjectArray,
+    epoch: float | None,
+    projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]],
+) -> tuple[ObjectArray, ArrayTransformationResult]:
+    """Reuse refined line and ring coordinates; only points still need projection."""
+    remaining = geometries.copy()
+    for members, _, _ in projected:
+        remaining[members] = None
+    provenance = projected[0][2]
+    if shapely.get_num_coordinates(remaining).any():
+        moved, _ = _apply(transformation, remaining, epoch)
+    else:
+        moved = remaining
+    for members, rows, _ in projected:
+        group = geometries[members]
+        if not np.any(shapely.get_type_id(group) == 7) and not (
+            rows.shape[1] == 3 and np.isnan(rows[:, 2]).any()
+        ):
+            moved[members] = _replace(group, rows, rows.shape[1] == 3, False)
+            continue
+        # Collections can interleave measured points and lines of different widths.
+        cursor = 0
+        for index in members:
+            pieces = []
+            for line in _lines(geometries[index]):
+                stop = cursor + int(shapely.get_num_coordinates(line))
+                pieces.append(rows[cursor:stop, : 3 if shapely.has_z(line) else 2])
+                cursor = stop
+
+            moved[index] = _rebuilt(
+                geometries[index],
+                iter(pieces),
+                partial(_project_member, transformation, epoch, int(index)),
+            )
+    return shapely.set_srid(moved, 0), provenance
+
+
+def _project_member(
+    transformation: Transformation,
+    epoch: float | None,
+    index: int,
+    point: shapely.Geometry,
+    path: tuple[int, ...],
+) -> shapely.Geometry:
+    """Project a point member without losing its original collection path."""
+    has_z, has_m = bool(shapely.has_z(point)), bool(shapely.has_m(point))
+    group = _objects([point])
+    values = shapely.get_coordinates(group, include_z=has_z, include_m=has_m)
+    _transform_rows(
+        transformation,
+        values[:, : 3 if has_z else 2],
+        epoch,
+        group,
+        np.array([0]),
+        [(index, path)],
+    )
+    return cast("shapely.Geometry", _replace(group, values, has_z, has_m)[0])
+
+
 def _densify(
     geometries: ObjectArray,
     length: float | None,
@@ -1395,6 +1481,7 @@ def _densify(
     transformation: Transformation,
     coordinate_epoch: float | None,
     budget: Refinement,
+    projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]],
 ) -> ObjectArray:
     """``geometries`` with vertices inserted along their segments.
 
@@ -1427,7 +1514,7 @@ def _densify(
         if budget.max_error is None:
             return rows, parts
 
-        def locate(row: int) -> str:
+        def locate(row: int, _midpoint: bool) -> str:
             original = row if origins is None else int(origins[row])
             line = int(original_parts[original])
             vertex = original - int(np.searchsorted(original_parts, line))
@@ -1442,7 +1529,11 @@ def _densify(
                 ", inserted position" if inserted else ""
             )
 
-        return budget.refine(rows, parts, transformation, coordinate_epoch, locate)
+        refined, owners, moved, provenance = budget.refine(
+            rows, parts, transformation, coordinate_epoch, locate
+        )
+        projected.append((members, moved, provenance))
+        return refined, owners
 
     return _with_lines(geometries, change)
 
@@ -1589,7 +1680,11 @@ def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
 
 
 def _rebuilt(
-    geometry: shapely.Geometry | None, pieces: Iterator[FloatArray]
+    geometry: shapely.Geometry | None,
+    pieces: Iterator[FloatArray],
+    project_point: Callable[[shapely.Geometry, tuple[int, ...]], shapely.Geometry]
+    | None = None,
+    path: tuple[int, ...] = (),
 ) -> shapely.Geometry | None:
     """``geometry`` with its lines and rings, in order, taken from ``pieces``."""
     if geometry is None or shapely.is_empty(geometry):
@@ -1604,7 +1699,10 @@ def _rebuilt(
     if isinstance(geometry, BaseMultipartGeometry) and not isinstance(
         geometry, shapely.MultiPoint
     ):
-        parts = [_rebuilt(part, pieces) for part in geometry.geoms]
+        parts = [
+            _rebuilt(part, pieces, project_point, (*path, i))
+            for i, part in enumerate(geometry.geoms)
+        ]
         # Shapely's constructor functions take an empty part, as WKT has one;
         # its classes refuse it.
         if isinstance(geometry, shapely.MultiPolygon):
@@ -1612,7 +1710,7 @@ def _rebuilt(
         if isinstance(geometry, shapely.MultiLineString):
             return cast("shapely.Geometry", shapely.multilinestrings(parts))
         return shapely.geometrycollections(parts)
-    return geometry
+    return project_point(geometry, path) if project_point else geometry
 
 
 def _wrap(

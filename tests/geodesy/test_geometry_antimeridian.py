@@ -32,6 +32,15 @@ def _rows(geometry: shapely.Geometry) -> set[tuple[float, ...]]:
     return {tuple(row) for row in shapely.get_coordinates(geometry).tolist()}
 
 
+def test_folding_preserves_repeated_input_vertices() -> None:
+    line = cut_antimeridian(shapely.LineString([(190, 0), (190, 0)]))
+    assert list(line.coords) == [(-170, 0), (-170, 0)]
+    split = cut_antimeridian(
+        shapely.LineString([(170, 0), (180, 0), (190, 0), (190, 0)])
+    )
+    assert list(split.geoms[1].coords) == [(-180, 0), (-170, 0), (-170, 0)]
+
+
 def test_a_line_crossing_the_antimeridian_is_cut_there(utm60: Transformation) -> None:
     cut = utm60.transform_geometry(LINE).geometry
     assert cut.geom_type == "MultiLineString"

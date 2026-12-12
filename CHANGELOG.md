@@ -88,6 +88,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Account for shifted meridians and polar vertices when splitting polygons
+  before projection. Reject invalid coordinates before clipping, preserve
+  repeated line vertices and cover straight polyline segments in Esri bounds.
+  Esri failures identify the source feature and vertex. Seam probes run in
+  bounded blocks and refinement reuses projected coordinates (#73).
 - Fold single-sheet polygons without probing the projection seam and keep
   Esri batch rings continuous across geographic datum changes. Measured points
   no longer prevent refinement of other geometries in the same batch (#73).
