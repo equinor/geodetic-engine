@@ -124,6 +124,25 @@ def test_adaptive_limits_are_explicit_and_shared() -> None:
             transform.transform_geometry(edge, **options)
 
 
+def test_measured_points_do_not_prevent_refining_other_edges() -> None:
+    transform = Transformation(4326, 3857)
+    point = "POINT M (2 60 7)"
+    line = "LINESTRING (0 60, 0 70)"
+    collection = f"GEOMETRYCOLLECTION ({point}, {line})"
+    result = transform.transform_geometries(
+        [point, "MULTIPOINT M ((2 60 7), (3 61 8))", line, collection], max_error=1000
+    ).geometries
+    assert result[0].m == result[3].geoms[0].m == 7
+    assert result[1].geoms[1].m == 8
+    assert len(result[2].coords) > 2
+    assert shapely.equals_identical(result[2], result[3].geoms[1])
+    with pytest.raises(GeometryError, match="M values"):
+        transform.transform_geometry(
+            "GEOMETRYCOLLECTION (POINT (0 60), LINESTRING M (0 60 7, 0 70 8))",
+            max_error=1000,
+        )
+
+
 def test_adaptive_longitude_wrap_and_projected_units() -> None:
     transform = Transformation(3413, 4326)
     edge = "LINESTRING (-100001 99999, -99999 100001)"

@@ -34,10 +34,10 @@ from geodetic_engine.geodesy._antimeridian import (
     _difference,
     _polar_is_ccw,
     clip_polar_ring,
-    crossings,
+    crossing_edges,
     cut,
+    edge_turns,
     middles,
-    turns,
     unwrapped_ring_is_polar,
 )
 from geodetic_engine.geodesy._crs_tools import (
@@ -51,6 +51,7 @@ from geodetic_engine.geodesy._extent import (
     _geographic_horizontal_axes,
     check_columns_within_area,
 )
+from geodetic_engine.geodesy._failures import failing_rows
 from geodetic_engine.geodesy._segments import Refinement, vertex_batches
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
@@ -62,7 +63,11 @@ from geodetic_engine.geodesy._wkb import (
     polygon_wkb,
 )
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
-from geodetic_engine.geodesy.errors import GeometryError, UnresolvableCRSError
+from geodetic_engine.geodesy.errors import (
+    GeometryError,
+    TransformationFailedError,
+    UnresolvableCRSError,
+)
 from geodetic_engine.geodesy.result import ArrayTransformationResult
 
 if TYPE_CHECKING:
@@ -1915,6 +1920,18 @@ def _circular_bounds(
     return west, south, east, north
 
 
+def _sheet_offsets(low: FloatArray, high: FloatArray, half: float) -> FloatArray:
+    """Longitude offsets to subtract per polygon, or NaN for a seam crossing."""
+    full = 2 * half
+    # Preserve out-of-range input for the transformation's axis validation.
+    offsets = np.zeros_like(low)
+    valid = (low >= -full) & (high <= full)
+    offsets[valid & ((low < -half) | (high > half))] = np.nan
+    offsets[valid & (low >= half)] = full
+    offsets[valid & (high <= -half)] = -full
+    return offsets
+
+
 def _projection_seam(
     transformation: Transformation,
     position: FloatArray,
@@ -1922,13 +1939,22 @@ def _projection_seam(
     coordinate_epoch: float | None,
 ) -> bool:
     """Check the actual operation: e.g. Web Mercator splits, UTM zone 60 does not."""
-    col, half, _ = axis_info
+    col, half, pole = axis_info
     ends = np.tile(position, (2, 1))
     ends[:, col] = (-half, half)
-    projected = transformation.transform_arrays(ends, coordinate_epoch=coordinate_epoch)
+    try:
+        columns = transformation.transform_arrays(
+            ends, coordinate_epoch=coordinate_epoch
+        ).columns
+    except TransformationFailedError:
+        # A synthetic endpoint can be singular (e.g. transverse Mercator
+        # at the equator). Only split at a demonstrated discontinuity.
+        ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
+        columns, failed = failing_rows(transformation, ends, coordinate_epoch)
+        if failed.any():
+            return False
     return any(
-        not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7)
-        for a, b in projected.columns[:2]
+        not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7) for a, b in columns[:2]
     )
 
 
@@ -2157,17 +2183,31 @@ class EsriBatch:
         if info is None:
             return self
         col, half, _ = info
-        outside = np.flatnonzero(np.abs(self.coordinates[:, col]) > half)
-        if not len(outside) or not _projection_seam(
+        lon = self.coordinates[:, col]
+        if not len(lon) or (lon.min() >= -half and lon.max() <= half):
+            return self
+        rings, parts, _ = self.offsets
+        starts = rings[parts]
+        offsets = _sheet_offsets(
+            np.minimum.reduceat(lon, starts[:-1]),
+            np.maximum.reduceat(lon, starts[:-1]),
+            half,
+        )
+        affected = np.flatnonzero(np.isnan(offsets))
+        offsets[affected] = 0
+        source = self
+        if offsets.any():
+            coords = self.coordinates.copy()
+            coords[:, col] -= np.repeat(offsets, np.diff(starts))
+            source = replace(self, coordinates=coords)
+        if not len(affected) or not _projection_seam(
             transformation,
-            self.coordinates[outside[0], : 3 if self.has_z else 2],
+            self.coordinates[starts[affected[0]], : 3 if self.has_z else 2],
             info,
             coordinate_epoch,
         ):
-            return self
-        rings, parts, _ = self.offsets
-        affected = np.unique(np.searchsorted(rings[parts], outside, side="right") - 1)
-        return self._cut_parts(affected, info)
+            return source
+        return source._cut_parts(affected, info)
 
     def _cut_parts(
         self,
@@ -2241,6 +2281,9 @@ class EsriBatch:
     ) -> EsriBatch:
         """Transform every vertex in this batch through ``transformation``.
 
+        Geographic polygon parts lying wholly in an adjacent longitude
+        sheet are folded without cutting. Geographic targets retain
+        continuous rings even when a datum change wraps longitudes.
         All coordinates go through
         :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` (or
         :meth:`~geodetic_engine.geodesy.Transformation.transform_batches` for
@@ -2316,14 +2359,10 @@ class EsriBatch:
             crs=transformation.target_crs,
             provenance=prov,
         )
-        if (
-            len(rows)
-            and self.kind == "polygon"
-            and transformation.source_crs.crs.is_projected
-        ):
+        if len(rows) and self.kind == "polygon":
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None:
-                result = _unwrap_projected_parts(
+                result = _unwrap_geographic_parts(
                     result, rows, transformation, coordinate_epoch, info
                 )
         budget.check(result.vertex_count)
@@ -3010,31 +3049,36 @@ def _close_and_filter_batch_rings(
     return out_coords, out_offsets, valid_mask
 
 
-def _unwrap_projected_parts(
+def _unwrap_geographic_parts(
     batch: EsriBatch,
     rows: FloatArray,
     transformation: Transformation,
     epoch: float | None,
     info: tuple[int, float, float],
 ) -> EsriBatch:
-    """Restore continuous longitude after inverse projection, including holes."""
+    """Restore continuous target longitude after projection or datum changes."""
     col, half, _ = info
     lon = batch.coordinates[:, col]
     if np.ptp(lon) <= half:
         return batch
     rings, parts, _ = batch.offsets
-    ids = np.repeat(np.arange(len(rings) - 1), np.diff(rings))
-    across = crossings(
+    # Check only jumps within rings. A global layer may span the world
+    # without a single crossing, so avoid expanding offsets to vertex IDs.
+    jumps = np.abs(np.diff(lon)) > half
+    jumps[rings[1:-1] - 1] = False
+    edges = crossing_edges(
         lon,
-        ids,
-        half,
+        np.flatnonzero(jumps),
         lambda at: middles(transformation, rows, at, epoch, longitude_column=col),
     )
-    if not across.any():
+    if not len(edges):
         return batch
-    shift = turns(lon, ids, across)
+    shift = edge_turns(lon, rings, edges)
+    if len(rings) == len(parts) and not shift[rings[1:] - 1].any():
+        lon += shift * (2 * half)
+        return batch
     caps = []
-    for part in np.unique(np.searchsorted(parts, ids[across], side="right") - 1):
+    for part in np.unique(np.searchsorted(rings[parts], edges, side="right") - 1):
         start, end = parts[part : part + 2]
         # A winding cap cannot be unwrapped by translating vertices alone.
         if shift[rings[start + 1 : end + 1] - 1].any():

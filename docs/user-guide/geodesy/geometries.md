@@ -189,8 +189,9 @@ these adaptive options. `max_vertices` counts all features together, including
 points, ring closures and inserted vertices (default one million with
 `max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
 edge by default. Exceeding either limit raises `GeometryError` rather than
-returning a partial result. Adaptive refinement interpolates Z but does not
-support measured lines or polygons. If a midpoint fails to transform, the
+returning a partial result. Adaptive refinement interpolates Z and preserves
+measures on points and multipoints, including those in collections. Measured
+lines and polygons cannot be densified. If a midpoint fails to transform, the
 error identifies the starting vertex of its original source segment.
 
 Ring orientation is kept as transformed by default, which follows the
@@ -277,7 +278,10 @@ still scale with the vertex count. For projections such as Web Mercator, unwrapp
 polygons crossing the seam are split before projection. Only affected parts
 need Shapely for this step. Splitting rejects measured polygons rather than
 discarding M values. A continuous projection across the seam, such as UTM
-zone 60, keeps the polygon intact.
+zone 60, keeps the polygon intact. A polygon wholly on an adjacent longitude
+sheet is shifted by one turn without splitting or losing measures. Geographic
+batch outputs keep polygon rings continuous across the antimeridian, including
+after a datum change, so longitudes may extend beyond ±180°.
 
 ```{code-cell} python
 from geodetic_engine.geodesy.geometry import read_esri_batch

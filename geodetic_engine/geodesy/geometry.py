@@ -79,6 +79,7 @@ from geodetic_engine.geodesy._esri import (
     EsriRings,
     _geographic_axis_info,
     _projection_seam,
+    _sheet_offsets,
     _split_unwrapped_polygon,
     _swap_xy_geom,
     esri_reference,
@@ -889,30 +890,42 @@ def _split_projection_seam(
 
     def split_member(geom: shapely.Geometry) -> shapely.Geometry:
         nonlocal seam
-        if seam is False:
-            return geom
-        if isinstance(geom, shapely.GeometryCollection):
+        if isinstance(geom, shapely.GeometryCollection | shapely.MultiPolygon):
             members = list(geom.geoms)
             updated = [split_member(part) for part in members]
             if all(a is b for a, b in zip(members, updated, strict=True)):
                 return geom
+            if isinstance(geom, shapely.MultiPolygon):
+                return cast(
+                    "shapely.MultiPolygon",
+                    shapely.multipolygons(shapely.get_parts(updated)),
+                )
             return shapely.GeometryCollection(updated)
-        if not isinstance(geom, shapely.Polygon | shapely.MultiPolygon):
+        if not isinstance(geom, shapely.Polygon):
             return geom
         limits = geom.bounds
         if not (limits[col] < -half or limits[col + 2] > half):
             return geom
+        offset = _sheet_offsets(
+            np.array([limits[col]]), np.array([limits[col + 2]]), half
+        )[0]
+        if offset == 0:
+            return geom
+        has_z = bool(shapely.has_z(geom))
+        if np.isfinite(offset):
+            has_m = bool(shapely.has_m(geom))
+            rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
+            rows[:, col] -= offset
+            return cast(
+                "shapely.Polygon", _replace(_objects([geom]), rows, has_z, has_m)[0]
+            )
         if seam is None:
-            vertex = shapely.get_coordinates(geom, include_z=bool(shapely.has_z(geom)))[
-                0
-            ]
+            vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
             seam = _projection_seam(transformation, vertex, info, epoch)
         return _split_unwrapped_polygon(geom, info) if seam else geom
 
     for index in outside:
         geometries[index] = split_member(geometries[index])
-        if seam is False:
-            break
 
 
 def _items(
@@ -1392,8 +1405,12 @@ def _densify(
     """
     if length is not None:
         require_length(length)
-    if shapely.has_m(geometries).any():
-        raise GeometryError("geometries with M values cannot be densified")
+    measured = shapely.has_m(geometries)
+    if measured.any():
+        kinds = shapely.get_type_id(geometries)
+        candidates = geometries[measured & (kinds != 0) & (kinds != 4)]
+        if any(shapely.has_m(line) for geom in candidates for line in _lines(geom)):
+            raise GeometryError("lines and rings with M values cannot be densified")
 
     def change(
         members: NDArray[np.intp], rows: FloatArray, parts: NDArray[np.intp]

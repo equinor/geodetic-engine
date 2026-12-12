@@ -71,14 +71,23 @@ def crossings(
     candidates = np.flatnonzero(
         (parts[1:] == parts[:-1]) & (np.abs(np.diff(lon)) > half)
     )
+    crossing[crossing_edges(lon, candidates, middle)] = True
+    return crossing
+
+
+def crossing_edges(
+    lon: FloatArray,
+    candidates: IndexArray,
+    middle: Callable[[IndexArray], FloatArray],
+) -> IndexArray:
+    """Return only jumps whose source midpoint confirms a seam crossing."""
     if not len(candidates):
-        return crossing
+        return candidates
     mid = middle(candidates)
     low = np.minimum(lon[candidates], lon[candidates + 1])
     high = np.maximum(lon[candidates], lon[candidates + 1])
     # The long way round passes between the ends; the short way, past them.
-    crossing[candidates[~((mid >= low) & (mid <= high))]] = True
-    return crossing
+    return candidates[~((mid >= low) & (mid <= high))]
 
 
 def middles(
@@ -232,15 +241,21 @@ def turns(
 
     The first position of each part is carried none.
     """
-    step = np.zeros(len(lon), dtype=np.intp)
-    if len(lon) > 1:
-        across = np.flatnonzero(crossing[:-1])
+    offsets = np.r_[0, np.flatnonzero(parts[1:] != parts[:-1]) + 1, len(lon)]
+    return edge_turns(lon, offsets, np.flatnonzero(crossing[:-1]))
+
+
+def edge_turns(lon: FloatArray, offsets: IndexArray, edges: IndexArray) -> IndexArray:
+    """Accumulate sheet changes, resetting at each line or ring."""
+    shift = np.zeros(len(lon), dtype=np.intp)
+    if len(edges):
         # Eastwards over the antimeridian the longitude falls, and is carried on.
-        step[across + 1] = np.where(lon[across + 1] < lon[across], 1, -1)
-    total = np.cumsum(step)
-    first = np.r_[True, parts[1:] != parts[:-1]]
-    carried: IndexArray = total - total[np.flatnonzero(first)][np.cumsum(first) - 1]
-    return carried
+        shift[edges + 1] = np.where(lon[edges + 1] < lon[edges], 1, -1)
+        np.cumsum(shift, out=shift)
+        initial = shift[offsets[:-1]]
+        if initial.any():
+            shift -= np.repeat(initial, np.diff(offsets))
+    return shift
 
 
 def cut(

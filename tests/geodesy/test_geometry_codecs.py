@@ -13,6 +13,7 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 from geodetic_engine.geodesy import (
+    CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
     GeometryError,
     GeometryValidityWarning,
@@ -1978,6 +1979,72 @@ def test_degenerate_hole_strict_and_lenient(bad: list[Any]) -> None:
 def test_merge_bounds_preserves_inclusive_endpoints(lon: float) -> None:
     point = (lon, 0.0, lon, 0.0)
     assert EsriBatch.merge_bounds([point, None, point], crs=4326) == point
+
+
+@pytest.mark.parametrize("west,east", [(270, 271), (170, 190)])
+def test_projection_probe_singularity_does_not_reject_valid_vertices(
+    west: int, east: int
+) -> None:
+    transform = Transformation(
+        4326, "+proj=tmerc +lon_0=-90 +datum=WGS84 +units=m +type=crs"
+    )
+    raw = {"rings": [[[west, 0], [west, 1], [east, 1], [east, 0], [west, 0]]]}
+    batch = read_esri_batch([raw], crs=4326)
+    expected = transform.transform_arrays(batch.coordinates).to_numpy()
+    single = transform.transform_geometry(raw).geometry
+    np.testing.assert_allclose(shapely.get_coordinates(single), expected, atol=1e-7)
+    np.testing.assert_allclose(
+        batch.transform(transform).coordinates, expected, atol=1e-7
+    )
+
+
+def test_sheet_fold_does_not_hide_invalid_input_longitudes() -> None:
+    transform = Transformation(4326, 3857)
+    raw = {"rings": [[[400, 0], [400, 1], [401, 1], [401, 0], [400, 0]]]}
+    with pytest.raises(CoordinateOutOfRangeError, match="geometry 0, ring 0, vertex 0"):
+        transform.transform_geometry(raw)
+    with pytest.raises(CoordinateOutOfRangeError, match="point 0"):
+        read_esri_batch([raw], crs=4326).transform(transform)
+
+
+def test_single_sheet_fold_preserves_measures_at_the_seam() -> None:
+    transform = Transformation(4326, 3857)
+    raw = {
+        "rings": [[[180, 0, 1], [180, 1, 2], [181, 1, 3], [181, 0, 4], [180, 0, 1]]],
+        "hasM": True,
+    }
+    batch = read_esri_batch([None, raw], crs=4326)
+    result = batch.transform(transform)
+    assert result.feature_offsets.tolist() == [0, 0, 1]
+    assert result.coordinates[:, 2].tolist() == [1, 2, 3, 4, 1]
+    assert np.all(result.coordinates[:, 0] < 0)
+    assert _same(result.to_shapely()[1], transform.transform_geometry(raw).geometry)
+    assert batch.coordinates[0, 0] == 180
+
+
+@pytest.mark.parametrize("holed", [False, True])
+def test_fiji_datum_change_keeps_polygon_longitudes_continuous(holed: bool) -> None:
+    transform = Transformation(4720, 4326, operation="EPSG:15876")
+    shell = [[179, -18], [179, -17], [-179, -17], [-179, -18], [179, -18]]
+    hole = [
+        [-179.8, -17.8],
+        [-179.2, -17.8],
+        [-179.2, -17.2],
+        [-179.8, -17.2],
+        [-179.8, -17.8],
+    ]
+    raw = {"rings": [shell, hole] if holed else [shell]}
+    local = {"rings": [[[177, -18], [177, -17], [178, -17], [178, -18], [177, -18]]]}
+    batch = read_esri_batch([raw, None, local, raw], crs=4720)
+    moved = batch.transform(transform)
+    expected = transform.transform_geometry(raw, antimeridian="unwrap").geometry
+    geoms = moved.to_shapely()
+    assert geoms[1] is None
+    assert geoms[2].equals(transform.transform_geometry(local).geometry)
+    for i in (0, 3):
+        assert geoms[i].is_valid and geoms[i].equals(expected)
+        assert geoms[i].area == pytest.approx(1.64 if holed else 2, abs=1e-5)
+    assert moved.bounds[0] > moved.bounds[2]
 
 
 def test_project_dateline_polygon_only_across_a_projection_seam() -> None:

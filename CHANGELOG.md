@@ -88,6 +88,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Fold single-sheet polygons without probing the projection seam and keep
+  Esri batch rings continuous across geographic datum changes. Measured points
+  no longer prevent refinement of other geometries in the same batch (#73).
 - Preserve wide planar holes when cutting the antimeridian, split nested
   polygons before projection across a seam, and use the correct longitude
   axis for latitude-first geographic targets. Adaptive transformation errors
