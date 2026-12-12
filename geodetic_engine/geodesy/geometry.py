@@ -94,6 +94,7 @@ from geodetic_engine.geodesy._geojson_objects import geojson_object
 from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
+    Refinement,
     Segments,
     densify_rows,
     require_length,
@@ -386,7 +387,9 @@ def cut_antimeridian(
     Handles both wrapped ``[-180, 180]`` geometries with antimeridian jumps
     (``|Δlon| > 180°``) and already-unwrapped geometries whose longitudes
     extend outside ``[-180, 180]``. Planar full-world bands
-    (``[-180, 180]``) are preserved rather than collapsed.
+    (``[-180, 180]``) are preserved rather than collapsed. A valid polygon
+    inside that window with holes each spanning at most half a turn is
+    treated as planar.
 
     Args:
         geometry: A Shapely geometry or ``None``, or a sequence or 1D array of
@@ -523,11 +526,27 @@ def _cut_direct(
     lines: list[shapely.Geometry] = []
     owners: list[int] = []
     closed_flags: list[bool] = []
+    planar_flags: list[bool] = []
     for local_idx, geom in enumerate(geometries[suspects]):
-        for line in _lines(geom):
-            lines.append(line)
-            owners.append(local_idx)
-            closed_flags.append(isinstance(line, shapely.LinearRing))
+        for part in _polygon_or_line_parts(geom):
+            # An enclosed, non-winding hole identifies the planar footprint.
+            # Raw dateline polygons with overhanging holes are not planar-valid.
+            planar = (
+                isinstance(part, shapely.Polygon)
+                and bool(part.interiors)
+                and part.is_valid
+                and part.bounds[0] >= -half
+                and part.bounds[2] <= half
+                and all(
+                    np.ptp(shapely.get_coordinates(h)[:, 0]) <= half
+                    for h in part.interiors
+                )
+            )
+            for line in _lines(part):
+                lines.append(line)
+                owners.append(local_idx)
+                closed_flags.append(isinstance(line, shapely.LinearRing))
+                planar_flags.append(planar)
     if not lines:
         return geometries
 
@@ -537,6 +556,7 @@ def _cut_direct(
     )
     closed = np.asarray(closed_flags, dtype=np.bool_)
     crossing = direct_crossings(l_rows[:, 0], parts, closed, half, lat=l_rows[:, 1])
+    crossing[np.asarray(planar_flags)[parts]] = False
     turned = turns(l_rows[:, 0], parts, crossing)
 
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
@@ -767,6 +787,9 @@ def _transform(
     coordinate_epoch: float | None,
     axis_order: AxisOrder,
     densify: float | None,
+    max_error: float | None,
+    max_vertices: int | None,
+    max_refinements: int,
     segments: Segments,
     antimeridian: Antimeridian | None,
     orient: Orientation | None,
@@ -777,6 +800,9 @@ def _transform(
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("segments", segments, SEGMENTS)
     _require_choice("esri_rings", esri_rings, ESRI_RINGS)
+    budget = Refinement(max_error, max_vertices, max_refinements)
+    if max_error is not None and segments != "straight":
+        raise ValueError("max_error requires segments='straight'")
     if antimeridian is not None:
         _require_choice("antimeridian", antimeridian, ANTIMERIDIANS)
     if orient is not None:
@@ -829,11 +855,17 @@ def _transform(
                         geometries[index] = _split_unwrapped_polygon(
                             geometries[index], info
                         )
-    if densify is not None:
-        geometries = _densify(geometries, densify, segments, source)
+    if budget.max_vertices is not None:
+        budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+    if densify is not None or max_error is not None:
+        geometries = _densify(
+            geometries, densify, segments, transformation, coordinate_epoch, budget
+        )
     moved, provenance = _apply(transformation, geometries, coordinate_epoch)
     if antimeridian is not None:
         moved = _wrap(moved, geometries, transformation, coordinate_epoch, antimeridian)
+    if budget.max_vertices is not None:
+        budget.check(int(shapely.get_num_coordinates(moved).sum()))
     if orient is not None:
         moved = shapely.orient_polygons(moved, exterior_cw=orient == "cw")
     # Kept for what it says of the transformation, not for its positions,
@@ -1330,9 +1362,11 @@ def _permute(
 
 def _densify(
     geometries: ObjectArray,
-    length: float,
+    length: float | None,
     segments: Segments,
-    crs: CoordinateReferenceSystem,
+    transformation: Transformation,
+    coordinate_epoch: float | None,
+    budget: Refinement,
 ) -> ObjectArray:
     """``geometries`` with vertices inserted along their segments.
 
@@ -1341,17 +1375,26 @@ def _densify(
     buffers an invalid polygon into another geometry, and crashes on a
     multipart geometry with an empty part.
     """
-    require_length(length)
-    _require_choice("segments", segments, SEGMENTS)
+    if length is not None:
+        require_length(length)
     if shapely.has_m(geometries).any():
         raise GeometryError("geometries with M values cannot be densified")
-    try:
-        return _with_lines(
-            geometries,
-            lambda rows, parts: densify_rows(rows, parts, crs, length, segments)[:2],
-        )
-    except ValueError as error:
-        raise GeometryError(str(error)) from error
+
+    def change(
+        rows: FloatArray, parts: NDArray[np.intp]
+    ) -> tuple[FloatArray, NDArray[np.intp]]:
+        if length is not None:
+            try:
+                rows, parts, _ = densify_rows(
+                    rows, parts, transformation.source_crs, length, segments, budget
+                )
+            except ValueError as error:
+                raise GeometryError(str(error)) from error
+        if budget.max_error is not None:
+            return budget.refine(rows, parts, transformation, coordinate_epoch)
+        return rows, parts
+
+    return _with_lines(geometries, change)
 
 
 def _with_lines(
@@ -1369,6 +1412,16 @@ def _with_lines(
     """
     kinds = shapely.get_type_id(geometries)
     has_z = shapely.has_z(geometries)
+    if len(geometries) == 1 and kinds[0] == shapely.GeometryType.LINESTRING:
+        coords = shapely.get_coordinates(geometries, include_z=bool(has_z[0]))
+        if not len(coords):
+            return geometries
+        dense, _ = change(coords, np.zeros(len(coords), dtype=np.intp))
+        if len(dense) == len(coords):
+            return geometries
+        return shapely.set_srid(
+            _objects([shapely.linestrings(dense)]), shapely.get_srid(geometries)
+        )
     # Not None, which is -1, a point or a multipoint, or empty.
     lined = (kinds > 0) & (kinds != 4) & ~shapely.is_empty(geometries)
     ragged = lined & np.isin(kinds, _RAGGED)
@@ -1376,16 +1429,31 @@ def _with_lines(
     if len(multipart):
         parts, owners = shapely.get_parts(geometries[multipart], return_index=True)
         ragged[multipart[np.unique(owners[shapely.is_empty(parts)])]] = False
-    out = geometries.copy()
+    out = geometries
+
+    def update(members: NDArray[np.intp], z: bool | None) -> None:
+        nonlocal out
+        group = geometries[members]
+        changed = (
+            _changed_one_by_one(group, change)
+            if z is None
+            else _changed_lines(group, z, change)
+        )
+        if changed is group:
+            return
+        if out is geometries:
+            out = geometries.copy()
+        out[members] = shapely.set_srid(changed, shapely.get_srid(group))
+
     for kind in _RAGGED:
         for z in (False, True):
             members = np.flatnonzero(ragged & (kinds == kind) & (has_z == z))
             if len(members):
-                out[members] = _changed_lines(geometries[members], z, change)
+                update(members, z)
     rest = np.flatnonzero(lined & ~ragged)
     if len(rest):
-        out[rest] = _changed_one_by_one(geometries[rest], change)
-    return shapely.set_srid(out, shapely.get_srid(geometries))
+        update(rest, None)
+    return out
 
 
 def _changed_lines(
@@ -1398,6 +1466,8 @@ def _changed_lines(
     lines = offsets[0]
     parts = np.repeat(np.arange(len(lines) - 1, dtype=np.intp), np.diff(lines))
     rows, changed_parts = change(np.ascontiguousarray(coordinates), parts)
+    if len(rows) == len(coordinates):
+        return geometries
     sizes = np.bincount(changed_parts, minlength=len(lines) - 1)
     starts = np.concatenate([[0], np.cumsum(sizes)])
     return shapely.from_ragged_array(kind, rows, (starts, *offsets[1:]))
@@ -1415,6 +1485,8 @@ def _changed_one_by_one(
     has_z = shapely.has_z(array)
     rows, parts = shapely.get_coordinates(array, include_z=True, return_index=True)
     changed, changed_parts = change(rows, parts)
+    if len(changed) == len(rows):
+        return geometries
     bounds = np.searchsorted(changed_parts, np.arange(len(lines) + 1))
     pieces = iter(
         [
@@ -1423,6 +1495,14 @@ def _changed_one_by_one(
         ]
     )
     return _objects([_rebuilt(geometry, pieces) for geometry in geometries])
+
+
+def _polygon_or_line_parts(geometry: shapely.Geometry) -> Iterator[shapely.Geometry]:
+    if isinstance(geometry, BaseMultipartGeometry):
+        for part in geometry.geoms:
+            yield from _polygon_or_line_parts(part)
+    elif isinstance(geometry, shapely.Polygon | shapely.LineString):
+        yield geometry
 
 
 def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:

@@ -17,6 +17,7 @@ from geodetic_engine.geodesy import (
     GeometryError,
     GeometryValidityWarning,
     Transformation,
+    cut_antimeridian,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.geometry import (
@@ -1895,19 +1896,47 @@ def test_esri_measured_polar_rejected_strict_protrusion_xyz_shift_and_nw_bounds(
 
 
 @pytest.mark.parametrize("mode", ["strict", "lenient"])
-@pytest.mark.parametrize("holed", [False, True])
-def test_wide_triangle_is_not_an_unenclosed_polar_hole(mode: str, holed: bool) -> None:
-    shell = [[-100, 0], [0, 30], [100, 0], [-100, 0]]
-    hole = [[-10, 5], [10, 5], [10, 15], [-10, 15], [-10, 5]]
-    raw = {"rings": [shell, hole] if holed else [shell]}
+@pytest.mark.parametrize(("base", "holed"), [(0, False), (0, True), (-40, True)])
+def test_wide_triangle_is_not_an_unenclosed_polar_hole(
+    mode: str, base: int, holed: bool
+) -> None:
+    shell = [[-100, base], [0, base + 30], [100, base], [-100, base]]
+    hole = [
+        [x, base + y] for x, y in [(-10, 5), (10, 5), (10, 15), (-10, 15), (-10, 5)]
+    ]
+    raw = {"rings": [hole, shell] if holed else [shell]}
     single, _ = read_geometry(raw, crs=4326, esri_rings=mode)
     batch = read_esri_batch([None, raw, None], crs=4326, rings=mode)
-    assert batch.bounds == (-100, 0, 100, 30)
+    assert batch.bounds == (-100, base, 100, base + 30)
     for geom in (single, batch.to_shapely()[1]):
         assert geom.is_valid and geom.area == (2800 if holed else 3000)
+        for cut_mode in ("split", "unwrap"):
+            assert cut_antimeridian(geom, mode=cut_mode).equals(geom)
         for oriented in (geom, shapely.reverse(geom)):
             result, _ = read_geometry(write_geometry(oriented, "esrijson", crs=4326))
             assert result.equals(geom)
+
+
+def test_wide_grad_edges_preserve_measures_and_count_toward_budget() -> None:
+    ring = [[-110, -20, 0], [-110, 20, 2], [110, 20, 4], [110, -20, 6], [-110, -20, 0]]
+    raw = {"rings": [ring], "hasM": True}
+    batch = read_esri_batch([raw], crs=4807)
+    assert batch.vertex_count == 7
+    assert batch.coordinates[:, 2].tolist() == [0, 2, 3, 4, 6, 3, 0]
+    geom, _ = read_geometry(raw, crs=4807)
+    assert _same(geom, batch.to_shapely()[0])
+    assert cut_antimeridian(geom, crs=4807).area == pytest.approx(8800)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(Transformation(4807, 4807), max_vertices=6)
+
+
+def test_nonzero_planar_area_does_not_prove_a_cap_is_planar() -> None:
+    ring = [[-135, 70], [135, 72], [45, 70], [-45, 70]]
+    for i in range(len(ring)):
+        raw = {"rings": [ring[i:] + ring[:i] + [ring[i]]]}
+        geom, _ = read_geometry(raw, crs=4326)
+        assert geom.area == pytest.approx(7020)
+        assert geom.contains(shapely.Point(0, 85))
 
 
 def test_wide_triangle_inside_polar_cap_remains_a_polar_hole() -> None:

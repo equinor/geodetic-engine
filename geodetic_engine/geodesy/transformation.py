@@ -778,6 +778,9 @@ class Transformation:
         coordinate_epoch: float | None = None,
         axis_order: AxisOrder = "xy",
         densify: float | None = None,
+        max_error: float | None = None,
+        max_vertices: int | None = None,
+        max_refinements: int = 12,
         segments: Segments = "straight",
         antimeridian: Antimeridian | None = "split",
         orient: Orientation | None = None,
@@ -809,6 +812,16 @@ class Transformation:
                 this: a straight edge in one CRS is not straight in another.
                 In source CRS units for straight segments, and in metres along
                 the ellipsoid for geodesics.
+            max_error: For straight segments, bisect in the source CRS until
+                the transformed midpoint differs from the target chord midpoint
+                by at most this horizontal distance in target units. Applied
+                after any fixed ``densify`` step. This samples midpoints, not
+                the maximum deviation along the entire curve.
+            max_vertices: Total vertex limit across the call, including points,
+                closed rings and inserted vertices. Defaults to 1,000,000 with
+                ``max_error`` and no limit otherwise.
+            max_refinements: Maximum adaptive bisections per edge. Failure to
+                meet either budget raises ``GeometryError``.
             segments: What a segment is in the source CRS: ``"straight"``, as
                 WKT, WKB, GeoJSON and Esri JSON have it, or ``"geodesic"``,
                 the shortest line on the source CRS's ellipsoid, as
@@ -854,6 +867,9 @@ class Transformation:
                 coordinate_epoch=coordinate_epoch,
                 axis_order=axis_order,
                 densify=densify,
+                max_error=max_error,
+                max_vertices=max_vertices,
+                max_refinements=max_refinements,
                 segments=segments,
                 antimeridian=antimeridian,
                 orient=orient,
@@ -869,13 +885,16 @@ class Transformation:
         coordinate_epoch: float | None = None,
         axis_order: AxisOrder = "xy",
         densify: float | None = None,
+        max_error: float | None = None,
+        max_vertices: int | None = None,
+        max_refinements: int = 12,
         segments: Segments = "straight",
         antimeridian: Antimeridian | None = "split",
         orient: Orientation | None = None,
         srid_authority: str = "EPSG",
         esri_rings: EsriRings = "strict",
     ) -> GeometryResults:
-        """Transform many geometries, with one call per number of values per position.
+        """Transform many geometries with a shared vertex budget.
 
         As :meth:`transform_geometry`, for a sequence, a numpy array, a pandas
         Series or a GeoPandas GeoSeries, whose CRS must be :attr:`source_crs`.
@@ -901,6 +920,9 @@ class Transformation:
                 coordinate_epoch=coordinate_epoch,
                 axis_order=axis_order,
                 densify=densify,
+                max_error=max_error,
+                max_vertices=max_vertices,
+                max_refinements=max_refinements,
                 segments=segments,
                 antimeridian=antimeridian,
                 orient=orient,

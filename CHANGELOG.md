@@ -7,6 +7,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional `max_error` midpoint refinement in target CRS units for geometry
+  and Esri batch transformations, with `max_vertices` and `max_refinements`
+  limits. Wide Esri shells with ordinary holes retain their planar footprint
+  in either hemisphere and through subsequent antimeridian cuts (#73).
 - `AreaOfUse.contains(lon, lat)` and `AreaOfUse.contains_points(lon, lat)` for
   antimeridian-safe (`west > east`), vectorized Greenwich degree point checks
   over scalars, 1D arrays, and N-D grids (#73).
@@ -40,6 +44,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Geometry and GeoJSON densification skip subdivision when all edges already
+  fit the requested length. Geometry transformations reuse unchanged groups
+  and apply fixed and adaptive refinement before rebuilding geometries once.
 - Esri JSON parsing and writing in `geodetic_engine.geodesy.geometry` now build
   and extract Shapely geometries directly from NumPy `float64` arrays (and ISO
   WKB for measured `M`/`ZM` geometries) with zero WKT round-trips, and pair

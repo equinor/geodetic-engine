@@ -176,6 +176,22 @@ are computed, the same as for a {doc}`GeoJSON document </user-guide/geojson>`.
 Nothing else changes: an invalid polygon is densified as it is, not repaired,
 and a multipart geometry keeps an empty part.
 
+For straight source edges, `max_error` instead measures curvature in **target
+CRS units**. For example, `Transformation(3413, 4326).transform_geometry(
+edge, max_error=0.01)` bisects edges until the transformed source midpoint
+is within 0.01 degrees of the target chord midpoint. The distance is Euclidean
+in the two horizontal coordinates, taking the short longitude difference at
+the antimeridian. It is a midpoint test, not a bound on the entire curve.
+Combine it with `densify` to sample long edges before testing their midpoints.
+
+`transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
+these adaptive options. `max_vertices` counts all features together, including
+points, ring closures and inserted vertices (default one million with
+`max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
+edge by default. Exceeding either limit raises `GeometryError` rather than
+returning a partial result. Adaptive refinement interpolates Z but does not
+support measured lines or polygons.
+
 Ring orientation is kept as transformed by default, which follows the
 standards: neither Simple Features nor RFC 7946 rejects either winding. A
 left-handed target CRS or an axis swap reverses it. `orient="ccw"` winds
@@ -228,7 +244,10 @@ Esri JSON geometries are built directly from NumPy `float64` arrays and pair
 polygon holes with `shapely.STRtree`. For geographic CRSs, rings unwrap across
 the antimeridian, close pole-winding rings through the pole, and match holes
 across whole turns in the CRS's angular units. A wide clockwise ring that
-would otherwise be an unowned polar hole stays planar. Custom geographic
+would otherwise be an unowned polar hole stays planar. A contained ordinary
+hole also establishes planar ownership in either hemisphere. Standalone wide
+planar shells can gain collinear vertices so that a later `cut_antimeridian`
+preserves the long edges. Custom geographic
 CRSs with west- or south-positive axes use `wkt2` to retain those directions.
 
 Real-world ArcGIS layers occasionally hold unenclosed counterclockwise rings;

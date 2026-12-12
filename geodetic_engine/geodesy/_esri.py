@@ -51,6 +51,7 @@ from geodetic_engine.geodesy._extent import (
     _geographic_horizontal_axes,
     check_columns_within_area,
 )
+from geodetic_engine.geodesy._segments import Refinement
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
     linestring_wkb,
@@ -420,11 +421,15 @@ class _PairedFeature:
     hole_shift: dict[int, float]
     polar_flags: NDArray[np.bool_]
     work_polys: ObjectArray | None
+    wide_edges: NDArray[np.intp] | None = None
 
     @property
     def normalized(self) -> bool:
         return bool(
-            self.ring_xy or self.polar_flags.any() or any(self.hole_shift.values())
+            self.wide_edges is not None
+            or self.ring_xy
+            or self.polar_flags.any()
+            or any(self.hole_shift.values())
         )
 
 
@@ -619,6 +624,12 @@ def _materialize_paired_rings(
     ring_arrays: list[FloatArray] = []
     ring_lengths: list[int] = []
     part_ring_counts: list[int] = []
+    if paired.wide_edges is not None:
+        # Encode the long way round explicitly, interpolating Z and M as well.
+        edges = paired.wide_edges
+        mid = 0.5 * orig_coords[edges] + 0.5 * orig_coords[edges + 1]
+        orig_coords = np.insert(orig_coords, edges + 1, mid, axis=0)
+        orig_offsets = orig_offsets + np.searchsorted(edges, orig_offsets)
     for outer_idx, holes in paired.groups:
         needs_overlay = bool(paired.polar_flags[outer_idx]) or any(
             bool(paired.polar_flags[h]) or math.isnan(paired.hole_shift.get(h, 0.0))
@@ -966,6 +977,32 @@ def _pair_feature_rings(
     )
     ring_geo_xy: dict[int, FloatArray] = {}
     jumping_nonpolar = jump_flags & ~polar_flags
+    # A planar shell owning an ordinary hole is unambiguous, even when its
+    # closing edge would wind round the southern (rather than northern) pole.
+    if np.any(polar_flags & (planar_areas2 < 0)) and np.any(
+        ~jump_flags & (planar_areas2 > 0)
+    ):
+        # Include ordinary shells so a nested island claims its own holes.
+        planar_groups, _, _, _ = _try_pair_rings(
+            xy,
+            offsets,
+            orig_indices,
+            geographic=None,
+            polar_flags=zeros,
+            strict=False,
+            prebuilt=(work_polys, planar_areas2),
+        )
+        for shell, children in planar_groups:
+            if (
+                polar_flags[shell]
+                and children
+                and work_polys[shell].is_valid
+                and any(
+                    not jump_flags[h] and _safe_covers(work_polys[shell], work_polys[h])
+                    for h in children
+                )
+            ):
+                polar_flags[shell] = False
     for idx in np.flatnonzero(polar_flags).tolist():
         ring = geo_src[offsets[idx] : offsets[idx + 1]]
         clipped = clip_polar_ring(ring, -half, half, pole, full=full)
@@ -1080,7 +1117,28 @@ def _pair_feature_rings(
             f"ring {first_bad} runs counterclockwise, which makes it a hole, "
             "but it is inside no clockwise ring"
         )
-    return _PairedFeature(groups, ring_geo_xy, hole_shifts, polar_flags, work_polys)
+    wide_edges = None
+    standalone = [o for o, children in groups if not children and o not in ring_geo_xy]
+    if standalone:
+        lo = np.minimum.reduceat(xy[:, 0], offsets[:-1])
+        hi = np.maximum.reduceat(xy[:, 0], offsets[:-1])
+        wide = np.zeros(ring_count, dtype=bool)
+        wide[standalone] = True
+        wide &= (
+            jump_flags
+            & ~polar_flags
+            & (lo >= -half)
+            & (hi <= half)
+            & (hi - lo < full - eps)
+        )
+        if wide.any():
+            jumps = np.abs(np.diff(xy[:, 0])) > half
+            jumps[offsets[1:-1] - 1] = False
+            edges = np.flatnonzero(jumps)
+            wide_edges = edges[wide[np.searchsorted(offsets[1:], edges, side="right")]]
+    return _PairedFeature(
+        groups, ring_geo_xy, hole_shifts, polar_flags, work_polys, wide_edges
+    )
 
 
 def _try_pair_rings(
@@ -1618,7 +1676,11 @@ def _polygon_flip_flags(
             )
 
     shell_xy = ring_xys[0]
-    if polar_flags[0] and p_a2[0] * geo_areas2[0] < 0 and not any(polar_flags[1:]):
+    if (
+        polar_flags[0]
+        and (len(ring_xys) > 1 or p_a2[0] * geo_areas2[0] < 0)
+        and not any(polar_flags[1:])
+    ):
         planar_shell = shapely.Polygon(shell_xy)
         if planar_shell.is_valid and all(
             _safe_covers(planar_shell, shapely.Polygon(h)) for h in ring_xys[1:]
@@ -2174,6 +2236,9 @@ class EsriBatch:
         transformation: Transformation,
         *,
         coordinate_epoch: float | None = None,
+        max_error: float | None = None,
+        max_vertices: int | None = None,
+        max_refinements: int = 12,
     ) -> EsriBatch:
         """Transform every vertex in this batch through ``transformation``.
 
@@ -2184,11 +2249,18 @@ class EsriBatch:
         projection seam split require Shapely. Such splits reject M values;
         otherwise measures are carried through unchanged.
 
+        ``max_error`` adaptively bisects straight edges using the horizontal
+        midpoint error in target CRS units. ``max_vertices`` applies across all
+        features (default 1,000,000 when refining); ``max_refinements`` limits
+        bisections per edge. Measured paths and polygons cannot be densified.
+
         Raises:
             GeometryError: If this batch states a CRS other than
                 ``transformation.source_crs``, or the target axis count does
                 not match the geometry width.
         """
+        budget = Refinement(max_error, max_vertices, max_refinements)
+        budget.check(self.vertex_count)
         if self.crs is not None and not same_crs(self.crs, transformation.source_crs):
             raise GeometryError(
                 f"the batch is in {label(self.crs)}, but the transformation is "
@@ -2214,6 +2286,24 @@ class EsriBatch:
             )
 
         source = self._projection_source(transformation, coordinate_epoch)
+        budget.reserve(source.vertex_count)
+        if max_error is not None and self.kind in ("polyline", "polygon"):
+            if self.has_m:
+                raise GeometryError("geometries with M values cannot be densified")
+            lengths = np.diff(source.offsets[0])
+            ids = np.repeat(np.arange(len(lengths), dtype=np.intp), lengths)
+            refined, owners = budget.refine(
+                source.coordinates, ids, transformation, coordinate_epoch
+            )
+            if refined is not source.coordinates:
+                source = replace(
+                    source,
+                    coordinates=refined,
+                    offsets=(
+                        _offsets(np.bincount(owners, minlength=len(lengths))),
+                        *source.offsets[1:],
+                    ),
+                )
         rows = np.ascontiguousarray(source.coordinates[:, :width])
         if len(rows) <= _CHUNK:
             prov = transformation.transform_arrays(
@@ -2255,9 +2345,10 @@ class EsriBatch:
         if self.kind == "polygon" and transformation.source_crs.crs.is_projected:
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None:
-                return _unwrap_projected_parts(
+                result = _unwrap_projected_parts(
                     result, rows, transformation, coordinate_epoch, info
                 )
+        budget.check(result.vertex_count)
         return result
 
     def to_shapely(self) -> NDArray[np.object_]:
