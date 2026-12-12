@@ -1894,11 +1894,72 @@ def test_esri_measured_polar_rejected_strict_protrusion_xyz_shift_and_nw_bounds(
     assert merged_nw == pytest.approx((50.0, 178.0, 52.0, -178.0))
 
 
-def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batch() -> (
-    None
-):
-    """Planar 360° triangle, densified world+hole, CW/CW world, (N,W) rings, & batch transforms."""
-    # 1. Explicit unwrapped planar CW triangle [(0,0),(180,10),(360,0),(0,0)] stays planar.
+@pytest.mark.parametrize("mode", ["strict", "lenient"])
+@pytest.mark.parametrize("holed", [False, True])
+def test_wide_triangle_is_not_an_unenclosed_polar_hole(mode: str, holed: bool) -> None:
+    shell = [[-100, 0], [0, 30], [100, 0], [-100, 0]]
+    hole = [[-10, 5], [10, 5], [10, 15], [-10, 15], [-10, 5]]
+    raw = {"rings": [shell, hole] if holed else [shell]}
+    single, _ = read_geometry(raw, crs=4326, esri_rings=mode)
+    batch = read_esri_batch([None, raw, None], crs=4326, rings=mode)
+    assert batch.bounds == (-100, 0, 100, 30)
+    for geom in (single, batch.to_shapely()[1]):
+        assert geom.is_valid and geom.area == (2800 if holed else 3000)
+        for oriented in (geom, shapely.reverse(geom)):
+            result, _ = read_geometry(write_geometry(oriented, "esrijson", crs=4326))
+            assert result.equals(geom)
+
+
+def test_wide_triangle_inside_polar_cap_remains_a_polar_hole() -> None:
+    cap = [[-135, 60], [135, 60], [45, 60], [-45, 60], [-135, 60]]
+    hole = [[-100, 70], [0, 75], [100, 70], [-100, 70]]
+    raw = {"rings": [hole, cap]}
+    result, _ = read_geometry(raw, crs=4326)
+    assert result.is_valid and result.area == pytest.approx(4100)
+    assert read_esri_batch([raw], crs=4326).bounds == (-180, 60, 180, 75)
+
+
+@pytest.mark.parametrize("bad", [[[0, 0], [1, 0], [2, 0], [0, 0]], _SQUARE])
+def test_degenerate_hole_strict_and_lenient(bad: list[Any]) -> None:
+    raw = {"rings": [_SQUARE[::-1], bad]}
+    with pytest.raises(GeometryError, match="ring 1"):
+        read_geometry(raw)
+    with pytest.raises(GeometryError, match="geometry 1: ring 1"):
+        read_esri_batch([None, raw])
+    single, _ = read_geometry(raw, esri_rings="lenient")
+    batch = read_esri_batch([None, raw], rings="lenient")
+    assert single.equals(shapely.box(0, 0, 10, 10))
+    assert batch.to_shapely()[1].equals(single)
+
+
+@pytest.mark.parametrize("lon", [1.37, 10.81, -170.1])
+def test_merge_bounds_preserves_inclusive_endpoints(lon: float) -> None:
+    point = (lon, 0.0, lon, 0.0)
+    assert EsriBatch.merge_bounds([point, None, point], crs=4326) == point
+
+
+def test_project_dateline_polygon_only_across_a_projection_seam() -> None:
+    crossing = {"rings": [[[170, 10], [170, 20], [-170, 20], [-170, 10], [170, 10]]]}
+    local = {"rings": [_SQUARE[::-1]]}
+    batch = read_esri_batch([None, local, crossing, None, crossing, local], crs=4326)
+    mercator = Transformation(4326, 3857)
+    moved = batch.transform(mercator)
+    assert moved.feature_offsets.tolist() == [0, 0, 1, 3, 3, 5, 6]
+    geoms = moved.to_shapely()
+    assert geoms[0] is None and geoms[3] is None
+    assert geoms[1].equals(geoms[5]) and geoms[2].equals(geoms[4])
+    for geom in (mercator.transform_geometry(crossing).geometry, geoms[2]):
+        assert geom.is_valid and geom.geom_type == "MultiPolygon"
+        assert geom.area == pytest.approx(2569567661894.91)
+    utm = Transformation(4326, 32660)
+    assert utm.transform_geometry(crossing).geometry.geom_type == "Polygon"
+    projected = batch.transform(utm)
+    assert projected.to_shapely()[2].geom_type == "Polygon"
+    restored = projected.transform(Transformation(32660, 4326))
+    assert restored.to_shapely()[2].area == pytest.approx(200)
+
+
+def test_esri_full_turn_triangle() -> None:
     tri_360 = [[0.0, 0.0], [180.0, 10.0], [360.0, 0.0], [0.0, 0.0]]
     g_360, _ = read_geometry({"rings": [tri_360]}, crs="EPSG:4326")
     assert g_360.is_valid and g_360.area == pytest.approx(1800.0)
@@ -1906,7 +1967,32 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     assert b_360.bounds == pytest.approx((-180.0, 0.0, 180.0, 10.0))
     assert b_360.to_shapely()[0].area == pytest.approx(1800.0)
 
-    # 2. Densified CW world band (no >180° jump) + CCW 175..185 hole clips cleanly.
+
+def test_projected_pole_closes_in_geographic_batch() -> None:
+    square = [[-1e6, -1e6], [-1e6, 1e6], [1e6, 1e6], [1e6, -1e6], [-1e6, -1e6]]
+    raw = {"rings": [square]}
+    tfm = Transformation(3413, 4326)
+    result = read_esri_batch([raw], crs=3413).transform(tfm)
+    geom = result.to_shapely()[0]
+    assert geom.is_valid and geom.contains(shapely.Point(0, 89))
+    assert result.bounds == pytest.approx(tfm.transform_geometry(raw).geometry.bounds)
+
+
+def test_projection_seam_rejects_measures_and_preserves_heights() -> None:
+    ring = [[170, 10, 2], [170, 20, 2], [-170, 20, 2], [-170, 10, 2], [170, 10, 2]]
+    tfm = Transformation(4326, 3857)
+    measured = {"rings": [ring], "hasM": True}
+    with pytest.raises(GeometryError, match="M values"):
+        read_esri_batch([measured], crs=4326).transform(tfm)
+    with pytest.raises(GeometryError, match="M values"):
+        tfm.transform_geometry(measured)
+    xyz = {"rings": [ring], "hasZ": True}
+    batch = read_esri_batch([xyz], crs=4326).transform(tfm)
+    assert batch.has_z and np.all(batch.coordinates[:, 2] == 2)
+    assert batch.to_shapely()[0].equals(tfm.transform_geometry(xyz).geometry)
+
+
+def test_densified_world_band_with_overhanging_hole() -> None:
     densified_world = [
         [-180.0, -80.0],
         [-180.0, 80.0],
@@ -1939,7 +2025,8 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     ).to_shapely()[0]
     assert b_dw.is_valid and b_dw.area == pytest.approx(expected_dw)
 
-    # 3. CW world shell + CW planar [-150..150] x [-60..60] hole flips hole to CCW.
+
+def test_clockwise_world_shell_and_clockwise_planar_hole() -> None:
     world_cw = [
         [-180.0, -80.0],
         [-180.0, 80.0],
@@ -1959,7 +2046,8 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     reread_cw_cw, _ = read_geometry(written_cw_cw)
     assert reread_cw_cw.is_valid and reread_cw_cw.area == pytest.approx(21600.0)
 
-    # 4. (Lat N, Lon W) geographic CRS reads/writes dateline polygons properly.
+
+def test_latitude_west_longitude_polygon_round_trip() -> None:
     nw_crs = CoordinateReferenceSystem.from_user_input(
         json.dumps(
             {
@@ -2006,7 +2094,7 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     g_nw, _ = read_geometry({"rings": [nw_am]}, crs=nw_crs)
     assert g_nw.is_valid and g_nw.area == pytest.approx(200.0)
     w_nw = write_geometry(g_nw, "esrijson", crs=nw_crs)
-    r_nw, _ = read_geometry({"rings": w_nw["rings"]}, crs=nw_crs)
+    r_nw, _ = read_geometry(w_nw, crs=nw_crs)
     assert r_nw.is_valid and r_nw.area == pytest.approx(200.0)
     b_nw = read_esri_batch([{"rings": [nw_am]}], crs=nw_crs)
     assert b_nw.bounds == pytest.approx((10.0, 170.0, 20.0, -170.0))
@@ -2022,10 +2110,11 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     g_nw_p, _ = read_geometry({"rings": [nw_planar]}, crs=nw_crs)
     assert g_nw_p.is_valid and g_nw_p.area == pytest.approx(3400.0)
     w_nw_p = write_geometry(g_nw_p, "esrijson", crs=nw_crs)
-    r_nw_p, _ = read_geometry({"rings": w_nw_p["rings"]}, crs=nw_crs)
+    r_nw_p, _ = read_geometry(w_nw_p, crs=nw_crs)
     assert r_nw_p.is_valid and r_nw_p.area == pytest.approx(3400.0)
 
-    # 5. Projecting a geographic polar-annulus EsriBatch to EPSG:3857 keeps valid area.
+
+def test_projected_polar_annulus_batch() -> None:
     outer_70_cw = [
         [-135.0, 70.0],
         [135.0, 70.0],
@@ -2049,8 +2138,8 @@ def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batc
     assert merc_poly.geom_type == "Polygon" and merc_poly.is_valid
     assert merc_poly.area > 0.0
 
-    # 6. Transforming a dateline EsriBatch (2D & M) to a west-positive geographic CRS
-    # preserves its 20° footprint in to_shapely() and 20° span in bounds.
+
+def test_dateline_batch_to_west_positive_longitude() -> None:
     wgs84_dict = CoordinateReferenceSystem.from_user_input(
         "EPSG:4326"
     ).crs.to_json_dict()

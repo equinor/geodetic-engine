@@ -77,9 +77,11 @@ from geodetic_engine.geodesy._esri import (
     EsriBatch,
     EsriKind,
     EsriRings,
+    _geographic_axis_info,
+    _projection_seam,
+    _split_unwrapped_polygon,
     esri_reference,
     from_esri,
-    is_geographic_degrees,
     read_esri_batch,
     to_esri,
 )
@@ -423,13 +425,13 @@ def cut_antimeridian(
         half, pole = 180.0, 90.0
     else:
         resolved = CoordinateReferenceSystem.from_user_input(crs)
-        bounds = _geographic_unit_bounds(resolved)
+        bounds = _geographic_axis_info(resolved)
         if bounds is None:
             raise ValueError(
                 f"{label(resolved)} is not a geographic CRS with longitude and "
                 "latitude axes"
             )
-        half, pole = bounds
+        _, half, pole = bounds
 
     single = geometry is None or isinstance(geometry, shapely.Geometry)
     array = _objects([geometry] if single else list(geometry))
@@ -442,31 +444,6 @@ def cut_antimeridian(
     if np.any(srids):
         out = shapely.set_srid(out, srids)
     return out[0] if single else out
-
-
-def _geographic_unit_bounds(
-    crs: CoordinateReferenceSystem,
-) -> tuple[float, float] | None:
-    """``(half_turn, pole_lat)`` for any geographic CRS regardless of axis order."""
-    geog = (
-        CoordinateReferenceSystem(crs.crs.sub_crs_list[0], crs.crs.sub_crs_list[0].name)
-        if crs.crs.is_compound
-        else crs
-    )
-    if not geog.is_geographic or geog.dimension < 2:
-        return None
-    lon_ax = next(
-        (ax for ax in geog.axes if ax.direction.lower() in ("east", "west")), None
-    )
-    lat_ax = next(
-        (ax for ax in geog.axes if ax.direction.lower() in ("north", "south")), None
-    )
-    if lon_ax is None or lat_ax is None:
-        return None
-    return (
-        math.pi / lon_ax.unit_conversion_factor,
-        (math.pi / 2.0) / lat_ax.unit_conversion_factor,
-    )
 
 
 def _wrap_lon_coords(coordinates: FloatArray, half: float) -> FloatArray:
@@ -835,6 +812,23 @@ def _transform(
         need_perm = np.flatnonzero(~already_xy)
         if len(need_perm):
             geometries[need_perm] = _permute(geometries[need_perm], source, True)
+    if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
+        info = _geographic_axis_info(source)
+        if info is not None:
+            col, half, _ = info
+            polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6)))
+            bounds = shapely.bounds(geometries[polygons])
+            outside = polygons[(bounds[:, col] < -half) | (bounds[:, col + 2] > half)]
+            if len(outside):
+                first = geometries[outside[0]]
+                vertex = shapely.get_coordinates(
+                    first, include_z=bool(shapely.has_z(first))
+                )[0]
+                if _projection_seam(transformation, vertex, info, coordinate_epoch):
+                    for index in outside:
+                        geometries[index] = _split_unwrapped_polygon(
+                            geometries[index], info
+                        )
     if densify is not None:
         geometries = _densify(geometries, densify, segments, source)
     moved, provenance = _apply(transformation, geometries, coordinate_epoch)
@@ -1080,7 +1074,8 @@ def _apply(
                 f"per position for {width} given, which is not a geometry"
             )
         replaced = coordinates.copy()
-        replaced[:, :width] = np.column_stack(columns)
+        for axis, column in enumerate(columns):
+            replaced[:, axis] = column
         moved[members] = _replace(units[members], replaced, has_z, has_m)
         provenance = provenance or result
     if provenance is None:
@@ -1669,12 +1664,10 @@ def _encode(
     if format == "esrijson":
         resolved_crs = _require_crs(crs) if axis_order == "crs" else crs
         reference = None if resolved_crs is None else esri_reference(resolved_crs)
-        geo_deg = is_geographic_degrees(resolved_crs)
         return [
             to_esri(
                 geometry,
                 reference,
-                geographic_degrees=geo_deg,
                 crs=resolved_crs,
                 axis_order=axis_order,
             )

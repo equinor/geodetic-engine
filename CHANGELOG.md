@@ -43,10 +43,11 @@ All notable changes to this project are documented here. The format follows
 - Esri JSON parsing and writing in `geodetic_engine.geodesy.geometry` now build
   and extract Shapely geometries directly from NumPy `float64` arrays (and ISO
   WKB for measured `M`/`ZM` geometries) with zero WKT round-trips, and pair
-  polygon holes with `shapely.STRtree` in O(N log N). When the Esri
-  `spatialReference` or caller-supplied `crs` is geographic in degrees, polygon
-  rings unwrap across `±180°`, close pole-winding caps/holes through `±90°`,
-  and test `±360°` hole shifts and polar/world-band overhangs (#73).
+  polygon holes with `shapely.STRtree`. Geographic rings unwrap in the
+  CRS's angular units, close through the poles and match shifted holes.
+  Unwrapped polygons split before projection across a discontinuous
+  antimeridian. Geographic batch bounds use vectorized longitude spans
+  and retain inclusive endpoints when merging pages (#73).
 - The default well trajectory method, `AzimuthalEquidistant`, computes a
   trajectory about ten times as fast, and `interpolate()` and `resample()`
   take under a millisecond where each took as long as computing it. A well

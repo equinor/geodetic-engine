@@ -86,6 +86,8 @@ def middles(
     rows: FloatArray,
     at: IndexArray,
     epoch: float | None,
+    *,
+    longitude_column: int = 0,
 ) -> FloatArray:
     """The longitude the middle of each source segment from ``at`` goes to, or NaN.
 
@@ -95,6 +97,7 @@ def middles(
             value of NaN stands for a position without a height.
         at: The rows each segment starts at; it ends at the next.
         epoch: The coordinate epoch they were transformed at.
+        longitude_column: The target longitude axis in value order.
     """
     middle = (rows[at] + rows[at + 1]) / 2
     lon = np.full(len(at), np.nan)
@@ -112,28 +115,8 @@ def middles(
             )
         except (GeodesyError, ValueError):
             continue
-        lon[mask] = columns[0]
+        lon[mask] = columns[longitude_column]
     return lon
-
-
-def _segments_strictly_cross(
-    ax: float,
-    ay: float,
-    bx: float,
-    by: float,
-    cx: float,
-    cy: float,
-    dx: float,
-    dy: float,
-) -> bool:
-    """Whether open segment ``(a, b)`` strictly intersects open segment ``(c, d)``."""
-    o1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
-    o2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
-    if o1 * o2 >= 0.0:
-        return False
-    o3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
-    o4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
-    return o3 * o4 < 0.0
 
 
 def unwrapped_ring_is_polar(
@@ -164,25 +147,10 @@ def unwrapped_ring_is_polar(
     area2 = float(np.sum(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
     if abs(area2) <= 1e-9 * full:
         return True
-    n_edges = len(raw_diffs)
-    for j in np.flatnonzero(single_turn).tolist():
-        ax, ay = float(xs[j]), float(ys[j])
-        bx, by = float(xs[j + 1]), float(ys[j + 1])
-        for k in range(n_edges):
-            if k == j or (k + 1) % n_edges == j or (j + 1) % n_edges == k:
-                continue
-            if _segments_strictly_cross(
-                ax,
-                ay,
-                bx,
-                by,
-                float(xs[k]),
-                float(ys[k]),
-                float(xs[k + 1]),
-                float(ys[k + 1]),
-            ):
-                return True
-    return False
+    # GEOS uses indexed segment intersection, avoiding a quadratic seam scan.
+    import shapely
+
+    return not bool(shapely.is_simple(shapely.LineString(np.column_stack((xs, ys)))))
 
 
 def direct_crossings(

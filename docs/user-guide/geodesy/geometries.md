@@ -225,15 +225,17 @@ cut_antimeridian(crossing).wkt
 ## Esri JSON rings and ragged batches
 
 Esri JSON geometries are built directly from NumPy `float64` arrays and pair
-polygon holes with `shapely.STRtree` in $O(N \log N)$. When the geometry's
-`spatialReference` or the caller's `crs` is geographic in degrees, rings
-unwrap across `±180°`, close pole-winding rings through `±90°`, and match
-holes across `±360°` shifts.
+polygon holes with `shapely.STRtree`. For geographic CRSs, rings unwrap across
+the antimeridian, close pole-winding rings through the pole, and match holes
+across whole turns in the CRS's angular units. A wide clockwise ring that
+would otherwise be an unowned polar hole stays planar. Custom geographic
+CRSs with west- or south-positive axes use `wkt2` to retain those directions.
 
 Real-world ArcGIS layers occasionally hold unenclosed counterclockwise rings;
 pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
 `transform_geometries` to treat unenclosed counterclockwise rings as outer
-rings and drop degenerate rings or paths instead of raising `GeometryError`.
+rings and drop short paths, zero-area rings and holes coincident with their
+exterior instead of raising `GeometryError`.
 
 For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
@@ -243,7 +245,11 @@ coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.ge
 a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
 `available_operations(..., extent=...)` — including circular antimeridian spans
 and polar caps for geographic CRSs — and `batch.transform(tfm)` runs
-`transform_arrays` without per-feature Shapely objects:
+`transform_arrays` directly. For projections such as Web Mercator, unwrapped
+polygons crossing the seam are split before projection. Only affected parts
+need Shapely for this step. Splitting rejects measured polygons rather than
+discarding M values. A continuous projection across the seam, such as UTM
+zone 60, keeps the polygon intact.
 
 ```{code-cell} python
 from geodetic_engine.geodesy.geometry import read_esri_batch
