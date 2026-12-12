@@ -1892,3 +1892,208 @@ def test_esri_measured_polar_rejected_strict_protrusion_xyz_shift_and_nw_bounds(
         [(50.0, 178.0, 51.0, 179.5), (50.5, -179.5, 52.0, -178.0)], crs=nw_crs
     )
     assert merged_nw == pytest.approx((50.0, 178.0, 52.0, -178.0))
+
+
+def test_esri_round8_edge_cases_planar_360_densified_world_nw_and_projected_batch() -> (
+    None
+):
+    """Planar 360° triangle, densified world+hole, CW/CW world, (N,W) rings, & batch transforms."""
+    # 1. Explicit unwrapped planar CW triangle [(0,0),(180,10),(360,0),(0,0)] stays planar.
+    tri_360 = [[0.0, 0.0], [180.0, 10.0], [360.0, 0.0], [0.0, 0.0]]
+    g_360, _ = read_geometry({"rings": [tri_360]}, crs="EPSG:4326")
+    assert g_360.is_valid and g_360.area == pytest.approx(1800.0)
+    b_360 = read_esri_batch([{"rings": [tri_360]}], crs="EPSG:4326")
+    assert b_360.bounds == pytest.approx((-180.0, 0.0, 180.0, 10.0))
+    assert b_360.to_shapely()[0].area == pytest.approx(1800.0)
+
+    # 2. Densified CW world band (no >180° jump) + CCW 175..185 hole clips cleanly.
+    densified_world = [
+        [-180.0, -80.0],
+        [-180.0, 80.0],
+        [-120.0, 80.0],
+        [-60.0, 80.0],
+        [0.0, 80.0],
+        [60.0, 80.0],
+        [120.0, 80.0],
+        [180.0, 80.0],
+        [180.0, -80.0],
+        [120.0, -80.0],
+        [60.0, -80.0],
+        [0.0, -80.0],
+        [-60.0, -80.0],
+        [-120.0, -80.0],
+        [-180.0, -80.0],
+    ]
+    hole_175_185 = [
+        [175.0, 12.0],
+        [185.0, 12.0],
+        [185.0, 18.0],
+        [175.0, 18.0],
+        [175.0, 12.0],
+    ]
+    expected_dw = 360.0 * 160.0 - 10.0 * 6.0
+    g_dw, _ = read_geometry({"rings": [densified_world, hole_175_185]}, crs="EPSG:4326")
+    assert g_dw.is_valid and g_dw.area == pytest.approx(expected_dw)
+    b_dw = read_esri_batch(
+        [{"rings": [densified_world, hole_175_185]}], crs="EPSG:4326"
+    ).to_shapely()[0]
+    assert b_dw.is_valid and b_dw.area == pytest.approx(expected_dw)
+
+    # 3. CW world shell + CW planar [-150..150] x [-60..60] hole flips hole to CCW.
+    world_cw = [
+        [-180.0, -80.0],
+        [-180.0, 80.0],
+        [180.0, 80.0],
+        [180.0, -80.0],
+        [-180.0, -80.0],
+    ]
+    hole_cw = [
+        [-150.0, -60.0],
+        [-150.0, 60.0],
+        [150.0, 60.0],
+        [150.0, -60.0],
+        [-150.0, -60.0],
+    ]
+    cw_cw_poly = shapely.Polygon(world_cw, [hole_cw])
+    written_cw_cw = write_geometry(cw_cw_poly, "esrijson", crs="EPSG:4326")
+    reread_cw_cw, _ = read_geometry(written_cw_cw)
+    assert reread_cw_cw.is_valid and reread_cw_cw.area == pytest.approx(21600.0)
+
+    # 4. (Lat N, Lon W) geographic CRS reads/writes dateline polygons properly.
+    nw_crs = CoordinateReferenceSystem.from_user_input(
+        json.dumps(
+            {
+                "type": "GeographicCRS",
+                "name": "WGS 84 (Lat N, Lon W)",
+                "datum": {
+                    "type": "GeodeticReferenceFrame",
+                    "name": "World Geodetic System 1984",
+                    "ellipsoid": {
+                        "name": "WGS 84",
+                        "semi_major_axis": 6378137,
+                        "inverse_flattening": 298.257223563,
+                    },
+                },
+                "coordinate_system": {
+                    "subtype": "ellipsoidal",
+                    "axis": [
+                        {
+                            "name": "Geodetic latitude",
+                            "abbreviation": "Lat",
+                            "direction": "north",
+                            "unit": "degree",
+                        },
+                        {
+                            "name": "Geodetic longitude",
+                            "abbreviation": "Lon",
+                            "direction": "west",
+                            "unit": "degree",
+                        },
+                    ],
+                },
+            }
+        )
+    )
+    # File-plane CW dateline polygon in (lat, lon_west) order: 170°W -> -170°W (20°).
+    # In (x=lat, y=lon_west), unwrapped [10..20] x [170..190] CW is up, right, down, left.
+    nw_am = [
+        [10.0, 170.0],
+        [10.0, -170.0],
+        [20.0, -170.0],
+        [20.0, 170.0],
+        [10.0, 170.0],
+    ]
+    g_nw, _ = read_geometry({"rings": [nw_am]}, crs=nw_crs)
+    assert g_nw.is_valid and g_nw.area == pytest.approx(200.0)
+    w_nw = write_geometry(g_nw, "esrijson", crs=nw_crs)
+    r_nw, _ = read_geometry({"rings": w_nw["rings"]}, crs=nw_crs)
+    assert r_nw.is_valid and r_nw.area == pytest.approx(200.0)
+    b_nw = read_esri_batch([{"rings": [nw_am]}], crs=nw_crs)
+    assert b_nw.bounds == pytest.approx((10.0, 170.0, 20.0, -170.0))
+    assert b_nw.to_shapely()[0].area == pytest.approx(200.0)
+    # File-plane CW wide planar box [10..20] x [-170..170] stays 340° planar.
+    nw_planar = [
+        [10.0, 170.0],
+        [20.0, 170.0],
+        [20.0, -170.0],
+        [10.0, -170.0],
+        [10.0, 170.0],
+    ]
+    g_nw_p, _ = read_geometry({"rings": [nw_planar]}, crs=nw_crs)
+    assert g_nw_p.is_valid and g_nw_p.area == pytest.approx(3400.0)
+    w_nw_p = write_geometry(g_nw_p, "esrijson", crs=nw_crs)
+    r_nw_p, _ = read_geometry({"rings": w_nw_p["rings"]}, crs=nw_crs)
+    assert r_nw_p.is_valid and r_nw_p.area == pytest.approx(3400.0)
+
+    # 5. Projecting a geographic polar-annulus EsriBatch to EPSG:3857 keeps valid area.
+    outer_70_cw = [
+        [-135.0, 70.0],
+        [135.0, 70.0],
+        [45.0, 70.0],
+        [-45.0, 70.0],
+        [-135.0, 70.0],
+    ]
+    hole_80_ccw = [
+        [-180.0, 80.0],
+        [-90.0, 80.0],
+        [0.0, 80.0],
+        [90.0, 80.0],
+        [180.0, 80.0],
+        [-180.0, 80.0],
+    ]
+    ann_batch = read_esri_batch(
+        [{"rings": [outer_70_cw, hole_80_ccw]}], crs="EPSG:4326"
+    )
+    merc_batch = ann_batch.transform(Transformation("EPSG:4326", "EPSG:3857"))
+    merc_poly = merc_batch.to_shapely()[0]
+    assert merc_poly.geom_type == "Polygon" and merc_poly.is_valid
+    assert merc_poly.area > 0.0
+
+    # 6. Transforming a dateline EsriBatch (2D & M) to a west-positive geographic CRS
+    # preserves its 20° footprint in to_shapely() and 20° span in bounds.
+    wgs84_dict = CoordinateReferenceSystem.from_user_input(
+        "EPSG:4326"
+    ).crs.to_json_dict()
+    wgs84_dict.pop("id", None)
+    west_lon_dict = {
+        **wgs84_dict,
+        "name": "WGS 84 (Lon W, Lat N)",
+        "coordinate_system": {
+            "subtype": "ellipsoidal",
+            "axis": [
+                {
+                    "name": "Geodetic longitude",
+                    "abbreviation": "Lon",
+                    "direction": "west",
+                    "unit": "degree",
+                },
+                {
+                    "name": "Geodetic latitude",
+                    "abbreviation": "Lat",
+                    "direction": "north",
+                    "unit": "degree",
+                },
+            ],
+        },
+    }
+    west_lon_crs = CoordinateReferenceSystem.from_user_input(json.dumps(west_lon_dict))
+    outer_am = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [-170.0, 20.0],
+        [-170.0, 10.0],
+        [170.0, 10.0],
+    ]
+    to_west = Transformation("EPSG:4326", west_lon_crs)
+    moved_2d = read_esri_batch([{"rings": [outer_am]}], crs="EPSG:4326").transform(
+        to_west
+    )
+    assert moved_2d.to_shapely()[0].area == pytest.approx(200.0)
+    assert moved_2d.bounds == pytest.approx((170.0, 10.0, -170.0, 20.0))
+
+    moved_m = read_esri_batch(
+        [{"rings": [[[*p, 1.0] for p in outer_am]], "hasM": True}], crs="EPSG:4326"
+    ).transform(to_west)
+    m_poly = moved_m.to_shapely()[0]
+    assert shapely.has_m(m_poly) and m_poly.area == pytest.approx(200.0)
+    assert moved_m.bounds == pytest.approx((170.0, 10.0, -170.0, 20.0))

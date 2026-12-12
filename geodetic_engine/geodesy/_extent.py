@@ -836,10 +836,10 @@ def sample_extent_greenwich(
 
 
 def _area_lon_segments(area: AreaOfUse) -> list[tuple[float, float]]:
-    """Longitude intervals of ``area`` shifted onto ``[0, 360]``."""
+    """Longitude intervals of ``area`` directly in ``[-180, 180]`` (no shift drift)."""
     if area.west <= area.east:
-        return [(area.west + 180.0, area.east + 180.0)]
-    return [(0.0, area.east + 180.0), (area.west + 180.0, 360.0)]
+        return [(area.west, area.east)]
+    return [(-180.0, area.east), (area.west, 180.0)]
 
 
 def _merge_lon_segments(
@@ -862,11 +862,12 @@ def _merge_lon_segments(
 def intersect_areas(areas: Sequence[AreaOfUse]) -> AreaOfUse | None:
     """Common :class:`AreaOfUse` box across ``areas``, or ``None`` if disjoint/split.
 
-    Handles antimeridian-crossing areas (``west > east``) by intersecting
-    circular longitude intervals and returning an :class:`AreaOfUse` whenever
-    the intersection is representable as a single bounding box (whether
-    standard or antimeridian-crossing). Returns ``None`` when the intersection
-    is empty or splits into multiple disconnected longitude spans.
+    Handles antimeridian-crossing areas (``west > east``) and ``±180°`` seam
+    equivalence directly in original float coordinates (avoiding shift rounding
+    on inclusive bounds), returning an :class:`AreaOfUse` whenever the
+    intersection is representable as a single bounding box and ``None`` when
+    empty or disconnected (such as ``[-180, 10] ∩ [0, 180]`` which shares both
+    ``[0, 10]`` and the ``±180°`` seam).
     """
     if not areas:
         return None
@@ -876,6 +877,10 @@ def intersect_areas(areas: Sequence[AreaOfUse]) -> AreaOfUse | None:
     north = min(area.north for area in areas)
     if south > north:
         return None
+
+    all_contain_seam = all(
+        (a.west > a.east) or (a.west == -180.0) or (a.east == 180.0) for a in areas
+    )
 
     segments = _area_lon_segments(areas[0])
     for area in areas[1:]:
@@ -889,36 +894,35 @@ def intersect_areas(areas: Sequence[AreaOfUse]) -> AreaOfUse | None:
                     inter.append((lo, hi))
         segments = _merge_lon_segments(inter)
         if not segments:
-            # Check whether every area still shares the ±180° seam meridian.
-            if all(
-                (a.west > a.east) or (a.west == -180.0) or (a.east == 180.0)
-                for a in areas
-            ):
-                west, east = -180.0, -180.0
+            if all_contain_seam:
                 names = tuple(dict.fromkeys(a.name for a in areas if a.name))
                 return AreaOfUse(
-                    west=west,
+                    west=-180.0,
                     south=south,
-                    east=east,
+                    east=-180.0,
                     north=north,
                     name=" ∩ ".join(names),
                 )
             return None
 
     if len(segments) == 1:
-        west = segments[0][0] - 180.0
-        east = segments[0][1] - 180.0
-    elif len(segments) == 2 and segments[0][0] == 0.0 and segments[1][1] == 360.0:
+        west, east = segments[0]
+        # If every area also contains ±180° while the single segment touches
+        # neither -180° nor +180°, the true circular intersection is
+        # disconnected ([west, east] plus the ±180° seam) and cannot be one box.
+        if all_contain_seam and west > -180.0 and east < 180.0:
+            return None
+    elif len(segments) == 2 and segments[0][0] == -180.0 and segments[1][1] == 180.0:
         b = segments[0][1]
         a = segments[1][0]
-        if b == 0.0 and a == 360.0:
+        if b == -180.0 and a == 180.0:
             west, east = -180.0, -180.0
-        elif b == 0.0:
-            west, east = a - 180.0, 180.0
-        elif a == 360.0:
-            west, east = -180.0, b - 180.0
+        elif b == -180.0:
+            west, east = a, 180.0
+        elif a == 180.0:
+            west, east = -180.0, b
         else:
-            west, east = a - 180.0, b - 180.0
+            west, east = a, b
     else:
         return None
 

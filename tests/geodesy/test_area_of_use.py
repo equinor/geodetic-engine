@@ -694,3 +694,29 @@ def test_intersect_areas_supports_antimeridian_crossing_boxes() -> None:
         )
         is None
     )
+
+    # [-180, 10] ∩ [0, 180] shares both [0, 10] and the ±180° seam (disconnected).
+    assert (
+        intersect_areas(
+            [
+                AreaOfUse(-180.0, -10.0, 10.0, 10.0, "west"),
+                AreaOfUse(0.0, -10.0, 180.0, 10.0, "east"),
+            ]
+        )
+        is None
+    )
+    # Shared seam connected to the interval stays a single AreaOfUse.
+    connected = intersect_areas(
+        [
+            AreaOfUse(-180.0, -10.0, 10.0, 10.0, "a"),
+            AreaOfUse(-180.0, -10.0, 20.0, 10.0, "b"),
+        ]
+    )
+    assert connected is not None and connected.bounds == (-180.0, -10.0, 10.0, 10.0)
+
+    # Identical inclusive bounds preserve exact floats with zero shift rounding.
+    ns = AreaOfUse(1.37, 56.08, 10.81, 62.01, "North Sea")
+    ns_inter = intersect_areas([ns, ns])
+    assert ns_inter is not None
+    assert ns_inter.west == 1.37 and ns_inter.east == 10.81
+    assert ns_inter.contains(1.37, 56.08) and ns_inter.contains(10.81, 62.01)

@@ -116,11 +116,82 @@ def middles(
     return lon
 
 
+def _segments_strictly_cross(
+    ax: float,
+    ay: float,
+    bx: float,
+    by: float,
+    cx: float,
+    cy: float,
+    dx: float,
+    dy: float,
+) -> bool:
+    """Whether open segment ``(a, b)`` strictly intersects open segment ``(c, d)``."""
+    o1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    o2 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax)
+    if o1 * o2 >= 0.0:
+        return False
+    o3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx)
+    o4 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx)
+    return o3 * o4 < 0.0
+
+
+def unwrapped_ring_is_polar(
+    xs: FloatArray,
+    ys: FloatArray | None,
+    raw_diffs: FloatArray,
+    single_turn: NDArray[np.bool_],
+    *,
+    half: float,
+) -> bool:
+    """Whether an already-unwrapped ring's ``±2*half`` jump is a polar seam return.
+
+    Distinguishes degenerate/self-crossing ``0..2*half`` polar rings (such as
+    ``[(0,70),(90,70),(180,70),(270,70),(360,70),(0,70)]``) from valid planar
+    unwrapped polygons with a full-turn base edge (such as
+    ``[(0,0),(180,10),(360,0),(0,0)]``).
+    """
+    if not bool(single_turn.any()):
+        return False
+    unwrapped_deltas = np.where(single_turn, 0.0, raw_diffs)
+    if abs(float(np.sum(unwrapped_deltas))) <= half:
+        return False
+    if ys is None:
+        return True
+    full = 2.0 * half
+    dx = xs - xs[0]
+    dy = ys - ys[0]
+    area2 = float(np.sum(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
+    if abs(area2) <= 1e-9 * full:
+        return True
+    n_edges = len(raw_diffs)
+    for j in np.flatnonzero(single_turn).tolist():
+        ax, ay = float(xs[j]), float(ys[j])
+        bx, by = float(xs[j + 1]), float(ys[j + 1])
+        for k in range(n_edges):
+            if k == j or (k + 1) % n_edges == j or (j + 1) % n_edges == k:
+                continue
+            if _segments_strictly_cross(
+                ax,
+                ay,
+                bx,
+                by,
+                float(xs[k]),
+                float(ys[k]),
+                float(xs[k + 1]),
+                float(ys[k + 1]),
+            ):
+                return True
+    return False
+
+
 def direct_crossings(
     lon: FloatArray,
     parts: IndexArray,
     closed: NDArray[np.bool_],
     half: float,
+    *,
+    lat: FloatArray | None = None,
 ) -> NDArray[np.bool_]:
     """Identify antimeridian crossings directly from geographic longitudes.
 
@@ -128,8 +199,8 @@ def direct_crossings(
     already in WGS 84):
 
     * Parts that already contain longitudes outside ``[-half, half]`` are
-      already unwrapped and keep their supplied sheet displacement (no
-      wrapped-jump heuristic is applied).
+      already unwrapped and keep their supplied sheet displacement (marking
+      only polar single-turn seam returns, not valid planar base edges).
     * Wrapped parts mark segments jumping more than ``half`` a turn, except
       full-turn (``±2 * half``) jumps on open lines and on planar full-world
       bands (closed rings with zero net wrapped longitude winding).
@@ -157,20 +228,22 @@ def direct_crossings(
         if not len(jumps):
             continue
         full_tol = full - full_thresh
-        single_turn_jumps = jumps[np.abs(abs_diff[jumps] - full) <= full_tol]
+        single_turn = np.abs(abs_diff - full) <= full_tol
+        single_turn_jumps = jumps[single_turn[jumps]]
         already_unwrapped = (
-            float(part_lon.min()) < -half or float(part_lon.max()) > half
+            float(part_lon.min()) < -half
+            or float(part_lon.max()) > half
+            or (
+                bool(len(single_turn_jumps))
+                and not bool((abs_diff[~single_turn] > half).any())
+            )
         )
         if already_unwrapped:
-            # Already-unwrapped parts carry explicit sheet offsets: never
-            # reinterpret wide segments (such as 0 -> 270 or 0 -> 720) as
-            # wrapped jumps. Only single-turn seam returns (such as 360 -> 0 in
-            # a 0..360° polar ring) wrap as zero-delta seam steps.
             if closed[part_id] and len(single_turn_jumps):
-                unwrapped_deltas = np.where(
-                    np.abs(abs_diff - full) <= full_tol, 0.0, raw_diffs
-                )
-                if abs(float(np.sum(unwrapped_deltas))) > half:
+                part_lat = None if lat is None else lat[start:end]
+                if unwrapped_ring_is_polar(
+                    part_lon, part_lat, raw_diffs, single_turn, half=half
+                ):
                     crossing[start + single_turn_jumps] = True
             continue
         is_polar = False

@@ -423,7 +423,7 @@ def cut_antimeridian(
         half, pole = 180.0, 90.0
     else:
         resolved = CoordinateReferenceSystem.from_user_input(crs)
-        bounds = longitude(resolved)
+        bounds = _geographic_unit_bounds(resolved)
         if bounds is None:
             raise ValueError(
                 f"{label(resolved)} is not a geographic CRS with longitude and "
@@ -442,6 +442,31 @@ def cut_antimeridian(
     if np.any(srids):
         out = shapely.set_srid(out, srids)
     return out[0] if single else out
+
+
+def _geographic_unit_bounds(
+    crs: CoordinateReferenceSystem,
+) -> tuple[float, float] | None:
+    """``(half_turn, pole_lat)`` for any geographic CRS regardless of axis order."""
+    geog = (
+        CoordinateReferenceSystem(crs.crs.sub_crs_list[0], crs.crs.sub_crs_list[0].name)
+        if crs.crs.is_compound
+        else crs
+    )
+    if not geog.is_geographic or geog.dimension < 2:
+        return None
+    lon_ax = next(
+        (ax for ax in geog.axes if ax.direction.lower() in ("east", "west")), None
+    )
+    lat_ax = next(
+        (ax for ax in geog.axes if ax.direction.lower() in ("north", "south")), None
+    )
+    if lon_ax is None or lat_ax is None:
+        return None
+    return (
+        math.pi / lon_ax.unit_conversion_factor,
+        (math.pi / 2.0) / lat_ax.unit_conversion_factor,
+    )
 
 
 def _wrap_lon_coords(coordinates: FloatArray, half: float) -> FloatArray:
@@ -534,7 +559,7 @@ def _cut_direct(
         line_array, include_z=True, return_index=True
     )
     closed = np.asarray(closed_flags, dtype=np.bool_)
-    crossing = direct_crossings(l_rows[:, 0], parts, closed, half)
+    crossing = direct_crossings(l_rows[:, 0], parts, closed, half, lat=l_rows[:, 1])
     turned = turns(l_rows[:, 0], parts, crossing)
 
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
@@ -1466,10 +1491,19 @@ def _wrap(
     if bounds is None:
         return moved
     half, pole = bounds
-    # Only a geometry that jumps half a turn somewhere can cross the antimeridian.
+    # A geometry may cross the antimeridian via a > half jump, or in split mode
+    # carry already-unwrapped longitudes outside [-half, half] (e.g. a same-CRS
+    # transformation of an unwrapped Esri dateline polygon).
     rows, owner = shapely.get_coordinates(moved[lined], return_index=True)
-    jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, 0])) > half)
-    suspects = lined[np.unique(owner[1:][jumps])]
+    suspect_mask = np.zeros(len(lined), dtype=np.bool_)
+    if len(rows) > 1:
+        jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, 0])) > half)
+        suspect_mask[owner[1:][jumps]] = True
+    if mode == "split" and len(rows):
+        outside = (rows[:, 0] < -half) | (rows[:, 0] > half)
+        if outside.any():
+            suspect_mask[owner[outside]] = True
+    suspects = lined[np.flatnonzero(suspect_mask)]
     if not len(suspects):
         return moved
     out = moved.copy()
@@ -1494,7 +1528,7 @@ def _wrapped(
     mode: Antimeridian,
     extent: tuple[float, float],
 ) -> ObjectArray:
-    """:func:`_wrap` for the geometries at ``indices``, which jump half a turn."""
+    """:func:`_wrap` for the geometries at ``indices`` needing antimeridian handling."""
     half, pole = extent
     lines, owners = [], []
     for index, geometry in enumerate(moved):
@@ -1511,7 +1545,10 @@ def _wrapped(
         half,
         lambda at: middles(transformation, source_rows, at, coordinate_epoch),
     )
-    if not crossing.any():
+    has_outside = mode == "split" and bool(
+        len(rows) and ((rows[:, 0].min() < -half) or (rows[:, 0].max() > half))
+    )
+    if not crossing.any() and not has_outside:
         return moved
     turned = turns(rows[:, 0], parts, crossing)
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
@@ -1529,7 +1566,13 @@ def _wrapped(
     for index, count in enumerate(counts.tolist()):
         mine = per_line[start : start + count]
         start += count
-        if not any(line_turns.any() for _, line_turns in mine):
+        needs_cut = any(line_turns.any() for _, line_turns in mine) or (
+            mode == "split"
+            and any(
+                bool((r[:, 0].min() < -half) or (r[:, 0].max() > half)) for r, _ in mine
+            )
+        )
+        if not needs_cut:
             continue
         if shapely.has_m(moved[index]):
             raise GeometryError(

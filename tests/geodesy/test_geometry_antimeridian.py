@@ -708,3 +708,87 @@ def test_cut_antimeridian_multiturn_jump_densification_invariance_and_3d_polar()
     ring_500_z.append(ring_500_z[0])
     with pytest.raises(GeometryError, match="full turns"):
         cut_antimeridian(shapely.Polygon(ring_500_z))
+
+
+def test_cut_antimeridian_planar_360_triangle_nw_crs_and_same_crs_esri_split() -> None:
+    """Planar 360° triangle stays non-polar; (N, W) CRS works; same-CRS Esri splits."""
+    import json
+
+    # 1. Explicitly unwrapped planar triangle [(0,0),(180,10),(360,0),(0,0)] has area 1800,
+    # and a world band with a densified top edge + single -360° bottom edge stays planar.
+    tri_360 = shapely.Polygon([(0.0, 0.0), (180.0, 10.0), (360.0, 0.0), (0.0, 0.0)])
+    for mode in ("split", "unwrap"):
+        res = cut_antimeridian(tri_360, mode=mode)
+        assert res.is_valid and res.area == pytest.approx(1800.0)
+        assert not res.contains(shapely.Point(0.0, 85.0))
+    densified_top_band = shapely.Polygon(
+        [
+            (-180.0, 80.0),
+            (-90.0, 80.0),
+            (0.0, 80.0),
+            (90.0, 80.0),
+            (180.0, 80.0),
+            (180.0, 60.0),
+            (-180.0, 60.0),
+            (-180.0, 80.0),
+        ]
+    )
+    for mode in ("split", "unwrap"):
+        band_res = cut_antimeridian(densified_top_band, mode=mode)
+        assert band_res.is_valid and band_res.area == pytest.approx(360.0 * 20.0)
+        assert not band_res.contains(shapely.Point(0.0, 85.0))
+
+    # 2. (Lat N, Lon W) geographic CRS is accepted by cut_antimeridian(..., crs=...).
+    nw_json = json.dumps(
+        {
+            "type": "GeographicCRS",
+            "name": "WGS 84 (Lat N, Lon W)",
+            "datum": {
+                "type": "GeodeticReferenceFrame",
+                "name": "World Geodetic System 1984",
+                "ellipsoid": {
+                    "name": "WGS 84",
+                    "semi_major_axis": 6378137,
+                    "inverse_flattening": 298.257223563,
+                },
+            },
+            "coordinate_system": {
+                "subtype": "ellipsoidal",
+                "axis": [
+                    {
+                        "name": "Geodetic latitude",
+                        "abbreviation": "Lat",
+                        "direction": "north",
+                        "unit": "degree",
+                    },
+                    {
+                        "name": "Geodetic longitude",
+                        "abbreviation": "Lon",
+                        "direction": "west",
+                        "unit": "degree",
+                    },
+                ],
+            },
+        }
+    )
+    cut_nw = cut_antimeridian(
+        shapely.LineString([(175.0, 10.0), (-175.0, 10.0)]), crs=nw_json
+    )
+    assert cut_nw.geom_type == "MultiLineString" and len(cut_nw.geoms) == 2
+
+    # 3. Same-CRS Transformation('EPSG:4326', 'EPSG:4326') splits an unwrapped
+    # 170°/-170° Esri polygon into [-180, 180] under default antimeridian="split".
+    outer_am = [
+        [170.0, 10.0],
+        [170.0, 20.0],
+        [-170.0, 20.0],
+        [-170.0, 10.0],
+        [170.0, 10.0],
+    ]
+    same_tfm = Transformation("EPSG:4326", "EPSG:4326")
+    split_res = same_tfm.transform_geometry({"rings": [outer_am]})
+    assert split_res.geometry.geom_type == "MultiPolygon"
+    assert split_res.geometry.is_valid
+    assert split_res.geometry.area == pytest.approx(200.0)
+    minx, _, maxx, _ = split_res.geometry.bounds
+    assert minx >= -180.0 and maxx <= 180.0
