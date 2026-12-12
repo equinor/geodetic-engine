@@ -51,7 +51,7 @@ from geodetic_engine.geodesy._extent import (
     _geographic_horizontal_axes,
     check_columns_within_area,
 )
-from geodetic_engine.geodesy._segments import Refinement
+from geodetic_engine.geodesy._segments import Refinement, vertex_batches
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
     linestring_wkb,
@@ -81,7 +81,6 @@ _WKB_POINT: Final = 1
 _WKB_LINE_STRING: Final = 2
 _WKB_POLYGON: Final = 3
 _WKB_MULTI_POINT: Final = 4
-_CHUNK: Final = 1 << 20
 _WORLD_WINDOW: Final = shapely.box(-180.0, -90.0, 180.0, 90.0)
 _BOOL_TYPES: Final = frozenset({bool, np.bool_})
 _MAX_WRAP_SHIFTS: Final = 8
@@ -2245,7 +2244,7 @@ class EsriBatch:
         All coordinates go through
         :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` (or
         :meth:`~geodetic_engine.geodesy.Transformation.transform_batches` for
-        batches exceeding 1M vertices). Only unwrapped polygons needing a
+        larger batches). Only unwrapped polygons needing a
         projection seam split require Shapely. Such splits reject M values;
         otherwise measures are carried through unchanged.
 
@@ -2267,27 +2266,13 @@ class EsriBatch:
                 f"from {label(transformation.source_crs)}"
             )
         width = 3 if self.has_z else 2
-        if len(self.coordinates) == 0:
-            empty_in = np.empty((0, width), dtype=np.float64)
-            prov = transformation.transform_arrays(
-                empty_in, coordinate_epoch=coordinate_epoch
-            )
-            if len(prov.columns) != width:
-                raise GeometryError(
-                    f"{label(transformation.target_crs)} gives "
-                    f"{len(prov.columns)} values per position for {width} "
-                    "given, which is not a geometry"
-                )
-            return replace(
-                self,
-                coordinates=self.coordinates.copy(),
-                crs=transformation.target_crs,
-                provenance=prov,
-            )
-
         source = self._projection_source(transformation, coordinate_epoch)
         budget.reserve(source.vertex_count)
-        if max_error is not None and self.kind in ("polyline", "polygon"):
+        if (
+            max_error is not None
+            and source.vertex_count
+            and self.kind in ("polyline", "polygon")
+        ):
             if self.has_m:
                 raise GeometryError("geometries with M values cannot be densified")
             lengths = np.diff(source.offsets[0])
@@ -2304,45 +2289,38 @@ class EsriBatch:
                         *source.offsets[1:],
                     ),
                 )
-        rows = np.ascontiguousarray(source.coordinates[:, :width])
-        if len(rows) <= _CHUNK:
-            prov = transformation.transform_arrays(
-                rows, coordinate_epoch=coordinate_epoch
-            )
-            columns = prov.columns
-        else:
-            parts = list(
-                transformation.transform_batches(
-                    (
-                        rows[start : start + _CHUNK]
-                        for start in range(0, len(rows), _CHUNK)
-                    ),
-                    coordinate_epoch=coordinate_epoch,
-                )
-            )
-            columns = tuple(
-                np.concatenate([part.columns[axis] for part in parts])
-                for axis in range(len(parts[0].columns))
-            )
-            prov = replace(parts[0], columns=columns)
-
-        if len(columns) != width:
-            raise GeometryError(
-                f"{label(transformation.target_crs)} gives {len(columns)} values "
-                f"per position for {width} given, which is not a geometry"
-            )
+        rows = source.coordinates[:, :width]
         moved = np.empty_like(source.coordinates)
-        for axis, column in enumerate(columns):
-            moved[:, axis] = column
-        if self.has_m:
-            moved[:, -1] = source.coordinates[:, -1]
+        prov = None
+        start = 0
+        for block in vertex_batches(transformation, rows, coordinate_epoch):
+            if prov is None:
+                # Keep provenance independent of rows unwrapped or clipped below.
+                prov = block
+                if block.count < len(rows):
+                    prov = replace(
+                        block, columns=tuple(np.empty(len(rows)) for _ in range(width))
+                    )
+            stop = start + block.count
+            for axis, column in enumerate(block.columns):
+                moved[start:stop, axis] = column
+                if prov is not block:
+                    prov.columns[axis][start:stop] = column
+            if self.has_m:
+                moved[start:stop, -1] = source.coordinates[start:stop, -1]
+            start = stop
+        assert prov is not None
         result = replace(
             source,
             coordinates=moved,
             crs=transformation.target_crs,
             provenance=prov,
         )
-        if self.kind == "polygon" and transformation.source_crs.crs.is_projected:
+        if (
+            len(rows)
+            and self.kind == "polygon"
+            and transformation.source_crs.crs.is_projected
+        ):
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None:
                 result = _unwrap_projected_parts(

@@ -19,7 +19,7 @@ come back unchanged, bit for bit, with the vertices inserted between them.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -34,6 +34,7 @@ from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
 
 if TYPE_CHECKING:
+    from geodetic_engine.geodesy.result import ArrayTransformationResult
     from geodetic_engine.geodesy.transformation import Transformation
 
 type FloatArray = NDArray[np.float64]
@@ -41,6 +42,29 @@ type IndexArray = NDArray[np.intp]
 type Segments = Literal["straight", "geodesic"]
 
 SEGMENTS: Final = ("straight", "geodesic")
+VERTEX_CHUNK: Final = 1 << 14
+
+
+def vertex_batches(
+    transformation: Transformation, rows: FloatArray, epoch: float | None
+) -> Iterator[ArrayTransformationResult]:
+    """Transform spatial columns in bounded blocks, including an empty width probe."""
+    batches: Iterable[ArrayTransformationResult]
+    if len(rows) <= VERTEX_CHUNK:
+        batches = (transformation.transform_arrays(rows, coordinate_epoch=epoch),)
+    else:
+        batches = transformation.transform_batches(
+            (rows[i : i + VERTEX_CHUNK] for i in range(0, len(rows), VERTEX_CHUNK)),
+            coordinate_epoch=epoch,
+        )
+    for result in batches:
+        if len(result.columns) != rows.shape[1]:
+            raise GeometryError(
+                f"{label(transformation.target_crs)} gives {len(result.columns)} "
+                f"values per position for {rows.shape[1]} given, "
+                "which is not a geometry"
+            )
+        yield result
 
 
 @dataclass(slots=True)
@@ -94,7 +118,7 @@ class Refinement:
         axes = _geographic_horizontal_axes(target)
         if axes is None and not target.crs.is_projected:
             raise GeometryError("max_error requires a geographic or projected target")
-        chunk = 65536
+        chunk = VERTEX_CHUNK
 
         def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
             xy = np.empty((len(points), 2))

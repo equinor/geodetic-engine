@@ -2,8 +2,32 @@
 
 import json
 
-from geodetic_engine.geodesy.geometry import read_esri_batch, read_geometry
+import numpy as np
+import shapely
+
+from geodetic_engine.geodesy import Transformation
+from geodetic_engine.geodesy.geometry import EsriBatch, read_esri_batch, read_geometry
 from scripts.benchmark_transformations import measure
+
+
+def benchmark_projection(count: int) -> None:
+    transform = Transformation(4326, 3857)
+    rows = np.column_stack(
+        (np.linspace(5, 10, count), np.linspace(60, 62, count), np.arange(count))
+    )
+    batch = EsriBatch(
+        "polyline",
+        rows,
+        (np.array([0, count]), np.array([0, 1])),
+        has_m=True,
+        crs=transform.source_crs,
+    )
+    line = shapely.LineString(rows[:, :2])
+    for name, call in (
+        ("esri_xym", lambda: batch.transform(transform)),
+        ("line_xy", lambda: transform.transform_geometry(line)),
+    ):
+        print(json.dumps({"vertices": count, "path": name, **measure(call, 5, True)}))
 
 
 def main() -> None:
@@ -30,6 +54,8 @@ def main() -> None:
     assert geom is not None and len(geom.geoms) == len(rings)
     timing = measure(lambda: read_geometry(raw, crs=4326), 5, False)
     print(json.dumps({"case": "mixed", "path": "read_geometry", **timing}))
+    for count in (50_000, 1_500_000):
+        benchmark_projection(count)
 
 
 if __name__ == "__main__":

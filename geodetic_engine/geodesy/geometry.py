@@ -95,10 +95,12 @@ from geodetic_engine.geodesy._geojson_objects import geojson_object
 from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
+    VERTEX_CHUNK,
     Refinement,
     Segments,
     densify_rows,
     require_length,
+    vertex_batches,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
@@ -183,8 +185,6 @@ _ESRI_KEYS: Final = (
     "curveRings",
 )
 _AXIS_NAMES: Final = ("x", "y", "z", "m")
-# Rows transformed per call to transform_batches, bounding PROJ's buffers.
-_CHUNK: Final = 1 << 20
 # The types Shapely reads into ragged arrays and builds back from them, whose
 # lines and rings are runs of coordinates: LineString, Polygon,
 # MultiLineString and MultiPolygon.
@@ -1109,34 +1109,25 @@ def _apply(
     geometries: ObjectArray,
     coordinate_epoch: float | None,
 ) -> tuple[ObjectArray, ArrayTransformationResult]:
-    """Transform every coordinate, one call per number of values per position."""
+    """Transform each group in the private coordinate buffer returned by Shapely."""
     units, origins = _split(geometries)
     moved = units.copy()
     provenance: ArrayTransformationResult | None = None
     for has_z, has_m, members in _groups(units):
-        coordinates, owners = shapely.get_coordinates(
-            units[members], include_z=has_z, include_m=has_m, return_index=True
-        )
+        group = units[members]
+        coordinates = shapely.get_coordinates(group, include_z=has_z, include_m=has_m)
         if not len(coordinates):
             continue
         width = 3 if has_z else 2
-        columns, result = _transform_rows(
+        result = _transform_rows(
             transformation,
-            np.ascontiguousarray(coordinates[:, :width]),
+            coordinates[:, :width],
             coordinate_epoch,
             units,
-            members[owners],
+            members,
             origins,
         )
-        if len(columns) != width:
-            raise GeometryError(
-                f"{label(transformation.target_crs)} gives {len(columns)} values "
-                f"per position for {width} given, which is not a geometry"
-            )
-        replaced = coordinates.copy()
-        for axis, column in enumerate(columns):
-            replaced[:, axis] = column
-        moved[members] = _replace(units[members], replaced, has_z, has_m)
+        moved[members] = _replace(group, coordinates, has_z, has_m)
         provenance = provenance or result
     if provenance is None:
         provenance = _provenance(transformation, coordinate_epoch)
@@ -1172,51 +1163,47 @@ def _transform_rows(
     rows: FloatArray,
     coordinate_epoch: float | None,
     geometries: ObjectArray,
-    owners: NDArray[np.intp],
+    members: NDArray[np.intp],
     origins: _Origins | None = None,
-) -> tuple[tuple[FloatArray, ...], ArrayTransformationResult]:
-    """Transform positions, naming the geometry, part and vertex that fails."""
+) -> ArrayTransformationResult:
+    """Transform rows in place, resolving geometry ownership only on failure."""
+    start = 0
     try:
-        if len(rows) <= _CHUNK:
-            result = transformation.transform_arrays(
-                rows, coordinate_epoch=coordinate_epoch
-            )
-            return result.columns, result
-        results = list(
-            transformation.transform_batches(
-                (rows[start : start + _CHUNK] for start in range(0, len(rows), _CHUNK)),
-                coordinate_epoch=coordinate_epoch,
-            )
-        )
-        columns = tuple(
-            np.concatenate([part.columns[axis] for part in results])
-            for axis in range(len(results[0].columns))
-        )
-        return columns, results[0]
+        for result in vertex_batches(transformation, rows, coordinate_epoch):
+            stop = start + result.count
+            for axis, column in enumerate(result.columns):
+                rows[start:stop, axis] = column
+            start = stop
+        return result
     except TransformationFailedError as error:
         row, failed = error.point, error
         if row is None or not 0 <= row < len(rows):
-            failure = first_failure(transformation, rows, coordinate_epoch)
+            # Successfully written rows are now in the target CRS.
+            failure = first_failure(
+                transformation, rows[start : start + VERTEX_CHUNK], coordinate_epoch
+            )
             if failure is None:
                 raise
-            row, failed = failure.index, failure.error
-        raise relocated(failed, _locate(geometries, owners, row, origins)) from error
+            row, failed = start + failure.index, failure.error
+        raise relocated(failed, _locate(geometries, members, row, origins)) from error
     except ValueError as error:
         if isinstance(error, GeodesyError):
             raise
-        first = int(owners[0]) if origins is None else origins[int(owners[0])][0]
+        first = int(members[0]) if origins is None else origins[int(members[0])][0]
         raise ValueError(f"geometry {first}: {error}") from error
 
 
 def _locate(
     geometries: ObjectArray,
-    owners: NDArray[np.intp],
+    members: NDArray[np.intp],
     row: int,
     origins: _Origins | None = None,
 ) -> str:
     """Where position ``row`` is: its geometry, part, ring and vertex."""
-    owner = int(owners[row])
-    local = row - int(np.searchsorted(owners, owner))
+    ends = np.cumsum(shapely.get_num_coordinates(geometries[members]), dtype=np.intp)
+    member = int(np.searchsorted(ends, row, side="right"))
+    owner = int(members[member])
+    local = row - (int(ends[member - 1]) if member else 0)
     steps = _steps(geometries[owner], local)
     index, path = (owner, ()) if origins is None else origins[owner]
     return ", ".join(
@@ -1250,7 +1237,7 @@ def _groups(
     geometries: ObjectArray,
 ) -> Iterator[tuple[bool, bool, NDArray[np.intp]]]:
     """Indices of the geometries with and without z and m, group by group."""
-    present = np.array([geometry is not None for geometry in geometries], dtype=bool)
+    present = ~shapely.is_missing(geometries)
     with_z = shapely.has_z(geometries)
     with_m = shapely.has_m(geometries)
     for has_z in (False, True):

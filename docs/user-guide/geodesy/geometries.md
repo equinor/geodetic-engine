@@ -270,8 +270,10 @@ coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.ge
 `batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
 a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
 `available_operations(..., extent=...)` — including circular antimeridian spans
-and polar caps for geographic CRSs — and `batch.transform(tfm)` runs
-`transform_arrays` directly. For projections such as Web Mercator, unwrapped
+and polar caps for geographic CRSs. `batch.transform(tfm)` transforms large
+inputs in blocks of 16,384 vertices. This bounds temporary projection buffers,
+not total memory: the output coordinates and independent provenance columns
+still scale with the vertex count. For projections such as Web Mercator, unwrapped
 polygons crossing the seam are split before projection. Only affected parts
 need Shapely for this step. Splitting rejects measured polygons rather than
 discarding M values. A continuous projection across the seam, such as UTM

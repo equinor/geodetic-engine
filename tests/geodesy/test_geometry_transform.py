@@ -23,6 +23,7 @@ from geodetic_engine.geodesy import (
 )
 from geodetic_engine.geodesy import geometry as geometry_module
 from geodetic_engine.geodesy.geometry import (
+    EsriBatch,
     GeometryResult,
     GeometryResults,
     read_esri_batch,
@@ -251,6 +252,51 @@ def test_the_provenance_is_written_out_when_read(ed50_to_utm: Transformation) ->
     assert results[1].transformation == results.transformation
     assert results.transformation is not results.transformation
     assert all(not len(column) for column in results._provenance.columns)
+
+
+def test_large_measured_batch_preserves_input_and_independent_provenance() -> None:
+    n = 131_073
+    rows = np.column_stack(
+        (np.linspace(5, 10, n), np.linspace(60, 62, n), np.arange(n))
+    )
+    transform = Transformation(4326, 3857)
+    batch = EsriBatch(
+        "polyline",
+        rows,
+        (np.array([0, n]), np.array([0, 1])),
+        has_m=True,
+        crs=transform.source_crs,
+    )
+    expected = transform.transform_arrays(rows[:, :2]).to_numpy()
+    rows.flags.writeable = False
+    result = batch.transform(transform)
+    assert np.array_equal(result.coordinates[:, :2], expected)
+    assert np.array_equal(result.coordinates[:, 2], rows[:, 2])
+    assert result.provenance is not None
+    result.coordinates[0, 0] = 0
+    assert np.array_equal(result.provenance.to_numpy(), expected)
+
+
+@pytest.mark.parametrize(
+    ("target", "bad", "error"),
+    [
+        (3857, "4 95", CoordinateOutOfRangeError),
+        (32631, "93 0", TransformationFailedError),
+    ],
+)
+def test_late_vertex_failure_retains_global_geometry_location(
+    target: int, bad: str, error: type[TransformationFailedError]
+) -> None:
+    transform = Transformation(4326, target)
+    first = shapely.LineString(
+        np.column_stack((np.linspace(5, 10, 70_000), np.full(70_000, 60.0)))
+    )
+    last = f"MULTILINESTRING ((1 60, 2 60), (3 60, {bad}))"
+    with pytest.raises(error, match="geometry 3, part 1, vertex 1"):
+        transform.transform_geometries(
+            [shapely.MultiLineString([first]), None, "LINESTRING EMPTY", last]
+        )
+    assert first.coords[0] == (5, 60)
 
 
 @pytest.mark.parametrize(

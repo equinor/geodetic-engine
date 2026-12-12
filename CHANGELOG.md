@@ -44,6 +44,9 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Large geometry transformations process vertices in bounded blocks instead of
+  retaining every intermediate batch. Geometry errors still identify the
+  failing feature, part, ring and vertex across block boundaries (#73).
 - Geometry and GeoJSON densification skip subdivision when all edges already
   fit the requested length. Geometry transformations reuse unchanged groups
   and apply fixed and adaptive refinement before rebuilding geometries once.
