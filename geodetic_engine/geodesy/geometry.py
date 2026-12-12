@@ -46,6 +46,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
@@ -61,16 +62,29 @@ from geodetic_engine.geodesy._antimeridian import (
     Antimeridian,
     crossings,
     cut,
+    direct_crossings,
     middles,
     turns,
 )
 from geodetic_engine.geodesy._crs_tools import (
     axis_permutation,
-    compound,
     integer_code,
     label,
-    longitude,
     same_crs,
+)
+from geodetic_engine.geodesy._esri import (
+    ESRI_RINGS,
+    EsriBatch,
+    EsriKind,
+    EsriRings,
+    _geographic_axis_info,
+    _projection_seam,
+    _split_unwrapped_polygon,
+    _swap_xy_geom,
+    esri_reference,
+    from_esri,
+    read_esri_batch,
+    to_esri,
 )
 from geodetic_engine.geodesy._failures import (
     first_failure,
@@ -81,9 +95,12 @@ from geodetic_engine.geodesy._geojson_objects import geojson_object
 from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
+    VERTEX_CHUNK,
+    Refinement,
     Segments,
     densify_rows,
     require_length,
+    vertex_batches,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
@@ -92,7 +109,6 @@ from geodetic_engine.geodesy.errors import (
     GeometryError,
     GeometryValidityWarning,
     TransformationFailedError,
-    UnresolvableCRSError,
 )
 from geodetic_engine.geodesy.result import ArrayTransformationResult
 
@@ -101,10 +117,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FORMATS",
+    "EsriBatch",
+    "EsriKind",
+    "EsriRings",
     "GeometryError",
     "GeometryResult",
     "GeometryResults",
     "GeometryValidityWarning",
+    "cut_antimeridian",
+    "read_esri_batch",
     "read_geometry",
     "round_geometry",
     "write_geometry",
@@ -164,8 +185,6 @@ _ESRI_KEYS: Final = (
     "curveRings",
 )
 _AXIS_NAMES: Final = ("x", "y", "z", "m")
-# Rows transformed per call to transform_batches, bounding PROJ's buffers.
-_CHUNK: Final = 1 << 20
 # The types Shapely reads into ragged arrays and builds back from them, whose
 # lines and rings are runs of coordinates: LineString, Polygon,
 # MultiLineString and MultiPolygon.
@@ -181,6 +200,7 @@ def read_geometry(
     srid_authority: str = "EPSG",
     axis_order: AxisOrder = "xy",
     crs: object = None,
+    esri_rings: EsriRings = "strict",
 ) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
     """Read a geometry, and the CRS it states, from any encoding in :data:`FORMATS`.
 
@@ -195,7 +215,13 @@ def read_geometry(
         axis_order: ``"xy"`` when the coordinates are longitude or easting
             first, ``"crs"`` when they are in the CRS's declared order.
         crs: The CRS ``value`` is in, when it does not say. Needed for
-            ``axis_order="crs"`` then.
+            ``axis_order="crs"`` then, and used for geographic-degree Esri
+            polygon unwrapping when the geometry omits ``spatialReference``.
+        esri_rings: How Esri JSON polygon rings are classified: ``"strict"``
+            (default) raises :class:`~geodetic_engine.geodesy.GeometryError` on
+            unenclosed counterclockwise rings or degenerate rings/paths;
+            ``"lenient"`` treats unenclosed counterclockwise rings as outer
+            rings and drops degenerate rings/paths.
 
     Returns:
         The geometry, ``xy``, and the CRS it is in: the one it states (an
@@ -206,7 +232,8 @@ def read_geometry(
         GeometryError: If it cannot be read, is curved, or states a CRS other
             than ``crs``.
         UnresolvableCRSError: If the CRS it states cannot be resolved.
-        ValueError: If ``axis_order="crs"`` and no CRS is known.
+        ValueError: If ``axis_order="crs"`` and no CRS is known, or an option
+            is invalid.
 
     Example:
         >>> geometry, crs = read_geometry(
@@ -216,14 +243,22 @@ def read_geometry(
         ('POINT (10.123456789 60.987654321)', 'EPSG:4326')
     """
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
-    geometry, stated = _read(value, format, _Srids(srid_authority))
+    _require_choice("esri_rings", esri_rings, ESRI_RINGS)
     given = None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
+    geometry, stated, already_xy = _read(
+        value,
+        format,
+        _Srids(srid_authority),
+        crs=given,
+        esri_rings=esri_rings,
+        axis_order=axis_order,
+    )
     if stated is not None and given is not None and not same_crs(stated, given):
         raise GeometryError(
             f"the geometry states {label(stated)}, not crs, {label(given)}"
         )
     known = stated if stated is not None else given
-    if axis_order == "crs" and geometry is not None:
+    if axis_order == "crs" and geometry is not None and not already_xy:
         geometry = _permute(_objects([geometry]), _require_crs(known), True)[0]
     return geometry, known
 
@@ -333,6 +368,228 @@ def round_geometry(
     array = _objects([geometry] if single else list(geometry))
     rounded = _round(array, decimals, grid_size, validate)
     return rounded[0] if single else rounded
+
+
+def cut_antimeridian(
+    geometry: Any,
+    *,
+    mode: Antimeridian = "split",
+    orient: Orientation | None = "ccw",
+    crs: object = None,
+) -> Any:
+    """Cut geographic geometries at the antimeridian, close poles, and orient rings.
+
+    For callers that already hold geographic geometries (for example from
+    :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` or direct
+    spherical construction) and want RFC 7946 antimeridian splitting, polar
+    closure, hole handling, and ring winding without running a redundant
+    :class:`~geodetic_engine.geodesy.Transformation`.
+
+    Handles both wrapped ``[-180, 180]`` geometries with antimeridian jumps
+    (``|Δlon| > 180°``) and already-unwrapped geometries whose longitudes
+    extend outside ``[-180, 180]``. Planar full-world bands
+    (``[-180, 180]``) are preserved rather than collapsed. A valid polygon
+    inside that window with holes is treated as planar unless its shell
+    spans the whole world, where holes may cross the seam.
+
+    Args:
+        geometry: A Shapely geometry or ``None``, or a sequence or 1D array of
+            them, in ``xy`` (longitude, latitude) order.
+        mode: ``"split"`` (default) cuts parts crossing the antimeridian into
+            parts within ``[-half, half]`` (RFC 7946 §3.1.9); ``"unwrap"``
+            carries longitudes past the antimeridian so parts remain whole.
+        orient: Ring orientation applied to polygons after cutting: ``"ccw"``
+            (default, RFC 7946 right-hand rule: exterior counterclockwise,
+            holes clockwise), ``"cw"`` (Esri convention), or ``None`` to keep
+            each polygon's existing winding.
+        crs: Optional geographic CRS to read the longitude half-turn and pole
+            latitude from (for example a CRS in grads or radians). Defaults to
+            ``None`` (decimal degrees: ``±180°`` and ``±90°``).
+
+    Returns:
+        The cut/oriented geometry (or ``None``), or a 1D NumPy object array
+        when a sequence or array was given.
+
+    Raises:
+        TypeError: If an element is neither a Shapely geometry nor ``None``.
+        GeometryError: If a geometry crossing the antimeridian has M values.
+        ValueError: If ``mode`` or ``orient`` is invalid, or ``crs`` is not a
+            geographic CRS with longitude and latitude axes.
+
+    Example:
+        >>> import shapely
+        >>> line = shapely.LineString([(175.0, 10.0), (-175.0, 10.0)])
+        >>> cut_antimeridian(line).wkt
+        'MULTILINESTRING ((175 10, 180 10), (-180 10, -175 10))'
+    """
+    _require_choice("mode", mode, ANTIMERIDIANS)
+    if orient is not None:
+        _require_choice("orient", orient, _ORIENTATIONS)
+    if crs is None:
+        half, pole = 180.0, 90.0
+    else:
+        resolved = CoordinateReferenceSystem.from_user_input(crs)
+        bounds = _geographic_axis_info(resolved)
+        if bounds is None:
+            raise ValueError(
+                f"{label(resolved)} is not a geographic CRS with longitude and "
+                "latitude axes"
+            )
+        _, half, pole = bounds
+
+    single = geometry is None or isinstance(geometry, shapely.Geometry)
+    array = _objects([geometry] if single else list(geometry))
+    srids = shapely.get_srid(array)
+    out = _cut_direct(array, mode, half, pole)
+    if mode == "split":
+        out = _normalize_split_points(out, half)
+    if orient is not None:
+        out = shapely.orient_polygons(out, exterior_cw=orient == "cw")
+    if np.any(srids):
+        out = shapely.set_srid(out, srids)
+    return out[0] if single else out
+
+
+def _wrap_lon_coords(coordinates: FloatArray, half: float) -> FloatArray:
+    """Fold x coordinates (column 0) into ``[-half, half]``, keeping ``+half``."""
+    full = 2.0 * half
+    out = coordinates.copy()
+    lon = coordinates[:, 0]
+    wrapped = (lon + half) % full - half
+    out[:, 0] = np.where((wrapped == -half) & (lon > 0.0), half, wrapped)
+    return out
+
+
+def _normalize_split_points(geometries: ObjectArray, half: float) -> ObjectArray:
+    """Fold out-of-range Point and MultiPoint longitudes into ``[-half, half]``."""
+    kinds = shapely.get_type_id(geometries)
+    point_like = np.flatnonzero(
+        ((kinds == 0) | (kinds == 4)) & ~shapely.is_empty(geometries)
+    )
+    collections = np.flatnonzero((kinds == 7) & ~shapely.is_empty(geometries))
+    out = geometries
+    copied = False
+
+    if len(point_like):
+        coords, owner = shapely.get_coordinates(
+            geometries[point_like], return_index=True
+        )
+        outside = (coords[:, 0] < -half) | (coords[:, 0] > half)
+        if outside.any():
+            targets = point_like[np.unique(owner[outside])]
+            out = geometries.copy()
+            copied = True
+            out[targets] = _map_coordinates(
+                out[targets],
+                lambda c, _z, _m: _wrap_lon_coords(c, half),
+            )
+
+    if len(collections):
+        for idx in collections.tolist():
+            geom = out[idx]
+            assert isinstance(geom, shapely.GeometryCollection)
+            parts = _objects(list(geom.geoms))
+            normalized = _normalize_split_points(parts, half)
+            if normalized is not parts:
+                if not copied:
+                    out = geometries.copy()
+                    copied = True
+                out[idx] = shapely.GeometryCollection(list(normalized))
+    return out
+
+
+def _cut_direct(
+    geometries: ObjectArray,
+    mode: Antimeridian,
+    half: float,
+    pole: float,
+) -> ObjectArray:
+    """Cut geographic geometries at ``±half`` without a source transformation."""
+    kinds = shapely.get_type_id(geometries)
+    lined = np.flatnonzero((kinds > 0) & (kinds != 4) & ~shapely.is_empty(geometries))
+    if not len(lined):
+        return geometries
+    rows, owner = shapely.get_coordinates(geometries[lined], return_index=True)
+    if not len(rows):
+        return geometries
+    suspect_mask = np.zeros(len(lined), dtype=np.bool_)
+    if len(rows) > 1:
+        jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, 0])) > half)
+        suspect_mask[owner[1:][jumps]] = True
+    if mode == "split":
+        outside = (rows[:, 0] < -half) | (rows[:, 0] > half)
+        if outside.any():
+            suspect_mask[owner[outside]] = True
+    suspects = lined[np.flatnonzero(suspect_mask)]
+    if not len(suspects):
+        return geometries
+
+    lines: list[shapely.Geometry] = []
+    owners: list[int] = []
+    closed_flags: list[bool] = []
+    planar_flags: list[bool] = []
+    for local_idx, geom in enumerate(geometries[suspects]):
+        for part in _polygon_or_line_parts(geom):
+            # A full-world band can enclose either side of a seam hole.
+            # Otherwise planar validity establishes containment even for wide holes.
+            planar = (
+                isinstance(part, shapely.Polygon)
+                and bool(part.interiors)
+                and part.is_valid
+                and (limits := part.bounds)[0] >= -half
+                and limits[2] <= half
+                and limits[2] - limits[0] < 2 * half
+            )
+            for line in _lines(part):
+                lines.append(line)
+                owners.append(local_idx)
+                closed_flags.append(isinstance(line, shapely.LinearRing))
+                planar_flags.append(planar)
+    if not lines:
+        return geometries
+
+    line_array = _objects(lines)
+    l_rows, parts = shapely.get_coordinates(
+        line_array, include_z=True, return_index=True
+    )
+    closed = np.asarray(closed_flags, dtype=np.bool_)
+    crossing = direct_crossings(l_rows[:, 0], parts, closed, half, lat=l_rows[:, 1])
+    crossing[np.asarray(planar_flags)[parts]] = False
+    turned = turns(l_rows[:, 0], parts, crossing)
+
+    bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
+    has_z = shapely.has_z(line_array)
+    has_m = shapely.has_m(line_array)
+    per_line = [
+        (
+            l_rows[bounds[n] : bounds[n + 1], : 3 if has_z[n] else 2],
+            turned[bounds[n] : bounds[n + 1]],
+        )
+        for n in range(len(lines))
+    ]
+    counts = np.bincount(np.asarray(owners, dtype=np.intp), minlength=len(suspects))
+    out = geometries.copy()
+    start = 0
+    for local_idx, count in enumerate(counts.tolist()):
+        mine = per_line[start : start + count]
+        mine_m = has_m[start : start + count]
+        start += count
+        needs_cut = any(line_turns.any() for _, line_turns in mine) or (
+            mode == "split"
+            and any(
+                bool((r[:, 0].min() < -half) or (r[:, 0].max() > half)) for r, _ in mine
+            )
+        )
+        if not needs_cut:
+            continue
+        orig_idx = int(suspects[local_idx])
+        if bool(mine_m.any()):
+            raise GeometryError(
+                f"geometry {orig_idx} crosses the antimeridian and has M "
+                "values, which cutting or unwrapping it would lose"
+            )
+        out[orig_idx] = cut(out[orig_idx], iter(mine), mode, half, pole)
+    return out
 
 
 @dataclass(frozen=True, slots=True, eq=False)
@@ -528,14 +785,22 @@ def _transform(
     coordinate_epoch: float | None,
     axis_order: AxisOrder,
     densify: float | None,
+    max_error: float | None,
+    max_vertices: int | None,
+    max_refinements: int,
     segments: Segments,
     antimeridian: Antimeridian | None,
     orient: Orientation | None,
     srid_authority: str,
+    esri_rings: EsriRings = "strict",
 ) -> GeometryResult | GeometryResults:
     """Transform one geometry or a batch, for the methods of ``Transformation``."""
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("segments", segments, SEGMENTS)
+    _require_choice("esri_rings", esri_rings, ESRI_RINGS)
+    budget = Refinement(max_error, max_vertices, max_refinements)
+    if max_error is not None and segments != "straight":
+        raise ValueError("max_error requires segments='straight'")
     if antimeridian is not None:
         _require_choice("antimeridian", antimeridian, ANTIMERIDIANS)
     if orient is not None:
@@ -553,7 +818,14 @@ def _transform(
         items: list[object] = [values]
     else:
         items, container, stated_all = _items(values)
-    geometries, stated = _read_all(items, srid_authority)
+    geometries, stated, already_xy = _read_all(
+        items,
+        srid_authority,
+        crs=source,
+        esri_rings=esri_rings,
+        axis_order=axis_order,
+        order_crs=source if axis_order == "crs" else None,
+    )
     _require_source(stated, source)
     if stated_all is not None and not same_crs(stated_all, source):
         raise GeometryError(
@@ -561,12 +833,24 @@ def _transform(
             f"is from {label(source)}"
         )
     if axis_order == "crs":
-        geometries = _permute(geometries, source, True)
-    if densify is not None:
-        geometries = _densify(geometries, densify, segments, source)
+        need_perm = np.flatnonzero(~already_xy)
+        if len(need_perm):
+            geometries[need_perm] = _permute(geometries[need_perm], source, True)
+    if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
+        info = _geographic_axis_info(source)
+        if info is not None:
+            _split_projection_seam(geometries, transformation, info, coordinate_epoch)
+    if budget.max_vertices is not None:
+        budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+    if densify is not None or max_error is not None:
+        geometries = _densify(
+            geometries, densify, segments, transformation, coordinate_epoch, budget
+        )
     moved, provenance = _apply(transformation, geometries, coordinate_epoch)
     if antimeridian is not None:
         moved = _wrap(moved, geometries, transformation, coordinate_epoch, antimeridian)
+    if budget.max_vertices is not None:
+        budget.check(int(shapely.get_num_coordinates(moved).sum()))
     if orient is not None:
         moved = shapely.orient_polygons(moved, exterior_cw=orient == "cw")
     # Kept for what it says of the transformation, not for its positions,
@@ -586,6 +870,49 @@ def _transform(
         moved,
         container,
     )
+
+
+def _split_projection_seam(
+    geometries: ObjectArray,
+    transformation: Transformation,
+    info: tuple[int, float, float],
+    epoch: float | None,
+) -> None:
+    """Split unwrapped polygons in place, probing the operation only once."""
+    col, half, _ = info
+    polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
+    bounds = shapely.bounds(geometries[polygons])
+    outside = polygons[(bounds[:, col] < -half) | (bounds[:, col + 2] > half)]
+    if not len(outside):
+        return
+    seam: bool | None = None
+
+    def split_member(geom: shapely.Geometry) -> shapely.Geometry:
+        nonlocal seam
+        if seam is False:
+            return geom
+        if isinstance(geom, shapely.GeometryCollection):
+            members = list(geom.geoms)
+            updated = [split_member(part) for part in members]
+            if all(a is b for a, b in zip(members, updated, strict=True)):
+                return geom
+            return shapely.GeometryCollection(updated)
+        if not isinstance(geom, shapely.Polygon | shapely.MultiPolygon):
+            return geom
+        limits = geom.bounds
+        if not (limits[col] < -half or limits[col + 2] > half):
+            return geom
+        if seam is None:
+            vertex = shapely.get_coordinates(geom, include_z=bool(shapely.has_z(geom)))[
+                0
+            ]
+            seam = _projection_seam(transformation, vertex, info, epoch)
+        return _split_unwrapped_polygon(geom, info) if seam else geom
+
+    for index in outside:
+        geometries[index] = split_member(geometries[index])
+        if seam is False:
+            break
 
 
 def _items(
@@ -634,8 +961,14 @@ def _missing(value: object) -> bool:
 
 
 def _read_all(
-    items: Sequence[object], srid_authority: str
-) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None]]:
+    items: Sequence[object],
+    srid_authority: str,
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    esri_rings: EsriRings = "strict",
+    axis_order: AxisOrder = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
+) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None], NDArray[np.bool_]]:
     """Read a batch, each encoding in one Shapely call.
 
     A batch that fails is read again item by item, which names the first item
@@ -643,7 +976,14 @@ def _read_all(
     """
     srids = _Srids(srid_authority)
     try:
-        batch = _read_batch(items, srids)
+        batch = _read_batch(
+            items,
+            srids,
+            crs=crs,
+            esri_rings=esri_rings,
+            axis_order=axis_order,
+            order_crs=order_crs,
+        )
     except Exception:
         # Whatever failed, the item-by-item read below raises it, named.
         batch = None
@@ -651,24 +991,41 @@ def _read_all(
         return batch
     geometries: list[shapely.Geometry | None] = []
     stated: list[CoordinateReferenceSystem | None] = []
+    already_xy = np.zeros(len(items), dtype=np.bool_)
     for index, item in enumerate(items):
         try:
-            geometry, crs = _read(item, None, srids)
+            geometry, item_crs, item_xy = _read(
+                item,
+                None,
+                srids,
+                crs=crs,
+                esri_rings=esri_rings,
+                axis_order=axis_order,
+                order_crs=order_crs,
+            )
         except (GeometryError, TypeError) as error:
             raise type(error)(f"geometry {index}: {error}") from error
         geometries.append(geometry)
-        stated.append(crs)
-    return _objects(geometries), stated
+        stated.append(item_crs)
+        already_xy[index] = item_xy
+    return _objects(geometries), stated, already_xy
 
 
 def _read_batch(
-    items: Sequence[object], srids: _Srids
-) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None]]:
+    items: Sequence[object],
+    srids: _Srids,
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    esri_rings: EsriRings = "strict",
+    axis_order: AxisOrder = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
+) -> tuple[ObjectArray, list[CoordinateReferenceSystem | None], NDArray[np.bool_]]:
     """:func:`_read_all` for a batch: one Shapely call per encoding."""
     count = len(items)
     geometries = np.empty(count, dtype=object)
     # The SRID each item states, by its encoding or its geometry; 0 for none.
     srid = np.zeros(count, dtype=np.int64)
+    already_xy = np.zeros(count, dtype=np.bool_)
     from_geometry: list[int] = []
     wkb_at: list[int] = []
     wkb: list[bytes | str] = []
@@ -693,7 +1050,14 @@ def _read_batch(
                 wkt_at.append(index)
                 wkt.append(match.group(2))
             elif text.startswith("{"):
-                geometries[index], stated[index] = _detect(item, srids)
+                geometries[index], stated[index], already_xy[index] = _detect(
+                    item,
+                    srids,
+                    crs=crs,
+                    esri_rings=esri_rings,
+                    axis_order=axis_order,
+                    order_crs=order_crs,
+                )
             elif _HEX.match(text) and not len(text) % 2:
                 wkb_at.append(index)
                 wkb.append(text)
@@ -701,7 +1065,14 @@ def _read_batch(
                 wkt_at.append(index)
                 wkt.append(text)
         else:
-            geometries[index], stated[index] = _detect(item, srids)
+            geometries[index], stated[index], already_xy[index] = _detect(
+                item,
+                srids,
+                crs=crs,
+                esri_rings=esri_rings,
+                axis_order=axis_order,
+                order_crs=order_crs,
+            )
     if wkb:
         geometries[wkb_at] = shapely.from_wkb(np.array(wkb, dtype=object))
         from_geometry.extend(wkb_at)
@@ -711,7 +1082,7 @@ def _read_batch(
         srid[from_geometry] = shapely.get_srid(geometries[from_geometry])
     for index in np.flatnonzero(srid).tolist():
         stated[index] = srids(int(srid[index]))
-    return _objects(list(geometries)), stated
+    return _objects(list(geometries)), stated, already_xy
 
 
 def _require_source(
@@ -738,33 +1109,25 @@ def _apply(
     geometries: ObjectArray,
     coordinate_epoch: float | None,
 ) -> tuple[ObjectArray, ArrayTransformationResult]:
-    """Transform every coordinate, one call per number of values per position."""
+    """Transform each group in the private coordinate buffer returned by Shapely."""
     units, origins = _split(geometries)
     moved = units.copy()
     provenance: ArrayTransformationResult | None = None
     for has_z, has_m, members in _groups(units):
-        coordinates, owners = shapely.get_coordinates(
-            units[members], include_z=has_z, include_m=has_m, return_index=True
-        )
+        group = units[members]
+        coordinates = shapely.get_coordinates(group, include_z=has_z, include_m=has_m)
         if not len(coordinates):
             continue
         width = 3 if has_z else 2
-        columns, result = _transform_rows(
+        result = _transform_rows(
             transformation,
-            np.ascontiguousarray(coordinates[:, :width]),
+            coordinates[:, :width],
             coordinate_epoch,
             units,
-            members[owners],
+            members,
             origins,
         )
-        if len(columns) != width:
-            raise GeometryError(
-                f"{label(transformation.target_crs)} gives {len(columns)} values "
-                f"per position for {width} given, which is not a geometry"
-            )
-        replaced = coordinates.copy()
-        replaced[:, :width] = np.column_stack(columns)
-        moved[members] = _replace(units[members], replaced, has_z, has_m)
+        moved[members] = _replace(group, coordinates, has_z, has_m)
         provenance = provenance or result
     if provenance is None:
         provenance = _provenance(transformation, coordinate_epoch)
@@ -800,51 +1163,47 @@ def _transform_rows(
     rows: FloatArray,
     coordinate_epoch: float | None,
     geometries: ObjectArray,
-    owners: NDArray[np.intp],
+    members: NDArray[np.intp],
     origins: _Origins | None = None,
-) -> tuple[tuple[FloatArray, ...], ArrayTransformationResult]:
-    """Transform positions, naming the geometry, part and vertex that fails."""
+) -> ArrayTransformationResult:
+    """Transform rows in place, resolving geometry ownership only on failure."""
+    start = 0
     try:
-        if len(rows) <= _CHUNK:
-            result = transformation.transform_arrays(
-                rows, coordinate_epoch=coordinate_epoch
-            )
-            return result.columns, result
-        results = list(
-            transformation.transform_batches(
-                (rows[start : start + _CHUNK] for start in range(0, len(rows), _CHUNK)),
-                coordinate_epoch=coordinate_epoch,
-            )
-        )
-        columns = tuple(
-            np.concatenate([part.columns[axis] for part in results])
-            for axis in range(len(results[0].columns))
-        )
-        return columns, results[0]
+        for result in vertex_batches(transformation, rows, coordinate_epoch):
+            stop = start + result.count
+            for axis, column in enumerate(result.columns):
+                rows[start:stop, axis] = column
+            start = stop
+        return result
     except TransformationFailedError as error:
         row, failed = error.point, error
         if row is None or not 0 <= row < len(rows):
-            failure = first_failure(transformation, rows, coordinate_epoch)
+            # Successfully written rows are now in the target CRS.
+            failure = first_failure(
+                transformation, rows[start : start + VERTEX_CHUNK], coordinate_epoch
+            )
             if failure is None:
                 raise
-            row, failed = failure.index, failure.error
-        raise relocated(failed, _locate(geometries, owners, row, origins)) from error
+            row, failed = start + failure.index, failure.error
+        raise relocated(failed, _locate(geometries, members, row, origins)) from error
     except ValueError as error:
         if isinstance(error, GeodesyError):
             raise
-        first = int(owners[0]) if origins is None else origins[int(owners[0])][0]
+        first = int(members[0]) if origins is None else origins[int(members[0])][0]
         raise ValueError(f"geometry {first}: {error}") from error
 
 
 def _locate(
     geometries: ObjectArray,
-    owners: NDArray[np.intp],
+    members: NDArray[np.intp],
     row: int,
     origins: _Origins | None = None,
 ) -> str:
     """Where position ``row`` is: its geometry, part, ring and vertex."""
-    owner = int(owners[row])
-    local = row - int(np.searchsorted(owners, owner))
+    ends = np.cumsum(shapely.get_num_coordinates(geometries[members]), dtype=np.intp)
+    member = int(np.searchsorted(ends, row, side="right"))
+    owner = int(members[member])
+    local = row - (int(ends[member - 1]) if member else 0)
     steps = _steps(geometries[owner], local)
     index, path = (owner, ()) if origins is None else origins[owner]
     return ", ".join(
@@ -878,7 +1237,7 @@ def _groups(
     geometries: ObjectArray,
 ) -> Iterator[tuple[bool, bool, NDArray[np.intp]]]:
     """Indices of the geometries with and without z and m, group by group."""
-    present = np.array([geometry is not None for geometry in geometries], dtype=bool)
+    present = ~shapely.is_missing(geometries)
     with_z = shapely.has_z(geometries)
     with_m = shapely.has_m(geometries)
     for has_z in (False, True):
@@ -1018,9 +1377,11 @@ def _permute(
 
 def _densify(
     geometries: ObjectArray,
-    length: float,
+    length: float | None,
     segments: Segments,
-    crs: CoordinateReferenceSystem,
+    transformation: Transformation,
+    coordinate_epoch: float | None,
+    budget: Refinement,
 ) -> ObjectArray:
     """``geometries`` with vertices inserted along their segments.
 
@@ -1029,26 +1390,69 @@ def _densify(
     buffers an invalid polygon into another geometry, and crashes on a
     multipart geometry with an empty part.
     """
-    require_length(length)
-    _require_choice("segments", segments, SEGMENTS)
+    if length is not None:
+        require_length(length)
     if shapely.has_m(geometries).any():
         raise GeometryError("geometries with M values cannot be densified")
-    try:
-        return _with_lines(
-            geometries,
-            lambda rows, parts: densify_rows(rows, parts, crs, length, segments)[:2],
-        )
-    except ValueError as error:
-        raise GeometryError(str(error)) from error
+
+    def change(
+        members: NDArray[np.intp], rows: FloatArray, parts: NDArray[np.intp]
+    ) -> tuple[FloatArray, NDArray[np.intp]]:
+        original_parts = parts
+        origins = None
+        if length is not None:
+            try:
+                rows, parts, origins = densify_rows(
+                    rows, parts, transformation.source_crs, length, segments, budget
+                )
+            except ValueError as error:
+                raise GeometryError(str(error)) from error
+        if budget.max_error is None:
+            return rows, parts
+
+        def locate(row: int) -> str:
+            original = row if origins is None else int(origins[row])
+            line = int(original_parts[original])
+            vertex = original - int(np.searchsorted(original_parts, line))
+            paths = (
+                path
+                for i in members
+                for path in _line_paths(geometries[i], f"geometry {i}")
+            )
+            path = next(path for number, path in enumerate(paths) if number == line)
+            inserted = origins is not None and row > 0 and origins[row - 1] == original
+            return f"{path}, vertex {vertex}" + (
+                ", inserted position" if inserted else ""
+            )
+
+        return budget.refine(rows, parts, transformation, coordinate_epoch, locate)
+
+    return _with_lines(geometries, change)
+
+
+def _line_paths(geometry: shapely.Geometry, path: str) -> Iterator[str]:
+    """Paths in the same order as _lines, computed only on a failed projection."""
+    if shapely.is_empty(geometry):
+        return
+    if isinstance(geometry, shapely.LineString):
+        yield path
+    elif isinstance(geometry, shapely.Polygon):
+        for ring in range(1 + len(geometry.interiors)):
+            yield f"{path}, ring {ring}"
+    elif isinstance(geometry, BaseMultipartGeometry):
+        for index, part in enumerate(geometry.geoms):
+            yield from _line_paths(part, f"{path}, part {index}")
 
 
 def _with_lines(
     geometries: ObjectArray,
-    change: Callable[[FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]],
+    change: Callable[
+        [NDArray[np.intp], FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]
+    ],
 ) -> ObjectArray:
     """``geometries`` with the positions of each line and ring changed by ``change``.
 
-    ``change`` takes the positions of lines and rings, x, y and any z, and the
+    ``change`` takes the geometry indices, the positions of lines and rings, and the
     part each is on, and gives them back, with positions inserted or not. The
     geometries of one type and dimension go through it together, as Shapely's
     ragged arrays; a linear ring, a geometry collection and a multipart
@@ -1057,6 +1461,18 @@ def _with_lines(
     """
     kinds = shapely.get_type_id(geometries)
     has_z = shapely.has_z(geometries)
+    if len(geometries) == 1 and kinds[0] == shapely.GeometryType.LINESTRING:
+        coords = shapely.get_coordinates(geometries, include_z=bool(has_z[0]))
+        if not len(coords):
+            return geometries
+        dense, _ = change(
+            np.zeros(1, dtype=np.intp), coords, np.zeros(len(coords), dtype=np.intp)
+        )
+        if len(dense) == len(coords):
+            return geometries
+        return shapely.set_srid(
+            _objects([shapely.linestrings(dense)]), shapely.get_srid(geometries)
+        )
     # Not None, which is -1, a point or a multipoint, or empty.
     lined = (kinds > 0) & (kinds != 4) & ~shapely.is_empty(geometries)
     ragged = lined & np.isin(kinds, _RAGGED)
@@ -1064,16 +1480,32 @@ def _with_lines(
     if len(multipart):
         parts, owners = shapely.get_parts(geometries[multipart], return_index=True)
         ragged[multipart[np.unique(owners[shapely.is_empty(parts)])]] = False
-    out = geometries.copy()
+    out = geometries
+
+    def update(members: NDArray[np.intp], z: bool | None) -> None:
+        nonlocal out
+        group = geometries[members]
+        change_group = partial(change, members)
+        changed = (
+            _changed_one_by_one(group, change_group)
+            if z is None
+            else _changed_lines(group, z, change_group)
+        )
+        if changed is group:
+            return
+        if out is geometries:
+            out = geometries.copy()
+        out[members] = shapely.set_srid(changed, shapely.get_srid(group))
+
     for kind in _RAGGED:
         for z in (False, True):
             members = np.flatnonzero(ragged & (kinds == kind) & (has_z == z))
             if len(members):
-                out[members] = _changed_lines(geometries[members], z, change)
+                update(members, z)
     rest = np.flatnonzero(lined & ~ragged)
     if len(rest):
-        out[rest] = _changed_one_by_one(geometries[rest], change)
-    return shapely.set_srid(out, shapely.get_srid(geometries))
+        update(rest, None)
+    return out
 
 
 def _changed_lines(
@@ -1086,6 +1518,8 @@ def _changed_lines(
     lines = offsets[0]
     parts = np.repeat(np.arange(len(lines) - 1, dtype=np.intp), np.diff(lines))
     rows, changed_parts = change(np.ascontiguousarray(coordinates), parts)
+    if len(rows) == len(coordinates):
+        return geometries
     sizes = np.bincount(changed_parts, minlength=len(lines) - 1)
     starts = np.concatenate([[0], np.cumsum(sizes)])
     return shapely.from_ragged_array(kind, rows, (starts, *offsets[1:]))
@@ -1103,6 +1537,8 @@ def _changed_one_by_one(
     has_z = shapely.has_z(array)
     rows, parts = shapely.get_coordinates(array, include_z=True, return_index=True)
     changed, changed_parts = change(rows, parts)
+    if len(changed) == len(rows):
+        return geometries
     bounds = np.searchsorted(changed_parts, np.arange(len(lines) + 1))
     pieces = iter(
         [
@@ -1111,6 +1547,14 @@ def _changed_one_by_one(
         ]
     )
     return _objects([_rebuilt(geometry, pieces) for geometry in geometries])
+
+
+def _polygon_or_line_parts(geometry: shapely.Geometry) -> Iterator[shapely.Geometry]:
+    if isinstance(geometry, BaseMultipartGeometry):
+        for part in geometry.geoms:
+            yield from _polygon_or_line_parts(part)
+    elif isinstance(geometry, shapely.Polygon | shapely.LineString):
+        yield geometry
 
 
 def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
@@ -1170,14 +1614,23 @@ def _wrap(
     lined = np.flatnonzero((kinds > 0) & (kinds != 4))
     if not len(lined):
         return moved
-    bounds = longitude(transformation.target_crs)
+    bounds = _geographic_axis_info(transformation.target_crs)
     if bounds is None:
         return moved
-    half, pole = bounds
-    # Only a geometry that jumps half a turn somewhere can cross the antimeridian.
+    col, half, _ = bounds
+    # A geometry may cross the antimeridian via a > half jump, or in split mode
+    # carry already-unwrapped longitudes outside [-half, half] (e.g. a same-CRS
+    # transformation of an unwrapped Esri dateline polygon).
     rows, owner = shapely.get_coordinates(moved[lined], return_index=True)
-    jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, 0])) > half)
-    suspects = lined[np.unique(owner[1:][jumps])]
+    suspect_mask = np.zeros(len(lined), dtype=np.bool_)
+    if len(rows) > 1:
+        jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, col])) > half)
+        suspect_mask[owner[1:][jumps]] = True
+    if mode == "split" and len(rows):
+        outside = (rows[:, col] < -half) | (rows[:, col] > half)
+        if outside.any():
+            suspect_mask[owner[outside]] = True
+    suspects = lined[np.flatnonzero(suspect_mask)]
     if not len(suspects):
         return moved
     out = moved.copy()
@@ -1188,7 +1641,7 @@ def _wrap(
         transformation,
         coordinate_epoch,
         mode,
-        (half, pole),
+        bounds,
     )
     return out
 
@@ -1200,10 +1653,10 @@ def _wrapped(
     transformation: Transformation,
     coordinate_epoch: float | None,
     mode: Antimeridian,
-    extent: tuple[float, float],
+    extent: tuple[int, float, float],
 ) -> ObjectArray:
-    """:func:`_wrap` for the geometries at ``indices``, which jump half a turn."""
-    half, pole = extent
+    """:func:`_wrap` for the geometries at ``indices`` needing antimeridian handling."""
+    col, half, pole = extent
     lines, owners = [], []
     for index, geometry in enumerate(moved):
         for line in _lines(geometry):
@@ -1211,15 +1664,22 @@ def _wrapped(
             owners.append(index)
     array = _objects(lines)
     rows, parts = shapely.get_coordinates(array, include_z=True, return_index=True)
+    if col:
+        rows[:, [0, 1]] = rows[:, [1, 0]]
     source = _objects([line for geometry in geometries for line in _lines(geometry)])
     source_rows = shapely.get_coordinates(source, include_z=True)
     crossing = crossings(
         rows[:, 0],
         parts,
         half,
-        lambda at: middles(transformation, source_rows, at, coordinate_epoch),
+        lambda at: middles(
+            transformation, source_rows, at, coordinate_epoch, longitude_column=col
+        ),
     )
-    if not crossing.any():
+    has_outside = mode == "split" and bool(
+        len(rows) and ((rows[:, 0].min() < -half) or (rows[:, 0].max() > half))
+    )
+    if not crossing.any() and not has_outside:
         return moved
     turned = turns(rows[:, 0], parts, crossing)
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
@@ -1237,7 +1697,13 @@ def _wrapped(
     for index, count in enumerate(counts.tolist()):
         mine = per_line[start : start + count]
         start += count
-        if not any(line_turns.any() for _, line_turns in mine):
+        needs_cut = any(line_turns.any() for _, line_turns in mine) or (
+            mode == "split"
+            and any(
+                bool((r[:, 0].min() < -half) or (r[:, 0].max() > half)) for r, _ in mine
+            )
+        )
+        if not needs_cut:
             continue
         if shapely.has_m(moved[index]):
             raise GeometryError(
@@ -1246,7 +1712,10 @@ def _wrapped(
                 "cutting or unwrapping it would lose; give antimeridian=None to "
                 "keep it as transformed"
             )
-        out[index] = cut(moved[index], iter(mine), mode, half, pole)
+        geom = _swap_xy_geom(moved[index]) if col else moved[index]
+        result = cut(geom, iter(mine), mode, half, pole)
+        assert result is not None
+        out[index] = _swap_xy_geom(result) if col else result
     return out
 
 
@@ -1331,6 +1800,18 @@ def _encode(
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("byte_order", byte_order, tuple(_BYTE_ORDERS))
     geometries = _round(geometries, decimals, grid_size, validate)
+    if format == "esrijson":
+        resolved_crs = _require_crs(crs) if axis_order == "crs" else crs
+        reference = None if resolved_crs is None else esri_reference(resolved_crs)
+        return [
+            to_esri(
+                geometry,
+                reference,
+                crs=resolved_crs,
+                axis_order=axis_order,
+            )
+            for geometry in geometries
+        ]
     if axis_order == "crs":
         geometries = _permute(geometries, _require_crs(crs), False)
     order = _BYTE_ORDERS[byte_order]
@@ -1363,10 +1844,7 @@ def _encode(
                 include_srid=True,
             )
         )
-    if format == "geojson":
-        return [geojson_object(geometry) for geometry in geometries]
-    reference = None if crs is None else _esri_reference(crs)
-    return [_esri(geometry, reference) for geometry in geometries]
+    return [geojson_object(geometry) for geometry in geometries]
 
 
 def _wkt(geometries: ObjectArray) -> list[str | None]:
@@ -1446,13 +1924,27 @@ def _srid(crs: CoordinateReferenceSystem | None, format: str) -> int:
 
 
 def _read(
-    value: object, format: Format | None, srids: _Srids
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
-    """A geometry and the CRS it states, read from ``value``."""
+    value: object,
+    format: Format | None,
+    srids: _Srids,
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    esri_rings: EsriRings = "strict",
+    axis_order: AxisOrder = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
+    """A geometry, the CRS it states, and whether ``axis_order`` was already applied."""
     if value is None:
-        return None, None
+        return None, None, False
     if format is None:
-        return _detect(value, srids)
+        return _detect(
+            value,
+            srids,
+            crs=crs,
+            esri_rings=esri_rings,
+            axis_order=axis_order,
+            order_crs=order_crs,
+        )
     _require_choice("format", format, FORMATS)
     if format in ("wkt", "ewkt"):
         text = _text(value, format)
@@ -1463,48 +1955,75 @@ def _read(
                     "the text starts with an SRID, which makes it EWKT; read "
                     "it with format='ewkt'"
                 )
-            return _from_ewkt(match, srids)
+            geom, stated = _from_ewkt(match, srids)
+            return geom, stated, False
         if format == "ewkt":
             raise GeometryError("EWKT starts with SRID=<code>;")
-        return _from_wkt(text), None
+        return _from_wkt(text), None, False
     if format in ("wkb", "ewkb"):
         if not isinstance(value, bytes | bytearray | memoryview):
             raise TypeError(f"{format} is bytes, not {type(value).__name__}")
-        return _from_wkb(bytes(value), srids)
+        geom, stated = _from_wkb(bytes(value), srids)
+        return geom, stated, False
     if format in ("wkb_hex", "ewkb_hex"):
         text = _text(value, format)
         if not _HEX.match(text) or len(text) % 2:
             raise GeometryError(f"{format} is an even number of hex digits")
-        return _from_wkb(text, srids)
+        geom, stated = _from_wkb(text, srids)
+        return geom, stated, False
     data = _json(value) if isinstance(value, str | bytes | bytearray) else value
     if not isinstance(data, Mapping):
         raise TypeError(f"{format} is a JSON object, not {type(data).__name__}")
     if format == "geojson":
-        return _from_geojson(data), None
-    return _from_esri(data)
+        return _from_geojson(data), None, False
+    geom, stated = from_esri(
+        data, crs=crs, rings=esri_rings, axis_order=axis_order, order_crs=order_crs
+    )
+    return geom, stated, axis_order == "crs"
 
 
 def _detect(
-    value: object, srids: _Srids
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
+    value: object,
+    srids: _Srids,
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    esri_rings: EsriRings = "strict",
+    axis_order: AxisOrder = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
     if isinstance(value, shapely.Geometry):
-        return value, srids(int(shapely.get_srid(value)))
+        return value, srids(int(shapely.get_srid(value))), False
     if isinstance(value, bytes | bytearray | memoryview):
-        return _from_wkb(bytes(value), srids)
+        geom, stated = _from_wkb(bytes(value), srids)
+        return geom, stated, False
     if isinstance(value, str):
         text = value.strip()
         if (match := _EWKT.match(text)) is not None:
-            return _from_ewkt(match, srids)
+            geom, stated = _from_ewkt(match, srids)
+            return geom, stated, False
         if text.startswith("{"):
-            return _from_json(_json(text))
+            return _from_json(
+                _json(text),
+                crs=crs,
+                esri_rings=esri_rings,
+                axis_order=axis_order,
+                order_crs=order_crs,
+            )
         if _HEX.match(text) and not len(text) % 2:
-            return _from_wkb(text, srids)
-        return _from_wkt(text), None
+            geom, stated = _from_wkb(text, srids)
+            return geom, stated, False
+        return _from_wkt(text), None, False
     if isinstance(value, Mapping):
-        return _from_json(value)
+        return _from_json(
+            value,
+            crs=crs,
+            esri_rings=esri_rings,
+            axis_order=axis_order,
+            order_crs=order_crs,
+        )
     interface = getattr(value, "__geo_interface__", None)
     if isinstance(interface, Mapping):
-        return _from_geojson(interface), None
+        return _from_geojson(interface), None, False
     raise TypeError(
         "a geometry is WKT, WKB, GeoJSON, Esri JSON, a Shapely geometry or "
         f"has a __geo_interface__, not {type(value).__name__}"
@@ -1513,11 +2032,19 @@ def _detect(
 
 def _from_json(
     data: Mapping[str, Any],
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    esri_rings: EsriRings = "strict",
+    axis_order: AxisOrder = "xy",
+    order_crs: CoordinateReferenceSystem | None = None,
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
     if "type" in data:
-        return _from_geojson(data), None
+        return _from_geojson(data), None, False
     if any(key in data for key in _ESRI_KEYS):
-        return _from_esri(data)
+        geom, stated = from_esri(
+            data, crs=crs, rings=esri_rings, axis_order=axis_order, order_crs=order_crs
+        )
+        return geom, stated, axis_order == "crs"
     raise GeometryError(
         "a JSON geometry is a GeoJSON geometry object, with a type, or an Esri "
         "JSON geometry, with x, points, paths or rings"
@@ -1595,265 +2122,10 @@ def _from_geojson(data: Mapping[str, Any]) -> shapely.Geometry:
         raise GeometryError(f"not a GeoJSON geometry: {error}") from error
 
 
-def _from_esri(
-    data: Mapping[str, Any],
-) -> tuple[shapely.Geometry, CoordinateReferenceSystem | None]:
-    crs = _spatial_reference(data.get("spatialReference"))
-    if "curvePaths" in data or "curveRings" in data:
-        raise GeometryError("curved geometries are not supported")
-    has_z = bool(data.get("hasZ"))
-    has_m = bool(data.get("hasM"))
-    if "x" in data:
-        return _esri_point(data), crs
-    tag = _tag(has_z, has_m)
-    width = 2 + has_z + has_m
-    if "points" in data:
-        points = [_esri_position(item, width) for item in _array(data["points"])]
-        body = ", ".join(f"({position})" for position in points)
-        return _from_wkt(f"MULTIPOINT{tag} {_body(body)}"), crs
-    if "paths" in data:
-        paths = [_esri_path(path, width) for path in _array(data["paths"])]
-        if len(paths) <= 1:
-            body = paths[0] if paths else "EMPTY"
-            return _from_wkt(f"LINESTRING{tag} {body}"), crs
-        return _from_wkt(f"MULTILINESTRING{tag} {_body(', '.join(paths))}"), crs
-    if "rings" in data:
-        return _esri_polygon(_array(data["rings"]), width, tag), crs
-    if "xmin" in data:
-        xmin, ymin, xmax, ymax = (
-            _number(data.get(key)) for key in ("xmin", "ymin", "xmax", "ymax")
-        )
-        return shapely.box(xmin, ymin, xmax, ymax), crs
-    raise GeometryError("an Esri JSON geometry has x, points, paths or rings")
-
-
-def _esri_point(data: Mapping[str, Any]) -> shapely.Geometry:
-    has_z = data.get("z") is not None
-    has_m = data.get("m") is not None
-    tag = _tag(has_z, has_m)
-    x = data.get("x")
-    if x is None or x == "NaN":
-        return _from_wkt(f"POINT{tag} EMPTY")
-    values = [x, data.get("y")]
-    if has_z:
-        values.append(data["z"])
-    if has_m:
-        values.append(data["m"])
-    return _from_wkt(f"POINT{tag} ({' '.join(repr(_number(v)) for v in values)})")
-
-
-def _esri_polygon(rings: list[Any], width: int, tag: str) -> shapely.Geometry:
-    """Polygons from Esri rings: clockwise exteriors, holes inside one of them."""
-    texts = [_esri_path(ring, width) for ring in rings]
-    if not texts:
-        return _from_wkt(f"POLYGON{tag} EMPTY")
-    shapes = []
-    for number, text in enumerate(texts):
-        line = _from_wkt(f"LINESTRING{tag} {text}")
-        try:
-            shapes.append(shapely.Polygon(shapely.get_coordinates(line)))
-        except (ShapelyError, ValueError) as error:
-            raise GeometryError(f"ring {number} is not a ring: {error}") from error
-    exteriors = [n for n, shape in enumerate(shapes) if not shape.exterior.is_ccw]
-    holes: dict[int, list[int]] = {n: [] for n in exteriors}
-    for number, shape in enumerate(shapes):
-        if number in holes:
-            continue
-        inside = [
-            outer
-            for outer in exteriors
-            if shapes[outer].contains(shapely.Point(shape.exterior.coords[0]))
-            or shapes[outer].covers(shape)
-        ]
-        if not inside:
-            raise GeometryError(
-                f"ring {number} runs counterclockwise, which makes it a hole, but "
-                "it is inside no clockwise ring"
-            )
-        holes[min(inside, key=lambda outer: shapes[outer].area)].append(number)
-    polygons = [
-        "(" + ", ".join(texts[n] for n in (outer, *holes[outer])) + ")"
-        for outer in exteriors
-    ]
-    if len(polygons) == 1:
-        return _from_wkt(f"POLYGON{tag} {polygons[0]}")
-    return _from_wkt(f"MULTIPOLYGON{tag} ({', '.join(polygons)})")
-
-
-def _esri_path(path: object, width: int) -> str:
-    positions = [_esri_position(item, width) for item in _array(path)]
-    return _body(", ".join(positions))
-
-
-def _esri_position(item: object, width: int) -> str:
-    values = _array(item)
-    if len(values) != width:
-        raise GeometryError(
-            f"a position of this Esri JSON geometry has {width} values, as its "
-            f"hasZ and hasM say, not {len(values)}"
-        )
-    return " ".join(repr(_number(value)) for value in values)
-
-
-def _spatial_reference(value: object) -> CoordinateReferenceSystem | None:
-    """The CRS an Esri ``spatialReference`` names, by WKT or by WKID."""
-    if value is None:
-        return None
-    if not isinstance(value, Mapping):
-        raise GeometryError(f"a spatialReference is a JSON object, not {value!r}")
-    if isinstance(value.get("wkt"), str):
-        horizontal = CoordinateReferenceSystem.from_user_input(value["wkt"])
-    else:
-        wkid = value.get("latestWkid", value.get("wkid"))
-        if wkid is None:
-            return None
-        horizontal = _wkid(wkid)
-    vertical = value.get("latestVcsWkid", value.get("vcsWkid"))
-    if vertical is None:
-        return horizontal
-    return compound(horizontal, _wkid(vertical))
-
-
-def _wkid(wkid: object) -> CoordinateReferenceSystem:
-    """The CRS of an Esri WKID, which counts EPSG codes and Esri's own."""
-    if not isinstance(wkid, int) or isinstance(wkid, bool):
-        raise GeometryError(f"a WKID is an integer, not {wkid!r}")
-    try:
-        return CoordinateReferenceSystem.from_user_input(f"EPSG:{wkid}")
-    except UnresolvableCRSError:
-        try:
-            return CoordinateReferenceSystem.from_user_input(f"ESRI:{wkid}")
-        except UnresolvableCRSError as error:
-            raise UnresolvableCRSError(
-                f"WKID {wkid} is neither EPSG:{wkid} nor ESRI:{wkid} in the "
-                "active proj.db"
-            ) from error
-
-
-def _esri_reference(crs: CoordinateReferenceSystem) -> dict[str, Any]:
-    """An Esri ``spatialReference`` for ``crs``: its WKID, else its WKT."""
-    code = integer_code(crs)
-    if code is not None and code[0] in ("EPSG", "ESRI"):
-        return {"wkid": code[1]}
-    if crs.crs.is_compound and len(crs.crs.sub_crs_list) == 2:
-        parts = [
-            integer_code(CoordinateReferenceSystem(part, part.name))
-            for part in crs.crs.sub_crs_list
-        ]
-        if all(part is not None and part[0] in ("EPSG", "ESRI") for part in parts):
-            horizontal, vertical = cast("list[tuple[str, int]]", parts)
-            return {"wkid": horizontal[1], "vcsWkid": vertical[1]}
-    text = crs.crs.to_wkt("WKT1_ESRI")
-    if not text:
-        raise GeometryError(
-            f"{label(crs)} has neither a WKID nor an Esri WKT to write as a "
-            "spatialReference"
-        )
-    return {"wkt": text}
-
-
-def _esri(
-    geometry: shapely.Geometry | None, reference: dict[str, Any] | None
-) -> dict[str, Any] | None:
-    if geometry is None:
-        return None
-    has_z = bool(shapely.has_z(geometry))
-    has_m = bool(shapely.has_m(geometry))
-    out: dict[str, Any]
-    if isinstance(geometry, shapely.Point):
-        if geometry.is_empty:
-            out = {"x": None}
-        else:
-            values = _positions(geometry, has_z, has_m)[0]
-            out = {"x": values[0], "y": values[1]}
-            if has_z:
-                out["z"] = values[2]
-            if has_m:
-                out["m"] = values[-1]
-    else:
-        out = _flags(has_z, has_m)
-        if isinstance(geometry, shapely.MultiPoint):
-            out["points"] = _positions(geometry, has_z, has_m)
-        elif isinstance(geometry, shapely.LineString | shapely.LinearRing):
-            out["paths"] = (
-                [] if geometry.is_empty else [_positions(geometry, has_z, has_m)]
-            )
-        elif isinstance(geometry, shapely.MultiLineString):
-            out["paths"] = [_positions(part, has_z, has_m) for part in geometry.geoms]
-        elif isinstance(geometry, shapely.Polygon | shapely.MultiPolygon):
-            polygons = (
-                geometry.geoms
-                if isinstance(geometry, shapely.MultiPolygon)
-                else [geometry]
-            )
-            out["rings"] = [
-                ring
-                for polygon in polygons
-                if not polygon.is_empty
-                for ring in _esri_rings(polygon, has_z, has_m)
-            ]
-        else:
-            raise GeometryError(
-                f"Esri JSON has no {type(geometry).__name__}; write its parts "
-                "one by one"
-            )
-    if reference is not None:
-        out["spatialReference"] = dict(reference)
-    return out
-
-
-def _esri_rings(
-    polygon: shapely.Polygon, has_z: bool, has_m: bool
-) -> list[list[list[float]]]:
-    """A polygon's rings as Esri JSON requires: exterior clockwise, holes not."""
-    rings = []
-    for number, ring in enumerate([polygon.exterior, *polygon.interiors]):
-        positions = _positions(ring, has_z, has_m)
-        if ring.is_ccw == (number == 0):
-            positions.reverse()
-        rings.append(positions)
-    return rings
-
-
-def _positions(
-    geometry: shapely.Geometry, has_z: bool, has_m: bool
-) -> list[list[float]]:
-    coordinates = shapely.get_coordinates(geometry, include_z=has_z, include_m=has_m)
-    return cast("list[list[float]]", coordinates.tolist())
-
-
-def _flags(has_z: bool, has_m: bool) -> dict[str, Any]:
-    out: dict[str, Any] = {}
-    if has_z:
-        out["hasZ"] = True
-    if has_m:
-        out["hasM"] = True
-    return out
-
-
 def _tag(has_z: bool, has_m: bool) -> str:
     return {(False, False): "", (True, False): " Z", (False, True): " M"}.get(
         (has_z, has_m), " ZM"
     )
-
-
-def _body(text: str) -> str:
-    return f"({text})" if text else "EMPTY"
-
-
-def _array(value: object) -> list[Any]:
-    if not isinstance(value, list | tuple):
-        raise GeometryError(f"expected a JSON array, not {value!r}")
-    return list(value)
-
-
-def _number(value: object) -> float:
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise GeometryError(f"{value!r} is not a number")
-    number = float(value)
-    if not math.isfinite(number):
-        raise GeometryError(f"{number!r} is not a finite number")
-    return number
 
 
 def _text(value: object, format: str) -> str:

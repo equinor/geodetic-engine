@@ -7,6 +7,35 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Optional `max_error` midpoint refinement in target CRS units for geometry
+  and Esri batch transformations, with `max_vertices` and `max_refinements`
+  limits. Wide Esri shells with ordinary holes retain their planar footprint
+  in either hemisphere and through subsequent antimeridian cuts (#73).
+- `AreaOfUse.contains(lon, lat)` and `AreaOfUse.contains_points(lon, lat)` for
+  antimeridian-safe (`west > east`), vectorized Greenwich degree point checks
+  over scalars, 1D arrays, and N-D grids (#73).
+- `extent=` filter on `available_operations(...)`, normalizing source extents
+  `(xmin, ymin, xmax, ymax)` to Greenwich degrees without changing datum
+  (handling grads, radians, non-Greenwich prime meridians, antimeridian-crossing
+  geographic extents, and densified projected parallel curvature) (#73).
+- `area_of_use` on `AppliedOperation` and `Transformation` (plus
+  `"area_of_use"` in serialized operation provenance), and `within_area_of_use`
+  on `Transformation`, `ArrayTransformationResult`, and `TransformationResult`
+  (#73).
+- `cut_antimeridian(geometry, *, mode="split", orient="ccw", crs=None)`
+  exported from `geodetic_engine.geodesy` and `geodetic_engine.geodesy.geometry`
+  for direct antimeridian splitting/unwrapping, polar closure, and RFC 7946
+  ring orientation without wrapping geometries in a no-op `Transformation`
+  (#73).
+- `esri_rings="lenient"` option on `read_geometry`,
+  `Transformation.transform_geometry`, and `Transformation.transform_geometries`
+  to promote unenclosed counterclockwise Esri rings to outer rings and skip
+  degenerate rings/paths (#73).
+- `read_esri_batch` and `EsriBatch` (with CRS-aware `bounds`, `merge_bounds`,
+  `transform`, `within_area_of_use`, and `to_shapely`) in
+  `geodetic_engine.geodesy.geometry` for reading and transforming homogeneous
+  Esri JSON geometry batches directly as contiguous `float64` coordinates and
+  `int64` ragged offsets without per-feature Shapely wrapper overhead (#73).
 - `WellTrajectory.to_geographic_arrays()` gives the positions in another CRS
   as one NumPy array per value, with the values and the provenance of
   `to_geographic()` and without a Python tuple for every point. For 100 000
@@ -15,6 +44,20 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Large geometry transformations process vertices in bounded blocks instead of
+  retaining every intermediate batch. Geometry errors still identify the
+  failing feature, part, ring and vertex across block boundaries (#73).
+- Geometry and GeoJSON densification skip subdivision when all edges already
+  fit the requested length. Geometry transformations reuse unchanged groups
+  and apply fixed and adaptive refinement before rebuilding geometries once.
+- Esri JSON parsing and writing in `geodetic_engine.geodesy.geometry` now build
+  and extract Shapely geometries directly from NumPy `float64` arrays (and ISO
+  WKB for measured `M`/`ZM` geometries) with zero WKT round-trips, and pair
+  polygon holes with `shapely.STRtree`. Geographic rings unwrap in the
+  CRS's angular units, close through the poles and match shifted holes.
+  Unwrapped polygons split before projection across a discontinuous
+  antimeridian. Geographic batch bounds use vectorized longitude spans
+  and retain inclusive endpoints when merging pages (#73).
 - The default well trajectory method, `AzimuthalEquidistant`, computes a
   trajectory about ten times as fast, and `interpolate()` and `resample()`
   take under a millisecond where each took as long as computing it. A well
@@ -45,6 +88,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Preserve wide planar holes when cutting the antimeridian, split nested
+  polygons before projection across a seam, and use the correct longitude
+  axis for latitude-first geographic targets. Adaptive transformation errors
+  now identify the source geometry and vertex or segment (#73).
+- Antimeridian polygon cutting now clips and subtracts each hole across its own
+  overlapping longitude sheets, fixing polar annuli and antimeridian polygons
+  whose holes start on a different meridian or winding direction than their
+  outer ring (#73).
 - The pyproj wheel build and the devcontainer image no longer fail when
   `download.osgeo.org` is down. The wheel build downloaded libtiff from it
   unchecked, so its `502 Bad Gateway` page was saved as the archive, and

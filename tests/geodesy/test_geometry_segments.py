@@ -99,6 +99,48 @@ def test_points_and_short_segments_are_kept() -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("segments", "length"), [("straight", 1), ("geodesic", 120000)]
+)
+def test_short_parts_skip_subdivision_across_gaps(
+    segments: Segments, length: float
+) -> None:
+    crs = CoordinateReferenceSystem.from_user_input(4326)
+    rows = np.array([[0.0, 0.0], [1.0, 0.0], [100.0, 0.0], [100.0, 0.0]])
+    parts = np.array([0, 0, 1, 1], dtype=np.intp)
+    result, owners, origins = densify_rows(rows, parts, crs, length, segments)
+    assert result is rows and owners is parts
+    assert origins.tolist() == [0, 1, 2, 3]
+
+
+def test_regular_and_sparse_subdivision_preserve_z_and_source_indices() -> None:
+    crs = CoordinateReferenceSystem.from_user_input(3857)
+    line = np.array([[0.0, 0.0, -0.0], [3.0, 0.0, 6.0], [3.0, 3.0, 12.0]])
+    expected = np.array(
+        [
+            [0.0, 0.0, -0.0],
+            [1.0, 0.0, 2.0],
+            [2.0, 0.0, 4.0],
+            [3.0, 0.0, 6.0],
+            [3.0, 1.0, 8.0],
+            [3.0, 2.0, 10.0],
+            [3.0, 3.0, 12.0],
+        ]
+    )
+    for multipart in (False, True):
+        rows = (
+            np.vstack((line, [[100.0, 0.0, 0.0], [100.5, 0.0, 1.0]]))
+            if multipart
+            else line
+        )
+        parts = (np.arange(len(rows)) >= 3).astype(np.intp)
+        output, owners, origins = densify_rows(rows, parts, crs, 1.0, "straight")
+        assert output[:7].tobytes() == expected.tobytes()
+        assert origins.tolist() == [0, 0, 0, 1, 1, 1, 2] + ([3, 4] if multipart else [])
+        np.testing.assert_array_equal(owners, parts[origins])
+        np.testing.assert_array_equal(output[7:], rows[3:])
+
+
 def test_collections_keep_their_structure() -> None:
     to_utm = Transformation("EPSG:4230", "EPSG:23032")
     collection = (

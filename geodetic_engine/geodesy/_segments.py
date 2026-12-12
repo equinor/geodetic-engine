@@ -19,20 +19,201 @@ come back unchanged, bit for bit, with the vertices inserted between them.
 from __future__ import annotations
 
 import math
-from typing import Final, Literal
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Final, Literal
 
 import numpy as np
 from numpy.typing import NDArray
 from pyproj import CRS, Geod, Transformer
 
 from geodetic_engine.geodesy._crs_tools import label
+from geodetic_engine.geodesy._extent import _geographic_horizontal_axes
+from geodetic_engine.geodesy._failures import first_failure, relocated
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
+from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
+
+if TYPE_CHECKING:
+    from geodetic_engine.geodesy.result import ArrayTransformationResult
+    from geodetic_engine.geodesy.transformation import Transformation
 
 type FloatArray = NDArray[np.float64]
 type IndexArray = NDArray[np.intp]
 type Segments = Literal["straight", "geodesic"]
 
 SEGMENTS: Final = ("straight", "geodesic")
+VERTEX_CHUNK: Final = 1 << 14
+
+
+def vertex_batches(
+    transformation: Transformation, rows: FloatArray, epoch: float | None
+) -> Iterator[ArrayTransformationResult]:
+    """Transform spatial columns in bounded blocks, including an empty width probe."""
+    batches: Iterable[ArrayTransformationResult]
+    if len(rows) <= VERTEX_CHUNK:
+        batches = (transformation.transform_arrays(rows, coordinate_epoch=epoch),)
+    else:
+        batches = transformation.transform_batches(
+            (rows[i : i + VERTEX_CHUNK] for i in range(0, len(rows), VERTEX_CHUNK)),
+            coordinate_epoch=epoch,
+        )
+    for result in batches:
+        if len(result.columns) != rows.shape[1]:
+            raise GeometryError(
+                f"{label(transformation.target_crs)} gives {len(result.columns)} "
+                f"values per position for {rows.shape[1]} given, "
+                "which is not a geometry"
+            )
+        yield result
+
+
+@dataclass(slots=True)
+class Refinement:
+    """One insertion budget shared by all line and ring groups in a call."""
+
+    max_error: float | None
+    max_vertices: int | None
+    max_refinements: int
+    used: int = 0
+
+    def __post_init__(self) -> None:
+        if self.max_error is not None:
+            if (
+                isinstance(self.max_error, bool)
+                or not isinstance(self.max_error, int | float)
+                or not math.isfinite(self.max_error)
+                or self.max_error <= 0
+            ):
+                raise ValueError("max_error must be a finite positive number")
+            if self.max_vertices is None:
+                self.max_vertices = 1_000_000
+        if self.max_vertices is not None and (
+            type(self.max_vertices) is not int or self.max_vertices < 1
+        ):
+            raise ValueError("max_vertices must be a positive integer")
+        if type(self.max_refinements) is not int or self.max_refinements < 0:
+            raise ValueError("max_refinements must be a non-negative integer")
+
+    def check(self, count: int) -> None:
+        if self.max_vertices is not None and count > self.max_vertices:
+            raise GeometryError(f"geometry exceeds max_vertices={self.max_vertices}")
+
+    def reserve(self, count: int) -> None:
+        self.check(self.used + count)
+        self.used += count
+
+    def refine(
+        self,
+        rows: FloatArray,
+        parts: IndexArray,
+        transformation: Transformation,
+        epoch: float | None,
+        locate: Callable[[int], str] | None = None,
+    ) -> tuple[FloatArray, IndexArray]:
+        """Bisect only failing source edges, retaining accepted endpoint transforms."""
+        active = np.flatnonzero(parts[1:] == parts[:-1])
+        if self.max_error is None or not len(active):
+            return rows, parts
+        target = transformation.target_crs
+        axes = _geographic_horizontal_axes(target)
+        if axes is None and not target.crs.is_projected:
+            raise GeometryError("max_error requires a geographic or projected target")
+        chunk = VERTEX_CHUNK
+
+        def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
+            xy = np.empty((len(points), 2))
+            for start in range(0, len(points), chunk):
+                block = points[start : start + chunk]
+                # Geometry collections pad missing heights with NaN.
+                groups: tuple[tuple[IndexArray | slice, int], ...]
+                if block.shape[1] == 3 and np.isnan(block[:, 2]).any():
+                    flat = np.isnan(block[:, 2])
+                    groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
+                else:
+                    groups = ((slice(None), block.shape[1]),)
+                for selection, width in groups:
+                    values = block[selection, :width]
+                    if not len(values):
+                        continue
+                    try:
+                        cols = transformation.transform_arrays(
+                            values, coordinate_epoch=epoch
+                        ).columns
+                    except TransformationFailedError as error:
+                        row, failed = error.point, error
+                        if row is None or not 0 <= row < len(values):
+                            failure = first_failure(transformation, values, epoch)
+                            if failure is None:
+                                raise
+                            row, failed = failure.index, failure.error
+                        if not isinstance(selection, slice):
+                            row = int(selection[row])
+                        row += start
+                        if edges is not None:
+                            row = int(edges[row])
+                        path = locate(row) if locate else f"point {row}"
+                        if edges is not None:
+                            path += ", midpoint on outgoing segment"
+                        raise relocated(failed, path) from error
+                    dest = xy[start : start + len(block)]
+                    dest[selection, 0] = cols[0]
+                    dest[selection, 1] = cols[1]
+            return xy
+
+        xy = project(rows)
+        # Both children still belong to the same input segment, even after
+        # earlier insertions have shifted their row numbers.
+        sources = active
+        for depth in range(self.max_refinements + 1):
+            indices: list[IndexArray] = []
+            parents: list[IndexArray] = []
+            projected: list[FloatArray] = []
+            for start in range(0, len(active), chunk):
+                a = active[start : start + chunk]
+                source = sources[start : start + chunk]
+                mid = project(0.5 * rows[a] + 0.5 * rows[a + 1], source)
+                delta = xy[a + 1] - xy[a]
+                error = mid - xy[a] - 0.5 * delta
+                if axes is not None:
+                    col, axis, _, _ = axes
+                    half = math.pi / axis.unit_conversion_factor
+                    # Compare on the same sheet even for a 179 -> -179 edge.
+                    step = delta[:, col]
+                    across = np.abs(step) > half
+                    if across.any():
+                        wrapped = (step[across] + half) % (2 * half) - half
+                        error[across, col] = (
+                            mid[across, col] - xy[a[across], col] - 0.5 * wrapped
+                        )
+                    residual = error[:, col]
+                    outside = np.abs(residual) > half
+                    if outside.any():
+                        residual[outside] = (residual[outside] + half) % (
+                            2 * half
+                        ) - half
+                failed = ~(np.hypot(error[:, 0], error[:, 1]) <= self.max_error)
+                if not failed.any():
+                    continue
+                if depth == self.max_refinements:
+                    raise GeometryError(
+                        f"cannot meet max_error={self.max_error} within "
+                        f"max_refinements={self.max_refinements}"
+                    )
+                self.reserve(int(failed.sum()))
+                indices.append(a[failed])
+                parents.append(source[failed])
+                projected.append(mid[failed])
+            if not indices:
+                break
+            left = np.concatenate(indices)
+            right = left + 1
+            rows = np.insert(rows, right, 0.5 * rows[left] + 0.5 * rows[right], axis=0)
+            xy = np.insert(xy, right, np.concatenate(projected), axis=0)
+            parts = np.insert(parts, right, parts[left])
+            left += np.arange(len(left))
+            active = np.column_stack((left, left + 1)).ravel()
+            sources = np.repeat(np.concatenate(parents), 2)
+        return rows, parts
 
 
 def densify_rows(
@@ -41,6 +222,7 @@ def densify_rows(
     crs: CoordinateReferenceSystem,
     length: float,
     segments: Segments,
+    budget: Refinement | None = None,
 ) -> tuple[FloatArray, IndexArray, IndexArray]:
     """``rows`` with vertices between them, no segment longer than ``length``.
 
@@ -51,10 +233,12 @@ def densify_rows(
         length: The longest segment: in ``crs`` units for straight segments,
             in metres along the ellipsoid for geodesics.
         segments: ``"straight"`` or ``"geodesic"``.
+        budget: Optional shared allowance for inserted vertices.
 
     Returns:
         The positions with those inserted, the part each is on, and for each
-        the row of ``rows`` it is or follows.
+        the row of ``rows`` it is or follows. With no insertions the first
+        two arrays are the inputs themselves.
 
     Raises:
         ValueError: If ``length`` is not a positive number, ``segments`` is
@@ -66,36 +250,77 @@ def densify_rows(
         raise ValueError(f"segments must be one of {SEGMENTS}, not {segments!r}")
     count = len(rows)
     if count < 2:
-        return rows.copy(), parts.copy(), np.arange(count, dtype=np.intp)
-    same = parts[1:] == parts[:-1]
+        return rows, parts, np.arange(count, dtype=np.intp)
     if segments == "straight":
-        lengths = np.hypot(*(rows[1:, :2] - rows[:-1, :2]).T)
-        pieces = _pieces(lengths, length, same)
-        start, fraction = _inserted(pieces)
-        inserted = rows[start] + fraction[:, None] * (rows[start + 1] - rows[start])
+        lengths = np.hypot(np.diff(rows[:, 0]), np.diff(rows[:, 1]))
     else:
         geodesic = _Geodesic(crs)
         lon, lat = geodesic.degrees(rows[:, 0], rows[:, 1])
-        azimuth, _, lengths = geodesic.geod.inv(lon[:-1], lat[:-1], lon[1:], lat[1:])
-        pieces = _pieces(np.asarray(lengths), length, same)
-        start, fraction = _inserted(pieces)
-        inserted = np.empty((len(start), rows.shape[1]))
-        if len(start):
-            along = np.asarray(lengths)[start] * fraction
-            ins_lon, ins_lat, _ = geodesic.geod.fwd(
-                lon[start], lat[start], np.asarray(azimuth)[start], along
-            )
-            # Near the vertex before, as the geodesic runs: 181, not -179.
-            ins_lon = (
-                lon[start] + (np.asarray(ins_lon) - lon[start] + 180.0) % 360.0 - 180.0
-            )
-            inserted[:, 0], inserted[:, 1] = geodesic.values(
-                ins_lon, np.asarray(ins_lat)
-            )
-        if rows.shape[1] > 2:
-            low, high = rows[start, 2:], rows[start + 1, 2:]
-            inserted[:, 2:] = low + fraction[:, None] * (high - low)
-    return _merged(rows, parts, pieces, start, inserted)
+        azimuth, _, distances = geodesic.geod.inv(lon[:-1], lat[:-1], lon[1:], lat[1:])
+        lengths = np.asarray(distances)
+    edges = np.flatnonzero((lengths > length) & (parts[1:] == parts[:-1]))
+    if not len(edges):
+        return rows, parts, np.arange(count, dtype=np.intp)
+
+    with np.errstate(over="ignore"):
+        extra = np.ceil(lengths[edges] / length) - 1
+    total = float(extra.sum())
+    if not math.isfinite(total) or total >= np.iinfo(np.intp).max - count:
+        raise GeometryError("densify would exceed the addressable vertex count")
+    if budget is not None:
+        budget.reserve(int(total))
+
+    # Regularly sampled lines can be expanded directly into strided views,
+    # without building a source index and a fraction for each new vertex.
+    if segments == "straight" and len(edges) == count - 1 and np.all(extra == extra[0]):
+        stride = int(extra[0]) + 1
+        out = np.empty((count + int(total), rows.shape[1]))
+        out[::stride] = rows
+        fractions = np.arange(1, stride) / stride
+        # Loop over the smaller dimension, not the number of edges.
+        if len(fractions) <= rows.shape[1]:
+            differences = np.diff(rows, axis=0)
+            for offset, share in enumerate(fractions, 1):
+                out[offset::stride] = rows[:-1] + differences * share
+        else:
+            interior = out[:-1].reshape(count - 1, stride, rows.shape[1])[:, 1:]
+            for col in range(rows.shape[1]):
+                delta = np.diff(rows[:, col])
+                np.multiply(delta[:, None], fractions, out=interior[:, :, col])
+                interior[:, :, col] += rows[:-1, None, col]
+        origins = np.empty(len(out), dtype=np.intp)
+        origins[:-1].reshape(-1, stride)[:] = np.arange(count - 1)[:, None]
+        origins[-1] = count - 1
+        return out, np.full(len(out), parts[0], dtype=np.intp), origins
+
+    # Only expanding edges need interpolation. Each inserted row follows
+    # its original edge start and all preceding insertions.
+    repeats = extra.astype(np.intp)
+    start = np.repeat(edges, repeats)
+    index = np.arange(len(start), dtype=np.intp)
+    where = start + index + 1
+    step = index + 1 - np.repeat(np.cumsum(repeats) - repeats, repeats)
+    fraction = step / np.repeat(extra + 1, repeats)
+    pieces = np.ones(count, dtype=np.intp)
+    pieces[edges] += repeats
+    origins = np.repeat(np.arange(count, dtype=np.intp), pieces)
+    out = np.take(rows, origins, axis=0)
+    if segments == "geodesic":
+        ins_lon, ins_lat, _ = geodesic.geod.fwd(
+            lon[start],
+            lat[start],
+            np.asarray(azimuth)[start],
+            lengths[start] * fraction,
+        )
+        # Near the vertex before, as the geodesic runs: 181, not -179.
+        ins_lon = (
+            lon[start] + (np.asarray(ins_lon) - lon[start] + 180.0) % 360.0 - 180.0
+        )
+        out[where, 0], out[where, 1] = geodesic.values(ins_lon, np.asarray(ins_lat))
+    for col in range(2 if segments == "geodesic" else 0, rows.shape[1]):
+        low = rows[start, col]
+        out[where, col] = low + fraction * (rows[start + 1, col] - low)
+    return out, parts[origins], origins
 
 
 def require_length(length: object) -> None:
@@ -107,43 +332,6 @@ def require_length(length: object) -> None:
         or length <= 0
     ):
         raise ValueError(f"densify is a positive segment length, not {length!r}")
-
-
-def _pieces(lengths: FloatArray, length: float, same: NDArray[np.bool_]) -> IndexArray:
-    """The pieces each segment is cut into: one for no vertex inserted."""
-    pieces = np.ones(len(lengths), dtype=np.intp)
-    long = same & (lengths > length)
-    pieces[long] = np.ceil(lengths[long] / length).astype(np.intp)
-    return pieces
-
-
-def _inserted(pieces: IndexArray) -> tuple[IndexArray, FloatArray]:
-    """For each vertex inserted, the row before it, and how far along it is."""
-    extra = pieces - 1
-    start = np.repeat(np.arange(len(pieces), dtype=np.intp), extra)
-    step = np.arange(len(start)) - np.repeat(np.cumsum(extra) - extra, extra) + 1
-    return start, step / pieces[start]
-
-
-def _merged(
-    rows: FloatArray,
-    parts: IndexArray,
-    pieces: IndexArray,
-    start: IndexArray,
-    inserted: FloatArray,
-) -> tuple[FloatArray, IndexArray, IndexArray]:
-    extra = np.append(pieces - 1, 0)
-    at = np.arange(len(rows)) + np.concatenate([[0], np.cumsum(extra[:-1])])
-    out = np.empty((len(rows) + len(start), rows.shape[1]))
-    out[at] = rows
-    origins = np.empty(len(out), dtype=np.intp)
-    origins[at] = np.arange(len(rows))
-    if len(start):
-        step = np.arange(len(start)) - np.repeat(np.cumsum(extra) - extra, extra) + 1
-        where = at[start] + step
-        out[where] = inserted
-        origins[where] = start
-    return out, parts[origins], origins
 
 
 class _Geodesic:

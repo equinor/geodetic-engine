@@ -65,10 +65,11 @@ nitpick_ignore = [
     ("py:class", "httpx.Client"),
     ("py:class", "httpx.BaseTransport"),
     ("py:class", "httpx.Response"),
-    # numpy files NDArray as data and float64 as an attribute, so the class
-    # references a NDArray[np.float64] annotation renders as cannot resolve.
+    # numpy files NDArray as data and float64/int64 as attributes, so the class
+    # references NDArray[np.float64] / NDArray[np.int64] render as cannot resolve.
     ("py:class", "numpy._typing._array_like.NDArray"),
     ("py:class", "numpy.float64"),
+    ("py:class", "numpy.int64"),
     # The class every Shapely geometry is, which Shapely documents as
     # shapely.Geometry without an inventory entry for this path.
     ("py:class", "shapely.lib.Geometry"),
