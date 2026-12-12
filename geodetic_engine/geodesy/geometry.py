@@ -46,6 +46,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
+from functools import partial
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
@@ -69,7 +70,6 @@ from geodetic_engine.geodesy._crs_tools import (
     axis_permutation,
     integer_code,
     label,
-    longitude,
     same_crs,
 )
 from geodetic_engine.geodesy._esri import (
@@ -80,6 +80,7 @@ from geodetic_engine.geodesy._esri import (
     _geographic_axis_info,
     _projection_seam,
     _split_unwrapped_polygon,
+    _swap_xy_geom,
     esri_reference,
     from_esri,
     read_esri_batch,
@@ -388,8 +389,8 @@ def cut_antimeridian(
     (``|Δlon| > 180°``) and already-unwrapped geometries whose longitudes
     extend outside ``[-180, 180]``. Planar full-world bands
     (``[-180, 180]``) are preserved rather than collapsed. A valid polygon
-    inside that window with holes each spanning at most half a turn is
-    treated as planar.
+    inside that window with holes is treated as planar unless its shell
+    spans the whole world, where holes may cross the seam.
 
     Args:
         geometry: A Shapely geometry or ``None``, or a sequence or 1D array of
@@ -529,18 +530,15 @@ def _cut_direct(
     planar_flags: list[bool] = []
     for local_idx, geom in enumerate(geometries[suspects]):
         for part in _polygon_or_line_parts(geom):
-            # An enclosed, non-winding hole identifies the planar footprint.
-            # Raw dateline polygons with overhanging holes are not planar-valid.
+            # A full-world band can enclose either side of a seam hole.
+            # Otherwise planar validity establishes containment even for wide holes.
             planar = (
                 isinstance(part, shapely.Polygon)
                 and bool(part.interiors)
                 and part.is_valid
-                and part.bounds[0] >= -half
-                and part.bounds[2] <= half
-                and all(
-                    np.ptp(shapely.get_coordinates(h)[:, 0]) <= half
-                    for h in part.interiors
-                )
+                and (limits := part.bounds)[0] >= -half
+                and limits[2] <= half
+                and limits[2] - limits[0] < 2 * half
             )
             for line in _lines(part):
                 lines.append(line)
@@ -841,20 +839,7 @@ def _transform(
     if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
         info = _geographic_axis_info(source)
         if info is not None:
-            col, half, _ = info
-            polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6)))
-            bounds = shapely.bounds(geometries[polygons])
-            outside = polygons[(bounds[:, col] < -half) | (bounds[:, col + 2] > half)]
-            if len(outside):
-                first = geometries[outside[0]]
-                vertex = shapely.get_coordinates(
-                    first, include_z=bool(shapely.has_z(first))
-                )[0]
-                if _projection_seam(transformation, vertex, info, coordinate_epoch):
-                    for index in outside:
-                        geometries[index] = _split_unwrapped_polygon(
-                            geometries[index], info
-                        )
+            _split_projection_seam(geometries, transformation, info, coordinate_epoch)
     if budget.max_vertices is not None:
         budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
     if densify is not None or max_error is not None:
@@ -885,6 +870,49 @@ def _transform(
         moved,
         container,
     )
+
+
+def _split_projection_seam(
+    geometries: ObjectArray,
+    transformation: Transformation,
+    info: tuple[int, float, float],
+    epoch: float | None,
+) -> None:
+    """Split unwrapped polygons in place, probing the operation only once."""
+    col, half, _ = info
+    polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
+    bounds = shapely.bounds(geometries[polygons])
+    outside = polygons[(bounds[:, col] < -half) | (bounds[:, col + 2] > half)]
+    if not len(outside):
+        return
+    seam: bool | None = None
+
+    def split_member(geom: shapely.Geometry) -> shapely.Geometry:
+        nonlocal seam
+        if seam is False:
+            return geom
+        if isinstance(geom, shapely.GeometryCollection):
+            members = list(geom.geoms)
+            updated = [split_member(part) for part in members]
+            if all(a is b for a, b in zip(members, updated, strict=True)):
+                return geom
+            return shapely.GeometryCollection(updated)
+        if not isinstance(geom, shapely.Polygon | shapely.MultiPolygon):
+            return geom
+        limits = geom.bounds
+        if not (limits[col] < -half or limits[col + 2] > half):
+            return geom
+        if seam is None:
+            vertex = shapely.get_coordinates(geom, include_z=bool(shapely.has_z(geom)))[
+                0
+            ]
+            seam = _projection_seam(transformation, vertex, info, epoch)
+        return _split_unwrapped_polygon(geom, info) if seam else geom
+
+    for index in outside:
+        geometries[index] = split_member(geometries[index])
+        if seam is False:
+            break
 
 
 def _items(
@@ -1381,29 +1409,63 @@ def _densify(
         raise GeometryError("geometries with M values cannot be densified")
 
     def change(
-        rows: FloatArray, parts: NDArray[np.intp]
+        members: NDArray[np.intp], rows: FloatArray, parts: NDArray[np.intp]
     ) -> tuple[FloatArray, NDArray[np.intp]]:
+        original_parts = parts
+        origins = None
         if length is not None:
             try:
-                rows, parts, _ = densify_rows(
+                rows, parts, origins = densify_rows(
                     rows, parts, transformation.source_crs, length, segments, budget
                 )
             except ValueError as error:
                 raise GeometryError(str(error)) from error
-        if budget.max_error is not None:
-            return budget.refine(rows, parts, transformation, coordinate_epoch)
-        return rows, parts
+        if budget.max_error is None:
+            return rows, parts
+
+        def locate(row: int) -> str:
+            original = row if origins is None else int(origins[row])
+            line = int(original_parts[original])
+            vertex = original - int(np.searchsorted(original_parts, line))
+            paths = (
+                path
+                for i in members
+                for path in _line_paths(geometries[i], f"geometry {i}")
+            )
+            path = next(path for number, path in enumerate(paths) if number == line)
+            inserted = origins is not None and row > 0 and origins[row - 1] == original
+            return f"{path}, vertex {vertex}" + (
+                ", inserted position" if inserted else ""
+            )
+
+        return budget.refine(rows, parts, transformation, coordinate_epoch, locate)
 
     return _with_lines(geometries, change)
 
 
+def _line_paths(geometry: shapely.Geometry, path: str) -> Iterator[str]:
+    """Paths in the same order as _lines, computed only on a failed projection."""
+    if shapely.is_empty(geometry):
+        return
+    if isinstance(geometry, shapely.LineString):
+        yield path
+    elif isinstance(geometry, shapely.Polygon):
+        for ring in range(1 + len(geometry.interiors)):
+            yield f"{path}, ring {ring}"
+    elif isinstance(geometry, BaseMultipartGeometry):
+        for index, part in enumerate(geometry.geoms):
+            yield from _line_paths(part, f"{path}, part {index}")
+
+
 def _with_lines(
     geometries: ObjectArray,
-    change: Callable[[FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]],
+    change: Callable[
+        [NDArray[np.intp], FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]
+    ],
 ) -> ObjectArray:
     """``geometries`` with the positions of each line and ring changed by ``change``.
 
-    ``change`` takes the positions of lines and rings, x, y and any z, and the
+    ``change`` takes the geometry indices, the positions of lines and rings, and the
     part each is on, and gives them back, with positions inserted or not. The
     geometries of one type and dimension go through it together, as Shapely's
     ragged arrays; a linear ring, a geometry collection and a multipart
@@ -1416,7 +1478,9 @@ def _with_lines(
         coords = shapely.get_coordinates(geometries, include_z=bool(has_z[0]))
         if not len(coords):
             return geometries
-        dense, _ = change(coords, np.zeros(len(coords), dtype=np.intp))
+        dense, _ = change(
+            np.zeros(1, dtype=np.intp), coords, np.zeros(len(coords), dtype=np.intp)
+        )
         if len(dense) == len(coords):
             return geometries
         return shapely.set_srid(
@@ -1434,10 +1498,11 @@ def _with_lines(
     def update(members: NDArray[np.intp], z: bool | None) -> None:
         nonlocal out
         group = geometries[members]
+        change_group = partial(change, members)
         changed = (
-            _changed_one_by_one(group, change)
+            _changed_one_by_one(group, change_group)
             if z is None
-            else _changed_lines(group, z, change)
+            else _changed_lines(group, z, change_group)
         )
         if changed is group:
             return
@@ -1562,20 +1627,20 @@ def _wrap(
     lined = np.flatnonzero((kinds > 0) & (kinds != 4))
     if not len(lined):
         return moved
-    bounds = longitude(transformation.target_crs)
+    bounds = _geographic_axis_info(transformation.target_crs)
     if bounds is None:
         return moved
-    half, pole = bounds
+    col, half, _ = bounds
     # A geometry may cross the antimeridian via a > half jump, or in split mode
     # carry already-unwrapped longitudes outside [-half, half] (e.g. a same-CRS
     # transformation of an unwrapped Esri dateline polygon).
     rows, owner = shapely.get_coordinates(moved[lined], return_index=True)
     suspect_mask = np.zeros(len(lined), dtype=np.bool_)
     if len(rows) > 1:
-        jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, 0])) > half)
+        jumps = (owner[1:] == owner[:-1]) & (np.abs(np.diff(rows[:, col])) > half)
         suspect_mask[owner[1:][jumps]] = True
     if mode == "split" and len(rows):
-        outside = (rows[:, 0] < -half) | (rows[:, 0] > half)
+        outside = (rows[:, col] < -half) | (rows[:, col] > half)
         if outside.any():
             suspect_mask[owner[outside]] = True
     suspects = lined[np.flatnonzero(suspect_mask)]
@@ -1589,7 +1654,7 @@ def _wrap(
         transformation,
         coordinate_epoch,
         mode,
-        (half, pole),
+        bounds,
     )
     return out
 
@@ -1601,10 +1666,10 @@ def _wrapped(
     transformation: Transformation,
     coordinate_epoch: float | None,
     mode: Antimeridian,
-    extent: tuple[float, float],
+    extent: tuple[int, float, float],
 ) -> ObjectArray:
     """:func:`_wrap` for the geometries at ``indices`` needing antimeridian handling."""
-    half, pole = extent
+    col, half, pole = extent
     lines, owners = [], []
     for index, geometry in enumerate(moved):
         for line in _lines(geometry):
@@ -1612,13 +1677,17 @@ def _wrapped(
             owners.append(index)
     array = _objects(lines)
     rows, parts = shapely.get_coordinates(array, include_z=True, return_index=True)
+    if col:
+        rows[:, [0, 1]] = rows[:, [1, 0]]
     source = _objects([line for geometry in geometries for line in _lines(geometry)])
     source_rows = shapely.get_coordinates(source, include_z=True)
     crossing = crossings(
         rows[:, 0],
         parts,
         half,
-        lambda at: middles(transformation, source_rows, at, coordinate_epoch),
+        lambda at: middles(
+            transformation, source_rows, at, coordinate_epoch, longitude_column=col
+        ),
     )
     has_outside = mode == "split" and bool(
         len(rows) and ((rows[:, 0].min() < -half) or (rows[:, 0].max() > half))
@@ -1656,7 +1725,10 @@ def _wrapped(
                 "cutting or unwrapping it would lose; give antimeridian=None to "
                 "keep it as transformed"
             )
-        out[index] = cut(moved[index], iter(mine), mode, half, pole)
+        geom = _swap_xy_geom(moved[index]) if col else moved[index]
+        result = cut(geom, iter(mine), mode, half, pole)
+        assert result is not None
+        out[index] = _swap_xy_geom(result) if col else result
     return out
 
 

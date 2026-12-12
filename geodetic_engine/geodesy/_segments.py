@@ -19,6 +19,7 @@ come back unchanged, bit for bit, with the vertices inserted between them.
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal
 
@@ -28,8 +29,9 @@ from pyproj import CRS, Geod, Transformer
 
 from geodetic_engine.geodesy._crs_tools import label
 from geodetic_engine.geodesy._extent import _geographic_horizontal_axes
+from geodetic_engine.geodesy._failures import first_failure, relocated
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
-from geodetic_engine.geodesy.errors import GeometryError
+from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
 
 if TYPE_CHECKING:
     from geodetic_engine.geodesy.transformation import Transformation
@@ -82,6 +84,7 @@ class Refinement:
         parts: IndexArray,
         transformation: Transformation,
         epoch: float | None,
+        locate: Callable[[int], str] | None = None,
     ) -> tuple[FloatArray, IndexArray]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
         active = np.flatnonzero(parts[1:] == parts[:-1])
@@ -93,32 +96,58 @@ class Refinement:
             raise GeometryError("max_error requires a geographic or projected target")
         chunk = 65536
 
-        def project(points: FloatArray) -> FloatArray:
+        def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
             xy = np.empty((len(points), 2))
             for start in range(0, len(points), chunk):
                 block = points[start : start + chunk]
                 # Geometry collections pad missing heights with NaN.
+                groups: tuple[tuple[IndexArray | slice, int], ...]
                 if block.shape[1] == 3 and np.isnan(block[:, 2]).any():
                     flat = np.isnan(block[:, 2])
+                    groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
+                else:
+                    groups = ((slice(None), block.shape[1]),)
+                for selection, width in groups:
+                    values = block[selection, :width]
+                    if not len(values):
+                        continue
+                    try:
+                        cols = transformation.transform_arrays(
+                            values, coordinate_epoch=epoch
+                        ).columns
+                    except TransformationFailedError as error:
+                        row, failed = error.point, error
+                        if row is None or not 0 <= row < len(values):
+                            failure = first_failure(transformation, values, epoch)
+                            if failure is None:
+                                raise
+                            row, failed = failure.index, failure.error
+                        if not isinstance(selection, slice):
+                            row = int(selection[row])
+                        row += start
+                        if edges is not None:
+                            row = int(edges[row])
+                        path = locate(row) if locate else f"point {row}"
+                        if edges is not None:
+                            path += ", midpoint on outgoing segment"
+                        raise relocated(failed, path) from error
                     dest = xy[start : start + len(block)]
-                    dest[flat] = project(block[flat, :2])
-                    if not flat.all():
-                        dest[~flat] = project(block[~flat])
-                    continue
-                cols = transformation.transform_arrays(
-                    block, coordinate_epoch=epoch
-                ).columns
-                xy[start : start + len(block), 0] = cols[0]
-                xy[start : start + len(block), 1] = cols[1]
+                    dest[selection, 0] = cols[0]
+                    dest[selection, 1] = cols[1]
             return xy
 
         xy = project(rows)
+        # Both children still belong to the same input segment, even after
+        # earlier insertions have shifted their row numbers.
+        sources = active
         for depth in range(self.max_refinements + 1):
             indices: list[IndexArray] = []
+            parents: list[IndexArray] = []
             projected: list[FloatArray] = []
             for start in range(0, len(active), chunk):
                 a = active[start : start + chunk]
-                mid = project(0.5 * rows[a] + 0.5 * rows[a + 1])
+                source = sources[start : start + chunk]
+                mid = project(0.5 * rows[a] + 0.5 * rows[a + 1], source)
                 delta = xy[a + 1] - xy[a]
                 error = mid - xy[a] - 0.5 * delta
                 if axes is not None:
@@ -148,6 +177,7 @@ class Refinement:
                     )
                 self.reserve(int(failed.sum()))
                 indices.append(a[failed])
+                parents.append(source[failed])
                 projected.append(mid[failed])
             if not indices:
                 break
@@ -158,6 +188,7 @@ class Refinement:
             parts = np.insert(parts, right, parts[left])
             left += np.arange(len(left))
             active = np.column_stack((left, left + 1)).ravel()
+            sources = np.repeat(np.concatenate(parents), 2)
         return rows, parts
 
 

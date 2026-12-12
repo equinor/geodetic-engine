@@ -345,20 +345,39 @@ def test_a_target_without_an_integer_code_writes_no_srid() -> None:
         result.ewkt()
 
 
+@pytest.mark.parametrize("max_error", [None, 1000])
 def test_a_failing_position_names_its_geometry_part_and_vertex(
     ed50_to_utm: Transformation,
+    max_error: float | None,
 ) -> None:
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 1, part 1, vertex 1 "
     ):
         ed50_to_utm.transform_geometries(
-            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"]
+            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"],
+            max_error=max_error,
         )
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 0, ring 1, vertex 2 "
     ):
         ed50_to_utm.transform_geometry(
-            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))"
+            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))",
+            max_error=max_error,
+        )
+
+
+@pytest.mark.parametrize("end", [106, 132])
+def test_adaptive_midpoint_failure_names_source_segment(end: int) -> None:
+    utm = Transformation(4326, 32631)
+    with pytest.raises(
+        TransformationFailedError, match="geometry 1, part 2, vertex 0, midpoint"
+    ):
+        utm.transform_geometries(
+            [
+                None,
+                f"GEOMETRYCOLLECTION (POINT (3 60), LINESTRING Z (3 60 0, 4 60 0), LINESTRING (80 0, {end} 0))",
+            ],
+            max_error=1000,
         )
 
 

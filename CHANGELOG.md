@@ -85,6 +85,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Preserve wide planar holes when cutting the antimeridian, split nested
+  polygons before projection across a seam, and use the correct longitude
+  axis for latitude-first geographic targets. Adaptive transformation errors
+  now identify the source geometry and vertex or segment (#73).
 - Antimeridian polygon cutting now clips and subtracts each hole across its own
   overlapping longitude sheets, fixing polar annuli and antimeridian polygons
   whose holes start on a different meridian or winding direction than their

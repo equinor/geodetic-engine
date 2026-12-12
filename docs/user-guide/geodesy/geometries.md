@@ -190,7 +190,8 @@ points, ring closures and inserted vertices (default one million with
 `max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
 edge by default. Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z but does not
-support measured lines or polygons.
+support measured lines or polygons. If a midpoint fails to transform, the
+error identifies the starting vertex of its original source segment.
 
 Ring orientation is kept as transformed by default, which follows the
 standards: neither Simple Features nor RFC 7946 rejects either winding. A
@@ -208,7 +209,10 @@ geographic target CRS, such a part is cut at the antimeridian into parts of a
 multipart geometry, as RFC 7946 (3.1.9) and `ogr2ogr -wrapdateline` do, and
 every encoding is written from the cut geometry: WKT, WKB, EWKB, GeoJSON and
 Esri JSON alike. A ring round a pole, as a polar projection draws one, is
-closed along the antimeridian through the pole.
+closed along the antimeridian through the pole. Splitting follows the target
+longitude axis even for latitude-first, west-positive coordinates. Before
+projection across a discontinuous seam, unwrapped polygons inside nested
+geometry collections are split just like standalone polygons.
 
 ```{code-cell} python
 utm60 = Transformation("EPSG:32660", "EPSG:4326")
@@ -228,7 +232,10 @@ geometry with M values that crosses is refused, as cutting would lose them.
 For geometries already in WGS 84 (for example built from `transform_arrays` or
 produced directly on the sphere), {func}`~geodetic_engine.geodesy.cut_antimeridian`
 runs the same splitting, polar closure and RFC 7946 ring orientation directly,
-without constructing a no-op `Transformation`:
+without constructing a no-op `Transformation`. A valid polygon inside the
+longitude window with a contained hole keeps its planar footprint even if
+the hole spans more than half a turn. Full-world shells are an exception:
+their holes can cross the seam.
 
 ```{code-cell} python
 from geodetic_engine.geodesy import cut_antimeridian

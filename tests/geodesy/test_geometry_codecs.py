@@ -1917,6 +1917,19 @@ def test_wide_triangle_is_not_an_unenclosed_polar_hole(
             assert result.equals(geom)
 
 
+@pytest.mark.parametrize("longitudes", [(-110, 110), (-100, 0, 100)])
+def test_cut_preserves_wide_planar_holes(longitudes: tuple[int, ...]) -> None:
+    shell = [[-120, -30], [-120, 30], [120, 30], [120, -30], [-120, -30]]
+    hole = [[x, -10] for x in longitudes] + [[x, 10] for x in reversed(longitudes)]
+    raw = {"rings": [shell, [*hole, hole[0]]]}
+    expected = shapely.Polygon(shell, [hole])
+    single, _ = read_geometry(raw, crs=4326)
+    batch = read_esri_batch([raw], crs=4326)
+    for geom in (single, batch.to_shapely()[0]):
+        for mode in ("split", "unwrap"):
+            assert cut_antimeridian(geom, mode=mode).equals(expected)
+
+
 def test_wide_grad_edges_preserve_measures_and_count_toward_budget() -> None:
     ring = [[-110, -20, 0], [-110, 20, 2], [110, 20, 4], [110, -20, 6], [-110, -20, 0]]
     raw = {"rings": [ring], "hasM": True}
@@ -1986,6 +1999,20 @@ def test_project_dateline_polygon_only_across_a_projection_seam() -> None:
     assert projected.to_shapely()[2].geom_type == "Polygon"
     restored = projected.transform(Transformation(32660, 4326))
     assert restored.to_shapely()[2].area == pytest.approx(200)
+
+
+def test_projection_seam_inside_nested_collections() -> None:
+    polygon = shapely.box(170, 10, 190, 20)
+    point = shapely.Point(2, 60)
+    collection = shapely.GeometryCollection(
+        [point, shapely.GeometryCollection([polygon])]
+    )
+    for target in (3857, 32660):
+        transform = Transformation(4326, target)
+        expected = transform.transform_geometry(polygon).geometry
+        result = transform.transform_geometries([None, collection]).geometries[1]
+        assert result.geoms[0].equals(transform.transform_geometry(point).geometry)
+        assert result.geoms[1].geoms[0].equals(expected)
 
 
 def test_esri_full_turn_triangle() -> None:
@@ -2122,6 +2149,14 @@ def test_latitude_west_longitude_polygon_round_trip() -> None:
     ]
     g_nw, _ = read_geometry({"rings": [nw_am]}, crs=nw_crs)
     assert g_nw.is_valid and g_nw.area == pytest.approx(200.0)
+    identity = Transformation(nw_crs, nw_crs)
+    split = identity.transform_geometry(g_nw).geometry
+    assert split.is_valid and split.geom_type == "MultiPolygon"
+    assert split.bounds == pytest.approx((10, -180, 20, 180))
+    assert split.area == pytest.approx(200)
+    assert identity.transform_geometry(g_nw, antimeridian="unwrap").geometry.equals(
+        g_nw
+    )
     w_nw = write_geometry(g_nw, "esrijson", crs=nw_crs)
     r_nw, _ = read_geometry(w_nw, crs=nw_crs)
     assert r_nw.is_valid and r_nw.area == pytest.approx(200.0)
@@ -2215,3 +2250,18 @@ def test_dateline_batch_to_west_positive_longitude() -> None:
     m_poly = moved_m.to_shapely()[0]
     assert shapely.has_m(m_poly) and m_poly.area == pytest.approx(200.0)
     assert moved_m.bounds == pytest.approx((170.0, 10.0, -170.0, 20.0))
+
+
+def test_projected_crossing_to_latitude_first_west_longitude() -> None:
+    definition = CoordinateReferenceSystem.from_user_input(4326).crs.to_json_dict()
+    definition.pop("id")
+    definition["coordinate_system"]["axis"][1]["direction"] = "west"
+    target = CoordinateReferenceSystem.from_user_input(json.dumps(definition))
+    transform = Transformation(32660, target)
+    line = "LINESTRING (600000 7000000, 800000 7000000)"
+    split = transform.transform_geometry(line).geometry
+    assert split.geom_type == "MultiLineString"
+    assert split.geoms[0].coords[-1][1] == -180
+    assert split.geoms[1].coords[0][1] == 180
+    unwrapped = transform.transform_geometry(line, antimeridian="unwrap").geometry
+    assert unwrapped.coords[-1][1] == pytest.approx(-182.92995415)
