@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
+from geodetic_engine.geodesy._extent import check_columns_within_area
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.operation import AppliedOperation, GridUsage
 
@@ -50,6 +51,17 @@ class ArrayTransformationResult:
     def count(self) -> int:
         """Number of points in this batch."""
         return len(self.columns[0])
+
+    @property
+    def within_area_of_use(self) -> bool | None:
+        """Whether every point in this batch lies in the operation's area of use.
+
+        Returns ``None`` when the operation states no area of use, the batch
+        is empty, or the target CRS has no geographic horizontal position.
+        Computes lazily on access with zero extra PROJ calls for geographic
+        targets in Greenwich degrees (such as ``EPSG:4326``).
+        """
+        return check_columns_within_area(self.operation, self.target_crs, self.columns)
 
     def to_numpy(self) -> FloatArray:
         """Allocate a row-oriented array of shape ``(count, output_axes)``."""
@@ -344,6 +356,21 @@ class TransformationResult:
         """
         return tuple(grid.name for grid in self.grids if not grid.available)
 
+    @property
+    def within_area_of_use(self) -> bool | None:
+        """Whether every transformed point lies in the operation's area of use.
+
+        Returns ``None`` when the operation states no area of use, there are
+        no points, or the target CRS has no geographic horizontal position.
+        """
+        if not self.coordinates:
+            return None
+        rows = self.coordinates.to_numpy()
+        columns = tuple(
+            np.ascontiguousarray(rows[:, axis]) for axis in range(rows.shape[1])
+        )
+        return check_columns_within_area(self.operation, self.target_crs, columns)
+
     def to_json_dict(self) -> dict[str, Any]:
         """Render the result as plain data, for logging or serialisation.
 
@@ -428,6 +455,17 @@ def _operation_json_dict(operation: AppliedOperation) -> dict[str, Any]:
         "execution_direction": operation.execution_direction.value,
         "bound_operations": list(operation.bound_operations),
         "axis_order_corrected": operation.axis_order_corrected,
+        "area_of_use": (
+            None
+            if operation.area_of_use is None
+            else {
+                "name": operation.area_of_use.name,
+                "west": operation.area_of_use.west,
+                "south": operation.area_of_use.south,
+                "east": operation.area_of_use.east,
+                "north": operation.area_of_use.north,
+            }
+        ),
         "definition": json.loads(operation.projjson) if operation.projjson else None,
         "parts": [_operation_json_dict(part) for part in operation.parts],
     }

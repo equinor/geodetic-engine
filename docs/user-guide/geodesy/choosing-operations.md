@@ -63,46 +63,56 @@ publishes whether or not PROJ would choose it, use
 
 ## Picking by area of use
 
-A candidate is only valid inside its area of use. This picks the most accurate
-usable candidate whose area contains the point, then transforms with it. The
-point is in the Norwegian Sea, and the target is WGS 84 / UTM zone 31N:
+A candidate is only valid inside its area of use. Pass `extent=(xmin, ymin, xmax, ymax)`
+in the source CRS's `xy` coordinates to filter `available_operations` to
+candidates whose `area_of_use` covers the entire extent, or test Greenwich
+`(lon, lat)` points directly with
+{meth}`AreaOfUse.contains <geodetic_engine.geodesy.AreaOfUse.contains>` and
+{meth}`~geodetic_engine.geodesy.AreaOfUse.contains_points` (which handle
+antimeridian-crossing `west > east` boxes over scalars and NumPy arrays):
 
 ```{code-cell} python
 from geodetic_engine.geodesy import Transformation
 
 lon, lat = 4.12789451, 63.58496782  # offshore Norway, north of 62°N
 
-
-def covers(area, lon, lat):
-    if area is None:
-        return False
-    west, south, east, north = area.bounds
-    if east < west:  # crosses the antimeridian
-        return (lon >= west or lon <= east) and south <= lat <= north
-    return west <= lon <= east and south <= lat <= north
-
-
 candidates = [
-    c for c in available_operations("EPSG:4230", "EPSG:32631")
-    if c.usable and c.accuracy is not None and covers(c.area_of_use, lon, lat)
+    c for c in available_operations(
+        "EPSG:4230",
+        "EPSG:32631",
+        allow_ballpark=False,
+        extent=(lon, lat, lon, lat),
+    )
+    if c.usable and c.accuracy is not None
 ]
 best = min(candidates, key=lambda c: c.accuracy)
 print("chosen:", best.name, f"({best.accuracy} m)")
 print("steps :", best.references)
 print("area  :", best.area_of_use.name)
 
-result = Transformation("EPSG:4230", "EPSG:32631", operation=best).transform((lon, lat))
-print(result.coordinates)
+tfm = Transformation("EPSG:4230", "EPSG:32631", operation=best)
+result = tfm.transform((lon, lat))
+print(result.coordinates, "within area:", result.within_area_of_use)
 ```
+
+`extent=` converts source bounds to Greenwich degrees without changing datum —
+handling grad and radian angular units, non-Greenwich prime meridians (such as
+Paris in `EPSG:4807`), antimeridian-crossing geographic extents, and densified
+projected grids so curved parallels near datum boundaries are not missed.
+
+After constructing a `Transformation`, inspect `tfm.area_of_use`, pre-check
+source coordinates or extents with `tfm.within_area_of_use(...)`, or read
+`result.within_area_of_use` on `TransformationResult` and
+`ArrayTransformationResult`.
 
 The bounding box is coarse. It is the rectangle around the area, so a point
 inside the box can still be outside the area described in words. Read
 `area_of_use.name` before trusting the box.
 
-This package does not check that your points are inside the operation's area
-of use. PROJ applies an operation anywhere, and a Helmert fitted to the North
-Sea gives plausible numbers in Australia. Checking the area is your job, and
-`area_of_use` is there for it.
+This package never refuses or auto-selects an operation based on area of use.
+PROJ applies a named operation anywhere, and a Helmert fitted to the North Sea
+gives plausible numbers in Australia. Choosing the operation and checking
+`within_area_of_use` stay explicit in your code.
 
 ## Passing a candidate as the operation
 
