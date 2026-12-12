@@ -41,6 +41,8 @@ Example:
     (('E', 'N'), 'xy')
 """
 
+from typing import TYPE_CHECKING, Any
+
 # Loaded with the package, as before they moved to _referencing.
 from geodetic_engine.geodesy import database as database
 from geodetic_engine.geodesy import osdu_id as osdu_id
@@ -85,6 +87,19 @@ from geodetic_engine.geodesy.transformation import (
     transform,
 )
 
+if TYPE_CHECKING:
+    from geodetic_engine.geodesy.geometry import cut_antimeridian as cut_antimeridian
+
+
+def __getattr__(name: str) -> Any:
+    """Load geometry helpers lazily so importing geodesy does not load shapely."""
+    if name == "cut_antimeridian":
+        from geodetic_engine.geodesy.geometry import cut_antimeridian
+
+        return cut_antimeridian
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AmbiguousOperationError",
     "AppliedOperation",
@@ -118,6 +133,7 @@ __all__ = [
     "UnsupportedCRSError",
     "available_operations",
     "combined",
+    "cut_antimeridian",
     "projection_factors",
     "transform",
 ]

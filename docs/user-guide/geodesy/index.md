@@ -22,7 +22,8 @@ refuses to do that. See {doc}`/background/guarantees`.
 | Inspect a CRS's axes, units, dimension, dynamism | {class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` |
 | Read coordinates and provenance from a result | {class}`~geodetic_engine.geodesy.TransformationResult` |
 | Transform geometries as WKT, WKB, EWKB, GeoJSON or Esri JSON | {meth}`Transformation.transform_geometry <geodetic_engine.geodesy.Transformation.transform_geometry>` |
-| Read, write or round geometries without a CRS change | {mod}`geodetic_engine.geodesy.geometry` |
+| Read, write, round or batch-transform geometries without a CRS change | {mod}`geodetic_engine.geodesy.geometry` |
+| Cut geographic geometries at the antimeridian and orient rings for RFC 7946 | {func}`~geodetic_engine.geodesy.cut_antimeridian` |
 | Compose or collapse Helmert transformations | {mod}`geodetic_engine.geodesy.utils` |
 | Get the grid convergence and scale factor at points | {func}`~geodetic_engine.geodesy.projection_factors` |
 | Turn azimuths between true and grid north | {class}`~geodetic_engine.geodesy.ProjectionFactors` |

@@ -22,7 +22,11 @@ from geodetic_engine.geodesy import (
     TransformationFailedError,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
-from geodetic_engine.geodesy.geometry import GeometryResult, GeometryResults
+from geodetic_engine.geodesy.geometry import (
+    GeometryResult,
+    GeometryResults,
+    read_esri_batch,
+)
 
 POLYGON = (
     "POLYGON ((2 60, 3 60, 3 61, 2 61, 2 60), (2.2 60.2, 2.2 60.4, 2.4 60.4, 2.2 60.2))"
@@ -36,6 +40,105 @@ def ed50_to_utm() -> Transformation:
 
 def _flat(geometry: Any, include_z: bool = False) -> np.ndarray:
     return shapely.get_coordinates(geometry, include_z=include_z)
+
+
+def test_adaptive_midpoint_accuracy_and_batch_boundaries() -> None:
+    transform = Transformation(3413, 4326)
+    edge = [[-80000, -100000, 0], [80000, -100000, 160]]
+    line = shapely.LineString(edge)
+    assert len(transform.transform_geometry(line).geometry.coords) == 2
+    dense = transform.transform_geometry(line, max_error=0.01).geometry
+    rows = _flat(dense, True)
+    assert rows[len(rows) // 2] == pytest.approx([-45, 89.076891, 80])
+    # Interpolated heights give the exact source parameters of every edge.
+    heights = (rows[1:, 2] + rows[:-1, 2]) / 2
+    x, y = transform.transform_arrays((heights - 80) * 1000, -100000).columns
+    chords = (rows[1:, :2] + rows[:-1, :2]) / 2
+    assert np.max(np.linalg.norm(np.column_stack((x, y)) - chords, axis=1)) <= 0.01
+    straight = [[0, -100000, 1], [0, -99999, 2]]
+    batch = read_esri_batch([None, {"paths": [edge, straight], "hasZ": True}], crs=3413)
+    result = batch.transform(transform, max_error=0.01, max_vertices=len(rows) + 2)
+    parts = result.to_shapely()[1].geoms
+    assert shapely.equals_identical(parts[0], dense)
+    assert len(parts[1].coords) == 2
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(transform, max_error=0.01, max_vertices=len(rows) + 1)
+
+
+def test_adaptive_polygon_offsets_and_shared_budget() -> None:
+    transform = Transformation(4326, 3857)
+    raw = {
+        "rings": [
+            [[0, 60], [0, 70], [10, 70], [10, 60], [0, 60]],
+            [[2, 62], [8, 62], [8, 68], [2, 68], [2, 62]],
+        ]
+    }
+    batch = read_esri_batch([raw], crs=4326).transform(transform, max_error=1000)
+    polygon = batch.to_shapely()[0]
+    assert polygon.is_valid and len(polygon.interiors) == 1
+    assert len(polygon.interiors[0].coords) > 5
+    values = ["POINT (0 0)", None, raw]
+    result = transform.transform_geometries(
+        values, max_error=1000, max_vertices=batch.vertex_count + 1
+    )
+    assert shapely.equals_identical(result.geometries[2], polygon)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries(
+            values, max_error=1000, max_vertices=batch.vertex_count
+        )
+
+
+def test_adaptive_limits_are_explicit_and_shared() -> None:
+    transform = Transformation(3413, 4326)
+    edge = "LINESTRING (-80000 -100000, 80000 -100000)"
+    fixed = transform.transform_geometry(edge, densify=80000).geometry
+    combined = transform.transform_geometry(
+        edge, densify=80000, max_error=0.01
+    ).geometry
+    assert shapely.equals_identical(
+        combined, transform.transform_geometry(edge, max_error=0.01).geometry
+    )
+    assert len(fixed.coords) < len(combined.coords)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(
+            edge, densify=80000, max_error=0.01, max_vertices=len(combined.coords) - 1
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, max_error=0.01, max_vertices=2)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        transform.transform_geometry(edge, max_error=0.01, max_refinements=1)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries(
+            [edge, "POINT (0 -100000)"], densify=80000, max_vertices=3
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, densify=1e-6, max_vertices=100)
+    for options in (
+        {"max_error": float("nan")},
+        {"max_error": 0},
+        {"max_vertices": 0},
+        {"max_refinements": -1},
+    ):
+        with pytest.raises(ValueError, match=next(iter(options))):
+            transform.transform_geometry(edge, **options)
+
+
+def test_adaptive_longitude_wrap_and_projected_units() -> None:
+    transform = Transformation(3413, 4326)
+    edge = "LINESTRING (-100001 99999, -99999 100001)"
+    result = transform.transform_geometry(
+        edge, max_error=0.001, max_vertices=2, antimeridian="unwrap"
+    )
+    assert len(result.geometry.coords) == 2
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, max_error=0.001, max_vertices=2)
+    mercator = Transformation(4326, 3857)
+    line = "LINESTRING (0 60, 0 70)"
+    # The projected midpoint is 125855.26 metres south of the chord midpoint.
+    coarse = mercator.transform_geometry(line, max_error=125856)
+    fine = mercator.transform_geometry(line, max_error=125855)
+    assert len(coarse.geometry.coords) == 2
+    assert len(fine.geometry.coords) == 3
 
 
 @pytest.mark.parametrize(
@@ -242,20 +345,39 @@ def test_a_target_without_an_integer_code_writes_no_srid() -> None:
         result.ewkt()
 
 
+@pytest.mark.parametrize("max_error", [None, 1000])
 def test_a_failing_position_names_its_geometry_part_and_vertex(
     ed50_to_utm: Transformation,
+    max_error: float | None,
 ) -> None:
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 1, part 1, vertex 1 "
     ):
         ed50_to_utm.transform_geometries(
-            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"]
+            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"],
+            max_error=max_error,
         )
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 0, ring 1, vertex 2 "
     ):
         ed50_to_utm.transform_geometry(
-            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))"
+            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))",
+            max_error=max_error,
+        )
+
+
+@pytest.mark.parametrize("end", [106, 132])
+def test_adaptive_midpoint_failure_names_source_segment(end: int) -> None:
+    utm = Transformation(4326, 32631)
+    with pytest.raises(
+        TransformationFailedError, match="geometry 1, part 2, vertex 0, midpoint"
+    ):
+        utm.transform_geometries(
+            [
+                None,
+                f"GEOMETRYCOLLECTION (POINT (3 60), LINESTRING Z (3 60 0, 4 60 0), LINESTRING (80 0, {end} 0))",
+            ],
+            max_error=1000,
         )
 
 

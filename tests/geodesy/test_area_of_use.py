@@ -356,6 +356,37 @@ def test_within_area_of_use_for_projected_grad_geocentric_and_vertical_targets()
     assert pdc.transform_arrays([-16700000.0], [-1950000.0]).within_area_of_use is False
 
 
+def test_esri_batch_bounds_feeds_extent_operation_selection() -> None:
+    """Selected-feature EsriBatch.bounds filters operations without full layer extent."""
+    from geodetic_engine.geodesy.geometry import read_esri_batch
+
+    # Full extent spans far south of Europe -> no covering non-ballpark op.
+    assert (
+        available_operations(
+            "EPSG:23031",
+            "EPSG:4326",
+            allow_ballpark=False,
+            extent=(450000.0, -4000000.0, 460000.0, 7410000.0),
+        )
+        == ()
+    )
+
+    # Selected North Sea subset -> batch.bounds selects EPSG:1613 and transforms.
+    subset = read_esri_batch(
+        [{"paths": [[[450000.0, 6500000.0], [460000.0, 6510000.0]]]}],
+        crs="EPSG:23031",
+    )
+    assert subset.bounds == (450000.0, 6500000.0, 460000.0, 6510000.0)
+    ops = available_operations(
+        "EPSG:23031", "EPSG:4326", allow_ballpark=False, extent=subset.bounds
+    )
+    assert "EPSG:1613" in _codes(ops)
+    moved = subset.transform(
+        Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    )
+    assert moved.within_area_of_use is True
+
+
 def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> None:
     import pyproj
 
