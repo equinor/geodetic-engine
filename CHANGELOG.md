@@ -88,6 +88,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Choose the smaller spherical cap for pole-winding rings and interpret legacy
+  Esri JSON WKID 102113 as Web Mercator while retaining it on export (#73).
 - Follow datum-shifted projection seams, sample geodesics before clipping and
   report failures against the original polygon. Preserve straight geographic
   edges during adaptive refinement. Esri holes must be fully enclosed even in

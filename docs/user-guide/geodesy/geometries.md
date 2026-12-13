@@ -213,7 +213,9 @@ geographic target CRS, such a part is cut at the antimeridian into parts of a
 multipart geometry, as RFC 7946 (3.1.9) and `ogr2ogr -wrapdateline` do, and
 every encoding is written from the cut geometry: WKT, WKB, EWKB, GeoJSON and
 Esri JSON alike. A ring round a pole, as a polar projection draws one, is
-closed along the antimeridian through the pole. Splitting follows the target
+closed along the antimeridian through the pole enclosing the smaller spherical
+cap (north for a tie). This uses the area swept by straight longitude/latitude
+edges, so extra samples on an edge do not change the choice. Splitting follows the target
 longitude axis even for latitude-first, west-positive coordinates. Before
 projection across a discontinuous seam, unwrapped polygons inside nested
 geometry collections are split just like standalone polygons. The seam is
@@ -255,6 +257,11 @@ cut_antimeridian(crossing).wkt
 ```
 
 ## Esri JSON rings and ragged batches
+
+Esri JSON `wkid: 102113` is read as Web Mercator (EPSG:3857). Writing the
+returned CRS back to Esri JSON preserves `wkid: 102113` and adds
+`latestWkid: 3857`. This alias does not override explicit WKT or change
+the registry definition of `ESRI:102113` used outside Esri JSON.
 
 Esri JSON geometries are built directly from NumPy `float64` arrays and pair
 polygon holes with `shapely.STRtree`. For geographic CRSs, rings unwrap across

@@ -89,6 +89,13 @@ def test_a_segment_that_goes_the_long_way_round_is_kept() -> None:
     assert band.geometry.area == pytest.approx(360 * 160)
 
 
+def test_equal_spherical_caps_choose_north_regardless_of_winding() -> None:
+    path = [(-135, 30), (-45, -30), (45, -30), (135, 30)]
+    for ring in (path, path[::-1]):
+        cap = cut_antimeridian(shapely.Polygon(ring))
+        assert cap.bounds == pytest.approx((-180, -30, 180, 90))
+
+
 def test_a_ring_round_the_north_pole_is_closed_through_it() -> None:
     cap = Transformation("EPSG:3413", "OGC:CRS84").transform_geometry(
         ROUND_THE_POLE, densify=20000

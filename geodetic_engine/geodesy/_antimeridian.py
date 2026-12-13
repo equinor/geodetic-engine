@@ -415,23 +415,30 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
 
 
 def polar_pole_latitude(unwrapped: FloatArray, pole: float) -> float:
-    """Pole ``±pole`` chosen by the arc-length-weighted mean latitude.
+    """Close through the pole enclosing less spherical area, north for a tie.
 
-    Computes ``∫ y ds / ∫ ds`` along the closed unwrapped ring using Euclidean
-    edge lengths ``ds = hypot(Δx, Δy)``. Because every weight ``ds >= 0``,
-    the result is invariant to cyclic vertex rotations, repeated closing
-    vertices, and collinear edge densification, and always lies within the
-    ring's latitude range even on multi-turn backtracking spirals.
+    The integral of sin(latitude) d(longitude) along a straight lon/lat
+    edge is its longitude step times the mean sine over the edge. Closing
+    at either pole contributes opposite full turns. Normalize by winding
+    so reversal and the longitude unit do not affect the comparison.
     """
-    xs = unwrapped[:, 0]
-    ys = unwrapped[:, 1]
-    ds = np.hypot(np.diff(xs), np.diff(ys))
-    total = float(np.sum(ds))
-    if total == 0.0:
-        open_ys = ys[:-1] if len(ys) > 1 else ys
-        return pole if float(open_ys.mean()) >= 0.0 else -pole
-    avg_y = float(np.sum(0.5 * (ys[:-1] + ys[1:]) * ds)) / total
-    return pole if avg_y >= 0.0 else -pole
+    # A single-hemisphere ring needs no trigonometry. For backtracking
+    # spirals this also avoids counting overlapping turns as extra area.
+    latitude = unwrapped[:, 1]
+    if latitude.min() >= 0:
+        return pole
+    if latitude.max() < 0:
+        return -pole
+
+    lon = unwrapped[:, 0]
+    winding = lon[-1] - lon[0]
+    lat = np.clip(latitude, -pole, pole) * (math.pi / (2 * pole))
+    mean_sine = np.sin(0.5 * (lat[:-1] + lat[1:]))
+    mean_sine *= np.sinc(np.diff(lat) / (2 * math.pi))
+    integral = float(np.sum(np.diff(lon) * mean_sine))
+    if abs(integral) <= 8 * np.finfo(float).eps * abs(winding):
+        return pole
+    return pole if (integral > 0) == (winding > 0) else -pole
 
 
 def _polar_is_ccw(unwrapped: FloatArray, pole: float) -> bool:

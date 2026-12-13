@@ -96,6 +96,18 @@ _BOOL_TYPES: Final = frozenset({bool, np.bool_})
 _MAX_WRAP_SHIFTS: Final = 8
 
 
+class _LegacyWebMercator(CoordinateReferenceSystem):
+    """Keep the Esri wire identifier separate from the operational CRS."""
+
+    __slots__ = ("vertical_wkid",)
+
+    def __init__(
+        self, resolved: CoordinateReferenceSystem, vertical: int | None
+    ) -> None:
+        super().__init__(resolved.crs, resolved.definition)
+        self.vertical_wkid = vertical
+
+
 def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
     """The CRS an Esri ``spatialReference`` names, by WKT or by WKID."""
     if value is None:
@@ -110,6 +122,8 @@ def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
     vertical = value.get("latestVcsWkid", value.get("vcsWkid"))
     if not has_wkt:
         _require_wkid_int(wkid)
+        if wkid == 3857 and value.get("wkid") == 102113:
+            wkid = 102113
     if vertical is not None:
         _require_wkid_int(vertical)
     return _cached_spatial_reference(
@@ -138,10 +152,13 @@ def _cached_spatial_reference(
         horizontal = CoordinateReferenceSystem.from_user_input(wkt)
     else:
         assert wkid is not None
-        horizontal = _wkid(wkid)
-    if vertical is None:
-        return horizontal
-    return compound(horizontal, _wkid(vertical))
+        # ArcGIS uses 102113 for Web Mercator metres. The retired registry
+        # definition instead declares a sphere with a different datum.
+        horizontal = _wkid(3857 if wkid == 102113 else wkid)
+    resolved = horizontal if vertical is None else compound(horizontal, _wkid(vertical))
+    if wkid == 102113:
+        return _LegacyWebMercator(resolved, vertical)
+    return resolved
 
 
 def _wkid(wkid: int) -> CoordinateReferenceSystem:
@@ -160,6 +177,11 @@ def _wkid(wkid: int) -> CoordinateReferenceSystem:
 
 def esri_reference(crs: CoordinateReferenceSystem) -> dict[str, Any]:
     """An Esri ``spatialReference`` for ``crs``: its WKID, else its WKT."""
+    if isinstance(crs, _LegacyWebMercator):
+        reference = {"wkid": 102113, "latestWkid": 3857}
+        if crs.vertical_wkid is not None:
+            reference["vcsWkid"] = crs.vertical_wkid
+        return reference
     code = integer_code(crs)
     if code is not None and code[0] in ("EPSG", "ESRI"):
         return {"wkid": code[1]}

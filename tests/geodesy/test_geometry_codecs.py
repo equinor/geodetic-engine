@@ -14,6 +14,7 @@ from hypothesis import strategies as st
 from pyproj.transformer import TransformerGroup
 
 from geodetic_engine.geodesy import (
+    AmbiguousOperationError,
     CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
     GeometryError,
@@ -226,6 +227,61 @@ def test_geo_interface_objects_are_read() -> None:
     assert read_geometry(Located())[0].wkt == "POINT (1 2)"
     with pytest.raises(TypeError, match="__geo_interface__"):
         read_geometry(42)
+
+
+@pytest.mark.parametrize(
+    "reference", [{"wkid": 102113}, {"wkid": 102113, "latestWkid": 3857}]
+)
+def test_legacy_web_mercator_is_an_esri_json_alias(reference: dict[str, int]) -> None:
+    raw = {
+        "x": 1113194.9079327357,
+        "y": 8399737.889818357,
+        "spatialReference": reference,
+    }
+    point, crs = read_geometry(raw)
+    assert crs.authority_code == "EPSG:3857"
+    transform = Transformation(crs, 4326)
+    assert transform.transform_geometry(raw).geometry.coords[0] == pytest.approx(
+        (10, 60)
+    )
+    batch = read_esri_batch([raw, dict(raw, spatialReference={"wkid": 3857})])
+    moved = batch.transform(transform)
+    np.testing.assert_allclose(moved.coordinates, [[10, 60], [10, 60]])
+    assert moved.provenance is not None
+    for source in (crs, batch.crs, moved.provenance.source_crs):
+        assert write_geometry(point, "esrijson", crs=source)["spatialReference"] == {
+            "wkid": 102113,
+            "latestWkid": 3857,
+        }
+    assert write_geometry(point, "esrijson", crs=3857)["spatialReference"] == {
+        "wkid": 3857
+    }
+
+
+def test_legacy_alias_keeps_vertical_crs_and_respects_wkt() -> None:
+    raw = {
+        "x": 0,
+        "y": 0,
+        "z": 12,
+        "spatialReference": {"wkid": 102113, "vcsWkid": 3855},
+    }
+    point, crs = read_geometry(raw)
+    assert write_geometry(point, "esrijson", crs=crs)["spatialReference"] == {
+        "wkid": 102113,
+        "latestWkid": 3857,
+        "vcsWkid": 3855,
+    }
+    explicit = CoordinateReferenceSystem.from_user_input(23031)
+    _, stated = read_geometry(
+        {
+            "x": 0,
+            "y": 0,
+            "spatialReference": {"wkid": 102113, "wkt2": explicit.crs.to_wkt()},
+        }
+    )
+    assert stated == explicit
+    with pytest.raises(AmbiguousOperationError):
+        Transformation("ESRI:102113", 4326)
 
 
 def test_esri_json_geometries_are_read() -> None:
@@ -561,6 +617,36 @@ def test_esri_10k_outer_hole_rings_indexed_under_one_second() -> None:
     assert geom.geom_type == "MultiPolygon"
     assert len(geom.geoms) == 10_000
     assert all(len(p.interiors) == 1 for p in geom.geoms)
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+@pytest.mark.parametrize("crs,scale", [(4326, 1.0), (4807, 100 / 90)])
+def test_smaller_spherical_cap_with_narrow_excursion(
+    sign: int, crs: int, scale: float
+) -> None:
+    # The long meridional edges contribute no area, but dominate perimeter.
+    ring = np.array(
+        [(0, 10), (0, -85), (1, -85), (1, 10), (120, 10), (-120, 10)], dtype=float
+    )
+    ring *= [scale, sign * scale]
+    if sign == 1:
+        ring = ring[::-1]
+    expected = (
+        np.array([-180, -85, 180, 90] if sign == 1 else [-180, -90, 180, 85]) * scale
+    )
+    for rotation in (0, 2):
+        rotated = np.roll(ring, rotation, axis=0)
+        raw = {"rings": [np.vstack((rotated, rotated[0])).tolist()]}
+        polygon, _ = read_geometry(raw, crs=crs)
+        batch = read_esri_batch([raw], crs=crs)
+        assert polygon.bounds == pytest.approx(expected)
+        assert batch.bounds == pytest.approx(expected)
+        assert batch.to_shapely()[0].equals(polygon)
+        if crs == 4326:
+            for path in (rotated, rotated[::-1]):
+                assert cut_antimeridian(shapely.Polygon(path)).bounds == pytest.approx(
+                    expected
+                )
 
 
 def test_esri_geographic_polar_annulus_and_antimeridian_holes() -> None:
