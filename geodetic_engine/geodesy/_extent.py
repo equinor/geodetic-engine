@@ -362,11 +362,17 @@ def _geographic_extent_predicate(
     e_raw = e_deg if pm_deg == 0.0 else e_deg + pm_deg
     w_greenwich = _wrap_scalar_180(w_raw)
     e_greenwich = _wrap_scalar_180(e_raw)
-    normalized_lon = (
-        not unit_lon or pm_deg != 0.0 or w_raw != w_greenwich or e_raw != e_greenwich
-    )
+    converted_lon = not unit_lon or pm_deg != 0.0
+    normalized_lon = converted_lon or w_raw != w_greenwich or e_raw != e_greenwich
 
     def _covers(area: AreaOfUse) -> bool:
+        # Wrapping one end must not expand the opposite, canonical boundary.
+        # Check it before the circular span arithmetic introduces roundoff.
+        if normalized_lon and not converted_lon and area.west <= area.east:
+            if w_raw == w_greenwich and not area.contains(w_raw, area.south):
+                return False
+            if e_raw == e_greenwich and not area.contains(e_raw, area.south):
+                return False
         area = _comparison_area(
             area, normalized_lon=normalized_lon, normalized_lat=not unit_lat
         )

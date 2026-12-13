@@ -93,7 +93,7 @@ All notable changes to this project are documented here. The format follows
 - Keep transformed Esri paths continuous across the dateline, require closed
   XY rings in directly constructed batches, and reject invalid XYZ heights
   during refinement. Wrapping one longitude no longer relaxes area checks for
-  neighbouring canonical coordinates (#73).
+  neighbouring canonical coordinates or the other end of an extent (#73).
 - Validate Esri batch dimensions, ragged offsets and short closed rings.
   Keep converted area boundaries inclusive, respect longitude axis order,
   and check original positions before geodesic unwrapping. Preserve untouched

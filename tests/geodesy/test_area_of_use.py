@@ -693,6 +693,16 @@ def test_wrapped_neighbour_does_not_relax_canonical_longitudes(reverse: bool) ->
             assert transform.within_area_of_use(rows) is (x == boundary)
 
 
+def test_wrapping_one_extent_endpoint_keeps_the_other_exact() -> None:
+    transform = Transformation(4230, 32631, operation="EPSG:1612")
+    area = transform.area_of_use
+    assert area is not None
+    for west in (-3.0, 357.0):
+        assert transform.within_area_of_use(extent=(west, 70, area.east, 71))
+        east = math.nextafter(area.east, math.inf)
+        assert not transform.within_area_of_use(extent=(west, 70, east, 71))
+
+
 def test_raw_area_does_not_allow_roundoff() -> None:
     area = AreaOfUse(1.37, 62.01, 10.81, 65.33, "Test")
     below = math.nextafter(area.south, -math.inf)
