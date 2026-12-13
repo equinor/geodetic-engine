@@ -1587,6 +1587,15 @@ def to_esri(
     return out
 
 
+def _require_json_coordinates(rows: FloatArray) -> None:
+    # Shapely fills missing ordinates in mixed-dimensional parts with NaN.
+    if not np.isfinite(rows).all():
+        raise GeometryError(
+            "Esri JSON requires finite coordinates and the same Z/M dimensions "
+            "on every position"
+        )
+
+
 def _multilinestring_paths(
     geometry: shapely.MultiLineString,
     has_z: bool,
@@ -1601,6 +1610,7 @@ def _multilinestring_paths(
         if not parts:
             return []
         _, coords, offsets = shapely.to_ragged_array(parts, include_z=has_z)
+        _require_json_coordinates(coords)
         if perm is not None:
             coords = np.ascontiguousarray(coords[:, perm])
         line_offsets = offsets[0]
@@ -1741,6 +1751,7 @@ def _polygon_rings_out(
     sign = -1.0 if invert_winding else 1.0
     if not has_m:
         _, coords, offsets = shapely.to_ragged_array(polygons, include_z=has_z)
+        _require_json_coordinates(coords)
         ring_offsets, poly_offsets = offsets[0], offsets[1]
         ring_count = len(ring_offsets) - 1
         xy = np.ascontiguousarray(coords[:, [1, 0]] if swap_lonlat else coords[:, :2])
@@ -1792,6 +1803,8 @@ def _polygon_rings_out(
             shapely.get_coordinates(ring, include_z=has_z, include_m=True)
             for ring in (polygon.exterior, *polygon.interiors)
         ]
+        for rows in poly_coords:
+            _require_json_coordinates(rows)
         ring_xys = [
             np.ascontiguousarray(c[:, [1, 0]] if swap_lonlat else c[:, :2])
             for c in poly_coords
@@ -1826,6 +1839,7 @@ def _positions(
     perm: list[int] | None = None,
 ) -> list[list[float]]:
     coordinates = shapely.get_coordinates(geometry, include_z=has_z, include_m=has_m)
+    _require_json_coordinates(coordinates)
     if perm is not None:
         coordinates = np.ascontiguousarray(coordinates[:, perm])
     return cast("list[list[float]]", coordinates.tolist())

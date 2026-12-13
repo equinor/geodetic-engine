@@ -111,6 +111,8 @@ with a vertical transformation, and carried through unchanged otherwise. M
 values are carried through unchanged and written to every encoding but
 GeoJSON, which has no place for them. None and empty geometries come back as
 they are. Curved geometries (`CIRCULARSTRING` and the like) are refused.
+Esri JSON requires finite ordinates and uniform Z/M dimensions. Write
+mixed-dimensional parts separately rather than padding them with `NaN`.
 
 ## Rounding
 

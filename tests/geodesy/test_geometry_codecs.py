@@ -1294,6 +1294,22 @@ def test_esri_point_missing_y_and_mixed_bool_coords_rejected() -> None:
             read_esri_batch([bad_coords])
 
 
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        shapely.MultiPoint([(1, 2), (3, 4, 5)]),
+        shapely.MultiLineString([[(1, 2), (2, 3)], [(4, 5, 6), (7, 8, 9)]]),
+        shapely.from_wkt("POLYGON M ((0 0 1, 0 1 NaN, 1 0 3, 0 0 1))"),
+        shapely.from_wkt("POLYGON Z ((0 0 1, 0 1 NaN, 1 0 3, 0 0 1))"),
+    ],
+)
+def test_esri_output_cannot_encode_nonfinite_ordinates(
+    geometry: shapely.Geometry,
+) -> None:
+    with pytest.raises(GeometryError, match="finite coordinates"):
+        write_geometry(geometry, "esrijson")
+
+
 def test_esri_measured_multilinestring_drops_empty_parts() -> None:
     """Measured MultiLineString skips empty parts so Esri JSON round-trips strictly."""
     mlm = shapely.from_wkt("MULTILINESTRING M ((0 0 1, 1 1 2), EMPTY, (2 2 3, 3 3 4))")
