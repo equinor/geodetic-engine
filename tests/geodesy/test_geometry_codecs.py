@@ -2419,6 +2419,61 @@ def test_datum_seam_intersects_original_sloped_edge() -> None:
         assert seam[:, 1].min() == pytest.approx(northing, abs=0.001)
 
 
+@pytest.mark.parametrize(
+    "target,seam",
+    [
+        (3832, -30),
+        ("+proj=merc +lon_0=90 +datum=WGS84 +type=crs", -90),
+        ("+proj=merc +lon_0=-90 +datum=WGS84 +type=crs", 90),
+    ],
+)
+@pytest.mark.parametrize("side", [-1, 1])
+def test_exact_seam_endpoints_stay_on_their_side(
+    target: int | str, seam: int, side: int
+) -> None:
+    transform = Transformation(4326, target)
+    other = seam + side * 5
+    west, east = sorted((seam, other))
+    path = [[other, 10], [seam, 10]]
+    ring = [[west, 10], [west, 11], [east, 11], [east, 10], [west, 10]]
+    width = np.deg2rad(5) * 6378137
+    height = np.diff(transform.transform_arrays([[other, 10], [other, 11]]).columns[1])[
+        0
+    ]
+    for raw in ({"paths": [path]}, {"paths": [path[::-1]]}, {"rings": [ring]}):
+        batch = read_esri_batch([raw], crs=4326)
+        for result in (
+            transform.transform_geometry(raw).geometry,
+            batch.transform(transform).to_shapely()[0],
+        ):
+            assert result.geom_type == ("Polygon" if "rings" in raw else "LineString")
+            assert result.bounds[2] - result.bounds[0] == pytest.approx(
+                width, abs=0.001
+            )
+            assert result.bounds[0] * side < 0
+            if "rings" in raw:
+                assert result.area == pytest.approx(width * height, rel=1e-9)
+
+
+def test_shifted_seam_endpoints_keep_measures_in_mixed_batch() -> None:
+    transform = Transformation(4326, 3832)
+    paths = [
+        [[-35, 10, 1], [-30, 10, 2]],
+        [[-35, 10, 3], [-25, 10, 5]],
+        [[-30, 10, 6], [-25, 10, 7]],
+    ]
+    raw = {"hasM": True, "paths": paths}
+    result = read_esri_batch([raw], crs=4326).transform(transform)
+    assert result.offsets[0].tolist() == [0, 2, 4, 6, 8]
+    np.testing.assert_array_equal(result.coordinates[:, 2], [1, 2, 3, 4, 4, 5, 6, 7])
+    assert shapely.equals_identical(
+        result.to_shapely()[0], transform.transform_geometry(raw).geometry
+    )
+    assert result.to_shapely()[0].length == pytest.approx(
+        np.deg2rad(20) * 6378137, abs=0.001
+    )
+
+
 def test_nonzero_projection_meridian_keeps_both_sides_of_seam() -> None:
     transform = Transformation(4326, "+proj=merc +lon_0=10 +datum=WGS84 +type=crs")
     raw = {"rings": [[[185, 10], [185, 20], [195, 20], [195, 10], [185, 10]]]}

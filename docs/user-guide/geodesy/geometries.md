@@ -225,9 +225,10 @@ projection across a discontinuous seam, `antimeridian="split"` cuts unwrapped
 lines and polygons, including those inside nested geometry collections.
 Scalar and batch transformations use the same path cutter, so a continuous
 path from a geographic batch can be projected directly as a Shapely line.
-The seam is
-located relative to the source prime meridian and the projection's central
-meridian. When a datum shift moves the seam, its source longitude is solved
+The seam depends on the source prime meridian and the projection's central
+meridian. A line or polygon that only touches the seam stays intact, with
+its endpoints on the same side of the map as the rest of the part.
+When a datum shift moves the seam, its source longitude is solved
 at the vertices' latitudes and heights using the selected operation. Geodesic
 lines and rings are sampled before clipping, so the cut follows the sampled arc rather
 than the original chord. Source coordinates are range-checked before clipping.

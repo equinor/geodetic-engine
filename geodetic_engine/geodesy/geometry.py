@@ -81,10 +81,12 @@ from geodetic_engine.geodesy._esri import (
     EsriRings,
     _datum_seam,
     _geographic_axis_info,
+    _inner_half,
     _offsets,
     _polyline_geometry,
     _projection_center,
     _projection_seam,
+    _seam_adjustment,
     _sheet_offsets,
     _source_vertex,
     _split_unwrapped_path,
@@ -988,6 +990,7 @@ def _split_projection_seam(
     bounds = shapely.bounds(geometries[indices])
     center = _projection_center(transformation, half)
     datum = _datum_seam(transformation, info, epoch, center)
+    limit = _inner_half(half) if center or datum is not None else half
     if datum is not None and datum.displacement is not None:
         latitude = np.maximum(np.abs(bounds[:, 1 - col]), np.abs(bounds[:, 3 - col]))
         candidates = datum.candidates(
@@ -1006,7 +1009,7 @@ def _split_projection_seam(
         outside = indices
     else:
         outside = indices[
-            (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
+            (bounds[:, col] < center - limit) | (bounds[:, col + 2] > center + limit)
         ]
     if not len(outside):
         return
@@ -1042,33 +1045,36 @@ def _split_projection_seam(
         if geom.is_empty:
             return geom
         low, high = limits[col], limits[col + 2]
+        relative = None
         if datum is not None:
             vertices = shapely.get_coordinates(
                 geom, include_z=bool(shapely.has_z(geom))
             )
             relative = vertices[:, col] - datum.offsets(vertices)
             low, high = relative.min(), relative.max()
-        if not (low < center - half or high > center + half):
+        if not (low < center - limit or high > center + limit):
             return geom
-        offset = _sheet_offsets(
-            np.array([low - center]), np.array([high - center]), half
-        )[0]
-        if offset == 0:
-            return geom
+        offsets, touches = _sheet_offsets(
+            np.array([low - center]), np.array([high - center]), half, limit
+        )
+        offset = offsets[0]
         has_z = bool(shapely.has_z(geom))
-        if np.isfinite(offset):
-            has_m = bool(shapely.has_m(geom))
-            rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
-            rows[:, col] -= offset
-            return cast(
-                "shapely.Geometry", _replace(_objects([geom]), rows, has_z, has_m)[0]
-            )
-        if not checked:
+        if not checked and (touches[0] or np.isnan(offset)):
             vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
             seam = _projection_seam(transformation, vertex, info, epoch, center, datum)
             if seam is not None and datum is not None:
                 budget.follow_seam = datum.follow
             checked = True
+        if np.isfinite(offset):
+            has_m = bool(shapely.has_m(geom))
+            rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
+            if touches[0] and seam is not None and seam < half:
+                lon = rows[:, col] if relative is None else relative
+                rows[:, col] += _seam_adjustment(lon - center - offset, seam)
+            rows[:, col] -= offset
+            return cast(
+                "shapely.Geometry", _replace(_objects([geom]), rows, has_z, has_m)[0]
+            )
         if seam is None:
             return geom
         if isinstance(geom, shapely.Polygon):

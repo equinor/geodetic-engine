@@ -1956,13 +1956,25 @@ def _source_vertex(
     return int(np.argmin(distance)), True
 
 
-def _sheet_offsets(low: FloatArray, high: FloatArray, half: float) -> FloatArray:
-    """Longitude offsets to subtract per part, or NaN for a seam crossing."""
+def _inner_half(half: float) -> float:
+    """Stay just inside PROJ's wrap tolerance at a shifted projection seam."""
+    return half * (1 - 1e-12)
+
+
+def _sheet_offsets(
+    low: FloatArray, high: FloatArray, half: float, limit: float
+) -> tuple[FloatArray, NDArray[np.bool_]]:
+    """Return sheet shifts (NaN for crossings) and parts touching a seam."""
     full = 2 * half
     offsets = np.rint((low + high) / (2 * full)) * full
-    return np.where(
-        (low - offsets >= -half) & (high - offsets <= half), offsets, np.nan
-    )
+    reach = np.maximum(offsets - low, high - offsets)
+    touches = (reach > limit) & (reach <= half)
+    return np.where(reach <= half, offsets, np.nan), touches
+
+
+def _seam_adjustment(relative: FloatArray, width: float) -> FloatArray:
+    """Keep endpoints on their part's side without moving interior vertices."""
+    return np.clip(relative, -width, width) - relative
 
 
 def _projection_center(transformation: Transformation, half: float) -> float:
@@ -2111,7 +2123,7 @@ class _DatumSeam:
             return
         ends = np.unique(np.concatenate((edges, edges + 1)))
         relative = rows[ends, self.col] - self.center - self.offsets(rows[ends])
-        width = self.half * (1 - 1e-12)
+        width = _inner_half(self.half)
         side = np.where(
             np.abs(np.abs(relative) - width) < self.half * 1e-13, np.sign(relative), 0
         )
@@ -2240,7 +2252,7 @@ def _projection_seam(
         ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
     if datum is not None:
         center += float(datum.offsets(ends[:1])[0])
-        inner = half * (1 - 1e-12)
+        inner = _inner_half(half)
         ends[:, col] = (center - inner, center + inner)
         columns, failed = failing_rows(transformation, ends, coordinate_epoch)
         if not failed.any() and any(
@@ -2265,7 +2277,7 @@ def _projection_seam(
         # PROJ can normalize both exact endpoints onto the same side before
         # subtracting a nonzero central meridian. Stay just inside its wrap
         # tolerance, and distinguish a map-width jump from local variation.
-        inner = half * (1 - 1e-12)
+        inner = _inner_half(half)
         ends[:, col] = (center - inner, center + inner)
         columns, failed = failing_rows(transformation, ends, coordinate_epoch)
         if not failed.any() and any(
@@ -2674,9 +2686,12 @@ class EsriBatch:
         col, half, _ = info
         center = _projection_center(transformation, half)
         datum = _datum_seam(transformation, info, coordinate_epoch, center)
+        limit = _inner_half(half) if center or datum is not None else half
         lon = self.coordinates[:, col]
         if not len(lon) or (
-            datum is None and lon.min() >= center - half and lon.max() <= center + half
+            datum is None
+            and lon.min() >= center - limit
+            and lon.max() <= center + limit
         ):
             return self
         try:
@@ -2713,32 +2728,40 @@ class EsriBatch:
                 selected = np.repeat(candidates, np.diff(starts))
                 lon = lon.copy()
                 lon[selected] -= datum.offsets(rows[selected])
-        offsets = _sheet_offsets(
+        offsets, touches = _sheet_offsets(
             np.minimum.reduceat(lon, starts[:-1]) - center,
             np.maximum.reduceat(lon, starts[:-1]) - center,
             half,
+            limit,
         )
         affected = np.flatnonzero(np.isnan(offsets))
         offsets[affected] = 0
+        width = None
+        if len(affected) or touches.any():
+            probe = affected[0] if len(affected) else touches.argmax()
+            width = _projection_seam(
+                transformation,
+                self.coordinates[starts[probe], : 3 if self.has_z else 2],
+                info,
+                coordinate_epoch,
+                center,
+                datum,
+            )
+            if width is not None and datum is not None:
+                budget.follow_seam = datum.follow
         source = self
-        if offsets.any():
+        inset = width is not None and width < half and touches.any()
+        if offsets.any() or inset:
             coords = self.coordinates.copy()
-            coords[:, col] -= np.repeat(offsets, np.diff(starts))
+            shifts = np.repeat(offsets, np.diff(starts))
+            coords[:, col] -= shifts
+            if inset and width is not None:
+                mask = np.repeat(touches, np.diff(starts))
+                relative = lon[mask] - center - shifts[mask]
+                coords[mask, col] += _seam_adjustment(relative, width)
             source = replace(self, coordinates=coords)
-        if not len(affected):
+        if not len(affected) or width is None:
             return source
-        width = _projection_seam(
-            transformation,
-            self.coordinates[starts[affected[0]], : 3 if self.has_z else 2],
-            info,
-            coordinate_epoch,
-            center,
-            datum,
-        )
-        if width is None:
-            return source
-        if datum is not None:
-            budget.follow_seam = datum.follow
         if self.kind == "polyline":
             return source._cut_paths(affected, info, center, width, datum, splits)
         return source._cut_parts(
