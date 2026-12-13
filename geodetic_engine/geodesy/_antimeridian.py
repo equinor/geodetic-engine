@@ -266,22 +266,36 @@ def edge_turns(lon: FloatArray, offsets: IndexArray, edges: IndexArray) -> Index
     return shift
 
 
+def _require_unmeasured(geometry: shapely.Geometry, location: str) -> None:
+    import shapely
+
+    if shapely.has_m(geometry):
+        raise GeometryError(
+            f"{location} crosses the antimeridian and has M values, which "
+            "cutting or unwrapping it would lose; give antimeridian=None "
+            "when transforming to keep it intact"
+        )
+
+
 def cut(
     geometry: shapely.Geometry | None,
     lines: Iterator[Line],
     mode: Antimeridian,
     half: float,
     pole: float,
+    *,
+    location: str = "geometry",
 ) -> shapely.Geometry | None:
     """``geometry`` cut at the antimeridian, or unwrapped there.
 
     Args:
-        geometry: In a geographic CRS, longitude first, without M values.
+        geometry: In a geographic CRS, longitude first.
         lines: For each of its lines and rings in order, empty ones left out:
             its positions, x, y and any z, and the turns from :func:`turns`.
         mode: ``"split"`` or ``"unwrap"``.
         half: Half a turn of longitude, in its unit.
         pole: The latitude of the poles, in its unit.
+        location: Original geometry label for a measured part that needs cutting.
     """
     import shapely
     from shapely.geometry.base import BaseMultipartGeometry
@@ -295,6 +309,7 @@ def cut(
         )
         if not turned.any() and not outside:
             return geometry
+        _require_unmeasured(geometry, location)
         if mode == "unwrap":
             return type(geometry)(_unwrapped(rows, turned, half))
         if outside:
@@ -310,11 +325,15 @@ def cut(
         )
         if not outside and not any(turned.any() for _, turned in rings):
             return geometry
+        _require_unmeasured(geometry, location)
         return _cut_polygon(rings, mode, half, pole)
     if isinstance(geometry, BaseMultipartGeometry) and not isinstance(
         geometry, shapely.MultiPoint
     ):
-        parts = [cut(part, lines, mode, half, pole) for part in geometry.geoms]
+        parts = [
+            cut(part, lines, mode, half, pole, location=f"{location}, part {i}")
+            for i, part in enumerate(geometry.geoms)
+        ]
         if isinstance(geometry, shapely.MultiLineString | shapely.MultiPolygon):
             flat = [
                 piece

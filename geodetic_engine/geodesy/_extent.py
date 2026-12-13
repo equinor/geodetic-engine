@@ -42,6 +42,9 @@ if TYPE_CHECKING:
 type FloatArray = NDArray[np.float64]
 
 _EXTENT_SAMPLES: Final = 17
+# Absolute degrees, matching the circular span checks. Unit conversion, prime
+# meridian shifts and wrapping can each move an inclusive endpoint by a few ulps.
+_NORMALIZATION_TOL: Final = 1e-12
 
 
 def wrap_longitudes_180(lons: FloatArray) -> FloatArray:
@@ -112,6 +115,28 @@ def _wrap_scalar_180(lon: float) -> float:
     return 180.0 if wrapped == -180.0 and lon > 0.0 else wrapped
 
 
+def _comparison_area(
+    area: AreaOfUse, *, normalized_lon: bool, normalized_lat: bool
+) -> AreaOfUse:
+    """Allow conversion roundoff only on normalized axes, not in AreaOfUse itself."""
+    if not normalized_lon and not normalized_lat:
+        return area
+    west, south, east, north = area.bounds
+    if normalized_lon:
+        # Expand on the circle: crossing the seam is valid, closing the last
+        # uncovered gap means the entire circle rather than a zero-width arc.
+        span = east - west if west <= east else 360.0 - (west - east)
+        if span >= 360.0 - 2 * _NORMALIZATION_TOL:
+            west, east = -180.0, 180.0
+        else:
+            west = _wrap_scalar_180(west - _NORMALIZATION_TOL)
+            east = _wrap_scalar_180(east + _NORMALIZATION_TOL)
+    if normalized_lat:
+        south -= _NORMALIZATION_TOL
+        north += _NORMALIZATION_TOL
+    return AreaOfUse(west, south, east, north, area.name)
+
+
 def _geog_to_greenwich_degrees(
     geog: CoordinateReferenceSystem,
     col0: FloatArray,
@@ -144,11 +169,12 @@ def _geog_to_greenwich_degrees(
     unit_lat = math.isclose(lat_scale, 1.0, rel_tol=0.0, abs_tol=1e-12)
     out_lon = lons if unit_lon else lons * lon_scale
     out_lat = lats if unit_lat else lats * lat_scale
+    lon_limit = 360.0 if abs(lon_scale) == 1.0 else 360.0 + _NORMALIZATION_TOL
 
     if pm_deg != 0.0:
         shifted = out_lon + pm_deg
         need_wrap = ((shifted < -180.0) | (shifted > 180.0)) & (
-            (out_lon >= -360.0) & (out_lon <= 360.0)
+            (out_lon >= -lon_limit) & (out_lon <= lon_limit)
         )
         out_lon = (
             cast(
@@ -159,7 +185,7 @@ def _geog_to_greenwich_degrees(
         )
     elif len(out_lon):
         need_wrap = ((out_lon < -180.0) | (out_lon > 180.0)) & (
-            (out_lon >= -360.0) & (out_lon <= 360.0)
+            (out_lon >= -lon_limit) & (out_lon <= lon_limit)
         )
         if need_wrap.any():
             out_lon = cast(
@@ -317,7 +343,8 @@ def _geographic_extent_predicate(
         w_deg = lon_min if unit_lon else lon_min * lon_scale
         e_deg = lon_max if unit_lon else lon_max * lon_scale
 
-    if abs(w_deg) > 360.0 or abs(e_deg) > 360.0:
+    lon_limit = 360.0 if unit_lon else 360.0 + _NORMALIZATION_TOL
+    if abs(w_deg) > lon_limit or abs(e_deg) > lon_limit:
         return lambda _area: False
 
     if w_deg <= e_deg:
@@ -335,8 +362,14 @@ def _geographic_extent_predicate(
     e_raw = e_deg if pm_deg == 0.0 else e_deg + pm_deg
     w_greenwich = _wrap_scalar_180(w_raw)
     e_greenwich = _wrap_scalar_180(e_raw)
+    normalized_lon = (
+        not unit_lon or pm_deg != 0.0 or w_raw != w_greenwich or e_raw != e_greenwich
+    )
 
     def _covers(area: AreaOfUse) -> bool:
+        area = _comparison_area(
+            area, normalized_lon=normalized_lon, normalized_lat=not unit_lat
+        )
         if not (area.south <= s_lat and n_lat <= area.north):
             return False
         a_span = (
@@ -718,6 +751,7 @@ def extent_predicate(
         edge_span = np.empty(0, dtype=np.float64)
 
     def _covers_projected(area: AreaOfUse) -> bool:
+        area = _comparison_area(area, normalized_lon=True, normalized_lat=True)
         if len(pole_lats) and not bool(
             np.all((area.south <= pole_lats) & (pole_lats <= area.north))
         ):
@@ -867,4 +901,13 @@ def check_columns_within_area(
     if converted is None:
         return None
     lon, lat = converted
-    return all(area.contains(lon, lat) for area in areas)
+    # The geographic fast path passes canonical columns through unchanged,
+    # including when their order is reversed.
+    normalized_lon = all(lon is not col for col in columns[:2])
+    normalized_lat = all(lat is not col for col in columns[:2])
+    return all(
+        _comparison_area(
+            area, normalized_lon=normalized_lon, normalized_lat=normalized_lat
+        ).contains(lon, lat)
+        for area in areas
+    )

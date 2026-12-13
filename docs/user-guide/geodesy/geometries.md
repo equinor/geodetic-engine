@@ -192,7 +192,8 @@ points, ring closures and inserted vertices (default one million with
 `max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
 edge by default. Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
-measures on points and multipoints, including those in collections. Measured
+measures on points and multipoints, including those in collections. Point
+members are projected in blocks grouped by their Z and M dimensions. Measured
 lines and polygons cannot be densified. If a midpoint fails to transform, the
 error identifies the starting vertex of its original source segment. The
 final geometry reuses projected endpoints and accepted midpoints, including Z.
@@ -238,12 +239,15 @@ No position moves; a cut part gains a vertex on the antimeridian, where the
 straight line between the positions either side crosses it, so densify first
 to keep that vertex on the path. A cut polygon is a multipolygon, which a
 database column typed for polygons refuses: write it unwrapped there. A
-geometry with M values that crosses is refused, as cutting would lose them.
+line or polygon with M values that needs cutting is refused, as cutting would
+lose them. Other measured members of the same collection are preserved.
 
 For geometries already in WGS 84 (for example built from `transform_arrays` or
 produced directly on the sphere), {func}`~geodetic_engine.geodesy.cut_antimeridian`
 runs the same splitting, polar closure and RFC 7946 ring orientation directly,
-without constructing a no-op `Transformation`. A valid polygon inside the
+without constructing a no-op `Transformation`. When passing `crs`, use the
+CRS's value order, including latitude first for a north/west axis pair.
+A valid polygon inside the
 longitude window with a contained hole keeps its planar footprint even if
 the hole spans more than half a turn. Full-world shells are an exception:
 their holes can cross the seam.
@@ -286,7 +290,10 @@ the entire hole, including across longitude sheets, not just an interior point.
 For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
 sequence of Esri JSON geometries directly into one contiguous `float64`
-coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`),
+coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`).
+Direct construction validates coordinate width and every offset level.
+Compatible writable `float64` coordinates are reused; offsets are copied
+and made read-only.
 `batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
 a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
 `available_operations(..., extent=...)` — including circular antimeridian spans
@@ -298,7 +305,10 @@ blocks of at most 16,384 positions. This bounds temporary projection buffers,
 not total memory: the output coordinates and independent provenance columns
 still scale with the vertex count. For projections such as Web Mercator, unwrapped
 polygons crossing the seam are split before projection. Only affected parts
-need Shapely for this step. Splitting rejects measured polygons rather than
+need Shapely for this step. For static Helmert shifts, the engine skips
+iterative seam checks where the maximum displacement cannot reach the seam.
+Unbounded or unfamiliar operations retain the exact checks.
+Splitting rejects measured polygons rather than
 discarding M values. A continuous projection across the seam, such as UTM
 zone 60, keeps the polygon intact. A polygon wholly on an adjacent longitude
 sheet is shifted by one turn without splitting or losing measures. Geographic

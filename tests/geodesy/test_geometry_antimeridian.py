@@ -166,6 +166,35 @@ def test_m_values_cannot_be_cut(utm60: Transformation) -> None:
     assert shapely.has_m(kept.geometry)
 
 
+@pytest.mark.parametrize("mode", ["split", "unwrap"])
+@pytest.mark.parametrize("project", [False, True])
+@pytest.mark.parametrize("kind", ["line", "polygon"])
+def test_only_the_cut_member_must_be_unmeasured(
+    mode: str, project: bool, kind: str, utm60: Transformation
+) -> None:
+    local = shapely.from_wkt(
+        "LINESTRING M (1 1 7, 2 2 8)"
+        if kind == "line"
+        else "POLYGON M ((1 1 7, 1 2 8, 2 1 9, 1 1 7))"
+    )
+    crossing = shapely.from_wkt(LINE if project else "LINESTRING (175 10, -175 10)")
+    collection = shapely.GeometryCollection(
+        [shapely.GeometryCollection([local]), crossing]
+    )
+    if project:
+        result = utm60.transform_geometry(collection, antimeridian=mode).geometry
+        expected = utm60.transform_geometry(local).geometry
+    else:
+        result = cut_antimeridian(collection, mode=mode, orient=None)
+        expected = local
+    assert shapely.equals_identical(result.geoms[0].geoms[0], expected)
+    assert result.geoms[1].geom_type == (
+        "MultiLineString" if mode == "split" else "LineString"
+    )
+    if mode == "unwrap":
+        assert result.geoms[1].coords[-1][0] > 180
+
+
 def test_a_projected_target_is_never_cut() -> None:
     to_utm = Transformation("OGC:CRS84", "EPSG:32660")
     cut = to_utm.transform_geometry(
@@ -788,9 +817,17 @@ def test_cut_antimeridian_planar_360_triangle_nw_crs_and_same_crs_esri_split() -
         }
     )
     cut_nw = cut_antimeridian(
-        shapely.LineString([(175.0, 10.0), (-175.0, 10.0)]), crs=nw_json
+        shapely.LineString([(10.0, 175.0), (10.0, -175.0)]), crs=nw_json
     )
     assert cut_nw.geom_type == "MultiLineString" and len(cut_nw.geoms) == 2
+    assert cut_nw.geoms[0].coords[-1] == (10, 180)
+    assert cut_nw.geoms[1].coords[0] == (10, -180)
+    point = shapely.from_wkt("POINT ZM (10 185 7 11)")
+    folded = cut_antimeridian(point, crs=nw_json)
+    assert folded.coords[0] == (10, -175, 7, 11)
+    assert (
+        cut_antimeridian(point, mode="unwrap", crs=nw_json).coords[0] == point.coords[0]
+    )
 
     # 3. Same-CRS Transformation('EPSG:4326', 'EPSG:4326') splits an unwrapped
     # 170°/-170° Esri polygon into [-180, 180] under default antimeridian="split".

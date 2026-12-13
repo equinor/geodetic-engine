@@ -90,6 +90,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Validate Esri batch dimensions, ragged offsets and short closed rings.
+  Keep converted area boundaries inclusive, respect longitude axis order,
+  and check original positions before geodesic unwrapping. Preserve untouched
+  measured members, batch mixed-dimensional points during refinement and skip
+  unnecessary static Helmert seam probes (#73).
 - Choose the smaller spherical cap for pole-winding rings and interpret legacy
   Esri JSON WKID 102113 as Web Mercator while retaining it on export (#73).
 - Follow datum-shifted projection seams, sample geodesics before clipping and

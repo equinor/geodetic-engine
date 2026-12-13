@@ -47,6 +47,7 @@ import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
+from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
@@ -73,6 +74,7 @@ from geodetic_engine.geodesy._crs_tools import (
     same_crs,
 )
 from geodetic_engine.geodesy._esri import (
+    _HELMERT_HEIGHT_LIMIT,
     ESRI_RINGS,
     EsriBatch,
     EsriKind,
@@ -85,7 +87,6 @@ from geodetic_engine.geodesy._esri import (
     _source_vertex,
     _split_unwrapped_polygon,
     _swap_xy_coords,
-    _swap_xy_geom,
     esri_reference,
     from_esri,
     read_esri_batch,
@@ -99,6 +100,7 @@ from geodetic_engine.geodesy._geojson_objects import geojson_object
 from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
+    VERTEX_CHUNK,
     Refinement,
     Segments,
     densify_rows,
@@ -398,7 +400,7 @@ def cut_antimeridian(
 
     Args:
         geometry: A Shapely geometry or ``None``, or a sequence or 1D array of
-            them, in ``xy`` (longitude, latitude) order.
+            them, in CRS value order (normally longitude, latitude).
         mode: ``"split"`` (default) cuts parts crossing the antimeridian into
             parts within ``[-half, half]`` (RFC 7946 §3.1.9); ``"unwrap"``
             carries longitudes past the antimeridian so parts remain whole.
@@ -430,7 +432,7 @@ def cut_antimeridian(
     if orient is not None:
         _require_choice("orient", orient, _ORIENTATIONS)
     if crs is None:
-        half, pole = 180.0, 90.0
+        col, half, pole = 0, 180.0, 90.0
     else:
         resolved = CoordinateReferenceSystem.from_user_input(crs)
         bounds = _geographic_axis_info(resolved)
@@ -439,19 +441,27 @@ def cut_antimeridian(
                 f"{label(resolved)} is not a geographic CRS with longitude and "
                 "latitude axes"
             )
-        _, half, pole = bounds
+        col, half, pole = bounds
 
     single = geometry is None or isinstance(geometry, shapely.Geometry)
     array = _objects([geometry] if single else list(geometry))
     srids = shapely.get_srid(array)
+    if col:
+        array = _swap_axes(array)
     out = _cut_direct(array, mode, half, pole)
     if mode == "split":
         out = _normalize_split_points(out, half)
+    if col:
+        out = _swap_axes(out)
     if orient is not None:
         out = shapely.orient_polygons(out, exterior_cw=orient == "cw")
     if np.any(srids):
         out = shapely.set_srid(out, srids)
     return out[0] if single else out
+
+
+def _swap_axes(group: ObjectArray) -> ObjectArray:
+    return _map_coordinates(group, lambda rows, _z, _m: _swap_xy_coords(rows))
 
 
 def _wrap_lon_coords(coordinates: FloatArray, half: float) -> FloatArray:
@@ -563,7 +573,6 @@ def _cut_direct(
 
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
     has_z = shapely.has_z(line_array)
-    has_m = shapely.has_m(line_array)
     per_line = [
         (
             l_rows[bounds[n] : bounds[n + 1], : 3 if has_z[n] else 2],
@@ -576,7 +585,6 @@ def _cut_direct(
     start = 0
     for local_idx, count in enumerate(counts.tolist()):
         mine = per_line[start : start + count]
-        mine_m = has_m[start : start + count]
         start += count
         needs_cut = any(line_turns.any() for _, line_turns in mine) or (
             mode == "split"
@@ -587,12 +595,9 @@ def _cut_direct(
         if not needs_cut:
             continue
         orig_idx = int(suspects[local_idx])
-        if bool(mine_m.any()):
-            raise GeometryError(
-                f"geometry {orig_idx} crosses the antimeridian and has M "
-                "values, which cutting or unwrapping it would lose"
-            )
-        out[orig_idx] = cut(out[orig_idx], iter(mine), mode, half, pole)
+        out[orig_idx] = cut(
+            out[orig_idx], iter(mine), mode, half, pole, location=f"geometry {orig_idx}"
+        )
     return out
 
 
@@ -848,7 +853,7 @@ def _transform(
             before = geometries
             if segments == "geodesic":
                 # A planar cut first would pin the geodesic to the wrong latitude.
-                geometries = _continuous_geodesics(geometries, info)
+                geometries = _continuous_geodesics(geometries, info, source)
                 if budget.max_vertices is not None:
                     budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
                 geometries = _densify(
@@ -919,8 +924,26 @@ def _transform(
     )
 
 
+def _validate_source(
+    geometries: ObjectArray,
+    members: NDArray[np.intp],
+    source: CoordinateReferenceSystem,
+) -> None:
+    """Validate before clipping can remove or relocate an original vertex."""
+    rows = shapely.get_coordinates(geometries[members])
+    try:
+        _require_in_range(source, tuple(rows.T))
+    except TransformationFailedError as error:
+        if error.point is None:
+            raise
+        path = _locate(geometries, members, error.point)
+        raise relocated(error, path) from error
+
+
 def _continuous_geodesics(
-    geometries: ObjectArray, info: tuple[int, float, float]
+    geometries: ObjectArray,
+    info: tuple[int, float, float],
+    source: CoordinateReferenceSystem,
 ) -> ObjectArray:
     """Put ring endpoints on the same sheet as their geodesic samples."""
     col, half, pole = info
@@ -932,14 +955,11 @@ def _continuous_geodesics(
     if not len(wide):
         return geometries
 
-    def longitude_first(group: ObjectArray) -> ObjectArray:
-        if col:
-            return _map_coordinates(group, lambda rows, _z, _m: _swap_xy_coords(rows))
-        return group
-
+    _validate_source(geometries, wide, source)
     out = geometries.copy()
-    continuous = _cut_direct(longitude_first(geometries[wide]), "unwrap", half, pole)
-    out[wide] = longitude_first(continuous)
+    group = geometries[wide]
+    continuous = _cut_direct(_swap_axes(group) if col else group, "unwrap", half, pole)
+    out[wide] = _swap_axes(continuous) if col else continuous
     return out
 
 
@@ -960,13 +980,26 @@ def _split_projection_seam(
     bounds = shapely.bounds(geometries[polygons])
     center = _projection_center(transformation, half)
     datum = _datum_seam(transformation, info, epoch, center)
-    outside = (
-        polygons
-        if datum is not None
-        else polygons[
+    if datum is not None and datum.displacement is not None:
+        latitude = np.maximum(np.abs(bounds[:, 1 - col]), np.abs(bounds[:, 3 - col]))
+        candidates = datum.candidates(
+            bounds[:, col], bounds[:, col + 2], latitude, info[2]
+        )
+        elevated = np.flatnonzero(~candidates & shapely.has_z(geometries[polygons]))
+        if len(elevated):
+            xyz, owner = shapely.get_coordinates(
+                geometries[polygons[elevated]], include_z=True, return_index=True
+            )
+            candidates[elevated[owner[np.abs(xyz[:, 2]) > _HELMERT_HEIGHT_LIMIT]]] = (
+                True
+            )
+        outside = polygons[candidates]
+    elif datum is not None:
+        outside = polygons
+    else:
+        outside = polygons[
             (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
         ]
-    )
     if not len(outside):
         return
     seam: float | None = None
@@ -1025,14 +1058,7 @@ def _split_projection_seam(
         )
 
     for index in outside:
-        rows = shapely.get_coordinates(geometries[index])
-        try:
-            _require_in_range(transformation.source_crs, tuple(rows.T))
-        except TransformationFailedError as error:
-            if error.point is None:
-                raise
-            path = _locate(geometries, np.array([index]), error.point)
-            raise relocated(error, path) from error
+        _validate_source(geometries, np.array([index]), transformation.source_crs)
         updated = split_member(geometries[index])
         if updated is not geometries[index]:
             originals[int(index)] = before[index]
@@ -1233,9 +1259,17 @@ def _apply(
     geometries: ObjectArray,
     coordinate_epoch: float | None,
     originals: dict[int, shapely.Geometry] | None = None,
+    parents: _Origins | None = None,
 ) -> tuple[ObjectArray, ArrayTransformationResult]:
     """Transform each group in the private coordinate buffer returned by Shapely."""
     units, origins = _split(geometries)
+    locations = origins
+    if parents is not None:
+        locations = (
+            parents
+            if origins is None
+            else [(parents[i][0], parents[i][1] + path) for i, path in origins]
+        )
     moved = units.copy()
     provenance: ArrayTransformationResult | None = None
     for has_z, has_m, members in _groups(units):
@@ -1250,7 +1284,7 @@ def _apply(
             coordinate_epoch,
             units,
             members,
-            origins,
+            locations,
             originals,
         )
         moved[members] = _replace(group, coordinates, has_z, has_m)
@@ -1549,6 +1583,7 @@ def _apply_refined(
             moved[members] = _replace(group, rows, rows.shape[1] == 3, False)
             continue
         # Collections can interleave measured points and lines of different widths.
+        points = _project_points(transformation, group, members, epoch)
         cursor = 0
         for index in members:
             pieces = []
@@ -1560,31 +1595,39 @@ def _apply_refined(
             moved[index] = _rebuilt(
                 geometries[index],
                 iter(pieces),
-                partial(_project_member, transformation, epoch, int(index)),
+                points,
             )
     return shapely.set_srid(moved, 0), provenance
 
 
-def _project_member(
+def _project_points(
     transformation: Transformation,
+    group: ObjectArray,
+    members: NDArray[np.intp],
     epoch: float | None,
-    index: int,
-    point: shapely.Geometry,
-    path: tuple[int, ...],
-) -> shapely.Geometry:
-    """Project a point member without losing its original collection path."""
-    has_z, has_m = bool(shapely.has_z(point)), bool(shapely.has_m(point))
-    group = _objects([point])
-    values = shapely.get_coordinates(group, include_z=has_z, include_m=has_m)
-    _transform_rows(
-        transformation,
-        values[:, : 3 if has_z else 2],
-        epoch,
-        group,
-        np.array([0]),
-        [(index, path)],
+) -> Iterator[shapely.Geometry]:
+    """Project point members in reconstruction order, preserving failure paths."""
+
+    def points(
+        geom: shapely.Geometry, path: tuple[int, ...]
+    ) -> Iterator[tuple[shapely.Geometry, tuple[int, ...]]]:
+        if isinstance(geom, shapely.GeometryCollection):
+            for i, part in enumerate(geom.geoms):
+                yield from points(part, (*path, i))
+        elif isinstance(geom, shapely.Point | shapely.MultiPoint) and not geom.is_empty:
+            yield geom, path
+
+    items = (
+        (point, (int(index), path))
+        for index, geom in zip(members, group, strict=True)
+        for point, path in points(geom, ())
     )
-    return cast("shapely.Geometry", _replace(group, values, has_z, has_m)[0])
+    for block in batched(items, VERTEX_CHUNK, strict=False):
+        values, parents = zip(*block, strict=True)
+        moved, _ = _apply(
+            transformation, _objects(values), epoch, parents=list(parents)
+        )
+        yield from moved
 
 
 def _densify(
@@ -1815,9 +1858,7 @@ def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
 def _rebuilt(
     geometry: shapely.Geometry | None,
     pieces: Iterator[FloatArray],
-    project_point: Callable[[shapely.Geometry, tuple[int, ...]], shapely.Geometry]
-    | None = None,
-    path: tuple[int, ...] = (),
+    points: Iterator[shapely.Geometry] | None = None,
 ) -> shapely.Geometry | None:
     """``geometry`` with its lines and rings, in order, taken from ``pieces``."""
     if geometry is None or shapely.is_empty(geometry):
@@ -1832,10 +1873,7 @@ def _rebuilt(
     if isinstance(geometry, BaseMultipartGeometry) and not isinstance(
         geometry, shapely.MultiPoint
     ):
-        parts = [
-            _rebuilt(part, pieces, project_point, (*path, i))
-            for i, part in enumerate(geometry.geoms)
-        ]
+        parts = [_rebuilt(part, pieces, points) for part in geometry.geoms]
         # Shapely's constructor functions take an empty part, as WKT has one;
         # its classes refuse it.
         if isinstance(geometry, shapely.MultiPolygon):
@@ -1843,7 +1881,7 @@ def _rebuilt(
         if isinstance(geometry, shapely.MultiLineString):
             return cast("shapely.Geometry", shapely.multilinestrings(parts))
         return shapely.geometrycollections(parts)
-    return project_point(geometry, path) if project_point else geometry
+    return next(points) if points is not None else geometry
 
 
 def _wrap(
@@ -1953,17 +1991,17 @@ def _wrapped(
         )
         if not needs_cut:
             continue
-        if shapely.has_m(moved[index]):
-            raise GeometryError(
-                f"geometry {int(indices[index])} crosses the antimeridian of "
-                f"{label(transformation.target_crs)}, and has M values, which "
-                "cutting or unwrapping it would lose; give antimeridian=None to "
-                "keep it as transformed"
-            )
-        geom = _swap_xy_geom(moved[index]) if col else moved[index]
-        result = cut(geom, iter(mine), mode, half, pole)
+        geom = _swap_axes(moved[index : index + 1])[0] if col else moved[index]
+        result = cut(
+            geom,
+            iter(mine),
+            mode,
+            half,
+            pole,
+            location=f"geometry {int(indices[index])}",
+        )
         assert result is not None
-        out[index] = _swap_xy_geom(result) if col else result
+        out[index] = _swap_axes(_objects([result]))[0] if col else result
     return out
 
 

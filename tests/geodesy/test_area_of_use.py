@@ -602,6 +602,98 @@ def test_geographic_extent_exact_inclusive_boundary_and_lat_north_lon_west() -> 
     assert covers_nw(AreaOfUse(3.0, 48.0, 7.0, 52.0, "wrong hemisphere")) is False
 
 
+@pytest.mark.parametrize(
+    ("unit", "scale"),
+    [("grad", 0.9), ("radian", 180.0 / math.pi), ("degree", 1.0)],
+)
+@pytest.mark.parametrize("meridian", [0.0, 2.25])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        (1.37, 62.01, 10.81, 65.33),
+        (-10.81, -65.33, -1.37, -62.01),
+        (170.17, -62.01, -170.17, 62.01),
+        (-180.0, -90.0, -170.17, 90.0),
+    ],
+)
+def test_normalized_inclusive_bounds(
+    unit: str, scale: float, meridian: float, bounds: tuple[float, float, float, float]
+) -> None:
+    from geodetic_engine.geodesy._extent import (
+        check_columns_within_area,
+        extent_predicate,
+    )
+    from geodetic_engine.geodesy.operation import AppliedOperation, OperationRoute
+
+    crs = CoordinateReferenceSystem.from_user_input(
+        'GEOGCS["Test",DATUM["European_Datum_1950",'
+        'SPHEROID["International 1924",6378388,297]],'
+        f'PRIMEM["Origin",{meridian / scale}],UNIT["{unit}",{math.radians(scale)}]]'
+    )
+    area = AreaOfUse(*bounds, "Test")
+    operation = AppliedOperation(
+        None,
+        None,
+        None,
+        "Test",
+        None,
+        None,
+        OperationRoute.PROJ_DEFAULT,
+        area_of_use=area,
+    )
+    west, south, east, north = bounds
+    xs = [(x - meridian) / scale for x in (west, east)]
+    ys = [y / scale for y in (south, north)]
+    assert extent_predicate(crs, (xs[0], ys[0], xs[1], ys[1]))(area)
+    assert check_columns_within_area(
+        crs=crs, operation=operation, columns=(np.repeat(xs, 2), np.tile(ys, 2))
+    )
+    for x in xs:
+        for y in ys:
+            assert extent_predicate(crs, (x, y, x, y))(area)
+
+    if unit == "degree" and meridian == 0.0:
+        below = math.nextafter(south, -math.inf)
+        assert not extent_predicate(crs, (west, below, east, north))(area)
+        assert (
+            check_columns_within_area(
+                operation, crs, (np.array([west]), np.array([below]))
+            )
+            is False
+        )
+
+    for lon, lat in (
+        (west - 1e-9, south),
+        (east + 1e-9, north),
+        (west, south - 1e-9),
+        (east, north + 1e-9),
+    ):
+        x, y = (lon - meridian) / scale, lat / scale
+        assert not extent_predicate(crs, (x, y, x, y))(area)
+        assert (
+            check_columns_within_area(operation, crs, (np.array([x]), np.array([y])))
+            is False
+        )
+
+
+def test_raw_area_does_not_allow_roundoff() -> None:
+    area = AreaOfUse(1.37, 62.01, 10.81, 65.33, "Test")
+    below = math.nextafter(area.south, -math.inf)
+    assert not area.contains(area.west, below)
+    assert not area.contains_points([area.west], [below]).any()
+
+
+def test_wrapped_inclusive_longitude_and_full_circle() -> None:
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    crs = CoordinateReferenceSystem.from_user_input("EPSG:4326")
+    area = AreaOfUse(-10.81, -1.0, -1.37, 1.0, "Test")
+    assert extent_predicate(crs, (349.19, -1.0, 358.63, 1.0))(area)
+    world = extent_predicate(crs, (0.0, -1.0, 360.0, 1.0))
+    assert world(AreaOfUse(-180.0, -1.0, 180.0, 1.0, "World"))
+    assert not world(AreaOfUse(180.0, -1.0, -180.0, 1.0, "Seam"))
+
+
 def test_projected_extent_catches_subgrid_latitude_peak_between_columns() -> None:
     """Boundary extremum refinement catches EPSG:23031 central-meridian latitude bulge."""
     from geodetic_engine.geodesy._extent import extent_predicate

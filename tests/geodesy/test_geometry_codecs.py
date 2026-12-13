@@ -907,6 +907,78 @@ def test_esri_lenient_rings_mode() -> None:
     assert moved.geometries[0].geom_type == "Polygon"
 
 
+@pytest.mark.parametrize("has_z", [False, True])
+@pytest.mark.parametrize("has_m", [False, True])
+@pytest.mark.parametrize("crs", [4326, 3857])
+def test_esri_three_position_ring(has_z: bool, has_m: bool, crs: int) -> None:
+    def position(x: int, y: int, value: int) -> list[int]:
+        return [x, y] + [value] * (has_z + has_m)
+
+    # Closure is determined by XY alone, even if the final Z/M differs.
+    ring = [position(0, 0, 1), position(0, 1, 2), position(0, 0, 3)]
+    raw = {"rings": [ring], "hasZ": has_z, "hasM": has_m}
+    with pytest.raises(GeometryError, match=r"ring 0 .*closed ring needs at least 4"):
+        read_geometry(raw, crs=crs)
+    with pytest.raises(GeometryError, match=r"geometry 1: ring 0 .*closed ring"):
+        read_esri_batch([None, raw], crs=crs)
+    single, _ = read_geometry(raw, crs=crs, esri_rings="lenient")
+    assert isinstance(single, shapely.Polygon) and single.is_empty
+    batch = read_esri_batch([None, raw], crs=crs, rings="lenient")
+    assert batch.to_shapely().tolist() == [None, None]
+
+    ring[-1] = position(1, 0, 3)
+    triangle, _ = read_geometry(raw, crs=crs)
+    assert isinstance(triangle, shapely.Polygon) and triangle.area == 0.5
+    assert _same(read_esri_batch([raw], crs=crs).to_shapely()[0], triangle)
+
+
+@given(st.lists(st.integers(0, 5), max_size=20), st.booleans(), st.booleans())
+def test_esri_batch_normalizes_strided_rows_and_owns_offsets(
+    counts: list[int], has_z: bool, has_m: bool
+) -> None:
+    offsets = np.cumsum([0, *counts], dtype=np.int64)
+    width = 2 + has_z + has_m
+    rows = np.zeros((sum(counts), width * 2))[:, ::2]
+    batch = EsriBatch("multipoint", rows, (offsets,), has_z, has_m)
+    rows[:] = 1
+    offsets[:] = -1
+    assert batch.coordinates.flags.c_contiguous and not batch.coordinates.any()
+    assert not batch.feature_offsets.flags.writeable
+    assert np.diff(batch.feature_offsets).tolist() == counts
+    batch.coordinates[:] = 2
+    assert np.all(rows == 1)
+    with pytest.raises(GeometryError, match="coordinates"):
+        EsriBatch("multipoint", rows[:, :-1], batch.offsets, has_z, has_m)
+
+
+@pytest.mark.parametrize("level", [0, 1, 2])
+@pytest.mark.parametrize(
+    "bad", [[], [[0, 1]], [0.0, 1.0], [True], [1, 1], [0, 2, 1], [0, 0]]
+)
+def test_esri_batch_rejects_invalid_offsets(level: int, bad: list[Any]) -> None:
+    offsets = [np.array([0, 5]), np.array([0, 1]), np.array([0, 1])]
+    offsets[level] = np.array(bad)
+    with pytest.raises(GeometryError, match=rf"offsets\[{level}\]"):
+        EsriBatch("polygon", np.array(_ESRI_SQUARE), tuple(offsets))
+
+
+def test_esri_batch_rejects_invalid_layout() -> None:
+    rows = np.zeros((2, 2))
+    offsets = (np.array([0, 2]),)
+    with pytest.raises(GeometryError, match="kind"):
+        EsriBatch("unknown", rows, offsets)  # type: ignore[arg-type]
+    with pytest.raises(GeometryError, match="booleans"):
+        EsriBatch("multipoint", rows, offsets, has_z=0)  # type: ignore[arg-type]
+    with pytest.raises(GeometryError, match="booleans"):
+        EsriBatch("multipoint", rows, offsets, has_m=None)  # type: ignore[arg-type]
+    with pytest.raises(GeometryError, match="levels"):
+        EsriBatch("polyline", rows, offsets)
+    with pytest.raises(GeometryError, match="one vertex"):
+        EsriBatch("point", rows, offsets)
+    with pytest.raises(GeometryError, match="spans"):
+        EsriBatch("polyline", rows, (np.array([0, 1, 2]), *offsets))
+
+
 def test_read_esri_batch_and_transform() -> None:
     """Ragged EsriBatch parses, transforms without per-feature Shapely, and converts."""
     tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")

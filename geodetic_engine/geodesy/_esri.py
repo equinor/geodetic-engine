@@ -55,6 +55,7 @@ from geodetic_engine.geodesy._extent import (
     check_columns_within_area,
 )
 from geodetic_engine.geodesy._failures import failing_rows, relocated
+from geodetic_engine.geodesy._pipeline_opt import is_horizontal_bookkeeping, parse_steps
 from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement, vertex_batches
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
@@ -96,6 +97,7 @@ _WORLD_WINDOW: Final = shapely.box(-180.0, -90.0, 180.0, 90.0)
 _BOOL_TYPES: Final = frozenset({bool, np.bool_})
 _MAX_WRAP_SHIFTS: Final = 8
 _MAX_RING_PAIRS: Final = 1 << 16
+_HELMERT_HEIGHT_LIMIT: Final = 100_000.0
 
 
 class _LegacyWebMercator(CoordinateReferenceSystem):
@@ -522,6 +524,7 @@ def _esri_polygon(
         orig_coords = np.ascontiguousarray(orig_coords[:, perm])
     if (
         len(lengths) == 1
+        and lengths[0] >= 4
         and not has_m
         and (axis_info is None or np.ptp(orig_coords[:, axis_info[0]]) <= axis_info[1])
     ):
@@ -1962,6 +1965,48 @@ def _projection_center(transformation: Transformation, half: float) -> float:
     return ((center + 180) % 360 - 180) * half / 180
 
 
+@lru_cache(maxsize=128)
+def _helmert_displacement(pipeline: str | None) -> float | None:
+    """Upper bound in metres for a single static geocentric datum change."""
+    steps = parse_steps(pipeline)
+    if not steps:
+        return None
+    core = [
+        step
+        for step in steps[:-1]
+        if step not in ("proj=push v_3", "proj=pop v_3")
+        and not is_horizontal_bookkeeping(step)
+    ]
+    if (
+        len(core) != 3
+        or not core[0].startswith("proj=cart ")
+        or not core[2].startswith("inv proj=cart ")
+        or any("pm=" in step for step in core)
+    ):
+        return None
+    tokens = core[1].removeprefix("inv ").split()
+    if not tokens or tokens[0] != "proj=helmert":
+        return None
+    params = {}
+    for token in tokens[1:]:
+        key, _, value = token.partition("=")
+        if key == "convention":
+            continue
+        if key not in ("x", "y", "z", "rx", "ry", "rz", "s"):
+            return None
+        params[key] = float(value)
+    translation = math.hypot(*(params.get(k, 0.0) for k in ("x", "y", "z")))
+    rotation = math.radians(
+        math.hypot(*(params.get(k, 0.0) for k in ("rx", "ry", "rz"))) / 3600
+    )
+    scale = abs(params.get("s", 0.0)) * 1e-6
+    if not math.isfinite(translation + rotation + scale) or rotation + scale > 0.01:
+        return None
+    # For terrestrial ellipsoids and heights within 100 km the radius is
+    # below 7000 km. Double the bound for inverse and scale/rotation terms.
+    return 2 * (translation + 7_000_000 * (rotation + scale))
+
+
 @dataclass(slots=True)
 class _DatumSeam:
     """Source longitude of the target seam varies with latitude after a datum shift."""
@@ -1974,7 +2019,26 @@ class _DatumSeam:
     scale: float
     meridian: float
     inverse: Transformation
+    displacement: float | None
     cached: dict[tuple[float, ...], float] = field(default_factory=dict)
+
+    def candidates(
+        self, low: FloatArray, high: FloatArray, latitude: FloatArray, pole: float
+    ) -> NDArray[np.bool_]:
+        """Only exclude parts provably inside the projection's central sheet."""
+        assert self.displacement is not None
+        # A horizontal displacement d at distance r from the polar axis
+        # changes longitude by at most asin(d/r). Near a pole solve exactly.
+        radius = 6_000_000 * np.cos(latitude * (math.pi / (2 * pole)))
+        ratio = self.displacement / np.maximum(radius, 1.0)
+        margin = self.half / math.pi * np.arcsin(np.minimum(1.0, ratio))
+        mask: NDArray[np.bool_] = (
+            (radius <= max(1.0, self.displacement))
+            | (latitude >= pole)
+            | (low <= self.center - self.half + margin)
+            | (high >= self.center + self.half - margin)
+        )
+        return mask
 
     def ring(self, rows: FloatArray) -> FloatArray:
         """Straighten the seam, intersecting sloped edges in source coordinates."""
@@ -2114,6 +2178,17 @@ def _datum_seam(
     axes = _geographic_horizontal_axes(source)
     scale = (-180 if axes and axes[1].direction.lower() == "west" else 180) / half
     meridian = _prime_meridian_degrees(_horizontal_raw(source)) + center * scale + 180
+    ellipsoid = _horizontal_raw(source).ellipsoid
+    displacement = None
+    if (
+        ellipsoid is not None
+        and (source.dimension == 2 or source.axes[2].unit_conversion_factor == 1)
+        and 6_100_000
+        <= ellipsoid.semi_minor_metre
+        <= ellipsoid.semi_major_metre
+        <= 6_900_000
+    ):
+        displacement = _helmert_displacement(transformation._pipeline_text)
     return _DatumSeam(
         transformation,
         epoch,
@@ -2123,6 +2198,7 @@ def _datum_seam(
         scale,
         meridian,
         _inverse_projection(_horizontal_raw(transformation.target_crs)),
+        displacement,
     )
 
 
@@ -2236,6 +2312,8 @@ class EsriBatch:
       ``coordinates[ring_offsets[r] : ring_offsets[r + 1]]``.
 
     An empty or ``None`` feature has an empty span in ``feature_offsets``.
+    Compatible writable C-contiguous ``float64`` coordinates are used in place.
+    Structural offsets are copied to read-only ``int64`` arrays.
     """
 
     kind: EsriKind
@@ -2245,6 +2323,71 @@ class EsriBatch:
     has_m: bool = False
     crs: CoordinateReferenceSystem | None = None
     provenance: ArrayTransformationResult | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or self.kind not in ESRI_KINDS:
+            raise GeometryError(f"kind must be one of {ESRI_KINDS}, not {self.kind!r}")
+        if not isinstance(self.has_z, bool) or not isinstance(self.has_m, bool):
+            raise GeometryError("has_z and has_m must be booleans")
+        width = 2 + self.has_z + self.has_m
+        coords = self.coordinates
+        if (
+            not isinstance(coords, np.ndarray)
+            or coords.ndim != 2
+            or coords.shape[1] != width
+            or coords.dtype.kind not in "fiu"
+        ):
+            raise GeometryError(
+                f"coordinates must be a numeric array of shape (N, {width})"
+            )
+
+        minimum_spans = {
+            "point": (0,),
+            "multipoint": (0,),
+            "polyline": (2, 0),
+            "polygon": (4, 1, 0),
+        }[self.kind]
+        levels = len(minimum_spans)
+        if not isinstance(self.offsets, tuple) or len(self.offsets) != levels:
+            raise GeometryError(f"{self.kind} requires {levels} levels of offsets")
+        size = len(coords)
+        owned: list[OffsetArray] = []
+        for level, raw in enumerate(self.offsets):
+            if (
+                not isinstance(raw, np.ndarray)
+                or raw.ndim != 1
+                or not raw.size
+                or raw.dtype.kind not in "iu"
+            ):
+                raise GeometryError(
+                    f"offsets[{level}] must be a nonempty 1D integer array"
+                )
+            offsets = np.array(raw, dtype=np.int64, copy=True)
+            if (
+                offsets[0] != 0
+                or offsets[-1] != size
+                or np.any(offsets[1:] < offsets[:-1])
+            ):
+                raise GeometryError(
+                    f"offsets[{level}] must start at zero, be nondecreasing "
+                    f"and end at {size}"
+                )
+            if self.kind == "point" and np.any(np.diff(offsets) > 1):
+                raise GeometryError("a point feature can own at most one vertex")
+            minimum = minimum_spans[level]
+            if minimum and np.any(np.diff(offsets) < minimum):
+                raise GeometryError(
+                    f"offsets[{level}] spans must have length at least {minimum}"
+                )
+            offsets.flags.writeable = False
+            owned.append(offsets)
+            size = len(offsets) - 1
+        object.__setattr__(self, "offsets", tuple(owned))
+        object.__setattr__(
+            self,
+            "coordinates",
+            np.require(coords, dtype=np.float64, requirements=["C", "W"]),
+        )
 
     @property
     def feature_count(self) -> int:
@@ -2472,7 +2615,30 @@ class EsriBatch:
         rings, parts, _ = self.offsets
         starts = rings[parts]
         if datum is not None:
-            lon = lon - datum.offsets(self.coordinates[:, : 3 if self.has_z else 2])
+            candidates = None
+            if datum.displacement is not None:
+                candidates = datum.candidates(
+                    np.minimum.reduceat(lon, starts[:-1]),
+                    np.maximum.reduceat(lon, starts[:-1]),
+                    np.maximum.reduceat(
+                        np.abs(self.coordinates[:, 1 - col]), starts[:-1]
+                    ),
+                    info[2],
+                )
+                if self.has_z:
+                    candidates |= (
+                        np.maximum.reduceat(np.abs(self.coordinates[:, 2]), starts[:-1])
+                        > _HELMERT_HEIGHT_LIMIT
+                    )
+                if not candidates.any():
+                    return self
+            rows = self.coordinates[:, : 3 if self.has_z else 2]
+            if candidates is None or candidates.all():
+                lon = lon - datum.offsets(rows)
+            else:
+                selected = np.repeat(candidates, np.diff(starts))
+                lon = lon.copy()
+                lon[selected] -= datum.offsets(rows[selected])
         offsets = _sheet_offsets(
             np.minimum.reduceat(lon, starts[:-1]) - center,
             np.maximum.reduceat(lon, starts[:-1]) - center,
