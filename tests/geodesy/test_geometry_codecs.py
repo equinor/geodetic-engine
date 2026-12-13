@@ -977,6 +977,19 @@ def test_direct_polygon_batch_requires_xy_closure(has_z: bool, has_m: bool) -> N
         EsriBatch("polygon", rows, offsets, has_z, has_m)
 
 
+@pytest.mark.parametrize("crs", [4326, 3857])
+@pytest.mark.parametrize(("column", "value"), [(0, np.nan), (1, np.inf)])
+def test_batch_bounds_reject_nonfinite_edits(
+    crs: int, column: int, value: float
+) -> None:
+    batch = read_esri_batch([{"points": [[1, 2], [3, 4]]}], crs=crs)
+    batch.coordinates[-1, column] = value
+    with pytest.raises(GeometryError, match="finite horizontal coordinates"):
+        _ = batch.bounds
+    with pytest.raises(ValueError, match="finite"):
+        EsriBatch.merge_bounds([(1, 2, 3, 4), (value, 2, 3, 4)], crs=crs)
+
+
 def test_esri_batch_rejects_invalid_layout() -> None:
     rows = np.zeros((2, 2))
     offsets = (np.array([0, 2]),)

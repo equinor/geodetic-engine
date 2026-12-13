@@ -1589,11 +1589,12 @@ def to_esri(
 
 def _require_json_coordinates(rows: FloatArray) -> None:
     # Shapely fills missing ordinates in mixed-dimensional parts with NaN.
-    if not np.isfinite(rows).all():
-        raise GeometryError(
-            "Esri JSON requires finite coordinates and the same Z/M dimensions "
-            "on every position"
-        )
+    for start in range(0, len(rows), VERTEX_CHUNK):
+        if not np.isfinite(rows[start : start + VERTEX_CHUNK]).all():
+            raise GeometryError(
+                "Esri JSON requires finite coordinates and the same Z/M dimensions "
+                "on every position"
+            )
 
 
 def _multilinestring_paths(
@@ -2433,7 +2434,8 @@ class EsriBatch:
         """CRS-aware ``(xmin, ymin, xmax, ymax)`` extent, or ``None`` if empty.
 
         For projected or unspecified CRSs, returns the planar minimum and
-        maximum across all vertices. For geographic CRSs, returns the tightest
+        maximum across all vertices. Nonfinite horizontal coordinates raise
+        ``GeometryError``. For geographic CRSs, returns the tightest
         circular longitude span in the CRS's own angular units (with
         ``xmin > xmax`` when the batch crosses the antimeridian, and full-turn
         longitudes plus the enclosed pole latitude for pole-winding polygon
@@ -2448,13 +2450,15 @@ class EsriBatch:
         min_1 = float(c1.min())
         max_0 = float(c0.max())
         max_1 = float(c1.max())
-        axis_info = _geographic_axis_info(self.crs)
-        if axis_info is None or not (
+        if not (
             math.isfinite(min_0)
             and math.isfinite(min_1)
             and math.isfinite(max_0)
             and math.isfinite(max_1)
         ):
+            raise GeometryError("bounds require finite horizontal coordinates")
+        axis_info = _geographic_axis_info(self.crs)
+        if axis_info is None:
             return (min_0, min_1, max_0, max_1)
         lon_col, half, _ = axis_info
         lons = c0 if lon_col == 0 else c1
@@ -2498,7 +2502,7 @@ class EsriBatch:
         non-degree angular units, and non-standard axis orientations).
 
         Raises:
-            ValueError: If any non-``None`` extent does not have 4 values.
+            ValueError: If any non-``None`` extent lacks four finite numbers.
         """
         resolved_crs = (
             None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
@@ -2515,18 +2519,13 @@ class EsriBatch:
                 )
             if any(isinstance(v, bool | np.bool_) for v in ext):
                 raise ValueError("extent coordinates must be numbers, not booleans")
-            items.append((float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3])))
+            item = (float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3]))
+            if not all(map(math.isfinite, item)):
+                raise ValueError("extent coordinates must be finite")
+            items.append(item)
         if not items:
             return None
-        if axis_info is None or any(
-            not (
-                math.isfinite(e[0])
-                and math.isfinite(e[1])
-                and math.isfinite(e[2])
-                and math.isfinite(e[3])
-            )
-            for e in items
-        ):
+        if axis_info is None:
             return (
                 min(e[0] for e in items),
                 min(e[1] for e in items),
