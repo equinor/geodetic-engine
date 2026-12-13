@@ -44,6 +44,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Esri polygon ingestion reuses exterior edge indexes across holes and bounds
+  candidate pairs per spatial query, including for overlapping rings (#73).
 - Large geometry transformations process vertices in bounded blocks instead of
   retaining every intermediate batch. Geometry errors still identify the
   failing feature, part, ring and vertex across block boundaries (#73).

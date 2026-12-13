@@ -264,7 +264,10 @@ returned CRS back to Esri JSON preserves `wkid: 102113` and adds
 the registry definition of `ESRI:102113` used outside Esri JSON.
 
 Esri JSON geometries are built directly from NumPy `float64` arrays and pair
-polygon holes with `shapely.STRtree`. For geographic CRSs, rings unwrap across
+polygon holes with the smallest enclosing shell. Repeated containment checks
+reuse prepared shell edges. Each `shapely.STRtree` query considers at most
+65,536 shell-hole pairs, even when all bounding boxes overlap. For geographic
+CRSs, rings unwrap across
 the antimeridian, close pole-winding rings through the pole, and match holes
 across whole turns in the CRS's angular units. A wide clockwise ring that
 would otherwise be an unowned polar hole stays planar. A contained ordinary

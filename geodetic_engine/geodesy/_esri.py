@@ -8,7 +8,7 @@ Private to :mod:`geodetic_engine.geodesy`, backing
 Geometries are constructed directly from contiguous ``float64`` NumPy arrays
 via Shapely's array/ragged-array C constructors (and ISO WKB for measured
 ``M``/``ZM`` geometries), avoiding all WKT text formatting and parsing. Polygon
-holes are paired to their smallest enclosing exterior ring in O(N log N) using
+holes are paired to their smallest enclosing exterior ring in bounded blocks using
 GEOS's ``STRtree``, with geographic-degree longitude unwrapping, polar closure,
 and ``±360°`` shift handling when the CRS is geographic in degrees.
 """
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import chain, pairwise
@@ -81,6 +81,7 @@ if TYPE_CHECKING:
 type FloatArray = NDArray[np.float64]
 type OffsetArray = NDArray[np.int64]
 type ObjectArray = NDArray[np.object_]
+type OuterIndexes = list[tuple[int, shapely.STRtree | None]]
 type EsriKind = Literal["point", "multipoint", "polyline", "polygon"]
 type EsriRings = Literal["strict", "lenient"]
 
@@ -94,6 +95,7 @@ _WKB_MULTI_POINT: Final = 4
 _WORLD_WINDOW: Final = shapely.box(-180.0, -90.0, 180.0, 90.0)
 _BOOL_TYPES: Final = frozenset({bool, np.bool_})
 _MAX_WRAP_SHIFTS: Final = 8
+_MAX_RING_PAIRS: Final = 1 << 16
 
 
 class _LegacyWebMercator(CoordinateReferenceSystem):
@@ -845,6 +847,69 @@ def _ring_jump_flags(
     return np.maximum.reduceat(diffs, offsets[:-1]) > half
 
 
+def _outer_indexes(outers: ObjectArray) -> OuterIndexes:
+    """Partition even a single hole's worst-case fan-out before querying GEOS."""
+    if len(outers) == 1:
+        return [(0, None)]
+    return [
+        (start, shapely.STRtree(outers[start : start + _MAX_RING_PAIRS]))
+        for start in range(0, len(outers), _MAX_RING_PAIRS)
+    ]
+
+
+def _covering_pairs(
+    outers: ObjectArray,
+    indexes: OuterIndexes,
+    queries: ObjectArray,
+) -> Iterator[tuple[NDArray[np.intp], NDArray[np.intp]]]:
+    """Yield bounded (hole, shell) matches, reusing shell edges across holes."""
+    for base, tree in indexes:
+        width = 1 if tree is None else len(tree)
+        step = _MAX_RING_PAIRS // width
+        seen = np.zeros(width, dtype=np.bool_) if len(queries) > step else None
+        for start in range(0, len(queries), step):
+            block = queries[start : start + step]
+            if tree is None:
+                outer = outers[0]
+                if len(queries) > 1 and start == 0:
+                    shapely.prepare(outer)
+                try:
+                    mask = shapely.covers(outer, block)
+                except GEOSException:
+                    mask = np.array([_safe_covers(outer, q) for q in block])
+                q = np.flatnonzero(mask)
+                o = np.zeros(len(q), dtype=np.intp)
+            else:
+                q, o = tree.query(block)
+                if not len(q):
+                    continue
+                # covers uses the prepared *first* argument, unlike a
+                # covered_by predicate on the tree's input holes.
+                if len(queries) > 1:
+                    ids, counts = np.unique(o, return_counts=True)
+                    repeated = counts > 1
+                    if seen is not None:
+                        repeated |= seen[ids]
+                        seen[ids] = True
+                    if repeated.any():
+                        shapely.prepare(outers[base + ids[repeated]])
+                o += base
+                try:
+                    mask = shapely.covers(outers[o], block[q])
+                except GEOSException:
+                    mask = np.fromiter(
+                        (
+                            _safe_covers(outers[j], block[i])
+                            for i, j in zip(q, o, strict=True)
+                        ),
+                        dtype=np.bool_,
+                        count=len(q),
+                    )
+                q, o = q[mask], o[mask]
+            if len(q):
+                yield q + start, o
+
+
 def _find_enclosed_by_tree(
     cand_ids: list[int],
     cand_polys: ObjectArray,
@@ -858,37 +923,34 @@ def _find_enclosed_by_tree(
     half: float = 180.0,
     pole: float = 90.0,
 ) -> set[int]:
-    """Return candidate ring IDs enclosed by a strictly larger outer in O(N log N)."""
+    """Return candidate ring IDs enclosed by a strictly larger outer."""
     if not cand_ids or len(outer_ids) == 0:
         return set()
     full = 2.0 * half
     enclosed: set[int] = set()
-    tree = shapely.STRtree(outer_polys)
+    indexes = _outer_indexes(outer_polys)
+    candidates = np.asarray(cand_ids, dtype=np.intp)
 
     def _query(
         queries: ObjectArray,
         query_pos: list[int],
-        target_tree: shapely.STRtree,
+        target_indexes: OuterIndexes,
         target_ids: NDArray[np.intp],
         target_polys: ObjectArray,
         target_areas: FloatArray,
     ) -> None:
         if len(queries) == 0:
             return
-        q_idx, o_idx = target_tree.query(queries)
-        for q_i, o_i in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
-            pos = query_pos[q_i]
-            cid = cand_ids[pos]
-            if cid in enclosed:
-                continue
-            oid = int(target_ids[o_i])
-            if oid == cid or float(target_areas[o_i]) <= float(cand_areas[pos]):
-                continue
-            if _safe_covers(target_polys[o_i], queries[q_i]):
-                enclosed.add(cid)
+        positions = np.asarray(query_pos, dtype=np.intp)
+        for q, o in _covering_pairs(target_polys, target_indexes, queries):
+            pos = positions[q]
+            valid = (target_ids[o] != candidates[pos]) & (
+                target_areas[o] > cand_areas[pos]
+            )
+            enclosed.update(candidates[np.unique(pos[valid])].tolist())
 
     all_pos = list(range(len(cand_ids)))
-    _query(cand_polys, all_pos, tree, outer_ids, outer_polys, outer_areas)
+    _query(cand_polys, all_pos, indexes, outer_ids, outer_polys, outer_areas)
 
     if allow_shifts:
         for shift in (full, -full):
@@ -896,7 +958,7 @@ def _find_enclosed_by_tree(
             if not rem:
                 break
             shifted = _shift_x(cand_polys[rem], shift)
-            _query(shifted, rem, tree, outer_ids, outer_polys, outer_areas)
+            _query(shifted, rem, indexes, outer_ids, outer_polys, outer_areas)
 
         if outer_world_span is not None and bool(outer_world_span.any()):
             rem = [pos for pos in all_pos if cand_ids[pos] not in enclosed]
@@ -920,7 +982,7 @@ def _find_enclosed_by_tree(
                     ws_ids = outer_ids[ws_idx]
                     ws_polys = outer_polys[ws_idx]
                     ws_areas = outer_areas[ws_idx]
-                    ws_tree = shapely.STRtree(ws_polys)
+                    ws_tree = _outer_indexes(ws_polys)
                     _query(
                         np.array(wrapped_polys, dtype=object),
                         wrapped_pos,
@@ -1225,39 +1287,48 @@ def _try_pair_rings(
     best_shift = np.zeros(n_holes, dtype=np.float64)
     duplicates: set[int] = set()
 
-    tree = shapely.STRtree(outer_polys) if len(outer_polys) > 1 else None
+    outer_indexes = _outer_indexes(outer_polys)
 
     def _record_hits(
         query_geoms: ObjectArray,
         hole_locals: NDArray[np.intp],
         *,
         shift_value: float = 0.0,
+        world: NDArray[np.intp] | None = None,
     ) -> None:
-        if len(query_geoms) == 0:
-            return
-        if tree is not None:
-            try:
-                q_idx, o_idx = tree.query(query_geoms, predicate="covered_by")
-            except GEOSException:
-                q_idx, o_idx = _safe_tree_query(tree, outer_polys, query_geoms)
-        else:
-            q_idx, o_idx = _single_outer_query(outer_polys[0], query_geoms)
-        for q_pos, o_local in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
-            h_local = int(hole_locals[q_pos])
-            o_a = float(outer_area[o_local])
-            h_a = float(hole_area[h_local])
-            if o_a == h_a and shapely.equals(outer_polys[o_local], query_geoms[q_pos]):
-                if strict:
-                    ring = orig_indices[int(hole_idx[h_local])]
-                    raise GeometryError(f"ring {ring} coincides with its exterior")
-                duplicates.add(h_local)
+        shells = outer_polys if world is None else outer_polys[world]
+        indexes = outer_indexes if world is None else _outer_indexes(shells)
+        for q, o in _covering_pairs(shells, indexes, query_geoms):
+            if world is not None:
+                o = world[o]
+            h = hole_locals[q]
+            area = outer_area[o]
+            inner = hole_area[h]
+            if world is None:
+                equal = np.flatnonzero(area == inner)
+                if len(equal):
+                    same = shapely.equals(outer_polys[o[equal]], query_geoms[q[equal]])
+                    coincident = h[equal[same]]
+                    if strict and len(coincident):
+                        ring = orig_indices[int(hole_idx[coincident[0]])]
+                        raise GeometryError(f"ring {ring} coincides with its exterior")
+                    duplicates.update(coincident.tolist())
+            better = (area > inner) & (area < best_area[h])
+            h, o, area = h[better], o[better], area[better]
+            if not len(h):
                 continue
-            if o_a <= h_a:
-                continue
-            if o_a < best_area[h_local]:
-                best_area[h_local] = o_a
-                best_outer[h_local] = o_local
-                best_shift[h_local] = shift_value
+            # Tree hits are grouped by input hole. Keep the first minimum
+            # on ties, including across blocks and longitude shifts.
+            if len(shells) > 1 and np.any(h[1:] == h[:-1]):
+                np.minimum.at(best_area, h, area)
+                winners = np.flatnonzero(area == best_area[h])
+                owners = h[winners]
+                first = winners[np.r_[True, owners[1:] != owners[:-1]]]
+                h, o = h[first], o[first]
+            else:
+                best_area[h] = area
+            best_outer[h] = o
+            best_shift[h] = shift_value
 
     all_hole_locals = np.arange(n_holes, dtype=np.intp)
     _record_hits(hole_polys, all_hole_locals)
@@ -1303,20 +1374,12 @@ def _try_pair_rings(
                     wrapped_polys.append(wrapped)
                     wrapped_locals.append(h_local)
             if wrapped_polys:
-                ws_polys = outer_polys[world_span_outers]
-                ws_tree = shapely.STRtree(ws_polys)
-                wrapped_arr = np.array(wrapped_polys, dtype=object)
-                q_idx, o_idx = ws_tree.query(wrapped_arr)
-                for q_i, o_i in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
-                    h_local = wrapped_locals[q_i]
-                    o_local = int(world_span_outers[o_i])
-                    o_a = float(outer_area[o_local])
-                    if o_a <= float(hole_area[h_local]) or o_a >= best_area[h_local]:
-                        continue
-                    if _safe_covers(ws_polys[o_i], wrapped_arr[q_i]):
-                        best_area[h_local] = o_a
-                        best_outer[h_local] = o_local
-                        best_shift[h_local] = math.nan
+                _record_hits(
+                    np.array(wrapped_polys, dtype=object),
+                    np.asarray(wrapped_locals, dtype=np.intp),
+                    shift_value=math.nan,
+                    world=world_span_outers,
+                )
 
     holes_by_outer: dict[int, list[int]] = {int(o): [] for o in outer_idx}
     hole_shifts: dict[int, float] = {}
@@ -1338,34 +1401,6 @@ def _try_pair_rings(
     for extra in promoted:
         groups.append((extra, []))
     return groups, first_bad, len(promoted), hole_shifts
-
-
-def _single_outer_query(
-    outer: shapely.Geometry,
-    queries: ObjectArray,
-) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    try:
-        mask = shapely.covers(outer, queries)
-    except GEOSException:
-        mask = np.array([_safe_covers(outer, q) for q in queries], dtype=np.bool_)
-    hits = np.flatnonzero(mask)
-    return hits, np.zeros(len(hits), dtype=np.intp)
-
-
-def _safe_tree_query(
-    tree: shapely.STRtree,
-    outers: ObjectArray,
-    queries: ObjectArray,
-) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    """Fallback when GEOS raises on an invalid ring during prepared query."""
-    q_cand, o_cand = tree.query(queries)
-    keep_q: list[int] = []
-    keep_o: list[int] = []
-    for qi, oi in zip(q_cand.tolist(), o_cand.tolist(), strict=True):
-        if _safe_covers(outers[oi], queries[qi]):
-            keep_q.append(qi)
-            keep_o.append(oi)
-    return np.array(keep_q, dtype=np.intp), np.array(keep_o, dtype=np.intp)
 
 
 def _safe_covers(outer: shapely.Geometry, inner: shapely.Geometry) -> bool:

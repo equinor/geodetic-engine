@@ -597,6 +597,61 @@ def test_esri_small_rings_at_large_offsets_keep_winding(
     assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
 
 
+@pytest.mark.parametrize("multipart", [False, True])
+def test_esri_many_holes_share_prepared_shell(
+    monkeypatch: pytest.MonkeyPatch, multipart: bool
+) -> None:
+    shell = [(-120, -50), (-120, 50), (120, 50), (120, -50)]
+    shell.extend((x, -50) for x in range(119, -121, -1))
+    holes = [
+        [(x, 0), (x + 1, 0), (x + 1, 1), (x, 1), (x, 0)] for x in range(-90, 90, 2)
+    ]
+    rings = [shell, *holes]
+    if multipart:
+        rings.append([(200, 0), (200, 1), (201, 1), (201, 0), (200, 0)])
+    covers = shapely.covers
+    prepared = []
+
+    def check_covers(outer: Any, inner: Any, **kwargs: Any) -> Any:
+        if np.size(inner) == len(holes):
+            prepared.append(bool(np.all(shapely.is_prepared(outer))))
+        return covers(outer, inner, **kwargs)
+
+    monkeypatch.setattr(shapely, "covers", check_covers)
+    geom = read_esri_batch([{"rings": rings}], crs=3857).to_shapely()[0]
+    assert prepared and all(prepared)
+    polygon = geom.geoms[0] if multipart else geom
+    assert polygon.is_valid and len(polygon.interiors) == len(holes)
+    assert polygon.area == 240 * 100 - len(holes)
+
+
+def test_esri_dense_overlap_bounds_pairs_and_keeps_smallest_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    # Force both axes to split, including a better owner in the last tree.
+    monkeypatch.setattr(_esri, "_MAX_RING_PAIRS", 4)
+    query = shapely.STRtree.query
+    sizes = []
+
+    def bounded(tree: shapely.STRtree, geometries: Any, **kwargs: Any) -> Any:
+        result = query(tree, geometries, **kwargs)
+        sizes.append(result.shape[1])
+        return result
+
+    monkeypatch.setattr(shapely.STRtree, "query", bounded)
+    shells = [
+        [(-r, -r), (-r, r), (r, r), (r, -r), (-r, -r)] for r in (20, 18, 16, 14, 12, 10)
+    ]
+    holes = [[(x, 0), (x + 1, 0), (x + 1, 1), (x, 1), (x, 0)] for x in range(-8, 9, 2)]
+    geom, _ = read_geometry({"rings": [*shells, *holes]})
+    assert sizes and max(sizes) <= 4
+    assert [len(p.interiors) for p in geom.geoms] == [0, 0, 0, 0, 0, len(holes)]
+    with pytest.raises(GeometryError, match="ring 6 coincides"):
+        read_geometry({"rings": [*shells, shells[-1][::-1]]})
+
+
 def test_esri_10k_outer_hole_rings_indexed_under_one_second() -> None:
     """Acceptance benchmark: 10,000 outer+hole rings (20,000 rings) in < 1 s."""
     rings: list[list[list[float]]] = []
