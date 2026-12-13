@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import shapely
@@ -98,6 +100,25 @@ def test_a_geodesic_across_the_antimeridian_takes_the_short_way() -> None:
     # Straight in longitude and latitude, the segment goes the long way round.
     long = to_utm.transform_geometry(line, densify=1)
     assert long.geometry.bounds[2] - long.geometry.bounds[0] > 5_000_000
+
+
+@pytest.mark.parametrize("west", [80, 110])
+def test_geodesic_samples_follow_latitude_first_west_axes(west: int) -> None:
+    definition = CoordinateReferenceSystem.from_user_input(4326).crs.to_json_dict()
+    definition.pop("id")
+    definition["coordinate_system"]["axis"][1]["direction"] = "west"
+    transform = Transformation(json.dumps(definition), 3857)
+    line = shapely.LineString([(10, west), (20, west)])
+    canonical = shapely.LineString([(-west, 10), (-west, 20)])
+    actual = transform.transform_geometry(
+        line, segments="geodesic", densify=100000
+    ).geometry
+    expected = (
+        Transformation(4326, 3857)
+        .transform_geometry(canonical, segments="geodesic", densify=100000)
+        .geometry
+    )
+    np.testing.assert_allclose(actual.coords, expected.coords, rtol=0, atol=1e-8)
 
 
 def test_points_and_short_segments_are_kept() -> None:

@@ -407,10 +407,17 @@ class _Geodesic:
         self._inverse: Transformer | None = None
         self._forward: Transformer | None = None
         if horizontal.is_geographic:
-            lon_axis, lat_axis = (crs.axes[index] for index in crs.value_axis_order[:2])
+            axes = _geographic_horizontal_axes(crs)
+            if axes is None:
+                raise ValueError(
+                    f"cannot identify longitude and latitude for {label(crs)}"
+                )
+            self._lon_col, lon_axis, _, lat_axis = axes
             self._factors = (
-                math.degrees(lon_axis.unit_conversion_factor),
-                math.degrees(lat_axis.unit_conversion_factor),
+                math.degrees(lon_axis.unit_conversion_factor)
+                * (-1 if lon_axis.direction.lower() == "west" else 1),
+                math.degrees(lat_axis.unit_conversion_factor)
+                * (-1 if lat_axis.direction.lower() == "south" else 1),
             )
         else:
             base = horizontal.geodetic_crs
@@ -419,6 +426,8 @@ class _Geodesic:
 
     def degrees(self, x: FloatArray, y: FloatArray) -> tuple[FloatArray, FloatArray]:
         if self._factors is not None:
+            if self._lon_col:
+                x, y = y, x
             return x * self._factors[0], y * self._factors[1]
         assert self._inverse is not None
         lon, lat = self._inverse.transform(x, y)
@@ -426,7 +435,8 @@ class _Geodesic:
 
     def values(self, lon: FloatArray, lat: FloatArray) -> tuple[FloatArray, FloatArray]:
         if self._factors is not None:
-            return lon / self._factors[0], lat / self._factors[1]
+            x, y = lon / self._factors[0], lat / self._factors[1]
+            return (y, x) if self._lon_col else (x, y)
         assert self._forward is not None
         x, y = (np.asarray(value) for value in self._forward.transform(lon, lat))
         if not (np.isfinite(x).all() and np.isfinite(y).all()):

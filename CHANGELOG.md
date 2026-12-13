@@ -90,6 +90,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Respect geographic axis order and direction when sampling geodesic edges,
+  including latitude-first, west-positive longitudes (#73).
 - Preserve empty members when rebuilding mixed-dimensional geometries during
   ordinary transformation and adaptive refinement (#73).
 - Keep transformed Esri paths continuous across the dateline, require closed
