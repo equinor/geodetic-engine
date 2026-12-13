@@ -180,8 +180,10 @@ For straight source edges, `max_error` instead measures curvature in **target
 CRS units**. For example, `Transformation(3413, 4326).transform_geometry(
 edge, max_error=0.01)` bisects edges until the transformed source midpoint
 is within 0.01 degrees of the target chord midpoint. The distance is Euclidean
-in the two horizontal coordinates, taking the short longitude difference at
-the antimeridian. It is a midpoint test, not a bound on the entire curve.
+in the two horizontal coordinates. A longitude jump uses the short difference
+only if the transformed midpoint confirms a crossing. A straight segment from
+170° to −170° through Greenwich therefore stays straight. It is a midpoint
+test, not a bound on the entire curve.
 Combine it with `densify` to sample long edges before testing their midpoints.
 
 `transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
@@ -216,7 +218,10 @@ longitude axis even for latitude-first, west-positive coordinates. Before
 projection across a discontinuous seam, unwrapped polygons inside nested
 geometry collections are split just like standalone polygons. The seam is
 located relative to the source prime meridian and the projection's central
-meridian. Source coordinates are range-checked before clipping.
+meridian. When a datum shift moves the seam, its source longitude is solved
+at the vertices' latitudes and heights using the selected operation. Geodesic
+rings are sampled before clipping, so the cut follows the sampled arc rather
+than the original chord. Source coordinates are range-checked before clipping.
 
 ```{code-cell} python
 utm60 = Transformation("EPSG:32660", "EPSG:4326")
@@ -265,7 +270,8 @@ Real-world ArcGIS layers occasionally hold unenclosed counterclockwise rings;
 pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
 `transform_geometries` to treat unenclosed counterclockwise rings as outer
 rings and drop short paths, zero-area rings and holes coincident with their
-exterior instead of raising `GeometryError`.
+exterior instead of raising `GeometryError`. Both modes require coverage of
+the entire hole, including across longitude sheets, not just an interior point.
 
 For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a

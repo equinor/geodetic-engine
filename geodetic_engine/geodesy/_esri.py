@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from itertools import chain, pairwise
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
@@ -35,7 +35,6 @@ from geodetic_engine.geodesy._antimeridian import (
     _polar_is_ccw,
     clip_polar_ring,
     crossing_edges,
-    cut,
     edge_turns,
     middles,
     unwrapped_ring_is_polar,
@@ -48,13 +47,15 @@ from geodetic_engine.geodesy._crs_tools import (
     same_crs,
 )
 from geodetic_engine.geodesy._extent import (
+    _geog_to_greenwich_degrees,
     _geographic_horizontal_axes,
     _horizontal_raw,
+    _inverse_projection,
     _prime_meridian_degrees,
     check_columns_within_area,
 )
 from geodetic_engine.geodesy._failures import failing_rows, relocated
-from geodetic_engine.geodesy._segments import Refinement, vertex_batches
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement, vertex_batches
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
     linestring_wkb,
@@ -70,6 +71,7 @@ from geodetic_engine.geodesy.errors import (
     TransformationFailedError,
     UnresolvableCRSError,
 )
+from geodetic_engine.geodesy.operation import OperationRoute
 from geodetic_engine.geodesy.result import ArrayTransformationResult
 from geodetic_engine.geodesy.transformation import _require_in_range
 
@@ -1207,32 +1209,22 @@ def _try_pair_rings(
         query_geoms: ObjectArray,
         hole_locals: NDArray[np.intp],
         *,
-        predicate: Literal["covered_by", "within"],
         shift_value: float = 0.0,
-        strict_area: bool = False,
     ) -> None:
         if len(query_geoms) == 0:
             return
         if tree is not None:
             try:
-                q_idx, o_idx = tree.query(query_geoms, predicate=predicate)
+                q_idx, o_idx = tree.query(query_geoms, predicate="covered_by")
             except GEOSException:
-                q_idx, o_idx = _safe_tree_query(
-                    tree, outer_polys, query_geoms, predicate=predicate
-                )
+                q_idx, o_idx = _safe_tree_query(tree, outer_polys, query_geoms)
         else:
-            q_idx, o_idx = _single_outer_query(
-                outer_polys[0], query_geoms, predicate=predicate
-            )
+            q_idx, o_idx = _single_outer_query(outer_polys[0], query_geoms)
         for q_pos, o_local in zip(q_idx.tolist(), o_idx.tolist(), strict=True):
             h_local = int(hole_locals[q_pos])
             o_a = float(outer_area[o_local])
             h_a = float(hole_area[h_local])
-            if (
-                not strict_area
-                and o_a == h_a
-                and shapely.equals(outer_polys[o_local], query_geoms[q_pos])
-            ):
+            if o_a == h_a and shapely.equals(outer_polys[o_local], query_geoms[q_pos]):
                 if strict:
                     ring = orig_indices[int(hole_idx[h_local])]
                     raise GeometryError(f"ring {ring} coincides with its exterior")
@@ -1246,12 +1238,11 @@ def _try_pair_rings(
                 best_shift[h_local] = shift_value
 
     all_hole_locals = np.arange(n_holes, dtype=np.intp)
-    _record_hits(hole_polys, all_hole_locals, predicate="covered_by", shift_value=0.0)
+    _record_hits(hole_polys, all_hole_locals)
 
     # Geographic ±full shifts for non-polar holes when an outer or hole
     # overhangs [-half, half], plus polar/world-band overhang wrapping.
     hole_polar = polar_flags[hole_idx]
-    shift_locals = np.empty(0, dtype=np.intp)
     if geographic is not None and not np.all(hole_polar):
         half, pole = geographic
         full = 2.0 * half
@@ -1271,7 +1262,6 @@ def _try_pair_rings(
                 _record_hits(
                     shifted,
                     shift_locals,
-                    predicate="covered_by",
                     shift_value=shift,
                 )
 
@@ -1306,38 +1296,6 @@ def _try_pair_rings(
                         best_outer[h_local] = o_local
                         best_shift[h_local] = math.nan
 
-    # Lenient-mode fallback for slightly protruding real-world rings: test a
-    # strictly interior point with strict area check. Strict mode requires
-    # complete hole coverage (already tested via _record_hits / _safe_covers).
-    if not strict:
-        unmatched = np.flatnonzero(best_outer < 0)
-        if len(unmatched):
-            pts = _interior_points(
-                hole_polys[unmatched], work_xy, work_offsets, hole_idx[unmatched]
-            )
-            _record_hits(
-                pts, unmatched, predicate="within", shift_value=0.0, strict_area=True
-            )
-            if len(shift_locals) and geographic is not None:
-                full = 2.0 * geographic[0]
-                still = np.flatnonzero(best_outer < 0)
-                still_shift = np.intersect1d(still, shift_locals)
-                if len(still_shift):
-                    s_pts = _interior_points(
-                        hole_polys[still_shift],
-                        work_xy,
-                        work_offsets,
-                        hole_idx[still_shift],
-                    )
-                    for shift in (full, -full):
-                        _record_hits(
-                            _shift_x(s_pts, shift),
-                            still_shift,
-                            predicate="within",
-                            shift_value=shift,
-                            strict_area=True,
-                        )
-
     holes_by_outer: dict[int, list[int]] = {int(o): [] for o in outer_idx}
     hole_shifts: dict[int, float] = {}
     promoted: list[int] = []
@@ -1363,16 +1321,11 @@ def _try_pair_rings(
 def _single_outer_query(
     outer: shapely.Geometry,
     queries: ObjectArray,
-    *,
-    predicate: Literal["covered_by", "within"],
 ) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
-    test = shapely.covers if predicate == "covered_by" else shapely.contains
     try:
-        mask = test(outer, queries)
+        mask = shapely.covers(outer, queries)
     except GEOSException:
-        mask = np.array(
-            [_safe_predicate(test, outer, q) for q in queries], dtype=np.bool_
-        )
+        mask = np.array([_safe_covers(outer, q) for q in queries], dtype=np.bool_)
     hits = np.flatnonzero(mask)
     return hits, np.zeros(len(hits), dtype=np.intp)
 
@@ -1381,35 +1334,28 @@ def _safe_tree_query(
     tree: shapely.STRtree,
     outers: ObjectArray,
     queries: ObjectArray,
-    *,
-    predicate: Literal["covered_by", "within"],
 ) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
     """Fallback when GEOS raises on an invalid ring during prepared query."""
-    test = shapely.covers if predicate == "covered_by" else shapely.contains
     q_cand, o_cand = tree.query(queries)
     keep_q: list[int] = []
     keep_o: list[int] = []
     for qi, oi in zip(q_cand.tolist(), o_cand.tolist(), strict=True):
-        if _safe_predicate(test, outers[oi], queries[qi]):
+        if _safe_covers(outers[oi], queries[qi]):
             keep_q.append(qi)
             keep_o.append(oi)
     return np.array(keep_q, dtype=np.intp), np.array(keep_o, dtype=np.intp)
 
 
-def _safe_predicate(
-    func: Any, outer: shapely.Geometry, inner: shapely.Geometry
-) -> bool:
+def _safe_covers(outer: shapely.Geometry, inner: shapely.Geometry) -> bool:
     try:
-        return bool(func(outer, inner))
+        return bool(shapely.covers(outer, inner))
     except GEOSException:
         try:
-            return bool(func(shapely.make_valid(outer), shapely.make_valid(inner)))
+            return bool(
+                shapely.covers(shapely.make_valid(outer), shapely.make_valid(inner))
+            )
         except GEOSException:
             return False
-
-
-def _safe_covers(outer: shapely.Geometry, inner: shapely.Geometry) -> bool:
-    return _safe_predicate(shapely.covers, outer, inner)
 
 
 def _shift_x(geoms: ObjectArray, shift: float) -> ObjectArray:
@@ -1445,7 +1391,7 @@ def _wrap_polygon_to_world(
 ) -> shapely.Geometry | None:
     """Clip ``polygon`` across every ``2*half`` shift overlapping ``[-half, half]``."""
     full = 2.0 * half
-    min_x, _, max_x, _ = shapely.bounds(polygon)
+    min_x, min_y, max_x, max_y = shapely.bounds(polygon)
     if not (math.isfinite(float(min_x)) and math.isfinite(float(max_x))):
         return None
     if float(max_x) - float(min_x) > _MAX_WRAP_SHIFTS * full:
@@ -1454,6 +1400,8 @@ def _wrap_polygon_to_world(
     k_hi = math.ceil((half - float(min_x)) / full)
     if k_hi - k_lo > _MAX_WRAP_SHIFTS:
         return None
+    # Match longitude sheets without hiding out-of-range latitudes.
+    pole = max(pole, -min_y, max_y)
     window = (
         _WORLD_WINDOW
         if half == 180.0 and pole == 90.0
@@ -1478,31 +1426,6 @@ def _wrap_polygon_to_world(
     if len(pieces) == 1:
         return pieces[0]
     return cast("shapely.Geometry", shapely.union_all(np.array(pieces, dtype=object)))
-
-
-def _interior_points(
-    polys: ObjectArray,
-    work_xy: FloatArray,
-    work_offsets: OffsetArray,
-    ring_indices: NDArray[np.intp],
-) -> ObjectArray:
-    """A point strictly inside each polygon, falling back to its first vertex."""
-    try:
-        pts = shapely.point_on_surface(polys)
-    except GEOSException:
-        pts = np.empty(len(polys), dtype=object)
-        for idx, poly in enumerate(polys):
-            try:
-                pts[idx] = shapely.point_on_surface(poly)
-            except GEOSException:
-                first = work_xy[int(work_offsets[int(ring_indices[idx])])]
-                pts[idx] = shapely.Point(float(first[0]), float(first[1]))
-    empty = shapely.is_empty(pts)
-    if empty.any():
-        for idx in np.flatnonzero(empty).tolist():
-            first = work_xy[int(work_offsets[int(ring_indices[idx])])]
-            pts[idx] = shapely.Point(float(first[0]), float(first[1]))
-    return pts
 
 
 def _pack_groups(
@@ -1923,6 +1846,33 @@ def _circular_bounds(
     return west, south, east, north
 
 
+def _source_vertex(
+    rows: FloatArray,
+    breaks: OffsetArray,
+    position: FloatArray,
+    info: tuple[int, float, float],
+) -> tuple[int, bool]:
+    """Match a clipped position to a source vertex or the edge that produced it."""
+    col, half, _ = info
+    delta = rows[:, :2] - position
+    delta[:, col] -= np.rint(delta[:, col] / (2 * half)) * (2 * half)
+    match = np.flatnonzero(np.all(np.abs(delta) < 1e-10, axis=1))
+    if len(match):
+        return int(match[0]), False
+    edge = np.diff(rows[:, :2], axis=0)
+    squared = np.sum(edge * edge, axis=1)
+    fraction = np.divide(
+        -np.sum(delta[:-1] * edge, axis=1),
+        squared,
+        out=np.zeros_like(squared),
+        where=squared > 0,
+    )
+    nearest = delta[:-1] + np.clip(fraction, 0, 1)[:, None] * edge
+    distance = np.sum(nearest * nearest, axis=1)
+    distance[breaks - 1] = np.inf
+    return int(np.argmin(distance)), True
+
+
 def _sheet_offsets(low: FloatArray, high: FloatArray, half: float) -> FloatArray:
     """Longitude offsets to subtract per polygon, or NaN for a seam crossing."""
     full = 2 * half
@@ -1955,12 +1905,177 @@ def _projection_center(transformation: Transformation, half: float) -> float:
     return ((center + 180) % 360 - 180) * half / 180
 
 
+@dataclass(slots=True)
+class _DatumSeam:
+    """Source longitude of the target seam varies with latitude after a datum shift."""
+
+    transformation: Transformation
+    epoch: float | None
+    col: int
+    half: float
+    center: float
+    scale: float
+    meridian: float
+    inverse: Transformation
+    cached: dict[tuple[float, ...], float] = field(default_factory=dict)
+
+    def ring(self, rows: FloatArray) -> FloatArray:
+        """Straighten the seam, intersecting sloped edges in source coordinates."""
+        shifts = self.offsets(rows)
+        out = rows.copy()
+        x = out[:, self.col]
+        x -= self.center + shifts
+        # Interpolating after straightening would move the crossing off the
+        # original edge whenever its endpoints have different datum shifts.
+        full = 2 * self.half
+        low = np.minimum(x[:-1], x[1:])
+        high = np.maximum(x[:-1], x[1:])
+        first = np.floor((low + self.half) / full)
+        count = np.ceil((high - self.half) / full) - first
+        edges = np.flatnonzero((count > 0) & (shifts[:-1] != shifts[1:]))
+        if not len(edges):
+            return out
+        repeats = count[edges].astype(np.intp)
+        left = np.repeat(edges, repeats)
+        offset = np.arange(len(left)) - np.repeat(np.cumsum(repeats) - repeats, repeats)
+        turn = np.where(x[left] < x[left + 1], offset, count[left] - 1 - offset)
+        seam = (first[left] + turn) * full + self.half
+        a, b = rows[left], rows[left + 1]
+        lo, hi = x[left] - seam, x[left + 1] - seam
+        for _ in range(48):
+            fraction = lo / (lo - hi)
+            point = a + fraction[:, None] * (b - a)
+            residual = point[:, self.col] - self.center - self.offsets(point) - seam
+            active = np.abs(residual) >= self.half * 1e-13
+            if not active.any():
+                break
+            same = np.signbit(residual) == np.signbit(lo)
+            lower, upper = active & same, active & ~same
+            a[lower], lo[lower] = point[lower], residual[lower]
+            b[upper], hi[upper] = point[upper], residual[upper]
+        else:
+            raise GeometryError(
+                "cannot locate the datum-shifted seam on a polygon edge"
+            )
+        point[:, self.col] = seam
+        return np.insert(out, left + 1, point, axis=0)
+
+    def follow(
+        self, rows: FloatArray, edges: NDArray[np.intp], samples: FloatArray
+    ) -> None:
+        """Keep inserted vertices on a clipped edge on its side of the curved seam."""
+        if not len(edges):
+            return
+        ends = np.unique(np.concatenate((edges, edges + 1)))
+        relative = rows[ends, self.col] - self.center - self.offsets(rows[ends])
+        width = self.half * (1 - 1e-12)
+        side = np.where(
+            np.abs(np.abs(relative) - width) < self.half * 1e-13, np.sign(relative), 0
+        )
+        left = np.searchsorted(ends, edges)
+        on = (side[left] != 0) & (side[left] == side[left + 1])
+        if on.any():
+            samples[on, self.col] = (
+                self.center + width * side[left[on]] + self.offsets(samples[on])
+            )
+
+    def offsets(self, rows: FloatArray) -> FloatArray:
+        """Solve for target longitude on the selected operation, not its default."""
+        out = np.zeros(len(rows))
+        if rows.shape[1] == 3 and np.isnan(rows[:, 2]).any():
+            flat = np.isnan(rows[:, 2])
+            out[flat] = self.offsets(rows[flat, :2])
+            out[~flat] = self.offsets(rows[~flat])
+            return out
+        for start in range(0, len(rows), VERTEX_CHUNK):
+            block = rows[start : start + VERTEX_CHUNK]
+            if len(block) <= 32 and self.cached:
+                keys = [tuple(row) for row in np.delete(block, self.col, axis=1)]
+                if all(key in self.cached for key in keys):
+                    out[start : start + len(block)] = [self.cached[key] for key in keys]
+                    continue
+            # A ring often uses each latitude many times. Only latitude and
+            # height affect the preimage at a given epoch.
+            probes = block.copy()
+            base = self.center + (self.half if self.center <= 0 else -self.half)
+            probes[:, self.col] = base
+            probes, inverse = np.unique(probes, axis=0, return_inverse=True)
+            valid = np.ones(len(probes), dtype=bool)
+            for _ in range(8):
+                columns, failed = self.transformation._transform_marking_failures(
+                    probes, self.epoch
+                )
+                coords, invalid = self.inverse._transform_marking_failures(
+                    np.column_stack(columns[:2]), None
+                )
+                geographic = _geog_to_greenwich_degrees(
+                    self.inverse.target_crs, coords[0], coords[1]
+                )
+                if geographic is None:
+                    raise GeometryError("cannot locate the target projection seam")
+                residual = (geographic[0] - self.meridian + 180) % 360 - 180
+                # A synthetic probe outside an operation's grid cannot establish
+                # a shift. The actual input remains subject to normal validation.
+                valid &= ~(failed | invalid)
+                residual[~valid] = 0
+                probes[:, self.col] -= residual / self.scale
+                if np.all(np.abs(residual) < 1e-11):
+                    break
+            else:
+                # Near a displaced pole a latitude circle may never intersect
+                # the target seam. Do not move it onto a different sheet.
+                valid &= np.abs(residual) < 1e-11
+            shifts = np.where(valid, probes[:, self.col] - base, 0.0)
+            if len(probes) <= 1024:
+                if len(self.cached) + len(probes) > 1024:
+                    self.cached.clear()
+                self.cached.update(
+                    zip(
+                        map(tuple, np.delete(probes, self.col, axis=1)),
+                        shifts,
+                        strict=True,
+                    )
+                )
+            out[start : start + len(block)] = shifts[inverse.ravel()]
+        return out
+
+
+def _datum_seam(
+    transformation: Transformation,
+    info: tuple[int, float, float],
+    epoch: float | None,
+    center: float,
+) -> _DatumSeam | None:
+    operation = transformation.operation
+    if (
+        operation.route == OperationRoute.PROJ_DEFAULT
+        or operation.method_name == "Longitude rotation"
+    ):
+        return None
+    col, half, _ = info
+    source = transformation.source_crs
+    axes = _geographic_horizontal_axes(source)
+    scale = (-180 if axes and axes[1].direction.lower() == "west" else 180) / half
+    meridian = _prime_meridian_degrees(_horizontal_raw(source)) + center * scale + 180
+    return _DatumSeam(
+        transformation,
+        epoch,
+        col,
+        half,
+        center,
+        scale,
+        meridian,
+        _inverse_projection(_horizontal_raw(transformation.target_crs)),
+    )
+
+
 def _projection_seam(
     transformation: Transformation,
     position: FloatArray,
     axis_info: tuple[int, float, float],
     coordinate_epoch: float | None,
     center: float,
+    datum: _DatumSeam | None,
 ) -> float | None:
     """Return the usable half-width of a split projection, or None if continuous."""
     col, half, pole = axis_info
@@ -1968,6 +2083,16 @@ def _projection_seam(
     ends[:, col] = (center - half, center + half)
     if math.isclose(abs(position[1 - col]), pole):
         ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
+    if datum is not None:
+        center += float(datum.offsets(ends[:1])[0])
+        inner = half * (1 - 1e-12)
+        ends[:, col] = (center - inner, center + inner)
+        columns, failed = failing_rows(transformation, ends, coordinate_epoch)
+        if not failed.any() and any(
+            not math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-3) for a, b in columns[:2]
+        ):
+            return inner
+        return None
     try:
         columns = transformation.transform_arrays(
             ends, coordinate_epoch=coordinate_epoch
@@ -1996,10 +2121,11 @@ def _projection_seam(
 
 
 def _split_unwrapped_polygon(
-    polygon: shapely.Polygon | shapely.MultiPolygon,
+    polygon: shapely.Polygon,
     axis_info: tuple[int, float, float],
     center: float,
     width: float,
+    datum: _DatumSeam | None,
 ) -> shapely.Geometry:
     """Split explicitly unwrapped rings without reinterpreting wide planar edges."""
     col, half, pole = axis_info
@@ -2007,22 +2133,22 @@ def _split_unwrapped_polygon(
         raise GeometryError(
             "splitting a polygon at the projection seam would lose M values"
         )
-    geom = _swap_xy_geom(polygon) if col else polygon
-    if center:
-        geom = _shift_x(np.array([geom], dtype=object), -center)[0]
-    rings = shapely.get_rings(shapely.get_parts(geom))
-    lines = (
-        (
-            shapely.get_coordinates(ring, include_z=bool(shapely.has_z(ring))),
-            np.zeros(shapely.get_num_coordinates(ring), dtype=np.intp),
+    lines = []
+    for ring in shapely.get_rings(polygon):
+        rows = shapely.get_coordinates(ring, include_z=bool(shapely.has_z(ring)))
+        if datum is not None:
+            rows = datum.ring(rows)
+        elif center:
+            rows[:, col] -= center
+        lines.append(
+            (_swap_xy_coords(rows) if col else rows, np.zeros(len(rows), dtype=np.intp))
         )
-        for ring in rings
-    )
-    result = cut(geom, lines, "split", half, pole)
-    assert result is not None
-    if center:
+    result = _cut_polygon(lines, "split", half, pole)
+    if center or datum is not None:
         coords = shapely.get_coordinates(result, include_z=bool(shapely.has_z(result)))
         coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
+        if datum is not None:
+            coords[:, 0] += datum.offsets(_swap_xy_coords(coords) if col else coords)
         result = shapely.set_coordinates(result, coords)
     return _swap_xy_geom(result) if col else result
 
@@ -2241,32 +2367,20 @@ class EsriBatch:
             if part < split + count:
                 info = _geographic_axis_info(crs)
                 assert info is not None
-                col, half, _ = info
                 start, stop = original[polygons[split : split + 2]]
                 position = source.coordinates[row, :2]
                 if midpoint:
                     position = (position + source.coordinates[row + 1, :2]) / 2
-                delta = self.coordinates[start:stop, :2] - position
-                delta[:, col] -= np.rint(delta[:, col] / (2 * half)) * (2 * half)
-                match = np.flatnonzero(np.all(np.abs(delta) < 1e-10, axis=1))
-                if len(match):
-                    return self._location(int(start + match[0]))
-                # An inserted seam vertex belongs to the edge that intersects it.
-                edge = np.diff(self.coordinates[start:stop, :2], axis=0)
-                squared = np.sum(edge * edge, axis=1)
-                fraction = np.divide(
-                    -np.sum(delta[:-1] * edge, axis=1),
-                    squared,
-                    out=np.zeros_like(squared),
-                    where=squared > 0,
+                vertex, inserted = _source_vertex(
+                    self.coordinates[start:stop],
+                    original[polygons[split] + 1 : polygons[split + 1]] - start,
+                    position,
+                    info,
                 )
-                nearest = delta[:-1] + np.clip(fraction, 0, 1)[:, None] * edge
-                distance = np.sum(nearest * nearest, axis=1)
-                distance[
-                    original[polygons[split] + 1 : polygons[split + 1]] - start - 1
-                ] = np.inf
-                location = self._location(int(start + np.argmin(distance)))
-                return location if midpoint else location + ", inserted seam position"
+                location = self._location(int(start + vertex))
+                return location + (
+                    ", inserted seam position" if inserted and not midpoint else ""
+                )
             part -= count - 1
         return self._location(int(original[polygons[part]] + local))
 
@@ -2275,6 +2389,7 @@ class EsriBatch:
         transformation: Transformation,
         coordinate_epoch: float | None,
         splits: list[tuple[int, int]],
+        budget: Refinement,
     ) -> EsriBatch:
         if self.kind != "polygon" or not transformation.target_crs.crs.is_projected:
             return self
@@ -2283,8 +2398,11 @@ class EsriBatch:
             return self
         col, half, _ = info
         center = _projection_center(transformation, half)
+        datum = _datum_seam(transformation, info, coordinate_epoch, center)
         lon = self.coordinates[:, col]
-        if not len(lon) or (lon.min() >= center - half and lon.max() <= center + half):
+        if not len(lon) or (
+            datum is None and lon.min() >= center - half and lon.max() <= center + half
+        ):
             return self
         try:
             _require_in_range(
@@ -2296,6 +2414,8 @@ class EsriBatch:
             raise relocated(error, self._location(error.point)) from error
         rings, parts, _ = self.offsets
         starts = rings[parts]
+        if datum is not None:
+            lon = lon - datum.offsets(self.coordinates[:, : 3 if self.has_z else 2])
         offsets = _sheet_offsets(
             np.minimum.reduceat(lon, starts[:-1]) - center,
             np.maximum.reduceat(lon, starts[:-1]) - center,
@@ -2316,11 +2436,14 @@ class EsriBatch:
             info,
             coordinate_epoch,
             center,
+            datum,
         )
         if width is None:
             return source
+        if datum is not None:
+            budget.follow_seam = datum.follow
         return source._cut_parts(
-            affected, info, center=center, width=width, splits=splits
+            affected, info, center=center, width=width, splits=splits, datum=datum
         )
 
     def _cut_parts(
@@ -2331,6 +2454,7 @@ class EsriBatch:
         *,
         center: float = 0,
         width: float = math.inf,
+        datum: _DatumSeam | None = None,
         splits: list[tuple[int, int]] | None = None,
     ) -> EsriBatch:
         """Repack only split parts, copying intervening coordinate runs as blocks."""
@@ -2358,10 +2482,14 @@ class EsriBatch:
             lines = []
             for a, b in pairwise(rings[start : end + 1]):
                 path = self.coordinates[a:b]
-                if center:
+                if datum is not None:
+                    path = datum.ring(path)
+                elif center:
                     path = path.copy()
                     path[:, col] -= center
-                steps = np.zeros(b - a, dtype=np.intp) if shift is None else shift[a:b]
+                steps = (
+                    np.zeros(len(path), dtype=np.intp) if shift is None else shift[a:b]
+                )
                 lines.append((_swap_xy_coords(path) if col else path, steps))
             pieces = shapely.get_parts(_cut_polygon(lines, "split", half, pole))
             if splits is not None:
@@ -2373,8 +2501,12 @@ class EsriBatch:
             if not len(pieces):
                 continue
             _, coords, offsets = shapely.to_ragged_array(pieces, include_z=self.has_z)
-            if center:
+            if center or datum is not None:
                 coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
+                if datum is not None:
+                    coords[:, 0] += datum.offsets(
+                        _swap_xy_coords(coords) if col else coords
+                    )
             chunks.append(_swap_xy_coords(coords) if col else coords)
             lengths.append(np.diff(offsets[0]))
             counts.append(np.diff(offsets[1]))
@@ -2435,7 +2567,9 @@ class EsriBatch:
             )
         width = 3 if self.has_z else 2
         splits: list[tuple[int, int]] = []
-        source = self._projection_source(transformation, coordinate_epoch, splits)
+        source = self._projection_source(
+            transformation, coordinate_epoch, splits, budget
+        )
 
         def locate(row: int, midpoint: bool = False) -> str:
             return self._source_location(

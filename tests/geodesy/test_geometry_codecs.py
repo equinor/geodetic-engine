@@ -697,6 +697,38 @@ def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
         assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
 
 
+@pytest.mark.parametrize("west,shift", [(0, 0), (170, -360)])
+def test_lenient_protruding_ring_is_not_a_hole(west: int, shift: int) -> None:
+    x = west + shift
+    raw = {
+        "rings": [
+            [[west, 0], [west, 10], [west + 10, 10], [west + 10, 0], [west, 0]],
+            [[x + 8, 2], [x + 11, 2], [x + 11, 4], [x + 8, 4], [x + 8, 2]],
+        ]
+    }
+    single, _ = read_geometry(raw, crs=4326, esri_rings="lenient")
+    batch = read_esri_batch([raw], crs=4326, rings="lenient")
+    for geom in (single, batch.to_shapely()[0]):
+        assert geom.geom_type == "MultiPolygon"
+        assert [part.area for part in geom.geoms] == [100, 6]
+
+
+def test_world_hole_matching_does_not_clip_invalid_latitudes() -> None:
+    raw = {
+        "rings": [
+            [[-180, -90], [-180, 90], [180, 90], [180, -90], [-180, -90]],
+            [[175, 85], [185, 85], [185, 95], [175, 95], [175, 85]],
+        ]
+    }
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_geometry(raw, crs=4326)
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_esri_batch([raw], crs=4326)
+    batch = read_esri_batch([raw], crs=4326, rings="lenient")
+    with pytest.raises(CoordinateOutOfRangeError, match="95"):
+        batch.transform(Transformation(4326, 3857))
+
+
 def test_esri_lenient_rings_mode() -> None:
     """Lenient mode promotes unenclosed CCW rings and drops degenerate rings/paths."""
     reversed_square = _ESRI_SQUARE[::-1]
@@ -2069,6 +2101,65 @@ def test_projection_seam_in_source_prime_meridian(east: int) -> None:
         assert result.geom_type == "MultiPolygon"
         assert result.area == pytest.approx(expected.area)
         assert result.bounds == pytest.approx(expected.bounds)
+
+
+@pytest.mark.parametrize(
+    "west,east,south", [(179, 181, 0), (180.005, 180.011, 0), (179, 181, 60)]
+)
+@pytest.mark.parametrize("error", [None, 1000])
+def test_projection_seam_follows_selected_helmert_shift(
+    west: float, east: float, south: float, error: float | None
+) -> None:
+    source = "+proj=longlat +ellps=WGS84 +towgs84=0,1000,0 +type=crs"
+    transform = Transformation(source, 3857)
+    raw = {
+        "rings": [
+            [
+                [west, south],
+                [west, south + 1],
+                [east, south + 1],
+                [east, south],
+                [west, south],
+            ]
+        ]
+    }
+    batch = read_esri_batch([raw], crs=source)
+    single = transform.transform_geometry(raw, max_error=error).geometry
+    moved = batch.transform(transform, max_error=error).to_shapely()[0]
+    assert single.equals(moved)
+    assert single.is_valid and len(single.geoms) == 2
+    world = 20037508.342789244
+    assert single.bounds[0] == pytest.approx(-world, abs=0.001)
+    assert single.bounds[2] == pytest.approx(world, abs=0.001)
+    left, right = sorted(single.geoms, key=lambda g: g.bounds[0])
+    x = transform.transform_arrays([[west, south], [east, south]]).columns[0]
+    assert left.bounds[2] == pytest.approx(x[1], abs=0.001)
+    assert right.bounds[0] == pytest.approx(x[0], abs=100)
+
+
+def test_datum_seam_intersects_original_sloped_edge() -> None:
+    source = "+proj=longlat +ellps=WGS84 +towgs84=0,1000,0 +type=crs"
+    transform = Transformation(source, 3857)
+    raw = {"rings": [[[179, 0], [179, 65], [181, 65], [181, 60], [179, 0]]]}
+    # Independently bisect the original edge at the sign change in easting.
+    low, high = 179.0, 181.0
+    for _ in range(48):
+        x = (low + high) / 2
+        easting, northing = transform.transform_arrays(
+            [[x, (x - 179) * 30]]
+        ).to_numpy()[0]
+        if easting < 0:
+            high = x
+        else:
+            low = x
+    batch = read_esri_batch([raw], crs=source)
+    for geom in (
+        transform.transform_geometry(raw).geometry,
+        batch.transform(transform).to_shapely()[0],
+    ):
+        rows = shapely.get_coordinates(geom)
+        seam = rows[np.abs(rows[:, 0]) > 20037508]
+        assert seam[:, 1].min() == pytest.approx(northing, abs=0.001)
 
 
 def test_nonzero_projection_meridian_keeps_both_sides_of_seam() -> None:

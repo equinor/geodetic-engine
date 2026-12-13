@@ -77,11 +77,14 @@ from geodetic_engine.geodesy._esri import (
     EsriBatch,
     EsriKind,
     EsriRings,
+    _datum_seam,
     _geographic_axis_info,
     _projection_center,
     _projection_seam,
     _sheet_offsets,
+    _source_vertex,
     _split_unwrapped_polygon,
+    _swap_xy_coords,
     _swap_xy_geom,
     esri_reference,
     from_esri,
@@ -837,13 +840,41 @@ def _transform(
         need_perm = np.flatnonzero(~already_xy)
         if len(need_perm):
             geometries[need_perm] = _permute(geometries[need_perm], source, True)
+    projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
+    originals: dict[int, shapely.Geometry] = {}
     if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
         info = _geographic_axis_info(source)
         if info is not None:
-            _split_projection_seam(geometries, transformation, info, coordinate_epoch)
+            before = geometries
+            if segments == "geodesic":
+                # A planar cut first would pin the geodesic to the wrong latitude.
+                geometries = _continuous_geodesics(geometries, info)
+                if budget.max_vertices is not None:
+                    budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+                geometries = _densify(
+                    geometries,
+                    densify,
+                    segments,
+                    transformation,
+                    coordinate_epoch,
+                    budget,
+                    projected,
+                    originals,
+                )
+                densify = None
+            _split_projection_seam(
+                geometries,
+                transformation,
+                info,
+                coordinate_epoch,
+                originals,
+                before,
+                budget,
+            )
     if budget.max_vertices is not None:
-        budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
-    projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
+        count = int(shapely.get_num_coordinates(geometries).sum())
+        budget.check(count)
+        budget.used = count
     if densify is not None or max_error is not None:
         geometries = _densify(
             geometries,
@@ -853,13 +884,16 @@ def _transform(
             coordinate_epoch,
             budget,
             projected,
+            originals,
         )
     if projected:
         moved, provenance = _apply_refined(
             transformation, geometries, coordinate_epoch, projected
         )
     else:
-        moved, provenance = _apply(transformation, geometries, coordinate_epoch)
+        moved, provenance = _apply(
+            transformation, geometries, coordinate_epoch, originals
+        )
     if antimeridian is not None:
         moved = _wrap(moved, geometries, transformation, coordinate_epoch, antimeridian)
     if budget.max_vertices is not None:
@@ -885,11 +919,38 @@ def _transform(
     )
 
 
+def _continuous_geodesics(
+    geometries: ObjectArray, info: tuple[int, float, float]
+) -> ObjectArray:
+    """Put ring endpoints on the same sheet as their geodesic samples."""
+    col, half, pole = info
+    polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
+    if not len(polygons):
+        return geometries
+    bounds = shapely.bounds(geometries[polygons])
+    wide = polygons[bounds[:, col + 2] - bounds[:, col] > half]
+    if not len(wide):
+        return geometries
+
+    def longitude_first(group: ObjectArray) -> ObjectArray:
+        if col:
+            return _map_coordinates(group, lambda rows, _z, _m: _swap_xy_coords(rows))
+        return group
+
+    out = geometries.copy()
+    continuous = _cut_direct(longitude_first(geometries[wide]), "unwrap", half, pole)
+    out[wide] = longitude_first(continuous)
+    return out
+
+
 def _split_projection_seam(
     geometries: ObjectArray,
     transformation: Transformation,
     info: tuple[int, float, float],
     epoch: float | None,
+    originals: dict[int, shapely.Geometry],
+    before: ObjectArray,
+    budget: Refinement,
 ) -> None:
     """Split unwrapped polygons in place, probing the operation only once."""
     col, half, _ = info
@@ -898,9 +959,14 @@ def _split_projection_seam(
         return
     bounds = shapely.bounds(geometries[polygons])
     center = _projection_center(transformation, half)
-    outside = polygons[
-        (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
-    ]
+    datum = _datum_seam(transformation, info, epoch, center)
+    outside = (
+        polygons
+        if datum is not None
+        else polygons[
+            (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
+        ]
+    )
     if not len(outside):
         return
     seam: float | None = None
@@ -922,10 +988,19 @@ def _split_projection_seam(
         if not isinstance(geom, shapely.Polygon):
             return geom
         limits = geom.bounds
-        if not (limits[col] < center - half or limits[col + 2] > center + half):
+        if geom.is_empty:
+            return geom
+        low, high = limits[col], limits[col + 2]
+        if datum is not None:
+            vertices = shapely.get_coordinates(
+                geom, include_z=bool(shapely.has_z(geom))
+            )
+            relative = vertices[:, col] - datum.offsets(vertices)
+            low, high = relative.min(), relative.max()
+        if not (low < center - half or high > center + half):
             return geom
         offset = _sheet_offsets(
-            np.array([limits[col] - center]), np.array([limits[col + 2] - center]), half
+            np.array([low - center]), np.array([high - center]), half
         )[0]
         if offset == 0:
             return geom
@@ -939,10 +1014,12 @@ def _split_projection_seam(
             )
         if not checked:
             vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
-            seam = _projection_seam(transformation, vertex, info, epoch, center)
+            seam = _projection_seam(transformation, vertex, info, epoch, center, datum)
+            if seam is not None and datum is not None:
+                budget.follow_seam = datum.follow
             checked = True
         return (
-            _split_unwrapped_polygon(geom, info, center, seam)
+            _split_unwrapped_polygon(geom, info, center, seam, datum)
             if seam is not None
             else geom
         )
@@ -956,7 +1033,10 @@ def _split_projection_seam(
                 raise
             path = _locate(geometries, np.array([index]), error.point)
             raise relocated(error, path) from error
-        geometries[index] = split_member(geometries[index])
+        updated = split_member(geometries[index])
+        if updated is not geometries[index]:
+            originals[int(index)] = before[index]
+            geometries[index] = updated
 
 
 def _items(
@@ -1152,6 +1232,7 @@ def _apply(
     transformation: Transformation,
     geometries: ObjectArray,
     coordinate_epoch: float | None,
+    originals: dict[int, shapely.Geometry] | None = None,
 ) -> tuple[ObjectArray, ArrayTransformationResult]:
     """Transform each group in the private coordinate buffer returned by Shapely."""
     units, origins = _split(geometries)
@@ -1170,6 +1251,7 @@ def _apply(
             units,
             members,
             origins,
+            originals,
         )
         moved[members] = _replace(group, coordinates, has_z, has_m)
         provenance = provenance or result
@@ -1209,6 +1291,7 @@ def _transform_rows(
     geometries: ObjectArray,
     members: NDArray[np.intp],
     origins: _Origins | None = None,
+    originals: dict[int, shapely.Geometry] | None = None,
 ) -> ArrayTransformationResult:
     """Transform rows in place, resolving geometry ownership only on failure."""
     start = 0
@@ -1217,7 +1300,9 @@ def _transform_rows(
             transformation,
             rows,
             coordinate_epoch,
-            lambda row: _locate(geometries, members, row, origins),
+            lambda row: _locate(
+                geometries, members, row, origins, originals, transformation.source_crs
+            ),
         ):
             stop = start + result.count
             for axis, column in enumerate(result.columns):
@@ -1236,6 +1321,8 @@ def _locate(
     members: NDArray[np.intp],
     row: int,
     origins: _Origins | None = None,
+    originals: dict[int, shapely.Geometry] | None = None,
+    crs: CoordinateReferenceSystem | None = None,
 ) -> str:
     """Where position ``row`` is: its geometry, part, ring and vertex."""
     ends = np.cumsum(shapely.get_num_coordinates(geometries[members]), dtype=np.intp)
@@ -1244,12 +1331,38 @@ def _locate(
     local = row - (int(ends[member - 1]) if member else 0)
     steps = _steps(geometries[owner], local)
     index, path = (owner, ()) if origins is None else origins[owner]
+    if originals and index in originals and any(name == "ring" for name, _ in steps):
+        position = shapely.get_coordinates(geometries[owner])[local]
+        return _seam_path(originals[index], index, position, crs, False)
     return ", ".join(
         [
             f"geometry {index}",
             *(f"part {number}" for number in path),
             *(f"{name} {n}" for name, n in steps),
         ]
+    )
+
+
+def _seam_path(
+    geometry: shapely.Geometry,
+    index: int,
+    position: FloatArray,
+    crs: CoordinateReferenceSystem | None,
+    midpoint: bool,
+) -> str:
+    """Recover original ring ownership only on failure, before any GEOS reordering."""
+    info = _geographic_axis_info(crs)
+    assert info is not None
+    lines = _objects(list(_lines(geometry)))
+    offsets = np.cumsum(shapely.get_num_coordinates(lines), dtype=np.int64)
+    row, inserted = _source_vertex(
+        shapely.get_coordinates(lines), offsets[:-1], position, info
+    )
+    line = int(np.searchsorted(offsets, row, side="right"))
+    vertex = row - (int(offsets[line - 1]) if line else 0)
+    path = list(_line_paths(geometry, f"geometry {index}"))[line]
+    return f"{path}, vertex {vertex}" + (
+        ", inserted seam position" if inserted and not midpoint else ""
     )
 
 
@@ -1482,6 +1595,7 @@ def _densify(
     coordinate_epoch: float | None,
     budget: Refinement,
     projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]],
+    originals: dict[int, shapely.Geometry],
 ) -> ObjectArray:
     """``geometries`` with vertices inserted along their segments.
 
@@ -1505,25 +1619,44 @@ def _densify(
         original_parts = parts
         origins = None
         if length is not None:
+            original_rows = rows
             try:
                 rows, parts, origins = densify_rows(
                     rows, parts, transformation.source_crs, length, segments, budget
                 )
             except ValueError as error:
                 raise GeometryError(str(error)) from error
+            if budget.follow_seam is not None and rows is not original_rows:
+                at = np.flatnonzero(origins[1:] == origins[:-1]) + 1
+                samples = rows[at]
+                budget.follow_seam(original_rows, origins[at], samples)
+                rows[at] = samples
         if budget.max_error is None:
             return rows, parts
 
-        def locate(row: int, _midpoint: bool) -> str:
+        def locate(row: int, midpoint: bool) -> str:
             original = row if origins is None else int(origins[row])
             line = int(original_parts[original])
             vertex = original - int(np.searchsorted(original_parts, line))
             paths = (
-                path
+                (int(i), path)
                 for i in members
                 for path in _line_paths(geometries[i], f"geometry {i}")
             )
-            path = next(path for number, path in enumerate(paths) if number == line)
+            index, path = next(
+                item for number, item in enumerate(paths) if number == line
+            )
+            if index in originals and ", ring " in path:
+                position = rows[row, :2]
+                if midpoint:
+                    position = (position + rows[row + 1, :2]) / 2
+                return _seam_path(
+                    originals[index],
+                    index,
+                    position,
+                    transformation.source_crs,
+                    midpoint,
+                )
             inserted = origins is not None and row > 0 and origins[row - 1] == original
             return f"{path}, vertex {vertex}" + (
                 ", inserted position" if inserted else ""

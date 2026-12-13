@@ -98,6 +98,7 @@ class Refinement:
     max_vertices: int | None
     max_refinements: int
     used: int = 0
+    follow_seam: Callable[[FloatArray, IndexArray, FloatArray], None] | None = None
 
     def __post_init__(self) -> None:
         if self.max_error is not None:
@@ -195,19 +196,27 @@ class Refinement:
             indices: list[IndexArray] = []
             parents: list[IndexArray] = []
             projected: list[FloatArray] = []
+            inserted: list[FloatArray] = []
             for start in range(0, len(active), chunk):
                 a = active[start : start + chunk]
                 source = sources[start : start + chunk]
-                mid = project(0.5 * rows[a] + 0.5 * rows[a + 1], source)
+                samples = 0.5 * rows[a] + 0.5 * rows[a + 1]
+                if self.follow_seam is not None:
+                    self.follow_seam(rows, a, samples)
+                mid = project(samples, source)
                 delta = xy[a + 1, :2] - xy[a, :2]
                 error = mid[:, :2] - xy[a, :2] - 0.5 * delta
                 if axes is not None:
                     col, axis, _, _ = axes
                     half = math.pi / axis.unit_conversion_factor
-                    # Compare on the same sheet even for a 179 -> -179 edge.
+                    # A long chord through Greenwich has its midpoint between
+                    # its endpoints. Only wrap a confirmed crossing.
                     step = delta[:, col]
-                    across = np.abs(step) > half
-                    if across.any():
+                    across = np.flatnonzero(np.abs(step) > half)
+                    if len(across):
+                        across = across[
+                            np.abs(error[across, col]) > 0.5 * np.abs(step[across])
+                        ]
                         wrapped = (step[across] + half) % (2 * half) - half
                         error[across, col] = (
                             mid[across, col] - xy[a[across], col] - 0.5 * wrapped
@@ -230,11 +239,18 @@ class Refinement:
                 indices.append(a[failed])
                 parents.append(source[failed])
                 projected.append(mid[failed])
+                if self.follow_seam is not None:
+                    inserted.append(samples[failed])
             if not indices:
                 break
             left = np.concatenate(indices)
             right = left + 1
-            rows = np.insert(rows, right, 0.5 * rows[left] + 0.5 * rows[right], axis=0)
+            points = (
+                np.concatenate(inserted)
+                if inserted
+                else 0.5 * rows[left] + 0.5 * rows[right]
+            )
+            rows = np.insert(rows, right, points, axis=0)
             xy = np.insert(xy, right, np.concatenate(projected), axis=0)
             parts = np.insert(parts, right, parts[left])
             left += np.arange(len(left))

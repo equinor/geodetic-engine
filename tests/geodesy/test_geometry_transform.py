@@ -134,6 +134,18 @@ def test_esri_failure_after_seam_split(
     path = f"feature {feature}, part 0, ring 0, vertex {vertex}"
     with pytest.raises(TransformationFailedError, match=path):
         batch.transform(transform, max_error=100000 if longitude == -175 else None)
+    index = 0 if feature == 1 else 1
+    collection = shapely.GeometryCollection(
+        [shapely.Point(1, 1), batch.to_shapely()[feature]]
+    )
+    with pytest.raises(
+        TransformationFailedError,
+        match=f"geometry {index}, part 1, ring 0, vertex {vertex}",
+    ):
+        transform.transform_geometries(
+            [None] * index + [collection],
+            max_error=100000 if longitude == -175 else None,
+        )
 
 
 def test_adaptive_midpoint_accuracy_and_batch_boundaries() -> None:
@@ -234,6 +246,19 @@ def test_measured_points_do_not_prevent_refining_other_edges() -> None:
             "GEOMETRYCOLLECTION (POINT (0 60), LINESTRING M (0 60 7, 0 70 8))",
             max_error=1000,
         )
+
+
+def test_adaptive_long_geographic_segment_needs_no_refinement() -> None:
+    identity = Transformation(4326, 4326)
+    line = shapely.LineString([(170, 0), (-170, 0)])
+    single = identity.transform_geometry(
+        line, max_error=1, max_vertices=2, antimeridian=None
+    )
+    batch = read_esri_batch([{"paths": [list(line.coords)]}], crs=4326)
+    assert shapely.equals_identical(single.geometry, line)
+    np.testing.assert_array_equal(
+        batch.transform(identity, max_error=1, max_vertices=2).coordinates, line.coords
+    )
 
 
 def test_adaptive_longitude_wrap_and_projected_units() -> None:

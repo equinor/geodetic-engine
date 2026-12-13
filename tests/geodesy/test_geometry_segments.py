@@ -74,6 +74,22 @@ def test_a_projected_source_draws_geodesics_on_its_geographic_crs() -> None:
     assert np.abs(np.asarray(towards) - azimuth).max() < 1e-8
 
 
+@pytest.mark.parametrize("east", [190, -170])
+def test_geodesic_polygon_is_sampled_before_projection_seam_cut(east: int) -> None:
+    transform = Transformation(4326, 3857)
+    polygon = shapely.box(170, 60, east, 65)
+    drawn = transform.transform_geometry(
+        polygon, segments="geodesic", densify=100000
+    ).geometry
+    middle = Geod(ellps="WGS84").npts(170, 60, 190, 60, 1)[0]
+    expected = transform.transform_arrays([[180, middle[1]]]).to_numpy()[0]
+    coords = shapely.get_coordinates(drawn)
+    seam = coords[np.isclose(np.abs(coords[:, 0]), expected[0])]
+    assert len(drawn.geoms) == 2
+    assert drawn.area < 3e12
+    assert seam[:, 1].min() == pytest.approx(expected[1], abs=0.001)
+
+
 def test_a_geodesic_across_the_antimeridian_takes_the_short_way() -> None:
     to_utm = Transformation("OGC:CRS84", "EPSG:32660")
     line = "LINESTRING (179 63, -179 63)"

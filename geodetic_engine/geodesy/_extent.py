@@ -204,6 +204,16 @@ def _geocentric_to_geographic_3d(raw: CRS) -> CRS | None:
         return None
 
 
+def _inverse_projection(raw: CRS) -> Transformation:
+    """Remove only the map projection, leaving the selected datum unchanged."""
+    proj_2d = raw if len(raw.axis_info) == 2 else raw.to_2d()
+    geodetic = proj_2d.geodetic_crs or raw.geodetic_crs
+    assert geodetic is not None
+    return _same_datum_to_geog(
+        proj_2d.to_json(), geodetic.to_2d().to_json(), database_identity()
+    )
+
+
 def columns_to_greenwich_degrees(
     crs: CoordinateReferenceSystem,
     columns: tuple[FloatArray, ...],
@@ -222,15 +232,7 @@ def columns_to_greenwich_degrees(
     if raw.is_projected:
         if len(columns) < 2 or raw.geodetic_crs is None:
             return None
-        proj_2d = raw if len(raw.axis_info) == 2 else raw.to_2d()
-        geog_raw = (
-            proj_2d.geodetic_crs.to_2d()
-            if proj_2d.geodetic_crs is not None
-            else raw.geodetic_crs.to_2d()
-        )
-        tfm = _same_datum_to_geog(
-            proj_2d.to_json(), geog_raw.to_json(), database_identity()
-        )
+        tfm = _inverse_projection(raw)
         rows = np.column_stack((columns[0], columns[1]))
         out_cols, _ = tfm._transform_marking_failures(rows, None)
         return _geog_to_greenwich_degrees(tfm.target_crs, out_cols[0], out_cols[1])

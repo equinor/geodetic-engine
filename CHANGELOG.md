@@ -88,6 +88,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Follow datum-shifted projection seams, sample geodesics before clipping and
+  report failures against the original polygon. Preserve straight geographic
+  edges during adaptive refinement. Esri holes must be fully enclosed even in
+  lenient mode, without clipping away out-of-range latitudes (#73).
 - Account for shifted meridians and polar vertices when splitting polygons
   before projection. Reject invalid coordinates before clipping, preserve
   repeated line vertices and cover straight polyline segments in Esri bounds.
