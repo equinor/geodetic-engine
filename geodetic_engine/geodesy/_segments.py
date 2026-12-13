@@ -133,6 +133,7 @@ class Refinement:
         transformation: Transformation,
         epoch: float | None,
         locate: Callable[[int, bool], str],
+        part_has_z: NDArray[np.bool_] | None = None,
     ) -> tuple[FloatArray, IndexArray, FloatArray, ArrayTransformationResult]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
         active = np.flatnonzero(parts[1:] == parts[:-1])
@@ -143,16 +144,24 @@ class Refinement:
             raise GeometryError("max_error requires a geographic or projected target")
         chunk = VERTEX_CHUNK
         provenance: ArrayTransformationResult | None = None
+        source_parts = parts
 
         def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
             nonlocal provenance
             xy = np.empty_like(points)
             for start in range(0, len(points), chunk):
                 block = points[start : start + chunk]
-                # Geometry collections pad missing heights with NaN.
+                # Only declared XY members have padding. A NaN in an XYZ
+                # member must reach the same validation as an ordinary vertex.
                 groups: tuple[tuple[IndexArray | slice, int], ...]
-                if block.shape[1] == 3 and np.isnan(block[:, 2]).any():
-                    flat = np.isnan(block[:, 2])
+                if part_has_z is not None:
+                    span = slice(start, start + len(block))
+                    owners = (
+                        source_parts[span]
+                        if edges is None
+                        else source_parts[edges[span]]
+                    )
+                    flat = ~part_has_z[owners]
                     groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
                 else:
                     groups = ((slice(None), block.shape[1]),)

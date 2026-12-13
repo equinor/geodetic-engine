@@ -193,7 +193,8 @@ points, ring closures and inserted vertices (default one million with
 edge by default. Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Point
-members are projected in blocks grouped by their Z and M dimensions. Measured
+members are projected in blocks grouped by their Z and M dimensions. An
+invalid height on an XYZ line is not treated as an absent Z dimension. Measured
 lines and polygons cannot be densified. If a midpoint fails to transform, the
 error identifies the starting vertex of its original source segment. The
 final geometry reuses projected endpoints and accepted midpoints, including Z.
@@ -291,7 +292,9 @@ For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
 sequence of Esri JSON geometries directly into one contiguous `float64`
 coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`).
-Direct construction validates coordinate width and every offset level.
+Direct construction validates coordinate width and every offset level and
+requires each polygon ring to end at its first XY position. The Esri JSON
+reader closes open rings before constructing a batch.
 Compatible writable `float64` coordinates are reused; offsets are copied
 and made read-only.
 `batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
@@ -312,7 +315,7 @@ Splitting rejects measured polygons rather than
 discarding M values. A continuous projection across the seam, such as UTM
 zone 60, keeps the polygon intact. A polygon wholly on an adjacent longitude
 sheet is shifted by one turn without splitting or losing measures. Geographic
-batch outputs keep polygon rings continuous across the antimeridian, including
+batch outputs keep polyline paths and polygon rings continuous across the antimeridian, including
 after a datum change, so longitudes may extend beyond ±180°.
 
 ```{code-cell} python

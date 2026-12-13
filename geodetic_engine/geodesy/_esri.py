@@ -2379,6 +2379,16 @@ class EsriBatch:
                 raise GeometryError(
                     f"offsets[{level}] spans must have length at least {minimum}"
                 )
+            if self.kind == "polygon" and level == 0:
+                for start in range(0, len(offsets) - 1, VERTEX_CHUNK):
+                    block = offsets[start : start + VERTEX_CHUNK + 1]
+                    first, last = block[:-1], block[1:] - 1
+                    open_rings = (coords[first, 0] != coords[last, 0]) | (
+                        coords[first, 1] != coords[last, 1]
+                    )
+                    if open_rings.any():
+                        ring = start + int(open_rings.argmax())
+                        raise GeometryError(f"ring {ring} must be closed in XY")
             offsets.flags.writeable = False
             owned.append(offsets)
             size = len(offsets) - 1
@@ -2763,7 +2773,7 @@ class EsriBatch:
 
         Geographic polygon parts lying wholly in an adjacent longitude
         sheet are folded without cutting. Geographic targets retain
-        continuous rings even when a datum change wraps longitudes.
+        continuous paths and rings even when a datum change wraps longitudes.
         All coordinates go through
         :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` (or
         :meth:`~geodetic_engine.geodesy.Transformation.transform_batches` for
@@ -2830,7 +2840,7 @@ class EsriBatch:
             crs=transformation.target_crs,
             provenance=prov,
         )
-        if source.vertex_count and self.kind == "polygon":
+        if source.vertex_count and self.kind in ("polyline", "polygon"):
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None:
                 result = _unwrap_geographic_parts(
@@ -3566,11 +3576,11 @@ def _unwrap_geographic_parts(
     lon = batch.coordinates[:, col]
     if np.ptp(lon) <= half:
         return batch
-    rings, parts, _ = batch.offsets
-    # Check only jumps within rings. A global layer may span the world
+    paths = batch.offsets[0]
+    # Check only jumps within paths. A global layer may span the world
     # without a single crossing, so avoid expanding offsets to vertex IDs.
     jumps = np.abs(np.diff(lon)) > half
-    jumps[rings[1:-1] - 1] = False
+    jumps[paths[1:-1] - 1] = False
     edges = crossing_edges(
         lon,
         np.flatnonzero(jumps),
@@ -3578,7 +3588,11 @@ def _unwrap_geographic_parts(
     )
     if not len(edges):
         return batch
-    shift = edge_turns(lon, rings, edges)
+    shift = edge_turns(lon, paths, edges)
+    if batch.kind == "polyline":
+        lon += shift * (2 * half)
+        return batch
+    rings, parts, _ = batch.offsets
     if len(rings) == len(parts) and not shift[rings[1:] - 1].any():
         lon += shift * (2 * half)
         return batch

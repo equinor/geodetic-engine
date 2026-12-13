@@ -676,6 +676,23 @@ def test_normalized_inclusive_bounds(
         )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_wrapped_neighbour_does_not_relax_canonical_longitudes(reverse: bool) -> None:
+    transform = Transformation(4230, 32631, operation="EPSG:1612")
+    area = transform.area_of_use
+    assert area is not None
+    for boundary, direction in ((area.east, math.inf), (area.west, -math.inf)):
+        outside = math.nextafter(boundary, direction)
+        for x in (boundary, outside):
+            rows = [[x, 70], [357, 70]]
+            if reverse:
+                rows.reverse()
+            assert transform.within_area_of_use(rows) == all(
+                transform.within_area_of_use([row]) for row in rows
+            )
+            assert transform.within_area_of_use(rows) is (x == boundary)
+
+
 def test_raw_area_does_not_allow_roundoff() -> None:
     area = AreaOfUse(1.37, 62.01, 10.81, 65.33, "Test")
     below = math.nextafter(area.south, -math.inf)

@@ -905,6 +905,36 @@ def check_columns_within_area(
     # including when their order is reversed.
     normalized_lon = all(lon is not col for col in columns[:2])
     normalized_lat = all(lat is not col for col in columns[:2])
+    if normalized_lon and crs.is_geographic:
+        axes = _geographic_horizontal_axes(crs)
+        if (
+            axes is not None
+            and math.isclose(
+                math.degrees(axes[1].unit_conversion_factor),
+                1.0,
+                rel_tol=0.0,
+                abs_tol=1e-12,
+            )
+            and _prime_meridian_degrees(_horizontal_raw(crs)) == 0.0
+        ):
+            # Wrapping one longitude copies the entire column. Only the
+            # wrapped rows can have acquired roundoff, not their neighbours.
+            wrapped = np.abs(columns[axes[0]]) > 180.0
+            for area in areas:
+                exact = _comparison_area(
+                    area, normalized_lon=False, normalized_lat=normalized_lat
+                )
+                inside = exact.contains_points(lon, lat)
+                if inside.all():
+                    continue
+                if not np.all(inside | wrapped):
+                    return False
+                tolerant = _comparison_area(
+                    area, normalized_lon=True, normalized_lat=normalized_lat
+                )
+                if not tolerant.contains(lon[~inside], lat[~inside]):
+                    return False
+            return True
     return all(
         _comparison_area(
             area, normalized_lon=normalized_lon, normalized_lat=normalized_lat

@@ -962,6 +962,21 @@ def test_esri_batch_rejects_invalid_offsets(level: int, bad: list[Any]) -> None:
         EsriBatch("polygon", np.array(_ESRI_SQUARE), tuple(offsets))
 
 
+@pytest.mark.parametrize("has_z", [False, True])
+@pytest.mark.parametrize("has_m", [False, True])
+def test_direct_polygon_batch_requires_xy_closure(has_z: bool, has_m: bool) -> None:
+    rows = np.zeros((10, 2 + has_z + has_m))
+    rows[:, :2] = [*_ESRI_SQUARE, *_ESRI_HOLE]
+    rows[:, 2:] = np.arange(10)[:, None]
+    offsets = (np.array([0, 5, 10]), np.array([0, 2]), np.array([0, 1]))
+    # Different closing heights or measures do not change XY closure.
+    batch = EsriBatch("polygon", rows, offsets, has_z, has_m)
+    assert batch.to_shapely()[0].area == 96
+    rows[-1, 1] += 1
+    with pytest.raises(GeometryError, match="ring 1 must be closed in XY"):
+        EsriBatch("polygon", rows, offsets, has_z, has_m)
+
+
 def test_esri_batch_rejects_invalid_layout() -> None:
     rows = np.zeros((2, 2))
     offsets = (np.array([0, 2]),)

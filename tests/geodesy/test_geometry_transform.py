@@ -216,6 +216,70 @@ def test_refined_point_failure_retains_nested_original_path() -> None:
         Transformation(4326, 3857).transform_geometries([None, nested], max_error=10)
 
 
+@pytest.mark.parametrize("error", [None, 0.01])
+def test_batch_polylines_follow_scalar_unwrap_per_path(error: float | None) -> None:
+    transform = Transformation(32660, 4326)
+    crossing = [[600000, 7000000], [800000, 7000000]]
+    raw = {"paths": [crossing, crossing[::-1]]}
+    batch = read_esri_batch([None, raw], crs=32660)
+    result = batch.transform(transform, max_error=error)
+    scalar = transform.transform_geometry(
+        raw, antimeridian="unwrap", max_error=error
+    ).geometry
+    assert shapely.equals_identical(result.to_shapely()[1], scalar)
+    west, _, east, _ = result.bounds
+    assert west > 178 and east < -177
+    assert result.provenance is not None
+    assert np.max(np.abs(result.provenance.columns[0])) <= 180
+
+
+def test_batch_unwrap_keeps_measures_and_long_straight_edges() -> None:
+    raw = {"hasM": True, "paths": [[[600000, 7000000, 5], [800000, 7000000, 7]]]}
+    moved = read_esri_batch([raw], crs=32660).transform(Transformation(32660, 4326))
+    assert moved.coordinates[1, 0] > 180
+    np.testing.assert_array_equal(moved.coordinates[:, 2], [5, 7])
+    path = [[175, 10], [-175, 10]]
+    original = read_esri_batch([{"paths": [path]}], crs=4326)
+    unchanged = original.transform(Transformation(4326, 4326))
+    np.testing.assert_array_equal(unchanged.coordinates, path)
+    assert unchanged.bounds == (-175, 10, 175, 10)
+
+
+@pytest.mark.parametrize("error", [None, 1.0])
+def test_invalid_height_is_not_xy_padding(error: float | None) -> None:
+    transform = Transformation(4326, 3857)
+    rows = np.array([[1, 1, 10], [2, 2, np.nan]])
+    invalid = shapely.LineString(rows)
+    valid = shapely.LineString([(1, 1), (2, 2)])
+    for geom, path in (
+        (invalid, "geometry 0, vertex 1"),
+        (shapely.GeometryCollection([valid, invalid]), "geometry 0, part 1, vertex 1"),
+    ):
+        with pytest.raises(TransformationFailedError, match=path):
+            transform.transform_geometry(geom, max_error=error)
+    batch = EsriBatch(
+        "polyline", rows, (np.array([0, 2]), np.array([0, 1])), has_z=True
+    )
+    with pytest.raises(TransformationFailedError, match="feature 0, part 0, vertex 1"):
+        batch.transform(transform, max_error=error)
+
+
+def test_adaptive_mixed_lines_keep_declared_dimensions_through_refinement() -> None:
+    transform = Transformation(4326, 3857)
+    lines = [
+        shapely.LineString([(1, 60), (1, 70)]),
+        shapely.LineString([(2, 60, 3), (2, 70, 5)]),
+    ]
+    for collection in (
+        shapely.GeometryCollection(lines),
+        shapely.MultiLineString(lines),
+    ):
+        moved = transform.transform_geometry(collection, max_error=1000).geometry
+        for line, part in zip(lines, moved.geoms, strict=True):
+            expected = transform.transform_geometry(line, max_error=1000).geometry
+            assert shapely.equals_identical(part, expected)
+
+
 def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     transform = Transformation(4720, 4326, operation="EPSG:15876")
     raw = {"rings": [[[179, -18], [179, -17], [181, -17], [181, -18], [179, -18]]]}

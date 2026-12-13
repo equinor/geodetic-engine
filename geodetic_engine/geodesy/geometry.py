@@ -1657,7 +1657,10 @@ def _densify(
             raise GeometryError("lines and rings with M values cannot be densified")
 
     def change(
-        members: NDArray[np.intp], rows: FloatArray, parts: NDArray[np.intp]
+        members: NDArray[np.intp],
+        rows: FloatArray,
+        parts: NDArray[np.intp],
+        part_has_z: NDArray[np.bool_] | None,
     ) -> tuple[FloatArray, NDArray[np.intp]]:
         original_parts = parts
         origins = None
@@ -1706,7 +1709,7 @@ def _densify(
             )
 
         refined, owners, moved, provenance = budget.refine(
-            rows, parts, transformation, coordinate_epoch, locate
+            rows, parts, transformation, coordinate_epoch, locate, part_has_z
         )
         projected.append((members, moved, provenance))
         return refined, owners
@@ -1731,7 +1734,8 @@ def _line_paths(geometry: shapely.Geometry, path: str) -> Iterator[str]:
 def _with_lines(
     geometries: ObjectArray,
     change: Callable[
-        [NDArray[np.intp], FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]
+        [NDArray[np.intp], FloatArray, NDArray[np.intp], NDArray[np.bool_] | None],
+        tuple[FloatArray, Any],
     ],
 ) -> ObjectArray:
     """``geometries`` with the positions of each line and ring changed by ``change``.
@@ -1750,7 +1754,10 @@ def _with_lines(
         if not len(coords):
             return geometries
         dense, _ = change(
-            np.zeros(1, dtype=np.intp), coords, np.zeros(len(coords), dtype=np.intp)
+            np.zeros(1, dtype=np.intp),
+            coords,
+            np.zeros(len(coords), dtype=np.intp),
+            None,
         )
         if len(dense) == len(coords):
             return geometries
@@ -1763,7 +1770,10 @@ def _with_lines(
     multipart = np.flatnonzero(ragged & (kinds >= 5))
     if len(multipart):
         parts, owners = shapely.get_parts(geometries[multipart], return_index=True)
-        ragged[multipart[np.unique(owners[shapely.is_empty(parts)])]] = False
+        separate = shapely.is_empty(parts) | (
+            shapely.has_z(parts) != has_z[multipart][owners]
+        )
+        ragged[multipart[np.unique(owners[separate])]] = False
     out = geometries
 
     def update(members: NDArray[np.intp], z: bool | None) -> None:
@@ -1795,13 +1805,15 @@ def _with_lines(
 def _changed_lines(
     geometries: ObjectArray,
     has_z: bool,
-    change: Callable[[FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]],
+    change: Callable[
+        [FloatArray, NDArray[np.intp], NDArray[np.bool_] | None], tuple[FloatArray, Any]
+    ],
 ) -> ObjectArray:
     """:func:`_with_lines` for geometries of one ragged type and dimension."""
     kind, coordinates, offsets = shapely.to_ragged_array(geometries, include_z=has_z)
     lines = offsets[0]
     parts = np.repeat(np.arange(len(lines) - 1, dtype=np.intp), np.diff(lines))
-    rows, changed_parts = change(np.ascontiguousarray(coordinates), parts)
+    rows, changed_parts = change(np.ascontiguousarray(coordinates), parts, None)
     if len(rows) == len(coordinates):
         return geometries
     sizes = np.bincount(changed_parts, minlength=len(lines) - 1)
@@ -1811,7 +1823,9 @@ def _changed_lines(
 
 def _changed_one_by_one(
     geometries: ObjectArray,
-    change: Callable[[FloatArray, NDArray[np.intp]], tuple[FloatArray, Any]],
+    change: Callable[
+        [FloatArray, NDArray[np.intp], NDArray[np.bool_] | None], tuple[FloatArray, Any]
+    ],
 ) -> ObjectArray:
     """:func:`_with_lines` taking each geometry apart and building it again."""
     lines = [line for geometry in geometries for line in _lines(geometry)]
@@ -1820,7 +1834,7 @@ def _changed_one_by_one(
     array = _objects(lines)
     has_z = shapely.has_z(array)
     rows, parts = shapely.get_coordinates(array, include_z=True, return_index=True)
-    changed, changed_parts = change(rows, parts)
+    changed, changed_parts = change(rows, parts, None if has_z.all() else has_z)
     if len(changed) == len(rows):
         return geometries
     bounds = np.searchsorted(changed_parts, np.arange(len(lines) + 1))
