@@ -98,6 +98,7 @@ class Refinement:
     max_vertices: int | None
     max_refinements: int
     used: int = 0
+    wrap_longitude: bool = True
     follow_seam: Callable[[FloatArray, IndexArray, FloatArray], None] | None = None
 
     def __post_init__(self) -> None:
@@ -215,7 +216,7 @@ class Refinement:
                 mid = project(samples, source)
                 delta = xy[a + 1, :2] - xy[a, :2]
                 error = mid[:, :2] - xy[a, :2] - 0.5 * delta
-                if axes is not None:
+                if axes is not None and self.wrap_longitude:
                     col, axis, _, _ = axes
                     half = math.pi / axis.unit_conversion_factor
                     # A long chord through Greenwich has its midpoint between

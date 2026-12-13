@@ -90,6 +90,7 @@ type EsriRings = Literal["strict", "lenient"]
 
 ESRI_RINGS: Final = ("strict", "lenient")
 ESRI_KINDS: Final = ("point", "multipoint", "polyline", "polygon")
+_PART_KEYS: Final = {"multipoint": "points", "polyline": "paths", "polygon": "rings"}
 
 _WKB_POINT: Final = 1
 _WKB_LINE_STRING: Final = 2
@@ -2075,7 +2076,9 @@ class _DatumSeam:
         )
         return mask
 
-    def ring(self, rows: FloatArray, *, has_m: bool = False) -> FloatArray:
+    def ring(
+        self, rows: FloatArray, budget: Refinement | None, *, has_m: bool = False
+    ) -> FloatArray:
         """Straighten the seam, intersecting sloped edges in source coordinates."""
         shifts = self.offsets(rows[:, :-1] if has_m else rows)
         out = rows.copy()
@@ -2092,6 +2095,8 @@ class _DatumSeam:
         if not len(edges):
             return out
         repeats = count[edges].astype(np.intp)
+        if budget is not None:
+            budget.check(budget.used + int(repeats.sum()))
         left = np.repeat(edges, repeats)
         offset = np.arange(len(left)) - np.repeat(np.cumsum(repeats) - repeats, repeats)
         turn = np.where(x[left] < x[left + 1], offset, count[left] - 1 - offset)
@@ -2287,28 +2292,52 @@ def _projection_seam(
     return None
 
 
+def _check_seam_growth(
+    rows: FloatArray, half: float, budget: Refinement, extra: int = 0
+) -> int:
+    """Each strict crossing adds an exit and an entry before topology changes."""
+    if budget.max_vertices is None:
+        return 0
+    for start in range(0, len(rows) - 1, VERTEX_CHUNK):
+        x = rows[start : start + VERTEX_CHUNK + 1, 0]
+        low = np.minimum(x[:-1], x[1:])
+        high = np.maximum(x[:-1], x[1:])
+        count = np.ceil((high - half) / (2 * half)) - np.floor(
+            (low + half) / (2 * half)
+        )
+        extra += 2 * int(np.maximum(count, 0).sum())
+        budget.check(budget.used + extra)
+    return extra
+
+
 def _split_unwrapped_path(
     path: FloatArray,
     info: tuple[int, float, float],
     center: float,
     width: float,
     datum: _DatumSeam | None,
+    budget: Refinement,
     *,
     has_m: bool,
 ) -> list[FloatArray]:
     """Cut a continuous path in source order, interpolating Z/M at the seam."""
     col, half, _ = info
+    original = len(path)
     if datum is not None:
-        path = datum.ring(path, has_m=has_m)
+        path = datum.ring(path, budget, has_m=has_m)
     elif center:
         path = path.copy()
         path[:, col] -= center
+    if col:
+        path = _swap_xy_coords(path)
+    growth = _check_seam_growth(path, half, budget, len(path) - original)
+    budget.reserve(growth)
     rows, turns = _fold_to_sheets(
-        _swap_xy_coords(path) if col else path,
+        path,
         np.zeros(len(path), dtype=np.intp),
         half,
     )
-    pieces = _cut_line(rows, turns, half)
+    pieces = _cut_line(rows, turns, half, budget=budget, reserved=original + growth)
     for i, piece in enumerate(pieces):
         if col:
             pieces[i] = piece = _swap_xy_coords(piece)
@@ -2319,12 +2348,35 @@ def _split_unwrapped_path(
     return pieces
 
 
+def _cut_projection_polygon(
+    lines: list[tuple[FloatArray, NDArray[np.intp]]],
+    half: float,
+    pole: float,
+    original: int,
+    budget: Refinement | None,
+) -> shapely.Geometry:
+    growth = 0
+    if budget is not None and budget.max_vertices is not None:
+        # The split shell needs another closure. An opened hole can lose one.
+        extra = sum(len(rows) for rows, _ in lines) - original + 1 - (len(lines) - 1)
+        for rows, _ in lines:
+            extra = _check_seam_growth(rows, half, budget, extra)
+        growth = max(0, extra)
+        budget.reserve(growth)
+    result = _cut_polygon(lines, "split", half, pole)
+    if budget is not None and budget.max_vertices is not None:
+        # Reconcile additional closures and holes after the topology is known.
+        budget.reserve(int(shapely.get_num_coordinates(result)) - original - growth)
+    return result
+
+
 def _split_unwrapped_polygon(
     polygon: shapely.Polygon,
     axis_info: tuple[int, float, float],
     center: float,
     width: float,
     datum: _DatumSeam | None,
+    budget: Refinement,
 ) -> shapely.Geometry:
     """Split explicitly unwrapped rings without reinterpreting wide planar edges."""
     col, half, pole = axis_info
@@ -2336,13 +2388,15 @@ def _split_unwrapped_polygon(
     for ring in shapely.get_rings(polygon):
         rows = shapely.get_coordinates(ring, include_z=bool(shapely.has_z(ring)))
         if datum is not None:
-            rows = datum.ring(rows)
+            rows = datum.ring(rows, budget)
         elif center:
             rows[:, col] -= center
         lines.append(
             (_swap_xy_coords(rows) if col else rows, np.zeros(len(rows), dtype=np.intp))
         )
-    result = _cut_polygon(lines, "split", half, pole)
+    result = _cut_projection_polygon(
+        lines, half, pole, int(shapely.get_num_coordinates(polygon)), budget
+    )
     if center or datum is not None:
         coords = shapely.get_coordinates(result, include_z=bool(shapely.has_z(result)))
         coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
@@ -2763,9 +2817,17 @@ class EsriBatch:
         if not len(affected) or width is None:
             return source
         if self.kind == "polyline":
-            return source._cut_paths(affected, info, center, width, datum, splits)
+            return source._cut_paths(
+                affected, info, center, width, datum, splits, budget
+            )
         return source._cut_parts(
-            affected, info, center=center, width=width, splits=splits, datum=datum
+            affected,
+            info,
+            center=center,
+            width=width,
+            splits=splits,
+            datum=datum,
+            budget=budget,
         )
 
     def _cut_paths(
@@ -2776,6 +2838,7 @@ class EsriBatch:
         width: float,
         datum: _DatumSeam | None,
         splits: list[tuple[int, int]],
+        budget: Refinement,
     ) -> EsriBatch:
         """Repack split paths and copy unaffected runs as blocks."""
         paths, features = self.offsets
@@ -2789,7 +2852,7 @@ class EsriBatch:
                 lengths.append(np.diff(paths[cursor : part + 1]))
             path = self.coordinates[paths[part] : paths[part + 1]]
             pieces = _split_unwrapped_path(
-                path, info, center, width, datum, has_m=self.has_m
+                path, info, center, width, datum, budget, has_m=self.has_m
             )
             splits.append((part, len(pieces)))
             feature_counts[np.searchsorted(features, part, side="right") - 1] += (
@@ -2816,6 +2879,7 @@ class EsriBatch:
         width: float = math.inf,
         datum: _DatumSeam | None = None,
         splits: list[tuple[int, int]] | None = None,
+        budget: Refinement | None = None,
     ) -> EsriBatch:
         """Repack only split parts, copying intervening coordinate runs as blocks."""
         if self.has_m:
@@ -2843,7 +2907,7 @@ class EsriBatch:
             for a, b in pairwise(rings[start : end + 1]):
                 path = self.coordinates[a:b]
                 if datum is not None:
-                    path = datum.ring(path)
+                    path = datum.ring(path, budget)
                 elif center:
                     path = path.copy()
                     path[:, col] -= center
@@ -2851,7 +2915,11 @@ class EsriBatch:
                     np.zeros(len(path), dtype=np.intp) if shift is None else shift[a:b]
                 )
                 lines.append((_swap_xy_coords(path) if col else path, steps))
-            pieces = shapely.get_parts(_cut_polygon(lines, "split", half, pole))
+            pieces = shapely.get_parts(
+                _cut_projection_polygon(
+                    lines, half, pole, int(rings[end] - rings[start]), budget
+                )
+            )
             if splits is not None:
                 splits.append((part, len(pieces)))
             feature_counts[np.searchsorted(features, part, side="right") - 1] += (
@@ -2920,7 +2988,7 @@ class EsriBatch:
                 not match the geometry width.
         """
         budget = Refinement(max_error, max_vertices, max_refinements)
-        budget.check(self.vertex_count)
+        budget.reserve(self.vertex_count)
         if self.crs is not None and not same_crs(self.crs, transformation.source_crs):
             raise GeometryError(
                 f"the batch is in {label(self.crs)}, but the transformation is "
@@ -2937,7 +3005,6 @@ class EsriBatch:
                 source, row, splits, transformation.source_crs, midpoint
             )
 
-        budget.reserve(source.vertex_count)
         if (
             max_error is not None
             and source.vertex_count
@@ -3237,29 +3304,32 @@ def read_esri_batch(
                 f"geometry {index} is {item_kind}, expected {detected_kind}"
             )
         if item_kind == "point":
-            if not _is_empty_coord(item.get("x")):
-                iz = item.get("z") is not None
-                im = item.get("m") is not None
-                if has_z is None:
-                    has_z, has_m = iz, im
-                elif (iz, im) != (has_z, has_m):
-                    raise GeometryError(
-                        f"geometry {index} has different Z/M dimensions than "
-                        "earlier geometries in the batch"
-                    )
-            else:
-                empty_z = empty_z or item.get("z") is not None or bool(item.get("hasZ"))
-                empty_m = empty_m or item.get("m") is not None or bool(item.get("hasM"))
+            empty = _is_empty_coord(item.get("x"))
+            iz = item.get("z") is not None
+            im = item.get("m") is not None
         else:
             iz = bool(item.get("hasZ"))
             im = bool(item.get("hasM"))
-            if has_z is None:
-                has_z, has_m = iz, im
-            elif (iz, im) != (has_z, has_m):
-                raise GeometryError(
-                    f"geometry {index} has different Z/M dimensions than "
-                    "earlier geometries in the batch"
+            values = item[_PART_KEYS[item_kind]]
+            empty = isinstance(values, list | tuple) and (
+                not values
+                or (
+                    item_kind != "multipoint"
+                    and all(
+                        isinstance(part, list | tuple) and not part for part in values
+                    )
                 )
+            )
+        if empty:
+            empty_z = empty_z or iz or bool(item.get("hasZ"))
+            empty_m = empty_m or im or bool(item.get("hasM"))
+        elif has_z is None:
+            has_z, has_m = iz, im
+        elif (iz, im) != (has_z, has_m):
+            raise GeometryError(
+                f"geometry {index} has different Z/M dimensions than "
+                "earlier geometries in the batch"
+            )
         decoded.append(item)
 
     resolved_crs = stated_crs if stated_crs is not None else given_crs

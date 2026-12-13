@@ -39,6 +39,7 @@ from geodetic_engine.geodesy.errors import GeodesyError, GeometryError
 if TYPE_CHECKING:
     import shapely
 
+    from geodetic_engine.geodesy._segments import Refinement
     from geodetic_engine.geodesy.transformation import Transformation
 
 type FloatArray = NDArray[np.float64]
@@ -395,10 +396,18 @@ def _unwrapped(rows: FloatArray, turned: IndexArray, half: float) -> FloatArray:
     return out
 
 
-def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatArray]:
+def _cut_line(
+    rows: FloatArray,
+    turned: IndexArray,
+    half: float,
+    *,
+    budget: Refinement | None = None,
+    reserved: int = 0,
+) -> list[FloatArray]:
     """The pieces of a line between the places it crosses the antimeridian."""
     full = 2.0 * half
     pieces: list[FloatArray] = []
+    emitted = 0
     current = [rows[0]]
     for index in range(1, len(rows)):
         delta_turn = int(turned[index] - turned[index - 1])
@@ -422,12 +431,17 @@ def _cut_line(rows: FloatArray, turned: IndexArray, half: float) -> list[FloatAr
                 if not np.array_equal(exit_, current[-1]):
                     current.append(exit_)
                 if len(current) > 1:
+                    emitted += len(current)
+                    if budget is not None:
+                        budget.check(budget.used + emitted - reserved)
                     pieces.append(np.array(current))
                 entry = exit_.copy()
                 entry[0] = -edge
                 current = [entry]
         if not delta_turn or not np.array_equal(rows[index], current[-1]):
             current.append(rows[index])
+    if budget is not None:
+        budget.reserve(emitted + (len(current) if len(current) > 1 else 0) - reserved)
     if len(current) > 1:
         pieces.append(np.array(current))
     return pieces

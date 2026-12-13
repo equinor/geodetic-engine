@@ -570,6 +570,72 @@ def test_adaptive_long_geographic_segment_needs_no_refinement() -> None:
     )
 
 
+def test_uncut_seam_must_meet_actual_chord_tolerance() -> None:
+    transform = Transformation(32660, 4326)
+    path = shapely.LineString([(600000, 7000000), (800000, 7000000)])
+    with pytest.raises(GeometryError, match="max_refinements"):
+        transform.transform_geometry(path, antimeridian=None, max_error=0.1)
+    for mode in ("split", "unwrap"):
+        moved = transform.transform_geometry(path, antimeridian=mode, max_error=0.1)
+        assert moved.geometry.length < 5
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("polygon", [False, True])
+def test_seam_growth_checked_before_cutting(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, polygon: bool
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    raw = (
+        {"rings": [[[170, 0], [170, 1], [190, 1], [190, 0], [170, 0]]]}
+        if polygon
+        else {"paths": [[[170, 0], [190, 1], [170, 2], [190, 3]]]}
+    )
+    transform = Transformation(4326, 3857)
+    source = read_esri_batch([raw], crs=4326)
+
+    def project(limit: int) -> int:
+        if batch:
+            return source.transform(transform, max_vertices=limit).vertex_count
+        result = transform.transform_geometry(raw, max_vertices=limit)
+        return int(shapely.get_num_coordinates(result.geometry))
+
+    assert project(10) == 10
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("seam materialized before the budget check")
+
+    monkeypatch.setattr(_esri, "_cut_polygon" if polygon else "_cut_line", unexpected)
+    for limit in (source.vertex_count - 1, source.vertex_count, 9):
+        with pytest.raises(GeometryError, match="max_vertices"):
+            project(limit)
+
+
+@pytest.mark.parametrize("lon,part,vertex", [(-170, 1, 1), (-175, 1, 0), (1, 0, 0)])
+def test_split_line_failure_names_original_edge(
+    monkeypatch: pytest.MonkeyPatch, lon: int, part: int, vertex: int
+) -> None:
+    transform = Transformation(4326, 3857)
+    execute = Transformation._execute
+
+    def fail(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.any(columns[0] == lon):
+            raise TransformationFailedError("failed line position")
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", fail)
+    collection = shapely.GeometryCollection(
+        [shapely.Point(1, 2), shapely.LineString([(170, 10), (190, 10)])]
+    )
+    with pytest.raises(
+        TransformationFailedError, match=f"geometry 1, part {part}, vertex {vertex}"
+    ):
+        transform.transform_geometries(
+            [None, collection], max_error=1000 if lon == -175 else None
+        )
+
+
 def test_adaptive_longitude_wrap_and_projected_units() -> None:
     transform = Transformation(3413, 4326)
     edge = "LINESTRING (-100001 99999, -99999 100001)"

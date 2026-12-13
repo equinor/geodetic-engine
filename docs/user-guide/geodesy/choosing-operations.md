@@ -99,6 +99,10 @@ print(result.coordinates, "within area:", result.within_area_of_use)
 handling grad and radian angular units, non-Greenwich prime meridians (such as
 Paris in `EPSG:4807`), antimeridian-crossing geographic extents, and densified
 projected grids so curved parallels near datum boundaries are not missed.
+Canonical degree endpoints are checked exactly, including across the
+antimeridian. Converted or wrapped endpoints allow for rounding. At a pole,
+longitude is immaterial; an extent that also includes nonpolar latitudes
+still has to fit the longitude bounds.
 
 After constructing a `Transformation`, inspect `tfm.area_of_use`, pre-check
 source coordinates or extents with `tfm.within_area_of_use(...)`, or read

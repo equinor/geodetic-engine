@@ -185,13 +185,15 @@ is within 0.01 degrees of the target chord midpoint. The distance is Euclidean
 in the two horizontal coordinates. A longitude jump uses the short difference
 only if the transformed midpoint confirms a crossing. A straight segment from
 170° to −170° through Greenwich therefore stays straight. It is a midpoint
-test, not a bound on the entire curve.
+test, not a bound on the entire curve. With `antimeridian=None`, the test
+uses the returned, uncut chord. A jump at the seam may then prevent the
+requested tolerance from being met.
 Combine it with `densify` to sample long edges before testing their midpoints.
 
 `transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
 these adaptive options. `max_vertices` counts all features together, including
-points, ring closures and inserted vertices (default one million with
-`max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
+points, ring closures and vertices inserted at projection seams (default one
+million with `max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
 edge by default. Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Point
@@ -300,7 +302,9 @@ sequence of Esri JSON geometries directly into one contiguous `float64`
 coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`).
 Direct construction validates coordinate width and every offset level and
 requires each polygon ring to end at its first XY position. The Esri JSON
-reader closes open rings before constructing a batch.
+reader closes open rings before constructing a batch. Nonempty features set
+the batch's Z/M dimensions. Empty features supply dimension flags only when
+the entire batch is empty.
 Compatible writable `float64` coordinates are reused; offsets are copied
 and made read-only.
 `batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes

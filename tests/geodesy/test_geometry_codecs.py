@@ -990,6 +990,21 @@ def test_batch_bounds_reject_nonfinite_edits(
         EsriBatch.merge_bounds([(1, 2, 3, 4), (value, 2, 3, 4)], crs=crs)
 
 
+@pytest.mark.parametrize("key", ["points", "paths", "rings"])
+@pytest.mark.parametrize("flag", ["hasZ", "hasM"])
+def test_empty_features_do_not_set_batch_dimensions(key: str, flag: str) -> None:
+    points = [[0, 0, 1], [0, 1, 2], [1, 0, 3], [0, 0, 1]]
+    feature = {key: points if key == "points" else [points], flag: True}
+    other = "hasZ" if flag == "hasM" else "hasM"
+    batch = read_esri_batch([{key: []}, feature, {key: [], other: True}])
+    assert (batch.has_z, batch.has_m) == (flag == "hasZ", flag == "hasM")
+    assert np.diff(batch.feature_offsets)[[0, 2]].tolist() == [0, 0]
+    empty = read_esri_batch([{key: []}, {key: [], flag: True}])
+    assert (empty.has_z, empty.has_m) == (batch.has_z, batch.has_m)
+    with pytest.raises(GeometryError, match="different Z/M"):
+        read_esri_batch([feature, {key: feature[key], other: True}])
+
+
 def test_esri_batch_rejects_invalid_layout() -> None:
     rows = np.zeros((2, 2))
     offsets = (np.array([0, 2]),)

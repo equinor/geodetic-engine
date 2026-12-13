@@ -431,8 +431,9 @@ def test_analytic_geographic_extent_0_360_3d_projected_and_numpy_scalars() -> No
     fiji_tfm = Transformation("EPSG:4720", "EPSG:4326", operation="EPSG:15876")
     assert fiji_tfm.within_area_of_use([181.0], [-18.0]) is True
     assert fiji_tfm.within_area_of_use(extent=(181.0, -18.0, 181.5, -17.0)) is True
-    # Tiny float-rounding undershoot at area.west does not wrap offset to ~360°.
-    assert extent_predicate(wgs84, (10.0 - 1e-14, -1.0, 20.0, 1.0))(gap_area) is True
+    # An unconverted degree endpoint is exact, even for a circular interval.
+    assert not extent_predicate(wgs84, (10.0 - 1e-14, -1.0, 20.0, 1.0))(gap_area)
+    assert extent_predicate(wgs84, (-350.0 - 1e-13, -1.0, -340.0, 1.0))(gap_area)
 
     # 3D projected CRSs demote to 2D for horizontal extent and coverage checks.
     ed50_utm31_3d = pyproj.CRS.from_epsg(23031).to_3d()
@@ -663,8 +664,8 @@ def test_normalized_inclusive_bounds(
         )
 
     for lon, lat in (
-        (west - 1e-9, south),
-        (east + 1e-9, north),
+        (west - 1e-9, (south + north) / 2),
+        (east + 1e-9, (south + north) / 2),
         (west, south - 1e-9),
         (east, north + 1e-9),
     ):
@@ -691,6 +692,44 @@ def test_wrapped_neighbour_does_not_relax_canonical_longitudes(reverse: bool) ->
                 transform.within_area_of_use([row]) for row in rows
             )
             assert transform.within_area_of_use(rows) is (x == boundary)
+
+
+@pytest.mark.parametrize("pole", [90.0, -90.0])
+def test_only_pole_positions_ignore_longitude(pole: float) -> None:
+    from dataclasses import replace
+
+    from geodetic_engine.geodesy._extent import (
+        check_columns_within_area,
+        extent_predicate,
+    )
+
+    transform = Transformation(4326, 3857)
+    crs = transform.source_crs
+    near = math.nextafter(pole, 0)
+    south, north = sorted((pole, pole * 0.9))
+    area = AreaOfUse(10, south, 100, north, "polar sector")
+    op = replace(transform.operation, area_of_use=area)
+    assert extent_predicate(crs, (-180, pole, 180, pole))(area)
+    assert not extent_predicate(crs, (0, min(pole, near), 0, max(pole, near)))(area)
+    for x in (0, 357, 400):
+        for y in (pole, near):
+            columns = (np.array([20.0, x]), np.array([near, y]))
+            assert check_columns_within_area(op, crs, columns) is (
+                x != 400 and y == pole
+            )
+    assert not extent_predicate(crs, (0, -pole, 0, -pole))(area)
+
+
+def test_crossing_extent_keeps_canonical_endpoints_exact() -> None:
+    from geodetic_engine.geodesy._extent import extent_predicate
+
+    crs = CoordinateReferenceSystem.from_user_input(4326)
+    area = AreaOfUse(170, -10, -170, 10, "crossing")
+    west = math.nextafter(170, -math.inf)
+    east = math.nextafter(-170, math.inf)
+    for w, e in ((west, -170), (170, east), (west, 190), (-190, east)):
+        assert not extent_predicate(crs, (w, -1, e, 1))(area)
+    assert extent_predicate(crs, (170, -1, -170, 1))(area)
 
 
 def test_wrapping_one_extent_endpoint_keeps_the_other_exact() -> None:

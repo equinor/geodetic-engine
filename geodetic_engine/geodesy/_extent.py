@@ -366,18 +366,22 @@ def _geographic_extent_predicate(
     normalized_lon = converted_lon or w_raw != w_greenwich or e_raw != e_greenwich
 
     def _covers(area: AreaOfUse) -> bool:
-        # Wrapping one end must not expand the opposite, canonical boundary.
-        # Check it before the circular span arithmetic introduces roundoff.
-        if normalized_lon and not converted_lon and area.west <= area.east:
-            if w_raw == w_greenwich and not area.contains(w_raw, area.south):
-                return False
-            if e_raw == e_greenwich and not area.contains(e_raw, area.south):
-                return False
+        original = area
         area = _comparison_area(
             area, normalized_lon=normalized_lon, normalized_lat=not unit_lat
         )
         if not (area.south <= s_lat and n_lat <= area.north):
             return False
+        if s_lat == n_lat and abs(abs(s_lat) - 90) <= (
+            0 if unit_lat else _NORMALIZATION_TOL
+        ):
+            return True
+        # Only converted or wrapped endpoints can incur normalization error.
+        if not converted_lon and (normalized_lon or original.west > original.east):
+            if w_raw == w_greenwich and not original.contains(w_raw, original.south):
+                return False
+            if e_raw == e_greenwich and not original.contains(e_raw, original.south):
+                return False
         a_span = (
             area.east - area.west
             if area.west <= area.east
@@ -911,6 +915,17 @@ def check_columns_within_area(
     # including when their order is reversed.
     normalized_lon = all(lon is not col for col in columns[:2])
     normalized_lat = all(lat is not col for col in columns[:2])
+
+    def covered(area: AreaOfUse) -> NDArray[np.bool_]:
+        inside = area.contains_points(lon, lat)
+        if (area.north >= 90 or area.south <= -90) and not inside.all():
+            tolerance = _NORMALIZATION_TOL if normalized_lat else 0.0
+            poles = np.abs(np.abs(lat) - 90) <= tolerance
+            inside |= (
+                poles & (np.abs(lon) <= 180) & (area.south <= lat) & (lat <= area.north)
+            )
+        return inside
+
     if normalized_lon and crs.is_geographic:
         axes = _geographic_horizontal_axes(crs)
         if (
@@ -930,7 +945,7 @@ def check_columns_within_area(
                 exact = _comparison_area(
                     area, normalized_lon=False, normalized_lat=normalized_lat
                 )
-                inside = exact.contains_points(lon, lat)
+                inside = covered(exact)
                 if inside.all():
                     continue
                 if not np.all(inside | wrapped):
@@ -942,8 +957,10 @@ def check_columns_within_area(
                     return False
             return True
     return all(
-        _comparison_area(
-            area, normalized_lon=normalized_lon, normalized_lat=normalized_lat
-        ).contains(lon, lat)
+        covered(
+            _comparison_area(
+                area, normalized_lon=normalized_lon, normalized_lat=normalized_lat
+            )
+        ).all()
         for area in areas
     )

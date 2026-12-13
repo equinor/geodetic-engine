@@ -812,7 +812,12 @@ def _transform(
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("segments", segments, SEGMENTS)
     _require_choice("esri_rings", esri_rings, ESRI_RINGS)
-    budget = Refinement(max_error, max_vertices, max_refinements)
+    budget = Refinement(
+        max_error,
+        max_vertices,
+        max_refinements,
+        wrap_longitude=antimeridian is not None,
+    )
     if max_error is not None and segments != "straight":
         raise ValueError("max_error requires segments='straight'")
     if antimeridian is not None:
@@ -852,6 +857,8 @@ def _transform(
             geometries[need_perm] = _permute(geometries[need_perm], source, True)
     projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
     originals: dict[int, shapely.Geometry] = {}
+    if budget.max_vertices is not None:
+        budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
     if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
         info = _geographic_axis_info(source)
         if info is not None:
@@ -859,8 +866,10 @@ def _transform(
             if segments == "geodesic":
                 # A planar cut first would pin the geodesic to the wrong latitude.
                 geometries = _continuous_geodesics(geometries, info, source)
-                if budget.max_vertices is not None:
-                    budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+                if geometries is not before and budget.max_vertices is not None:
+                    budget.reserve(
+                        int(shapely.get_num_coordinates(geometries).sum()) - budget.used
+                    )
                 geometries = _densify(
                     geometries,
                     densify,
@@ -881,10 +890,6 @@ def _transform(
                 before,
                 budget,
             )
-    if budget.max_vertices is not None:
-        count = int(shapely.get_num_coordinates(geometries).sum())
-        budget.check(count)
-        budget.used = count
     if densify is not None or max_error is not None:
         geometries = _densify(
             geometries,
@@ -1078,10 +1083,12 @@ def _split_projection_seam(
         if seam is None:
             return geom
         if isinstance(geom, shapely.Polygon):
-            return _split_unwrapped_polygon(geom, info, center, seam, datum)
+            return _split_unwrapped_polygon(geom, info, center, seam, datum, budget)
         has_m = bool(shapely.has_m(geom))
         rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
-        pieces = _split_unwrapped_path(rows, info, center, seam, datum, has_m=has_m)
+        pieces = _split_unwrapped_path(
+            rows, info, center, seam, datum, budget, has_m=has_m
+        )
         return _polyline_geometry(
             np.vstack(pieces),
             _offsets([len(piece) for piece in pieces]),
@@ -1397,9 +1404,14 @@ def _locate(
     local = row - (int(ends[member - 1]) if member else 0)
     steps = _steps(geometries[owner], local)
     index, path = (owner, ()) if origins is None else origins[owner]
-    if originals and index in originals and any(name == "ring" for name, _ in steps):
-        position = shapely.get_coordinates(geometries[owner])[local]
-        return _seam_path(originals[index], index, position, crs, False)
+    if originals and index in originals:
+        leaf = geometries[owner]
+        for name, number in steps:
+            if name == "part":
+                leaf = leaf.geoms[number]
+        if isinstance(leaf, shapely.LineString | shapely.Polygon):
+            position = shapely.get_coordinates(geometries[owner])[local]
+            return _seam_path(originals[index], index, position, crs, False)
     return ", ".join(
         [
             f"geometry {index}",
@@ -1737,7 +1749,7 @@ def _densify(
             index, path = next(
                 item for number, item in enumerate(paths) if number == line
             )
-            if index in originals and ", ring " in path:
+            if index in originals:
                 position = rows[row, :2]
                 if midpoint:
                     position = (position + rows[row + 1, :2]) / 2
