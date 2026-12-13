@@ -30,8 +30,10 @@ from shapely.errors import GEOSException
 
 from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
 from geodetic_engine.geodesy._antimeridian import (
+    _cut_line,
     _cut_polygon,
     _difference,
+    _fold_to_sheets,
     _polar_is_ccw,
     clip_polar_ring,
     crossing_edges,
@@ -1949,7 +1951,7 @@ def _source_vertex(
 
 
 def _sheet_offsets(low: FloatArray, high: FloatArray, half: float) -> FloatArray:
-    """Longitude offsets to subtract per polygon, or NaN for a seam crossing."""
+    """Longitude offsets to subtract per part, or NaN for a seam crossing."""
     full = 2 * half
     offsets = np.rint((low + high) / (2 * full)) * full
     return np.where(
@@ -2055,9 +2057,9 @@ class _DatumSeam:
         )
         return mask
 
-    def ring(self, rows: FloatArray) -> FloatArray:
+    def ring(self, rows: FloatArray, *, has_m: bool = False) -> FloatArray:
         """Straighten the seam, intersecting sloped edges in source coordinates."""
-        shifts = self.offsets(rows)
+        shifts = self.offsets(rows[:, :-1] if has_m else rows)
         out = rows.copy()
         x = out[:, self.col]
         x -= self.center + shifts
@@ -2081,7 +2083,8 @@ class _DatumSeam:
         for _ in range(48):
             fraction = lo / (lo - hi)
             point = a + fraction[:, None] * (b - a)
-            residual = point[:, self.col] - self.center - self.offsets(point) - seam
+            shifts = self.offsets(point[:, :-1] if has_m else point)
+            residual = point[:, self.col] - self.center - shifts - seam
             active = np.abs(residual) >= self.half * 1e-13
             if not active.any():
                 break
@@ -2090,9 +2093,7 @@ class _DatumSeam:
             a[lower], lo[lower] = point[lower], residual[lower]
             b[upper], hi[upper] = point[upper], residual[upper]
         else:
-            raise GeometryError(
-                "cannot locate the datum-shifted seam on a polygon edge"
-            )
+            raise GeometryError("cannot locate the datum-shifted seam on an edge")
         point[:, self.col] = seam
         return np.insert(out, left + 1, point, axis=0)
 
@@ -2569,6 +2570,12 @@ class EsriBatch:
         steps = [f"{name} {value}" for name, value in zip(names, local, strict=False)]
         return ", ".join([f"feature {index}", *reversed(steps)]) + f" (point {row})"
 
+    def _part_starts(self) -> OffsetArray:
+        if self.kind == "polyline":
+            return self.offsets[0]
+        rings, parts, _ = self.offsets
+        return rings[parts]
+
     def _source_location(
         self,
         source: EsriBatch,
@@ -2580,23 +2587,27 @@ class EsriBatch:
         """Undo part expansion and ring reordering at a projection seam."""
         if not splits:
             return self._location(row)
-        rings, parts, _ = source.offsets
-        part = int(np.searchsorted(rings[parts], row, side="right")) - 1
-        local = row - rings[parts[part]]
-        original, polygons, _ = self.offsets
+        starts = source._part_starts()
+        part = int(np.searchsorted(starts, row, side="right")) - 1
+        local = row - starts[part]
+        original = self._part_starts()
         for split, count in splits:
             if part < split:
                 break
             if part < split + count:
                 info = _geographic_axis_info(crs)
                 assert info is not None
-                start, stop = original[polygons[split : split + 2]]
+                start, stop = original[split : split + 2]
+                breaks = np.empty(0, dtype=np.int64)
+                if self.kind == "polygon":
+                    rings, polygons, _ = self.offsets
+                    breaks = rings[polygons[split] + 1 : polygons[split + 1]] - start
                 position = source.coordinates[row, :2]
                 if midpoint:
                     position = (position + source.coordinates[row + 1, :2]) / 2
                 vertex, inserted = _source_vertex(
                     self.coordinates[start:stop],
-                    original[polygons[split] + 1 : polygons[split + 1]] - start,
+                    breaks,
                     position,
                     info,
                 )
@@ -2605,7 +2616,7 @@ class EsriBatch:
                     ", inserted seam position" if inserted and not midpoint else ""
                 )
             part -= count - 1
-        return self._location(int(original[polygons[part]] + local))
+        return self._location(int(original[part] + local))
 
     def _projection_source(
         self,
@@ -2614,7 +2625,10 @@ class EsriBatch:
         splits: list[tuple[int, int]],
         budget: Refinement,
     ) -> EsriBatch:
-        if self.kind != "polygon" or not transformation.target_crs.crs.is_projected:
+        if (
+            self.kind not in ("polygon", "polyline")
+            or not transformation.target_crs.crs.is_projected
+        ):
             return self
         info = _geographic_axis_info(transformation.source_crs)
         if info is None:
@@ -2635,8 +2649,7 @@ class EsriBatch:
             if error.point is None:
                 raise
             raise relocated(error, self._location(error.point)) from error
-        rings, parts, _ = self.offsets
-        starts = rings[parts]
+        starts = self._part_starts()
         if datum is not None:
             candidates = None
             if datum.displacement is not None:
@@ -2688,8 +2701,66 @@ class EsriBatch:
             return source
         if datum is not None:
             budget.follow_seam = datum.follow
+        if self.kind == "polyline":
+            return source._cut_paths(affected, info, center, width, datum, splits)
         return source._cut_parts(
             affected, info, center=center, width=width, splits=splits, datum=datum
+        )
+
+    def _cut_paths(
+        self,
+        affected: NDArray[np.intp],
+        info: tuple[int, float, float],
+        center: float,
+        width: float,
+        datum: _DatumSeam | None,
+        splits: list[tuple[int, int]],
+    ) -> EsriBatch:
+        """Cut continuous paths in source order, interpolating Z/M."""
+        col, half, _ = info
+        paths, features = self.offsets
+        feature_counts = np.diff(features)
+        chunks: list[FloatArray] = []
+        lengths: list[OffsetArray] = []
+        cursor = 0
+        for part in affected.tolist():
+            if cursor < part:
+                chunks.append(self.coordinates[paths[cursor] : paths[part]])
+                lengths.append(np.diff(paths[cursor : part + 1]))
+            path = self.coordinates[paths[part] : paths[part + 1]]
+            if datum is not None:
+                path = datum.ring(path, has_m=self.has_m)
+            elif center:
+                path = path.copy()
+                path[:, col] -= center
+            rows, turns = _fold_to_sheets(
+                _swap_xy_coords(path) if col else path,
+                np.zeros(len(path), dtype=np.intp),
+                half,
+            )
+            pieces = _cut_line(rows, turns, half)
+            splits.append((part, len(pieces)))
+            feature_counts[np.searchsorted(features, part, side="right") - 1] += (
+                len(pieces) - 1
+            )
+            for piece in pieces:
+                if col:
+                    piece = _swap_xy_coords(piece)
+                if center or datum is not None:
+                    piece[:, col] = np.clip(piece[:, col], -width, width) + center
+                    if datum is not None:
+                        piece[:, col] += datum.offsets(
+                            piece[:, : 3 if self.has_z else 2]
+                        )
+                chunks.append(piece)
+            lengths.append(np.array([len(piece) for piece in pieces], dtype=np.int64))
+            cursor = part + 1
+        chunks.append(self.coordinates[paths[cursor] :])
+        lengths.append(np.diff(paths[cursor:]))
+        return replace(
+            self,
+            coordinates=np.vstack(chunks),
+            offsets=(_offsets(np.concatenate(lengths)), _offsets(feature_counts)),
         )
 
     def _cut_parts(
@@ -2784,13 +2855,14 @@ class EsriBatch:
     ) -> EsriBatch:
         """Transform every vertex in this batch through ``transformation``.
 
-        Geographic polygon parts lying wholly in an adjacent longitude
+        Geographic paths and polygon parts lying wholly in an adjacent longitude
         sheet are folded without cutting. Geographic targets retain
         continuous paths and rings even when a datum change wraps longitudes.
         All coordinates go through
         :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` (or
         :meth:`~geodetic_engine.geodesy.Transformation.transform_batches` for
-        larger batches). Only unwrapped polygons needing a
+        larger batches). Paths crossing a discontinuous projection seam
+        split before refinement, interpolating Z and M. Only polygons needing a
         projection seam split require Shapely. Such splits reject M values;
         otherwise measures are carried through unchanged.
 

@@ -309,8 +309,10 @@ vertex as applicable. It transforms large inputs and checks seam midpoints in
 blocks of at most 16,384 positions. This bounds temporary projection buffers,
 not total memory: the output coordinates and independent provenance columns
 still scale with the vertex count. For projections such as Web Mercator, unwrapped
-polygons crossing the seam are split before projection. Only affected parts
-need Shapely for this step. For static Helmert shifts, the engine skips
+paths and polygons crossing the seam are split before adaptive refinement
+and projection. Paths retain their direction, with Z and M interpolated at
+the cut. Only affected polygons need Shapely for this step. For static
+Helmert shifts, the engine skips
 iterative seam checks where the maximum displacement cannot reach the seam.
 Unbounded or unfamiliar operations retain the exact checks.
 Splitting rejects measured polygons rather than

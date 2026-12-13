@@ -249,6 +249,63 @@ def test_batch_polylines_follow_scalar_unwrap_per_path(error: float | None) -> N
     assert np.max(np.abs(result.provenance.columns[0])) <= 180
 
 
+@pytest.mark.parametrize("error", [None, 1000, 1])
+def test_chained_batch_paths_split_before_projection(error: float | None) -> None:
+    geographic = Transformation(32660, 4326)
+    mercator = Transformation(4326, 3857)
+    path = [[600000, 7000000], [800000, 7000000]]
+    raw = {"paths": [path]}
+    batch = read_esri_batch([None, raw, None, {"paths": [path[::-1]]}], crs=32660)
+    continuous = batch.transform(geographic)
+    projected = continuous.transform(mercator, max_error=error)
+    assert projected.feature_offsets.tolist() == [0, 0, 2, 2, 4]
+    for index, source in [(1, path), (3, path[::-1])]:
+        split = geographic.transform_geometry({"paths": [source]}).geometry
+        expected = mercator.transform_geometry(split, max_error=error).geometry
+        actual = projected.to_shapely()[index]
+        assert actual.length == pytest.approx(440288, abs=1)
+        assert shapely.equals_exact(actual, expected, tolerance=1e-7)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        continuous.transform(mercator, max_vertices=7)
+    restored = continuous.transform(Transformation(4326, 32660))
+    np.testing.assert_array_equal(restored.feature_offsets, batch.feature_offsets)
+    np.testing.assert_allclose(
+        restored.coordinates, batch.coordinates, atol=1e-7, rtol=0
+    )
+
+
+def test_projection_seam_interpolates_zm_only_on_crossing_paths() -> None:
+    raw = {
+        "hasZ": True,
+        "hasM": True,
+        "paths": [
+            [[175, 10, 1, 10], [-175, 10, 2, 20]],
+            [[175, 10, 3, 30], [185, 10, 5, 50], [175, 10, 7, 70]],
+            [[185, 10, 8, 80], [190, 10, 9, 90]],
+        ],
+    }
+    moved = read_esri_batch([raw], crs=4326).transform(Transformation(4326, 3857))
+    assert moved.offsets[0].tolist() == [0, 2, 4, 7, 9, 11]
+    z = np.array([1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9])
+    np.testing.assert_array_equal(moved.coordinates[:, 2], z)
+    np.testing.assert_array_equal(moved.coordinates[:, 3], z * 10)
+    assert np.ptp(moved.coordinates[:2, 0]) > 38000000
+
+
+def test_measured_path_follows_shifted_projection_seam() -> None:
+    transform = Transformation(
+        "+proj=longlat +ellps=WGS84 +towgs84=0,-1000,0 +type=crs", 3857
+    )
+    raw = {"hasM": True, "paths": [[[179.98, 0, 0], [179.999, 5, 1]]]}
+    moved = read_esri_batch([raw], crs=transform.source_crs).transform(transform)
+    assert moved.offsets[0].tolist() == [0, 2, 4]
+    exit_, entry = moved.coordinates[1:3]
+    assert exit_[0] == pytest.approx(20037508.343, abs=0.001)
+    assert entry[0] == pytest.approx(-exit_[0], abs=0.001)
+    np.testing.assert_allclose(exit_[1:], entry[1:])
+    assert 0 < exit_[2] < 1
+
+
 def test_batch_unwrap_keeps_measures_and_long_straight_edges() -> None:
     raw = {"hasM": True, "paths": [[[600000, 7000000, 5], [800000, 7000000, 7]]]}
     moved = read_esri_batch([raw], crs=32660).transform(Transformation(32660, 4326))

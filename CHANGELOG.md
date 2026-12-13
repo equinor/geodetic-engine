@@ -90,6 +90,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Split continuous Esri batch paths at discontinuous projection seams before
+  refinement so chained transformations do not draw across the map (#73).
 - Respect geographic axis order and direction when sampling geodesic edges,
   including latitude-first, west-positive longitudes (#73).
 - Preserve empty members when rebuilding mixed-dimensional geometries during
