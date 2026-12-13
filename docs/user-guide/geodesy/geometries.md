@@ -221,12 +221,15 @@ closed along the antimeridian through the pole enclosing the smaller spherical
 cap (north for a tie). This uses the area swept by straight longitude/latitude
 edges, so extra samples on an edge do not change the choice. Splitting follows the target
 longitude axis even for latitude-first, west-positive coordinates. Before
-projection across a discontinuous seam, unwrapped polygons inside nested
-geometry collections are split just like standalone polygons. The seam is
+projection across a discontinuous seam, `antimeridian="split"` cuts unwrapped
+lines and polygons, including those inside nested geometry collections.
+Scalar and batch transformations use the same path cutter, so a continuous
+path from a geographic batch can be projected directly as a Shapely line.
+The seam is
 located relative to the source prime meridian and the projection's central
 meridian. When a datum shift moves the seam, its source longitude is solved
 at the vertices' latitudes and heights using the selected operation. Geodesic
-rings are sampled before clipping, so the cut follows the sampled arc rather
+lines and rings are sampled before clipping, so the cut follows the sampled arc rather
 than the original chord. Source coordinates are range-checked before clipping.
 
 ```{code-cell} python

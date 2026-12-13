@@ -7,35 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
-- Optional `max_error` midpoint refinement in target CRS units for geometry
-  and Esri batch transformations, with `max_vertices` and `max_refinements`
-  limits. Wide Esri shells with ordinary holes retain their planar footprint
-  in either hemisphere and through subsequent antimeridian cuts (#73).
-- `AreaOfUse.contains(lon, lat)` and `AreaOfUse.contains_points(lon, lat)` for
-  antimeridian-safe (`west > east`), vectorized Greenwich degree point checks
-  over scalars, 1D arrays, and N-D grids (#73).
-- `extent=` filter on `available_operations(...)`, normalizing source extents
-  `(xmin, ymin, xmax, ymax)` to Greenwich degrees without changing datum
-  (handling grads, radians, non-Greenwich prime meridians, antimeridian-crossing
-  geographic extents, and densified projected parallel curvature) (#73).
-- `area_of_use` on `AppliedOperation` and `Transformation` (plus
-  `"area_of_use"` in serialized operation provenance), and `within_area_of_use`
-  on `Transformation`, `ArrayTransformationResult`, and `TransformationResult`
-  (#73).
-- `cut_antimeridian(geometry, *, mode="split", orient="ccw", crs=None)`
-  exported from `geodetic_engine.geodesy` and `geodetic_engine.geodesy.geometry`
-  for direct antimeridian splitting/unwrapping, polar closure, and RFC 7946
-  ring orientation without wrapping geometries in a no-op `Transformation`
-  (#73).
-- `esri_rings="lenient"` option on `read_geometry`,
-  `Transformation.transform_geometry`, and `Transformation.transform_geometries`
-  to promote unenclosed counterclockwise Esri rings to outer rings and skip
-  degenerate rings/paths (#73).
-- `read_esri_batch` and `EsriBatch` (with CRS-aware `bounds`, `merge_bounds`,
-  `transform`, `within_area_of_use`, and `to_shapely`) in
-  `geodetic_engine.geodesy.geometry` for reading and transforming homogeneous
-  Esri JSON geometry batches directly as contiguous `float64` coordinates and
-  `int64` ragged offsets without per-feature Shapely wrapper overhead (#73).
+- `read_esri_batch()` and `EsriBatch` read, transform and compute CRS-aware
+  bounds for Esri JSON geometries in bulk (#73).
+- `available_operations(extent=...)` filters operations by source extent.
+  `within_area_of_use()` checks whether an operation covers the data (#73).
+- `cut_antimeridian()` splits or unwraps geographic geometries. Geometry and
+  batch transformations support adaptive densification with `max_error` in
+  target CRS units (#73).
 - `WellTrajectory.to_geographic_arrays()` gives the positions in another CRS
   as one NumPy array per value, with the values and the provenance of
   `to_geographic()` and without a Python tuple for every point. For 100 000
@@ -44,22 +22,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Esri polygon ingestion reuses exterior edge indexes across holes and bounds
-  candidate pairs per spatial query, including for overlapping rings (#73).
-- Large geometry transformations process vertices in bounded blocks instead of
-  retaining every intermediate batch. Geometry errors still identify the
-  failing feature, part, ring and vertex across block boundaries (#73).
-- Geometry and GeoJSON densification skip subdivision when all edges already
-  fit the requested length. Geometry transformations reuse unchanged groups
-  and apply fixed and adaptive refinement before rebuilding geometries once.
-- Esri JSON parsing and writing in `geodetic_engine.geodesy.geometry` now build
-  and extract Shapely geometries directly from NumPy `float64` arrays (and ISO
-  WKB for measured `M`/`ZM` geometries) with zero WKT round-trips, and pair
-  polygon holes with `shapely.STRtree`. Geographic rings unwrap in the
-  CRS's angular units, close through the poles and match shifted holes.
-  Unwrapped polygons split before projection across a discontinuous
-  antimeridian. Geographic batch bounds use vectorized longitude spans
-  and retain inclusive endpoints when merging pages (#73).
+- Faster Esri JSON processing and lower peak memory use for large geometry
+  transformations and polygons with many holes (#73).
 - The default well trajectory method, `AzimuthalEquidistant`, computes a
   trajectory about ten times as fast, and `interpolate()` and `resample()`
   take under a millisecond where each took as long as computing it. A well
@@ -90,43 +54,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- Split continuous Esri batch paths at discontinuous projection seams before
-  refinement so chained transformations do not draw across the map (#73).
-- Respect geographic axis order and direction when sampling geodesic edges,
-  including latitude-first, west-positive longitudes (#73).
-- Preserve empty members when rebuilding mixed-dimensional geometries during
-  ordinary transformation and adaptive refinement (#73).
-- Keep transformed Esri paths continuous across the dateline, require closed
-  XY rings in directly constructed batches, and reject invalid XYZ heights
-  during refinement. Wrapping one longitude no longer relaxes area checks for
-  neighbouring canonical coordinates or the other end of an extent (#73).
-- Validate Esri batch dimensions, ragged offsets and short closed rings.
-  Keep converted area boundaries inclusive, respect longitude axis order,
-  and check original positions before geodesic unwrapping. Preserve untouched
-  measured members, batch mixed-dimensional points during refinement and skip
-  unnecessary static Helmert seam probes (#73).
-- Choose the smaller spherical cap for pole-winding rings and interpret legacy
-  Esri JSON WKID 102113 as Web Mercator while retaining it on export (#73).
-- Follow datum-shifted projection seams, sample geodesics before clipping and
-  report failures against the original polygon. Preserve straight geographic
-  edges during adaptive refinement. Esri holes must be fully enclosed even in
-  lenient mode, without clipping away out-of-range latitudes (#73).
-- Account for shifted meridians and polar vertices when splitting polygons
-  before projection. Reject invalid coordinates before clipping, preserve
-  repeated line vertices and cover straight polyline segments in Esri bounds.
-  Esri failures identify the source feature and vertex. Seam probes run in
-  bounded blocks and refinement reuses projected coordinates (#73).
-- Fold single-sheet polygons without probing the projection seam and keep
-  Esri batch rings continuous across geographic datum changes. Measured points
-  no longer prevent refinement of other geometries in the same batch (#73).
-- Preserve wide planar holes when cutting the antimeridian, split nested
-  polygons before projection across a seam, and use the correct longitude
-  axis for latitude-first geographic targets. Adaptive transformation errors
-  now identify the source geometry and vertex or segment (#73).
-- Antimeridian polygon cutting now clips and subtracts each hole across its own
-  overlapping longitude sheets, fixing polar annuli and antimeridian polygons
-  whose holes start on a different meridian or winding direction than their
-  outer ring (#73).
+- Scalar and batch transformations split lines and polygons at projection
+  seams instead of drawing them across the map. Antimeridian cuts preserve
+  polygon holes and polar caps (#73).
+- Esri JSON now treats legacy WKID 102113 as Web Mercator and preserves
+  the original identifier on export (#73).
 - The pyproj wheel build and the devcontainer image no longer fail when
   `download.osgeo.org` is down. The wheel build downloaded libtiff from it
   unchecked, so its `502 Bad Gateway` page was saved as the archive, and

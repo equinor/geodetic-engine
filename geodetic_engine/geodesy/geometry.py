@@ -81,10 +81,13 @@ from geodetic_engine.geodesy._esri import (
     EsriRings,
     _datum_seam,
     _geographic_axis_info,
+    _offsets,
+    _polyline_geometry,
     _projection_center,
     _projection_seam,
     _sheet_offsets,
     _source_vertex,
+    _split_unwrapped_path,
     _split_unwrapped_polygon,
     _swap_xy_coords,
     esri_reference,
@@ -940,18 +943,23 @@ def _validate_source(
         raise relocated(error, path) from error
 
 
+def _seam_candidates(geometries: ObjectArray) -> NDArray[np.intp]:
+    """Lines, polygons and collections that can contain either."""
+    return np.flatnonzero(np.isin(shapely.get_type_id(geometries), (1, 3, 5, 6, 7)))
+
+
 def _continuous_geodesics(
     geometries: ObjectArray,
     info: tuple[int, float, float],
     source: CoordinateReferenceSystem,
 ) -> ObjectArray:
-    """Put ring endpoints on the same sheet as their geodesic samples."""
+    """Put line and ring endpoints on the same sheet as their geodesic samples."""
     col, half, pole = info
-    polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
-    if not len(polygons):
+    members = _seam_candidates(geometries)
+    if not len(members):
         return geometries
-    bounds = shapely.bounds(geometries[polygons])
-    wide = polygons[bounds[:, col + 2] - bounds[:, col] > half]
+    bounds = shapely.bounds(geometries[members])
+    wide = members[bounds[:, col + 2] - bounds[:, col] > half]
     if not len(wide):
         return geometries
 
@@ -972,12 +980,12 @@ def _split_projection_seam(
     before: ObjectArray,
     budget: Refinement,
 ) -> None:
-    """Split unwrapped polygons in place, probing the operation only once."""
+    """Split unwrapped lines and polygons, probing the operation only once."""
     col, half, _ = info
-    polygons = np.flatnonzero(np.isin(shapely.get_type_id(geometries), (3, 6, 7)))
-    if not len(polygons):
+    indices = _seam_candidates(geometries)
+    if not len(indices):
         return
-    bounds = shapely.bounds(geometries[polygons])
+    bounds = shapely.bounds(geometries[indices])
     center = _projection_center(transformation, half)
     datum = _datum_seam(transformation, info, epoch, center)
     if datum is not None and datum.displacement is not None:
@@ -985,19 +993,19 @@ def _split_projection_seam(
         candidates = datum.candidates(
             bounds[:, col], bounds[:, col + 2], latitude, info[2]
         )
-        elevated = np.flatnonzero(~candidates & shapely.has_z(geometries[polygons]))
+        elevated = np.flatnonzero(~candidates & shapely.has_z(geometries[indices]))
         if len(elevated):
             xyz, owner = shapely.get_coordinates(
-                geometries[polygons[elevated]], include_z=True, return_index=True
+                geometries[indices[elevated]], include_z=True, return_index=True
             )
             candidates[elevated[owner[np.abs(xyz[:, 2]) > _HELMERT_HEIGHT_LIMIT]]] = (
                 True
             )
-        outside = polygons[candidates]
+        outside = indices[candidates]
     elif datum is not None:
-        outside = polygons
+        outside = indices
     else:
-        outside = polygons[
+        outside = indices[
             (bounds[:, col] < center - half) | (bounds[:, col + 2] > center + half)
         ]
     if not len(outside):
@@ -1007,18 +1015,28 @@ def _split_projection_seam(
 
     def split_member(geom: shapely.Geometry) -> shapely.Geometry:
         nonlocal seam, checked
-        if isinstance(geom, shapely.GeometryCollection | shapely.MultiPolygon):
+        if isinstance(
+            geom,
+            shapely.GeometryCollection | shapely.MultiPolygon | shapely.MultiLineString,
+        ):
             members = list(geom.geoms)
             updated = [split_member(part) for part in members]
             if all(a is b for a, b in zip(members, updated, strict=True)):
                 return geom
+            if isinstance(geom, shapely.MultiLineString):
+                return cast(
+                    "shapely.MultiLineString",
+                    shapely.multilinestrings(shapely.get_parts(updated)),
+                )
             if isinstance(geom, shapely.MultiPolygon):
                 return cast(
                     "shapely.MultiPolygon",
                     shapely.multipolygons(shapely.get_parts(updated)),
                 )
             return shapely.GeometryCollection(updated)
-        if not isinstance(geom, shapely.Polygon):
+        if not isinstance(geom, shapely.Polygon | shapely.LineString) or isinstance(
+            geom, shapely.LinearRing
+        ):
             return geom
         limits = geom.bounds
         if geom.is_empty:
@@ -1043,7 +1061,7 @@ def _split_projection_seam(
             rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
             rows[:, col] -= offset
             return cast(
-                "shapely.Polygon", _replace(_objects([geom]), rows, has_z, has_m)[0]
+                "shapely.Geometry", _replace(_objects([geom]), rows, has_z, has_m)[0]
             )
         if not checked:
             vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
@@ -1051,10 +1069,18 @@ def _split_projection_seam(
             if seam is not None and datum is not None:
                 budget.follow_seam = datum.follow
             checked = True
-        return (
-            _split_unwrapped_polygon(geom, info, center, seam, datum)
-            if seam is not None
-            else geom
+        if seam is None:
+            return geom
+        if isinstance(geom, shapely.Polygon):
+            return _split_unwrapped_polygon(geom, info, center, seam, datum)
+        has_m = bool(shapely.has_m(geom))
+        rows = shapely.get_coordinates(geom, include_z=has_z, include_m=has_m)
+        pieces = _split_unwrapped_path(rows, info, center, seam, datum, has_m=has_m)
+        return _polyline_geometry(
+            np.vstack(pieces),
+            _offsets([len(piece) for piece in pieces]),
+            has_z=has_z,
+            has_m=has_m,
         )
 
     for index in outside:

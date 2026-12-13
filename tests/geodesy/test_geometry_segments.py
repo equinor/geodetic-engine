@@ -92,6 +92,18 @@ def test_geodesic_polygon_is_sampled_before_projection_seam_cut(east: int) -> No
     assert seam[:, 1].min() == pytest.approx(expected[1], abs=0.001)
 
 
+def test_geodesic_line_samples_before_projection_seam_cut() -> None:
+    transform = Transformation(4326, 3857)
+    line = shapely.LineString([(170, 60), (-170, 60)])
+    drawn = transform.transform_geometry(
+        line, segments="geodesic", densify=100000
+    ).geometry
+    middle = Geod(ellps="WGS84").npts(170, 60, -170, 60, 1)[0]
+    expected = transform.transform_arrays([[180, middle[1]]]).to_numpy()[0]
+    assert len(drawn.geoms) == 2
+    np.testing.assert_allclose(drawn.geoms[0].coords[-1], expected, atol=0.001, rtol=0)
+
+
 def test_a_geodesic_across_the_antimeridian_takes_the_short_way() -> None:
     to_utm = Transformation("OGC:CRS84", "EPSG:32660")
     line = "LINESTRING (179 63, -179 63)"

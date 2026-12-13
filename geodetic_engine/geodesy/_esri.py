@@ -385,6 +385,12 @@ def _esri_polyline(
     perm: list[int] | None = None,
 ) -> shapely.Geometry:
     coords, offsets = _parse_paths(raw, width, strict=strict, perm=perm)
+    return _polyline_geometry(coords, offsets, has_z=has_z, has_m=has_m)
+
+
+def _polyline_geometry(
+    coords: FloatArray, offsets: OffsetArray, *, has_z: bool, has_m: bool
+) -> shapely.Geometry:
     count = len(offsets) - 1
     if count == 0:
         return _empty_geometry(_WKB_LINE_STRING, has_z=has_z, has_m=has_m)
@@ -2269,6 +2275,38 @@ def _projection_seam(
     return None
 
 
+def _split_unwrapped_path(
+    path: FloatArray,
+    info: tuple[int, float, float],
+    center: float,
+    width: float,
+    datum: _DatumSeam | None,
+    *,
+    has_m: bool,
+) -> list[FloatArray]:
+    """Cut a continuous path in source order, interpolating Z/M at the seam."""
+    col, half, _ = info
+    if datum is not None:
+        path = datum.ring(path, has_m=has_m)
+    elif center:
+        path = path.copy()
+        path[:, col] -= center
+    rows, turns = _fold_to_sheets(
+        _swap_xy_coords(path) if col else path,
+        np.zeros(len(path), dtype=np.intp),
+        half,
+    )
+    pieces = _cut_line(rows, turns, half)
+    for i, piece in enumerate(pieces):
+        if col:
+            pieces[i] = piece = _swap_xy_coords(piece)
+        if center or datum is not None:
+            piece[:, col] = np.clip(piece[:, col], -width, width) + center
+            if datum is not None:
+                piece[:, col] += datum.offsets(piece[:, :-1] if has_m else piece)
+    return pieces
+
+
 def _split_unwrapped_polygon(
     polygon: shapely.Polygon,
     axis_info: tuple[int, float, float],
@@ -2716,8 +2754,7 @@ class EsriBatch:
         datum: _DatumSeam | None,
         splits: list[tuple[int, int]],
     ) -> EsriBatch:
-        """Cut continuous paths in source order, interpolating Z/M."""
-        col, half, _ = info
+        """Repack split paths and copy unaffected runs as blocks."""
         paths, features = self.offsets
         feature_counts = np.diff(features)
         chunks: list[FloatArray] = []
@@ -2728,31 +2765,14 @@ class EsriBatch:
                 chunks.append(self.coordinates[paths[cursor] : paths[part]])
                 lengths.append(np.diff(paths[cursor : part + 1]))
             path = self.coordinates[paths[part] : paths[part + 1]]
-            if datum is not None:
-                path = datum.ring(path, has_m=self.has_m)
-            elif center:
-                path = path.copy()
-                path[:, col] -= center
-            rows, turns = _fold_to_sheets(
-                _swap_xy_coords(path) if col else path,
-                np.zeros(len(path), dtype=np.intp),
-                half,
+            pieces = _split_unwrapped_path(
+                path, info, center, width, datum, has_m=self.has_m
             )
-            pieces = _cut_line(rows, turns, half)
             splits.append((part, len(pieces)))
             feature_counts[np.searchsorted(features, part, side="right") - 1] += (
                 len(pieces) - 1
             )
-            for piece in pieces:
-                if col:
-                    piece = _swap_xy_coords(piece)
-                if center or datum is not None:
-                    piece[:, col] = np.clip(piece[:, col], -width, width) + center
-                    if datum is not None:
-                        piece[:, col] += datum.offsets(
-                            piece[:, : 3 if self.has_z else 2]
-                        )
-                chunks.append(piece)
+            chunks.extend(pieces)
             lengths.append(np.array([len(piece) for piece in pieces], dtype=np.int64))
             cursor = part + 1
         chunks.append(self.coordinates[paths[cursor] :])

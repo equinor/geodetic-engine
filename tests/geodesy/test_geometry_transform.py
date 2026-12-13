@@ -250,7 +250,9 @@ def test_batch_polylines_follow_scalar_unwrap_per_path(error: float | None) -> N
 
 
 @pytest.mark.parametrize("error", [None, 1000, 1])
-def test_chained_batch_paths_split_before_projection(error: float | None) -> None:
+def test_chained_scalar_and_batch_paths_split_before_projection(
+    error: float | None,
+) -> None:
     geographic = Transformation(32660, 4326)
     mercator = Transformation(4326, 3857)
     path = [[600000, 7000000], [800000, 7000000]]
@@ -260,11 +262,21 @@ def test_chained_batch_paths_split_before_projection(error: float | None) -> Non
     projected = continuous.transform(mercator, max_error=error)
     assert projected.feature_offsets.tolist() == [0, 0, 2, 2, 4]
     for index, source in [(1, path), (3, path[::-1])]:
-        split = geographic.transform_geometry({"paths": [source]}).geometry
-        expected = mercator.transform_geometry(split, max_error=error).geometry
-        actual = projected.to_shapely()[index]
-        assert actual.length == pytest.approx(440288, abs=1)
-        assert shapely.equals_exact(actual, expected, tolerance=1e-7)
+        split = geographic.transform_geometry({"paths": [source]})
+        scalar_scalar = mercator.transform_geometry(split.geometry, max_error=error)
+        scalar_batch = read_esri_batch([split.esrijson()]).transform(
+            mercator, max_error=error
+        )
+        batch_scalar = mercator.transform_geometry(
+            continuous.to_shapely()[index], max_error=error
+        )
+        assert scalar_scalar.geometry.length == pytest.approx(440288, abs=1)
+        for actual in (
+            scalar_batch.to_shapely()[0],
+            batch_scalar.geometry,
+            projected.to_shapely()[index],
+        ):
+            assert shapely.equals_exact(actual, scalar_scalar.geometry, tolerance=1e-7)
     with pytest.raises(GeometryError, match="max_vertices"):
         continuous.transform(mercator, max_vertices=7)
     restored = continuous.transform(Transformation(4326, 32660))
@@ -290,6 +302,23 @@ def test_projection_seam_interpolates_zm_only_on_crossing_paths() -> None:
     np.testing.assert_array_equal(moved.coordinates[:, 2], z)
     np.testing.assert_array_equal(moved.coordinates[:, 3], z * 10)
     assert np.ptp(moved.coordinates[:2, 0]) > 38000000
+    scalar = Transformation(4326, 3857).transform_geometry(raw).geometry
+    assert shapely.equals_identical(scalar, moved.to_shapely()[0])
+
+
+def test_nested_unwrapped_path_splits_only_in_split_mode() -> None:
+    transform = Transformation(4326, 3857)
+    line = shapely.LineString([(175, 10), (185, 10)])
+    collection = shapely.GeometryCollection([shapely.Point(0, 0), line])
+    result = transform.transform_geometry(collection).geometry
+    assert result.geoms[0].equals(shapely.Point(0, 0))
+    assert len(result.geoms[1].geoms) == 2
+    assert result.length == pytest.approx(1113194.908, abs=0.001)
+    assert (
+        transform.transform_geometry(line, antimeridian=None).geometry.length > 38000000
+    )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(collection, max_vertices=4)
 
 
 def test_measured_path_follows_shifted_projection_seam() -> None:

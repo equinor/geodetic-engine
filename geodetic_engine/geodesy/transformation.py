@@ -830,7 +830,7 @@ class Transformation:
                 that crosses the antimeridian into parts there, ``"unwrap"``
                 carries its longitudes on past it instead, and None keeps it
                 as transformed, a segment going the long way round. For projected
-                targets, ``"split"`` cuts unwrapped geographic polygons before
+                targets, ``"split"`` cuts unwrapped geographic lines and polygons before
                 projection when the two sides of the seam project separately.
             orient: None keeps the vertex order as transformed; ``"ccw"``
                 winds exterior rings counterclockwise (the RFC 7946 rule) and
