@@ -207,6 +207,22 @@ def test_refined_collection_matches_individual_point_dimensions(
     assert len(result.geoms[0].coords) > 2
 
 
+@pytest.mark.parametrize("error", [None, 1000])
+def test_mixed_point_members_keep_empty_slots(error: float | None) -> None:
+    transform = Transformation(4326, 3857)
+    points = shapely.multipoints(
+        [shapely.Point(), shapely.Point(1, 2), shapely.Point(3, 4, 5)]
+    )
+    line = shapely.LineString([(2, 60), (2, 70)])
+    collection = shapely.GeometryCollection([line, points])
+    moved = transform.transform_geometry(collection, max_error=error).geometry
+    members = moved.geoms[1].geoms
+    assert len(members) == 3 and members[0].is_empty
+    for i in (1, 2):
+        expected = transform.transform_geometry(points.geoms[i]).geometry
+        assert shapely.equals_identical(members[i], expected)
+
+
 def test_refined_point_failure_retains_nested_original_path() -> None:
     points = shapely.MultiPoint([(0, 0, 1), (1, 95)])
     nested = shapely.GeometryCollection([shapely.LineString([(0, 0), (1, 1)]), points])

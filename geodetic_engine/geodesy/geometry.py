@@ -1527,6 +1527,19 @@ def _split(geometries: ObjectArray) -> tuple[ObjectArray, _Origins | None]:
     return _objects(units), origins
 
 
+def _multipart(
+    geometry: BaseMultipartGeometry, parts: list[shapely.Geometry | None]
+) -> shapely.Geometry:
+    """Shapely's vector constructors retain empty members that classes refuse."""
+    if isinstance(geometry, shapely.MultiPoint):
+        return cast("shapely.Geometry", shapely.multipoints(parts))
+    if isinstance(geometry, shapely.MultiPolygon):
+        return cast("shapely.Geometry", shapely.multipolygons(parts))
+    if isinstance(geometry, shapely.MultiLineString):
+        return cast("shapely.Geometry", shapely.multilinestrings(parts))
+    return shapely.geometrycollections(parts)
+
+
 def _join(
     geometries: ObjectArray, units: ObjectArray, origins: _Origins | None
 ) -> ObjectArray:
@@ -1539,7 +1552,7 @@ def _join(
         if not isinstance(geometry, BaseMultipartGeometry) or _uniform(geometry):
             return cast("shapely.Geometry | None", next(parts))
         members = [rebuilt(part) for part in geometry.geoms]
-        return cast("shapely.Geometry", type(geometry)(members))  # type: ignore[call-arg]
+        return _multipart(geometry, members)
 
     out = [rebuilt(geometry) for geometry in geometries]
     return shapely.set_srid(_objects(out), shapely.get_srid(geometries))
@@ -1888,13 +1901,7 @@ def _rebuilt(
         geometry, shapely.MultiPoint
     ):
         parts = [_rebuilt(part, pieces, points) for part in geometry.geoms]
-        # Shapely's constructor functions take an empty part, as WKT has one;
-        # its classes refuse it.
-        if isinstance(geometry, shapely.MultiPolygon):
-            return cast("shapely.Geometry", shapely.multipolygons(parts))
-        if isinstance(geometry, shapely.MultiLineString):
-            return cast("shapely.Geometry", shapely.multilinestrings(parts))
-        return shapely.geometrycollections(parts)
+        return _multipart(geometry, parts)
     return next(points) if points is not None else geometry
 
 

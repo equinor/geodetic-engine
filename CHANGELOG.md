@@ -90,6 +90,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- Preserve empty members when rebuilding mixed-dimensional geometries during
+  ordinary transformation and adaptive refinement (#73).
 - Keep transformed Esri paths continuous across the dateline, require closed
   XY rings in directly constructed batches, and reject invalid XYZ heights
   during refinement. Wrapping one longitude no longer relaxes area checks for
