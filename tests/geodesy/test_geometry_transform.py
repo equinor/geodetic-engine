@@ -46,6 +46,61 @@ def _flat(geometry: Any, include_z: bool = False) -> np.ndarray:
     return shapely.get_coordinates(geometry, include_z=include_z)
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_step_only_skips_accepted_midpoints(
+    batch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tfm = Transformation(4326, 32631)
+    # The chord passes its length test; the midpoint is outside UTM's domain.
+    paths = {"paths": [[[80, 0], [106, 0]]]}
+    if batch:
+        result = read_esri_batch([paths], crs=4326).transform(
+            tfm, max_target_step=20_000_000
+        )
+        assert result.vertex_count == 2
+    else:
+        line = tfm.transform_geometry(paths, max_target_step=20_000_000).geometry
+        assert len(line.coords) == 2
+
+    calls = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.extend(columns[0])
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    identity = Transformation(4326, 4326)
+    data = {"paths": [[[0, 0], [1, 0], [5, 0]]]}
+    if batch:
+        read_esri_batch([data], crs=4326).transform(identity, max_longitude_step=2)
+    else:
+        identity.transform_geometry(data, max_longitude_step=2)
+    assert sorted(calls) == [0, 1, 3, 5]
+
+
+def test_refinement_crosses_work_blocks_but_never_path_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _segments
+
+    monkeypatch.setattr(_segments, "VERTEX_CHUNK", 4)
+    data = {
+        "paths": [
+            [[0, 0], [1, 0], [2, 0], [3, 0], [35, 0]],
+            [[90, 0], [92, 0], [92, 0]],
+        ]
+    }
+    raw = read_esri_batch([data], crs=4326)
+    result = raw.transform(
+        Transformation(4326, 4326), max_target_step=1, max_vertices=40
+    )
+    assert result.offsets[0].tolist() == [0, 36, 40]
+    np.testing.assert_array_equal(
+        result.coordinates[:, 0], [*range(36), 90, 91, 92, 92]
+    )
+
+
 def test_adaptive_projection_reuses_xyz_endpoints(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

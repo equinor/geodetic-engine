@@ -1,5 +1,6 @@
 """Compare two checkouts on Linux: python scripts/compare_esri.py BASELINE."""
 
+import argparse
 import json
 import os
 import platform
@@ -9,6 +10,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from importlib.metadata import version
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,6 +35,11 @@ CASES = (
     "densify",
 )
 REPEATS = 5
+REFINEMENT = {
+    "source_step": {"max_source_step": 1.0},
+    "target_step": {"max_target_step": 1e-5},
+    "accepted_step": {"max_target_step": 1.0},
+}
 
 
 def import_workers(root, statement, count):
@@ -127,20 +134,13 @@ def run_case(case):
     os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     import numpy as np
     import pyproj
-    import shapely
 
     import geodetic_engine
     from geodetic_engine.geodesy import Transformation
     from geodetic_engine.geodesy._segments import densify_rows
-    from geodetic_engine.geodesy.geometry import read_esri_batch
+    from geodetic_engine.geodesy.geometry import EsriBatch, read_esri_batch
 
     assert Path(geodetic_engine.__file__).resolve().parents[1] == Path.cwd()
-    items, source = workload(case)
-    tfm = Transformation(
-        source,
-        3857 if source == 4326 else 4326,
-        operation=1613 if source == 23031 else None,
-    )
     metrics = {}
 
     def measure(name, call):
@@ -159,9 +159,45 @@ def run_case(case):
         metrics[f"{name}_warm_s"] = statistics.median(samples)
         return result
 
-    mode = "lenient" if case == "malformed" else "strict"
-    batch = measure("parse", lambda: read_esri_batch(items, crs=source, rings=mode))
-    moved = measure("transform", lambda: batch.transform(tfm))
+    if case in REFINEMENT:
+        import tracemalloc
+
+        tfm = Transformation(3857, 4326)
+        n = 1_000_000
+        rows = np.zeros((n, 2))
+        rows[:, 0] = np.arange(n) * 2
+        batch = EsriBatch(
+            "polyline", rows, (np.array([0, n]), np.array([0, 1])), crs=tfm.source_crs
+        )
+
+        def refine():
+            return batch.transform(tfm, max_vertices=2 * n - 1, **REFINEMENT[case])
+
+        moved = measure("transform", refine)
+        assert moved.vertex_count == (n if case == "accepted_step" else 2 * n - 1)
+        if "max_target_step" in REFINEMENT[case]:
+            assert (
+                np.max(np.diff(moved.coordinates[:, 0]))
+                <= REFINEMENT[case]["max_target_step"]
+            )
+        del moved
+        # Trace one extra call, not the timed calls or input preparation.
+        tracemalloc.start()
+        moved = refine()
+        live, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        metrics["live_bytes"] = live
+        metrics["peak_bytes"] = peak
+    else:
+        items, source = workload(case)
+        tfm = Transformation(
+            source,
+            3857 if source == 4326 else 4326,
+            operation=1613 if source == 23031 else None,
+        )
+        mode = "lenient" if case == "malformed" else "strict"
+        batch = measure("parse", lambda: read_esri_batch(items, crs=source, rings=mode))
+        moved = measure("transform", lambda: batch.transform(tfm))
     if case == "densify":
         parts = np.zeros(2, dtype=np.intp)
         dense, _, _ = measure(
@@ -173,10 +209,11 @@ def run_case(case):
     return {
         "metrics": metrics,
         "vertices": batch.vertex_count,
+        "output_vertices": moved.vertex_count,
         "features": batch.feature_count,
         "versions": {
             "numpy": np.__version__,
-            "shapely": shapely.__version__,
+            "shapely": version("shapely"),
             "pyproj": pyproj.__version__,
             "PROJ": pyproj.proj_version_str,
         },
@@ -196,7 +233,7 @@ def summary(samples):
     return result
 
 
-def compare(baseline):
+def compare(baseline, refinement=False):
     roots = {"baseline": baseline, "candidate": ROOT}
     report = {
         "repeats": REPEATS,
@@ -225,12 +262,12 @@ def compare(baseline):
                 samples[label].append(call(roots[label]))
         return {label: summary(values) for label, values in samples.items()}
 
-    for statement in IMPORTS:
+    for statement in () if refinement else IMPORTS:
         for count in (1, 2, 4):
             report["imports"][f"{statement} / {count}"] = alternating(
                 lambda root, s=statement, n=count: import_workers(root, s, n)
             )
-    for case in CASES:
+    for case in REFINEMENT if refinement else CASES:
         print(case, file=sys.stderr, flush=True)
         workload_report = {}
 
@@ -242,7 +279,7 @@ def compare(baseline):
             data = json.loads(output)
             for key in ("versions", "databases"):
                 assert report.setdefault(key, data[key]) == data[key]
-            for key in ("vertices", "features"):
+            for key in ("vertices", "output_vertices", "features"):
                 assert row.setdefault(key, data[key]) == data[key]
             return data["metrics"]
 
@@ -264,8 +301,16 @@ def compare(baseline):
 
 
 if __name__ == "__main__":
-    if sys.argv[1] == "--case":
+    if sys.argv[1:2] == ["--case"]:
         sys.path.insert(0, str(Path.cwd()))
         print(json.dumps(run_case(sys.argv[2])))
     else:
-        print(json.dumps(compare(Path(sys.argv[1]).resolve()), indent=2))
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("baseline", type=Path)
+        parser.add_argument(
+            "--refinement",
+            action="store_true",
+            help="Compare public step controls with a checkout supporting them",
+        )
+        args = parser.parse_args()
+        print(json.dumps(compare(args.baseline.resolve(), args.refinement), indent=2))

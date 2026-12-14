@@ -52,11 +52,7 @@ from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 import numpy as np
-import shapely
-import shapely.geometry
 from numpy.typing import NDArray
-from shapely.errors import ShapelyError
-from shapely.geometry.base import BaseGeometry, BaseMultipartGeometry
 
 from geodetic_engine.geodesy._antimeridian import (
     ANTIMERIDIANS,
@@ -130,7 +126,12 @@ from geodetic_engine.geodesy.result import ArrayTransformationResult
 from geodetic_engine.geodesy.transformation import _require_in_range
 
 if TYPE_CHECKING:
+    import shapely
+    from shapely.geometry.base import BaseGeometry, BaseMultipartGeometry
+
     from geodetic_engine.geodesy.transformation import Transformation
+else:
+    from geodetic_engine.geodesy import _shapely as shapely
 
 __all__ = [
     "FORMATS",
@@ -1552,7 +1553,7 @@ def _steps(geometry: shapely.Geometry, index: int) -> list[tuple[str, int]]:
             if index < count:
                 return [("ring", number), ("vertex", index)]
             index -= count
-    elif isinstance(geometry, BaseMultipartGeometry):
+    elif isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         for number, part in enumerate(geometry.geoms):
             count = shapely.get_num_coordinates(part)
             if index < count:
@@ -1617,7 +1618,7 @@ type _Origins = list[tuple[int, tuple[int, ...]]]
 
 def _uniform(geometry: shapely.Geometry | None) -> bool:
     """Whether every member of a collection has z and m alike, at any depth."""
-    if not isinstance(geometry, BaseMultipartGeometry):
+    if not isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         return True
     parts = [part for part in geometry.geoms if not part.is_empty]
     kinds = {(bool(shapely.has_z(part)), bool(shapely.has_m(part))) for part in parts}
@@ -1645,7 +1646,9 @@ def _all_uniform(multipart: ObjectArray) -> bool:
 def _units(
     geometry: shapely.Geometry, path: tuple[int, ...] = ()
 ) -> Iterator[tuple[tuple[int, ...], shapely.Geometry]]:
-    if not isinstance(geometry, BaseMultipartGeometry) or _uniform(geometry):
+    if not isinstance(
+        geometry, shapely.geometry.base.BaseMultipartGeometry
+    ) or _uniform(geometry):
         yield path, geometry
         return
     for number, part in enumerate(geometry.geoms):
@@ -1692,7 +1695,9 @@ def _join(
     parts = iter(units)
 
     def rebuilt(geometry: shapely.Geometry | None) -> shapely.Geometry | None:
-        if not isinstance(geometry, BaseMultipartGeometry) or _uniform(geometry):
+        if not isinstance(
+            geometry, shapely.geometry.base.BaseMultipartGeometry
+        ) or _uniform(geometry):
             return cast("shapely.Geometry | None", next(parts))
         members = [rebuilt(part) for part in geometry.geoms]
         return _multipart(geometry, members)
@@ -1882,7 +1887,7 @@ def _line_paths(geometry: shapely.Geometry, path: str) -> Iterator[str]:
     elif isinstance(geometry, shapely.Polygon):
         for ring in range(1 + len(geometry.interiors)):
             yield f"{path}, ring {ring}"
-    elif isinstance(geometry, BaseMultipartGeometry):
+    elif isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         for index, part in enumerate(geometry.geoms):
             yield from _line_paths(part, f"{path}, part {index}")
 
@@ -2004,7 +2009,7 @@ def _changed_one_by_one(
 
 
 def _polygon_or_line_parts(geometry: shapely.Geometry) -> Iterator[shapely.Geometry]:
-    if isinstance(geometry, BaseMultipartGeometry):
+    if isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         for part in geometry.geoms:
             yield from _polygon_or_line_parts(part)
     elif isinstance(geometry, shapely.Polygon | shapely.LineString):
@@ -2020,7 +2025,7 @@ def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
     elif isinstance(geometry, shapely.Polygon):
         yield geometry.exterior
         yield from geometry.interiors
-    elif isinstance(geometry, BaseMultipartGeometry):
+    elif isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         for part in geometry.geoms:
             yield from _lines(part)
 
@@ -2040,9 +2045,9 @@ def _rebuilt(
     if isinstance(geometry, shapely.Polygon):
         shell = next(pieces)
         return shapely.Polygon(shell, [next(pieces) for _ in geometry.interiors])
-    if isinstance(geometry, BaseMultipartGeometry) and not isinstance(
-        geometry, shapely.MultiPoint
-    ):
+    if isinstance(
+        geometry, shapely.geometry.base.BaseMultipartGeometry
+    ) and not isinstance(geometry, shapely.MultiPoint):
         parts = [_rebuilt(part, pieces, points) for part in geometry.geoms]
         return _multipart(geometry, parts)
     return next(points) if points is not None else geometry
@@ -2334,7 +2339,7 @@ def _wkt_text(geometry: BaseGeometry, has_z: bool, has_m: bool) -> str:
 
 def _without_parts(geometry: BaseGeometry) -> bool:
     """Whether WKT writes ``geometry`` as EMPTY: a collection only without members."""
-    if isinstance(geometry, BaseMultipartGeometry):
+    if isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         return len(geometry.geoms) == 0
     return bool(geometry.is_empty)
 
@@ -2350,7 +2355,7 @@ def _wkt_body(geometry: BaseGeometry, has_z: bool, has_m: bool) -> str:
             for part in geometry.geoms
         )
         return f"({', '.join(members)})"
-    if isinstance(geometry, BaseMultipartGeometry):
+    if isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
         parts = (_wkt_body(part, has_z, has_m) for part in geometry.geoms)
         return f"({', '.join(parts)})"
     if isinstance(geometry, shapely.Polygon):
@@ -2519,7 +2524,7 @@ def _from_wkt(text: str) -> shapely.Geometry:
         return shapely.from_wkt(text)
     except NotImplementedError as error:
         raise GeometryError(f"curved geometries are not supported: {error}") from error
-    except ShapelyError as error:
+    except shapely.errors.ShapelyError as error:
         raise GeometryError(f"not WKT: {error}") from error
 
 
@@ -2530,7 +2535,7 @@ def _from_wkb(
         geometry = shapely.from_wkb(data)
     except NotImplementedError as error:
         raise GeometryError(f"curved geometries are not supported: {error}") from error
-    except ShapelyError as error:
+    except shapely.errors.ShapelyError as error:
         raise GeometryError(f"not WKB: {error}") from error
     return geometry, srids(int(shapely.get_srid(geometry)))
 
@@ -2581,7 +2586,13 @@ def _from_geojson(data: Mapping[str, Any]) -> shapely.Geometry:
         raise GeometryError(f"{kind!r} is not a GeoJSON geometry type{hint}")
     try:
         return shapely.geometry.shape(dict(data))
-    except (ShapelyError, ValueError, TypeError, KeyError, IndexError) as error:
+    except (
+        shapely.errors.ShapelyError,
+        ValueError,
+        TypeError,
+        KeyError,
+        IndexError,
+    ) as error:
         raise GeometryError(f"not a GeoJSON geometry: {error}") from error
 
 

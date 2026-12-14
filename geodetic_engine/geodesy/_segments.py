@@ -216,14 +216,12 @@ class Refinement:
         has_m: bool = False,
     ) -> tuple[FloatArray, IndexArray, FloatArray, ArrayTransformationResult]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
-        active = np.flatnonzero(parts[1:] == parts[:-1])
         target = transformation.target_crs
         axes = _geographic_horizontal_axes(target)
         if axes is None and not target.crs.is_projected:
             raise GeometryError("max_error requires a geographic or projected target")
         chunk = VERTEX_CHUNK
         provenance: ArrayTransformationResult | None = None
-        source_parts = parts
 
         def project(points: FloatArray, edges: IndexArray | None = None) -> FloatArray:
             nonlocal provenance
@@ -235,11 +233,7 @@ class Refinement:
                 groups: tuple[tuple[IndexArray | slice, int], ...]
                 if part_has_z is not None:
                     span = slice(start, start + len(block))
-                    owners = (
-                        source_parts[span]
-                        if edges is None
-                        else source_parts[edges[span]]
-                    )
+                    owners = parts[span] if edges is None else parts[edges[span]]
                     flat = ~part_has_z[owners]
                     groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
                 else:
@@ -278,28 +272,38 @@ class Refinement:
                         dest[:, -1] = block[:, -1]
             return xy
 
-        xy = project(rows)
-        # Both children still belong to the same input segment, even after
-        # earlier insertions have shifted their row numbers.
-        sources = active
-        for depth in range(self.max_refinements + 1):
-            indices: list[IndexArray] = []
-            parents: list[IndexArray] = []
-            projected: list[FloatArray] = []
-            inserted: list[FloatArray] = []
-            for start in range(0, len(active), chunk):
-                a = active[start : start + chunk]
-                source = sources[start : start + chunk]
-                samples = 0.5 * rows[a] + 0.5 * rows[a + 1]
+        col = axes[0] if axes is not None else 0
+
+        def blocks(
+            points: FloatArray,
+            moved: FloatArray,
+            origins: IndexArray,
+            active: IndexArray,
+        ) -> Iterator[tuple[FloatArray, FloatArray, IndexArray]]:
+            """Process runs of edges, sharing the last endpoint with the next run."""
+            stack = [(points, moved, origins, active, 0)]
+            while stack:
+                points, moved, origins, a, depth = stack.pop()
+                if not len(a):
+                    yield points[:-1], moved[:-1], origins
+                    continue
+                delta = moved[a + 1, :2] - moved[a, :2]
+                if self.max_error is None:
+                    # Wrapping can only shorten the chord. An edge passing
+                    # all step limits needs neither a midpoint nor a seam probe.
+                    needed = self._long_steps(delta, col)
+                    if not needed.any():
+                        yield points[:-1], moved[:-1], origins
+                        continue
+                    a, delta = a[needed], delta[needed]
+                samples = 0.5 * points[a] + 0.5 * points[a + 1]
                 if self.follow_seam is not None:
                     width = rows.shape[1] - has_m
-                    self.follow_seam(rows[:, :width], a, samples[:, :width])
-                mid = project(samples, source)
-                delta = xy[a + 1, :2] - xy[a, :2]
-                error = mid[:, :2] - xy[a, :2] - 0.5 * delta
+                    self.follow_seam(points[:, :width], a, samples[:, :width])
+                mid = project(samples, origins[a])
+                error = mid[:, :2] - moved[a, :2] - 0.5 * delta
                 if axes is not None and self.wrap_longitude:
-                    col, axis, _, _ = axes
-                    half = math.pi / axis.unit_conversion_factor
+                    half = math.pi / axes[1].unit_conversion_factor
                     # A long chord through Greenwich has its midpoint between
                     # its endpoints. Only wrap a confirmed crossing.
                     step = delta[:, col]
@@ -311,7 +315,7 @@ class Refinement:
                         wrapped = (step[across] + half) % (2 * half) - half
                         step[across] = wrapped
                         error[across, col] = (
-                            mid[across, col] - xy[a[across], col] - 0.5 * wrapped
+                            mid[across, col] - moved[a[across], col] - 0.5 * wrapped
                         )
                     residual = error[:, col]
                     outside = np.abs(residual) > half
@@ -319,7 +323,7 @@ class Refinement:
                         residual[outside] = (residual[outside] + half) % (
                             2 * half
                         ) - half
-                failed = self._long_steps(delta, axes[0] if axes is not None else 0)
+                failed = self._long_steps(delta, col)
                 if self.max_error is not None:
                     if self.error_metric == "geographic":
                         assert axes is not None
@@ -332,30 +336,78 @@ class Refinement:
                         distance = np.hypot(error[:, 0], error[:, 1])
                     failed |= ~(distance <= self.max_error)
                 if not failed.any():
+                    yield points[:-1], moved[:-1], origins
                     continue
                 self._reserve_refinement(depth, int(failed.sum()))
-                indices.append(a[failed])
-                parents.append(source[failed])
-                projected.append(mid[failed])
-                if self.follow_seam is not None:
-                    inserted.append(samples[failed])
-            if not indices:
-                break
-            left = np.concatenate(indices)
-            right = left + 1
-            points = (
-                np.concatenate(inserted)
-                if inserted
-                else 0.5 * rows[left] + 0.5 * rows[right]
-            )
-            rows = np.insert(rows, right, points, axis=0)
-            xy = np.insert(xy, right, np.concatenate(projected), axis=0)
-            parts = np.insert(parts, right, parts[left])
-            left += np.arange(len(left))
-            active = np.column_stack((left, left + 1)).ravel()
-            sources = np.repeat(np.concatenate(parents), 2)
+                left = a[failed]
+                right = left + 1
+                points = np.insert(points, right, samples[failed], axis=0)
+                moved = np.insert(moved, right, mid[failed], axis=0)
+                origins = np.insert(origins, right, origins[left])
+                left += np.arange(len(left))
+                active = np.column_stack((left, left + 1)).ravel()
+                # At most two work blocks result from one bisection pass.
+                # Visit the left one first to emit final rows in source order.
+                for offset in reversed(range(0, len(origins), chunk)):
+                    end = offset + chunk
+                    subset = active[(active >= offset) & (active < end)] - offset
+                    stack.append(
+                        (
+                            points[offset : end + 1],
+                            moved[offset : end + 1],
+                            origins[offset:end],
+                            subset,
+                            depth + 1,
+                        )
+                    )
+
+        xy = project(rows)
         assert provenance is not None
-        return rows, parts, xy, provenance
+        initial = self.used
+        width = rows.shape[1]
+        out = np.empty((0, width))
+        projected = np.empty_like(out)
+        owners = np.empty(0, dtype=np.intp)
+        cursor = 0
+        for start in range(0, len(rows) - 1, chunk):
+            stop = min(start + chunk, len(rows) - 1)
+            active = np.flatnonzero(parts[start:stop] == parts[start + 1 : stop + 1])
+            for source, target_rows, ids in blocks(
+                rows[start : stop + 1],
+                xy[start : stop + 1],
+                np.arange(start, stop, dtype=np.intp),
+                active,
+            ):
+                if self.used == initial:
+                    cursor += len(ids)
+                    continue
+                # Allocate only after the first insertion. Grow owned buffers
+                # geometrically so no list of page-sized intermediates survives.
+                required = len(rows) + self.used - initial
+                if required > len(out):
+                    first = not len(out)
+                    capacity = max(required, len(out) + len(out) // 8)
+                    if self.max_vertices is not None:
+                        capacity = min(capacity, self.max_vertices)
+                    out.resize((capacity, width))
+                    projected.resize((capacity, width))
+                    owners.resize(capacity)
+                    if first:
+                        out[:cursor] = rows[:cursor]
+                        projected[:cursor] = xy[:cursor]
+                        owners[:cursor] = parts[:cursor]
+                dest = slice(cursor, cursor + len(ids))
+                out[dest] = source
+                projected[dest] = target_rows
+                owners[dest] = parts[ids]
+                cursor += len(ids)
+        if not len(out):
+            return rows, parts, xy, provenance
+        out[cursor], projected[cursor], owners[cursor] = rows[-1], xy[-1], parts[-1]
+        out.resize((cursor + 1, width))
+        projected.resize((cursor + 1, width))
+        owners.resize(cursor + 1)
+        return out, owners, projected, provenance
 
 
 def densify_rows(
@@ -416,14 +468,17 @@ def densify_rows(
     # without building a source index and a fraction for each new vertex.
     if segments == "straight" and len(edges) == count - 1 and np.all(extra == extra[0]):
         stride = int(extra[0]) + 1
+        del lengths, edges, extra
         out = np.empty((count + int(total), rows.shape[1]))
         out[::stride] = rows
         fractions = np.arange(1, stride) / stride
         # Loop over the smaller dimension, not the number of edges.
         if len(fractions) <= rows.shape[1]:
-            differences = np.diff(rows, axis=0)
             for offset, share in enumerate(fractions, 1):
-                out[offset::stride] = rows[:-1] + differences * share
+                dest = out[offset::stride]
+                np.subtract(rows[1:], rows[:-1], out=dest)
+                dest *= share
+                dest += rows[:-1]
         else:
             interior = out[:-1].reshape(count - 1, stride, rows.shape[1])[:, 1:]
             for col in range(rows.shape[1]):
@@ -437,31 +492,36 @@ def densify_rows(
 
     # Only expanding edges need interpolation. Each inserted row follows
     # its original edge start and all preceding insertions.
-    repeats = extra.astype(np.intp)
-    start = np.repeat(edges, repeats)
-    index = np.arange(len(start), dtype=np.intp)
-    where = start + index + 1
-    step = index + 1 - np.repeat(np.cumsum(repeats) - repeats, repeats)
-    fraction = step / np.repeat(extra + 1, repeats)
     pieces = np.ones(count, dtype=np.intp)
-    pieces[edges] += repeats
+    pieces[edges] += extra.astype(np.intp)
+    del extra, edges
     origins = np.repeat(np.arange(count, dtype=np.intp), pieces)
     out = np.take(rows, origins, axis=0)
-    if segments == "geodesic":
-        ins_lon, ins_lat, _ = geodesic.geod.fwd(
-            lon[start],
-            lat[start],
-            np.asarray(azimuth)[start],
-            lengths[start] * fraction,
+    ends = np.cumsum(pieces)
+    for first in range(1, len(out), VERTEX_CHUNK):
+        stop = min(first + VERTEX_CHUNK, len(out))
+        where = first + np.flatnonzero(
+            origins[first:stop] == origins[first - 1 : stop - 1]
         )
-        # Near the vertex before, as the geodesic runs: 181, not -179.
-        ins_lon = (
-            lon[start] + (np.asarray(ins_lon) - lon[start] + 180.0) % 360.0 - 180.0
-        )
-        out[where, 0], out[where, 1] = geodesic.values(ins_lon, np.asarray(ins_lat))
-    for col in range(2 if segments == "geodesic" else 0, rows.shape[1]):
-        low = rows[start, col]
-        out[where, col] = low + fraction * (rows[start + 1, col] - low)
+        if not len(where):
+            continue
+        start = origins[where]
+        fraction = (where - ends[start] + pieces[start]) / pieces[start]
+        if segments == "geodesic":
+            ins_lon, ins_lat, _ = geodesic.geod.fwd(
+                lon[start],
+                lat[start],
+                np.asarray(azimuth)[start],
+                lengths[start] * fraction,
+            )
+            # Near the vertex before, as the geodesic runs: 181, not -179.
+            ins_lon = (
+                lon[start] + (np.asarray(ins_lon) - lon[start] + 180.0) % 360.0 - 180.0
+            )
+            out[where, 0], out[where, 1] = geodesic.values(ins_lon, np.asarray(ins_lat))
+        for col in range(2 if segments == "geodesic" else 0, rows.shape[1]):
+            low = rows[start, col]
+            out[where, col] = low + fraction * (rows[start + 1, col] - low)
     return out, parts[origins], origins
 
 

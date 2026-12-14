@@ -639,6 +639,22 @@ def test_explicit_geographic_edge_directions() -> None:
     assert wrapped.to_shapely()[0].area == 350
 
 
+@pytest.mark.parametrize("invalid", [400, -400, 720, 1_000_000])
+def test_shortest_edges_validate_the_original_longitudes(invalid: int) -> None:
+    ring = [[10, 0], [10, 5], [invalid, 5], [invalid, 0]]
+    for i in range(len(ring)):
+        item = {"rings": [ring[i:] + ring[:i]]}
+        with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+            read_esri_batch([item], crs=4326, edges="shortest")
+    paths = {"paths": [[[10, 0], [invalid, 0]]]}
+    with pytest.raises(CoordinateOutOfRangeError, match="point 1"):
+        read_geometry(paths, crs=4326, edges="shortest")
+    raw = read_esri_batch([paths], crs=4326, preserve=True)
+    with pytest.raises(CoordinateOutOfRangeError, match="point 1"):
+        raw.normalize(edges="shortest")
+    assert raw.coordinates[1, 0] == invalid
+
+
 def test_shortest_edges_across_greenwich_transform_regardless_of_ring_start() -> None:
     tfm = Transformation(4326, 3857)
     line = read_esri_batch(
@@ -680,6 +696,29 @@ def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
     assert paris.bounds() == pytest.approx((190, 40, -190, 50))
     with pytest.raises(GeometryError, match="CRS"):
         paris.add(batch)
+
+
+def test_polar_overlay_slices_use_original_feature_provenance() -> None:
+    def cap(t: int, repeats: int) -> dict[str, Any]:
+        return {
+            "rings": [[[-t, -t]] * (repeats + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]
+        }
+
+    tfm = Transformation(3413, 4326)
+    raw = read_esri_batch([cap(100000, 0), None, cap(1000000, 6)], crs=3413)
+    # The first overlay gains three rows while the second loses three.
+    whole = raw.transform(tfm)
+    pages = [raw.slice(i, i + 1).transform(tfm) for i in range(3)]
+    for batch in (whole, EsriBatch.concatenate(pages)):
+        assert batch.vertex_count == batch.provenance.count
+        for i, page in enumerate(pages):
+            sliced = batch.slice(i).slice(stop=1)
+            np.testing.assert_array_equal(sliced.coordinates, page.coordinates)
+            np.testing.assert_array_equal(
+                sliced.provenance.to_numpy(), page.provenance.to_numpy()
+            )
+        again = batch.transform(Transformation(4326, 4326))
+        assert again.slice(0, 1).provenance.count == pages[0].vertex_count
 
 
 def test_batch_slices_and_concatenation_preserve_offsets_and_provenance() -> None:
