@@ -111,6 +111,8 @@ with a vertical transformation, and carried through unchanged otherwise. M
 values are carried through unchanged and written to every encoding but
 GeoJSON, which has no place for them. None and empty geometries come back as
 they are. Curved geometries (`CIRCULARSTRING` and the like) are refused.
+Esri JSON requires finite ordinates and uniform Z/M dimensions. Write
+mixed-dimensional parts separately rather than padding them with `NaN`.
 
 ## Rounding
 
@@ -176,6 +178,33 @@ are computed, the same as for a {doc}`GeoJSON document </user-guide/geojson>`.
 Nothing else changes: an invalid polygon is densified as it is, not repaired,
 and a multipart geometry keeps an empty part.
 
+For straight source edges, `max_error` instead measures curvature in **target
+CRS units**. For example, `Transformation(3413, 4326).transform_geometry(
+edge, max_error=0.01)` bisects edges until the transformed source midpoint
+is within 0.01 degrees of the target chord midpoint. The distance is Euclidean
+in the two horizontal coordinates. A longitude jump uses the short difference
+only if the transformed midpoint confirms a crossing. A straight segment from
+170° to −170° through Greenwich therefore stays straight. It is a midpoint
+test, not a bound on the entire curve. With `antimeridian=None`, the test
+uses the returned, uncut chord. A jump at the seam may then prevent the
+requested tolerance from being met.
+Combine it with `densify` to sample long edges before testing their midpoints.
+
+`transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
+these adaptive options. With `max_error`, the default vertex limit is the
+input count plus one million across all features. Without `max_error` there
+is no default limit. An explicit `max_vertices` caps the total, including
+points, ring closures and vertices inserted at projection seams.
+`max_refinements` allows 12 bisections per edge by default.
+Exceeding either limit raises `GeometryError` rather than
+returning a partial result. Adaptive refinement interpolates Z and preserves
+measures on points and multipoints, including those in collections. Point
+members are projected in blocks grouped by their Z and M dimensions. An
+invalid height on an XYZ line is not treated as an absent Z dimension. Measured
+lines and polygons cannot be densified. If a midpoint fails to transform, the
+error identifies the starting vertex of its original source segment. The
+final geometry reuses projected endpoints and accepted midpoints, including Z.
+
 Ring orientation is kept as transformed by default, which follows the
 standards: neither Simple Features nor RFC 7946 rejects either winding. A
 left-handed target CRS or an axis swap reverses it. `orient="ccw"` winds
@@ -192,7 +221,22 @@ geographic target CRS, such a part is cut at the antimeridian into parts of a
 multipart geometry, as RFC 7946 (3.1.9) and `ogr2ogr -wrapdateline` do, and
 every encoding is written from the cut geometry: WKT, WKB, EWKB, GeoJSON and
 Esri JSON alike. A ring round a pole, as a polar projection draws one, is
-closed along the antimeridian through the pole.
+closed along the antimeridian through the pole enclosing the smaller spherical
+cap (north for a tie). This uses the area swept by straight longitude/latitude
+edges, so extra samples on an edge do not change the choice. Splitting follows the target
+longitude axis even for latitude-first, west-positive coordinates. When
+projecting from a geographic CRS, `antimeridian="split"` cuts unwrapped
+lines and polygons at discontinuous projection seams, including those inside
+nested geometry collections. It does not cut projected-to-projected inputs.
+Scalar and batch transformations use the same path cutter, so a continuous
+path from a geographic batch can be projected directly as a Shapely line.
+The seam depends on the source prime meridian and the projection's central
+meridian. A line or polygon that only touches the seam stays intact, with
+its endpoints on the same side of the map as the rest of the part.
+When a datum shift moves the seam, its source longitude is solved
+at the vertices' latitudes and heights using the selected operation. Geodesic
+lines and rings are sampled before clipping, so the cut follows the sampled arc rather
+than the original chord. Source coordinates are range-checked before clipping.
 
 ```{code-cell} python
 utm60 = Transformation("EPSG:32660", "EPSG:4326")
@@ -207,7 +251,102 @@ No position moves; a cut part gains a vertex on the antimeridian, where the
 straight line between the positions either side crosses it, so densify first
 to keep that vertex on the path. A cut polygon is a multipolygon, which a
 database column typed for polygons refuses: write it unwrapped there. A
-geometry with M values that crosses is refused, as cutting would lose them.
+line or polygon with M values that needs cutting is refused, as cutting would
+lose them. Other measured members of the same collection are preserved.
+
+For geometries already in WGS 84 (for example built from `transform_arrays` or
+produced directly on the sphere), {func}`~geodetic_engine.geodesy.cut_antimeridian`
+runs the same splitting, polar closure and RFC 7946 ring orientation directly,
+without constructing a no-op `Transformation`. When passing `crs`, use the
+CRS's value order, including latitude first for a north/west axis pair.
+A valid polygon inside the
+longitude window with a contained hole keeps its planar footprint even if
+the hole spans more than half a turn. Full-world shells are an exception:
+their holes can cross the seam.
+
+```{code-cell} python
+from geodetic_engine.geodesy import cut_antimeridian
+import shapely
+
+crossing = shapely.LineString([(175.0, 10.0), (-175.0, 10.0)])
+cut_antimeridian(crossing).wkt
+```
+
+## Esri JSON rings and ragged batches
+
+Esri JSON `wkid: 102113` is read as Web Mercator (EPSG:3857). Writing the
+returned CRS back to Esri JSON preserves `wkid: 102113` and adds
+`latestWkid: 3857`. This alias does not override explicit WKT or change
+the registry definition of `ESRI:102113` used outside Esri JSON.
+
+Esri JSON geometries are built directly from NumPy `float64` arrays and pair
+polygon holes with the smallest enclosing shell. Repeated containment checks
+reuse prepared shell edges. Each `shapely.STRtree` query considers at most
+65,536 shell-hole pairs, even when all bounding boxes overlap. For geographic
+CRSs, rings unwrap across
+the antimeridian, close pole-winding rings through the pole, and match holes
+across whole turns in the CRS's angular units. A wide clockwise ring that
+would otherwise be an unowned polar hole stays planar. A contained ordinary
+hole also establishes planar ownership in either hemisphere. Standalone wide
+planar shells can gain collinear vertices so that a later `cut_antimeridian`
+preserves the long edges. Custom geographic
+CRSs with west- or south-positive axes use `wkt2` to retain those directions.
+
+Esri readers skip empty rings and paths. Real-world ArcGIS layers
+occasionally hold unenclosed counterclockwise rings;
+pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
+`transform_geometries` to treat unenclosed counterclockwise rings as outer
+rings and drop short paths, zero-area rings and holes coincident with their
+exterior instead of raising `GeometryError`. Both modes require coverage of
+the entire hole, including across longitude sheets, not just an interior point.
+Even a slight protrusion makes a ring unenclosed. Lenient mode does not
+repair overlaps, so the resulting multipolygon can still be invalid.
+
+For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
+pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
+sequence of Esri JSON geometries directly into one contiguous `float64`
+coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`).
+Direct construction validates coordinate width and every offset level and
+requires each polygon ring to end at its first XY position. The Esri JSON
+reader closes open rings before constructing a batch. Nonempty features set
+the batch's Z/M dimensions. Empty features supply dimension flags only when
+the entire batch is empty.
+Compatible writable `float64` coordinates are reused; offsets are copied
+and made read-only.
+`batch.bounds` (and `EsriBatch.merge_bounds(...)` across paged batches) computes
+a CRS-aware `(xmin, ymin, xmax, ymax)` extent ready for
+`available_operations(..., extent=...)` — including circular antimeridian spans
+and polar caps for geographic CRSs. Polyline bounds cover straight segments:
+175° to −175° passes through Greenwich; use 175° to 185° for the short path.
+`batch.transform(tfm)` reports failed coordinates by feature, part, ring and
+vertex as applicable. It transforms large inputs and checks seam midpoints in
+blocks of at most 16,384 positions. This bounds temporary projection buffers,
+not total memory: the output coordinates and independent provenance columns
+still scale with the vertex count. When projecting from a geographic CRS to
+a projection such as Web Mercator, unwrapped paths and polygons crossing
+the seam are split before adaptive refinement
+and projection. Paths retain their direction, with Z and M interpolated at
+the cut. Only affected polygons need Shapely for this step. For static
+Helmert shifts, the engine skips
+iterative seam checks where the maximum displacement cannot reach the seam.
+Unbounded or unfamiliar operations retain the exact checks.
+Splitting rejects measured polygons rather than
+discarding M values. A continuous projection across the seam, such as UTM
+zone 60, keeps the polygon intact. A polygon wholly on an adjacent longitude
+sheet is shifted by one turn without splitting or losing measures. Geographic
+batch outputs keep polyline paths and polygon rings continuous across the antimeridian, including
+after a datum change, so longitudes may extend beyond ±180°.
+
+```{code-cell} python
+from geodetic_engine.geodesy.geometry import read_esri_batch
+
+batch = read_esri_batch(
+    [{"x": 450000.0, "y": 6500000.0}, None, {"x": 460000.0, "y": 6510000.0}],
+    crs="EPSG:23031",
+)
+moved = batch.transform(Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613"))
+moved.coordinates.shape, moved.within_area_of_use
+```
 
 ## Without a CRS change
 

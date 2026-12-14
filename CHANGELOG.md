@@ -7,6 +7,13 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- `read_esri_batch()` and `EsriBatch` read, transform and compute CRS-aware
+  bounds for Esri JSON geometries in bulk (#73).
+- `available_operations(extent=...)` filters operations by source extent.
+  `within_area_of_use()` checks whether an operation covers the data (#73).
+- `cut_antimeridian()` splits or unwraps geographic geometries. Geometry and
+  batch transformations support adaptive densification with `max_error` in
+  target CRS units (#73).
 - `WellTrajectory.to_geographic_arrays()` gives the positions in another CRS
   as one NumPy array per value, with the values and the provenance of
   `to_geographic()` and without a Python tuple for every point. For 100 000
@@ -15,6 +22,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
+- Faster Esri JSON processing and lower peak memory use for large geometry
+  transformations and polygons with many holes (#73).
+- An Esri JSON hole must now be fully covered by its shell. A first vertex
+  inside the shell no longer suffices. Strict mode raises `GeometryError`
+  for an unenclosed hole; lenient mode treats it as a separate exterior
+  ring. Overlapping parts can still make the result invalid (#73).
 - The default well trajectory method, `AzimuthalEquidistant`, computes a
   trajectory about ten times as fast, and `interpolate()` and `resample()`
   take under a millisecond where each took as long as computing it. A well
@@ -45,6 +58,12 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- When projecting from a geographic CRS, scalar and batch transformations
+  split unwrapped lines and polygons at discontinuous projection seams,
+  including when both CRSs use the Paris prime meridian. Antimeridian cuts
+  preserve polygon holes and polar caps (#73).
+- Esri JSON now treats legacy WKID 102113 as Web Mercator and preserves
+  the original identifier on export (#73).
 - The pyproj wheel build and the devcontainer image no longer fail when
   `download.osgeo.org` is down. The wheel build downloaded libtiff from it
   unchecked, so its `502 Bad Gateway` page was saved as the archive, and

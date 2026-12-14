@@ -22,7 +22,13 @@ from geodetic_engine.geodesy import (
     TransformationFailedError,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
-from geodetic_engine.geodesy.geometry import GeometryResult, GeometryResults
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK
+from geodetic_engine.geodesy.geometry import (
+    EsriBatch,
+    GeometryResult,
+    GeometryResults,
+    read_esri_batch,
+)
 
 POLYGON = (
     "POLYGON ((2 60, 3 60, 3 61, 2 61, 2 60), (2.2 60.2, 2.2 60.4, 2.4 60.4, 2.2 60.2))"
@@ -36,6 +42,636 @@ def ed50_to_utm() -> Transformation:
 
 def _flat(geometry: Any, include_z: bool = False) -> np.ndarray:
     return shapely.get_coordinates(geometry, include_z=include_z)
+
+
+def test_adaptive_projection_reuses_xyz_endpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    transform = Transformation(4326, 3857)
+    path = [[2, 60, 5], [2, 70, 7]]
+    batch = read_esri_batch([{"paths": [path], "hasZ": True}], crs=4326)
+    expected = transform.transform_arrays(
+        [[2, 60, 5], [2, 65, 6], [2, 70, 7]]
+    ).to_numpy()
+    calls = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.extend(columns[1])
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    single = transform.transform_geometry(shapely.LineString(path), max_error=100000)
+    np.testing.assert_array_equal(_flat(single.geometry, True), expected)
+    assert sorted(calls) == [60, 62.5, 65, 67.5, 70]
+    calls.clear()
+    moved = batch.transform(transform, max_error=100000)
+    assert sorted(calls) == [60, 62.5, 65, 67.5, 70]
+    np.testing.assert_array_equal(moved.coordinates, expected)
+    assert moved.provenance is not None
+    moved.coordinates[0, 0] = 0
+    np.testing.assert_array_equal(moved.provenance.to_numpy(), expected)
+
+
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("height", [None, 250])
+def test_local_polygons_do_not_probe_datum_seams(
+    monkeypatch: pytest.MonkeyPatch,
+    bound: bool,
+    ed50_to_utm: Transformation,
+    height: int | None,
+) -> None:
+    transform = (
+        Transformation("+proj=longlat +ellps=WGS84 +towgs84=0,1000,0 +type=crs", 3857)
+        if bound
+        else ed50_to_utm
+    )
+    ring = [[3, 63], [3, 64], [4, 64], [4, 63], [3, 63]]
+    if height is not None:
+        ring = [[*row, height] for row in ring]
+    raw = {"rings": [ring], "hasZ": height is not None}
+    batch = read_esri_batch([raw] * 20, crs=transform.source_crs)
+    calls = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    scalar = transform.transform_geometries(batch.to_shapely()).geometries
+    moved = batch.transform(transform)
+    assert calls == [batch.vertex_count] * 2
+    np.testing.assert_array_equal(_flat(scalar, height is not None), moved.coordinates)
+
+
+@pytest.mark.parametrize("dy", [-1000, 1000, -1000000])
+def test_datum_bound_keeps_crossings_within_a_mixed_layer(dy: int) -> None:
+    transform = Transformation(
+        f"+proj=longlat +ellps=WGS84 +towgs84=0,{dy},0 +type=crs", 3857
+    )
+    seam = 180 + np.degrees(np.arcsin(dy / 6378137))
+
+    def rectangle(x: float) -> dict[str, Any]:
+        return {
+            "rings": [
+                [
+                    [x - 0.002, 0],
+                    [x - 0.002, 0.1],
+                    [x + 0.002, 0.1],
+                    [x + 0.002, 0],
+                    [x - 0.002, 0],
+                ]
+            ]
+        }
+
+    batch = read_esri_batch(
+        [rectangle(5), rectangle(seam), rectangle(6)], crs=transform.source_crs
+    )
+    result = batch.transform(transform).to_shapely()
+    assert [g.geom_type for g in result] == ["Polygon", "MultiPolygon", "Polygon"]
+    for original, moved in zip(batch.to_shapely(), result, strict=True):
+        assert moved.equals(transform.transform_geometry(original).geometry)
+
+
+@pytest.mark.parametrize("latitude", [95, -95])
+def test_geodesic_preparation_validates_original_holes(latitude: int) -> None:
+    polygon = shapely.Polygon(
+        [(-180, 60), (180, 60), (180, 70), (-180, 70)],
+        [
+            [
+                (175, latitude),
+                (-175, latitude),
+                (-175, latitude + 1),
+                (175, latitude + 1),
+            ]
+        ],
+    )
+    collection = shapely.GeometryCollection([shapely.Point(0, 0), polygon])
+    with pytest.raises(
+        CoordinateOutOfRangeError, match="geometry 1, part 1, ring 1, vertex 0"
+    ):
+        Transformation(4326, 3857).transform_geometries(
+            [None, collection], segments="geodesic", densify=100000
+        )
+
+
+def test_adaptive_point_members_are_batched(monkeypatch: pytest.MonkeyPatch) -> None:
+    transform = Transformation(4326, 3857)
+    count = VERTEX_CHUNK + 7
+    points = shapely.points(np.arange(count) % 10, np.zeros(count))
+    line = shapely.LineString([(0, 0), (1, 0)])
+    collection = shapely.GeometryCollection([line, *points])
+    sizes = []
+    execute = Transformation._execute
+
+    def record(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", record)
+    result = transform.transform_geometry(collection, max_error=1).geometry
+    assert sorted(sizes) == [1, 2, 7, VERTEX_CHUNK]
+    assert shapely.equals_identical(
+        result, transform.transform_geometry(collection).geometry
+    )
+
+
+@given(
+    st.lists(
+        st.tuples(
+            st.integers(-170, 170), st.integers(-80, 80), st.booleans(), st.booleans()
+        ),
+        min_size=1,
+        max_size=10,
+    )
+)
+def test_refined_collection_matches_individual_point_dimensions(
+    values: list[tuple[int, int, bool, bool]],
+) -> None:
+    transform = Transformation(4326, 3857)
+    points = [shapely.Point(1, 1), shapely.Point(2, 2, 5)]
+    for x, y, z, m in values:
+        tag = ("Z" if z else "") + ("M" if m else "")
+        points.append(
+            shapely.from_wkt(
+                f"POINT {tag} ({x} {y}{' 9' if z else ''}{' 11' if m else ''})"
+            )
+        )
+    multi = shapely.multipoints(points)
+    line = shapely.LineString([(1, 60), (1, 70)])
+    original = shapely.GeometryCollection([line, shapely.GeometryCollection([multi])])
+    result = transform.transform_geometry(original, max_error=1000).geometry
+    expected = transform.transform_geometry(multi).geometry
+    assert shapely.equals_identical(result.geoms[1].geoms[0], expected)
+    assert len(result.geoms[0].coords) > 2
+
+
+@pytest.mark.parametrize("error", [None, 1000])
+def test_mixed_point_members_keep_empty_slots(error: float | None) -> None:
+    transform = Transformation(4326, 3857)
+    points = shapely.multipoints(
+        [shapely.Point(), shapely.Point(1, 2), shapely.Point(3, 4, 5)]
+    )
+    line = shapely.LineString([(2, 60), (2, 70)])
+    collection = shapely.GeometryCollection([line, points])
+    moved = transform.transform_geometry(collection, max_error=error).geometry
+    members = moved.geoms[1].geoms
+    assert len(members) == 3 and members[0].is_empty
+    for i in (1, 2):
+        expected = transform.transform_geometry(points.geoms[i]).geometry
+        assert shapely.equals_identical(members[i], expected)
+
+
+def test_refined_point_failure_retains_nested_original_path() -> None:
+    points = shapely.MultiPoint([(0, 0, 1), (1, 95)])
+    nested = shapely.GeometryCollection([shapely.LineString([(0, 0), (1, 1)]), points])
+    with pytest.raises(
+        CoordinateOutOfRangeError, match="geometry 1, part 1, part 1, vertex 0"
+    ):
+        Transformation(4326, 3857).transform_geometries([None, nested], max_error=10)
+
+
+@pytest.mark.parametrize("error", [None, 0.01])
+def test_batch_polylines_follow_scalar_unwrap_per_path(error: float | None) -> None:
+    transform = Transformation(32660, 4326)
+    crossing = [[600000, 7000000], [800000, 7000000]]
+    raw = {"paths": [crossing, crossing[::-1]]}
+    batch = read_esri_batch([None, raw], crs=32660)
+    result = batch.transform(transform, max_error=error)
+    scalar = transform.transform_geometry(
+        raw, antimeridian="unwrap", max_error=error
+    ).geometry
+    assert shapely.equals_identical(result.to_shapely()[1], scalar)
+    west, _, east, _ = result.bounds
+    assert west > 178 and east < -177
+    assert result.provenance is not None
+    assert np.max(np.abs(result.provenance.columns[0])) <= 180
+
+
+@pytest.mark.parametrize("error", [None, 1000, 1])
+def test_chained_scalar_and_batch_paths_split_before_projection(
+    error: float | None,
+) -> None:
+    geographic = Transformation(32660, 4326)
+    mercator = Transformation(4326, 3857)
+    path = [[600000, 7000000], [800000, 7000000]]
+    raw = {"paths": [path]}
+    batch = read_esri_batch([None, raw, None, {"paths": [path[::-1]]}], crs=32660)
+    continuous = batch.transform(geographic)
+    projected = continuous.transform(mercator, max_error=error)
+    assert projected.feature_offsets.tolist() == [0, 0, 2, 2, 4]
+    for index, source in [(1, path), (3, path[::-1])]:
+        split = geographic.transform_geometry({"paths": [source]})
+        scalar_scalar = mercator.transform_geometry(split.geometry, max_error=error)
+        scalar_batch = read_esri_batch([split.esrijson()]).transform(
+            mercator, max_error=error
+        )
+        batch_scalar = mercator.transform_geometry(
+            continuous.to_shapely()[index], max_error=error
+        )
+        assert scalar_scalar.geometry.length == pytest.approx(440288, abs=1)
+        for actual in (
+            scalar_batch.to_shapely()[0],
+            batch_scalar.geometry,
+            projected.to_shapely()[index],
+        ):
+            assert shapely.equals_exact(actual, scalar_scalar.geometry, tolerance=1e-7)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        continuous.transform(mercator, max_vertices=7)
+    restored = continuous.transform(Transformation(4326, 32660))
+    np.testing.assert_array_equal(restored.feature_offsets, batch.feature_offsets)
+    np.testing.assert_allclose(
+        restored.coordinates, batch.coordinates, atol=1e-7, rtol=0
+    )
+
+
+def test_projection_seam_interpolates_zm_only_on_crossing_paths() -> None:
+    raw = {
+        "hasZ": True,
+        "hasM": True,
+        "paths": [
+            [[175, 10, 1, 10], [-175, 10, 2, 20]],
+            [[175, 10, 3, 30], [185, 10, 5, 50], [175, 10, 7, 70]],
+            [[185, 10, 8, 80], [190, 10, 9, 90]],
+        ],
+    }
+    moved = read_esri_batch([raw], crs=4326).transform(Transformation(4326, 3857))
+    assert moved.offsets[0].tolist() == [0, 2, 4, 7, 9, 11]
+    z = np.array([1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9])
+    np.testing.assert_array_equal(moved.coordinates[:, 2], z)
+    np.testing.assert_array_equal(moved.coordinates[:, 3], z * 10)
+    assert np.ptp(moved.coordinates[:2, 0]) > 38000000
+    scalar = Transformation(4326, 3857).transform_geometry(raw).geometry
+    assert shapely.equals_identical(scalar, moved.to_shapely()[0])
+
+
+def test_nested_unwrapped_path_splits_only_in_split_mode() -> None:
+    transform = Transformation(4326, 3857)
+    line = shapely.LineString([(175, 10), (185, 10)])
+    collection = shapely.GeometryCollection([shapely.Point(0, 0), line])
+    result = transform.transform_geometry(collection).geometry
+    assert result.geoms[0].equals(shapely.Point(0, 0))
+    assert len(result.geoms[1].geoms) == 2
+    assert result.length == pytest.approx(1113194.908, abs=0.001)
+    assert (
+        transform.transform_geometry(line, antimeridian=None).geometry.length > 38000000
+    )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(collection, max_vertices=4)
+
+
+def test_measured_path_follows_shifted_projection_seam() -> None:
+    transform = Transformation(
+        "+proj=longlat +ellps=WGS84 +towgs84=0,-1000,0 +type=crs", 3857
+    )
+    raw = {"hasM": True, "paths": [[[179.98, 0, 0], [179.999, 5, 1]]]}
+    moved = read_esri_batch([raw], crs=transform.source_crs).transform(transform)
+    assert moved.offsets[0].tolist() == [0, 2, 4]
+    exit_, entry = moved.coordinates[1:3]
+    assert exit_[0] == pytest.approx(20037508.343, abs=0.001)
+    assert entry[0] == pytest.approx(-exit_[0], abs=0.001)
+    np.testing.assert_allclose(exit_[1:], entry[1:])
+    assert 0 < exit_[2] < 1
+
+
+def test_batch_unwrap_keeps_measures_and_long_straight_edges() -> None:
+    raw = {"hasM": True, "paths": [[[600000, 7000000, 5], [800000, 7000000, 7]]]}
+    moved = read_esri_batch([raw], crs=32660).transform(Transformation(32660, 4326))
+    assert moved.coordinates[1, 0] > 180
+    np.testing.assert_array_equal(moved.coordinates[:, 2], [5, 7])
+    path = [[175, 10], [-175, 10]]
+    original = read_esri_batch([{"paths": [path]}], crs=4326)
+    unchanged = original.transform(Transformation(4326, 4326))
+    np.testing.assert_array_equal(unchanged.coordinates, path)
+    assert unchanged.bounds == (-175, 10, 175, 10)
+
+
+@pytest.mark.parametrize("error", [None, 1.0])
+def test_invalid_height_is_not_xy_padding(error: float | None) -> None:
+    transform = Transformation(4326, 3857)
+    rows = np.array([[1, 1, 10], [2, 2, np.nan]])
+    invalid = shapely.LineString(rows)
+    valid = shapely.LineString([(1, 1), (2, 2)])
+    for geom, path in (
+        (invalid, "geometry 0, vertex 1"),
+        (shapely.GeometryCollection([valid, invalid]), "geometry 0, part 1, vertex 1"),
+    ):
+        with pytest.raises(TransformationFailedError, match=path):
+            transform.transform_geometry(geom, max_error=error)
+    batch = EsriBatch(
+        "polyline", rows, (np.array([0, 2]), np.array([0, 1])), has_z=True
+    )
+    with pytest.raises(TransformationFailedError, match="feature 0, part 0, vertex 1"):
+        batch.transform(transform, max_error=error)
+
+
+def test_adaptive_mixed_lines_keep_declared_dimensions_through_refinement() -> None:
+    transform = Transformation(4326, 3857)
+    lines = [
+        shapely.LineString([(1, 60), (1, 70)]),
+        shapely.LineString([(2, 60, 3), (2, 70, 5)]),
+    ]
+    for collection in (
+        shapely.GeometryCollection(lines),
+        shapely.MultiLineString(lines),
+    ):
+        moved = transform.transform_geometry(collection, max_error=1000).geometry
+        for line, part in zip(lines, moved.geoms, strict=True):
+            expected = transform.transform_geometry(line, max_error=1000).geometry
+            assert shapely.equals_identical(part, expected)
+
+
+def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    transform = Transformation(4720, 4326, operation="EPSG:15876")
+    raw = {"rings": [[[179, -18], [179, -17], [181, -17], [181, -18], [179, -18]]]}
+    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=4720)
+    sizes = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        sizes.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    moved = batch.transform(transform)
+    assert max(sizes) <= VERTEX_CHUNK
+    assert sum(sizes) == batch.vertex_count + 2 * batch.feature_count
+    assert np.ptp(moved.coordinates[:, 0]) == pytest.approx(2)
+
+
+def test_esri_failures_identify_original_feature_and_part() -> None:
+    transform = Transformation(4326, 32631)
+    batch = read_esri_batch(
+        [None, {"paths": [[[2, 60], [3, 60]], [[80, 0], [132, 0]]]}], crs=4326
+    )
+    with pytest.raises(
+        TransformationFailedError, match=r"feature 1, part 1, vertex 0 .*midpoint"
+    ):
+        batch.transform(transform, max_error=1000)
+    points = read_esri_batch(
+        [{"points": [[2, 60]] * VERTEX_CHUNK}, None, {"points": [[3, 60], [93, 0]]}],
+        crs=4326,
+    )
+    with pytest.raises(TransformationFailedError, match="feature 2, vertex 1"):
+        points.transform(transform)
+
+
+@pytest.mark.parametrize(
+    "longitude,latitude,feature,vertex",
+    [(-170, 20, 1, 2), (-180, 20, 1, 1), (-175, 20, 1, 1), (3, 60, 3, 3)],
+)
+def test_esri_failure_after_seam_split(
+    monkeypatch: pytest.MonkeyPatch,
+    longitude: int,
+    latitude: int,
+    feature: int,
+    vertex: int,
+) -> None:
+    crossing = {"rings": [[[170, 10], [170, 20], [190, 20], [190, 10], [170, 10]]]}
+    local = {"rings": [[[2, 60], [2, 61], [3, 61], [3, 60], [2, 60]]]}
+    batch = read_esri_batch([None, crossing, None, local], crs=4326)
+    transform = Transformation(4326, 3857)
+    execute = Transformation._execute
+
+    def fail(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.any((columns[0] == longitude) & (columns[1] == latitude)):
+            raise TransformationFailedError("unprojectable position")
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", fail)
+    path = f"feature {feature}, part 0, ring 0, vertex {vertex}"
+    with pytest.raises(TransformationFailedError, match=path):
+        batch.transform(transform, max_error=100000 if longitude == -175 else None)
+    index = 0 if feature == 1 else 1
+    collection = shapely.GeometryCollection(
+        [shapely.Point(1, 1), batch.to_shapely()[feature]]
+    )
+    with pytest.raises(
+        TransformationFailedError,
+        match=f"geometry {index}, part 1, ring 0, vertex {vertex}",
+    ):
+        transform.transform_geometries(
+            [None] * index + [collection],
+            max_error=100000 if longitude == -175 else None,
+        )
+
+
+def test_adaptive_midpoint_accuracy_and_batch_boundaries() -> None:
+    transform = Transformation(3413, 4326)
+    edge = [[-80000, -100000, 0], [80000, -100000, 160]]
+    line = shapely.LineString(edge)
+    assert len(transform.transform_geometry(line).geometry.coords) == 2
+    dense = transform.transform_geometry(line, max_error=0.01).geometry
+    rows = _flat(dense, True)
+    assert rows[len(rows) // 2] == pytest.approx([-45, 89.076891, 80])
+    # Interpolated heights give the exact source parameters of every edge.
+    heights = (rows[1:, 2] + rows[:-1, 2]) / 2
+    x, y = transform.transform_arrays((heights - 80) * 1000, -100000).columns
+    chords = (rows[1:, :2] + rows[:-1, :2]) / 2
+    assert np.max(np.linalg.norm(np.column_stack((x, y)) - chords, axis=1)) <= 0.01
+    straight = [[0, -100000, 1], [0, -99999, 2]]
+    batch = read_esri_batch([None, {"paths": [edge, straight], "hasZ": True}], crs=3413)
+    result = batch.transform(transform, max_error=0.01, max_vertices=len(rows) + 2)
+    parts = result.to_shapely()[1].geoms
+    assert shapely.equals_identical(parts[0], dense)
+    assert len(parts[1].coords) == 2
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(transform, max_error=0.01, max_vertices=len(rows) + 1)
+
+
+def test_adaptive_polygon_offsets_and_shared_budget() -> None:
+    transform = Transformation(4326, 3857)
+    raw = {
+        "rings": [
+            [[0, 60], [0, 70], [10, 70], [10, 60], [0, 60]],
+            [[2, 62], [8, 62], [8, 68], [2, 68], [2, 62]],
+        ]
+    }
+    batch = read_esri_batch([raw], crs=4326).transform(transform, max_error=1000)
+    polygon = batch.to_shapely()[0]
+    assert polygon.is_valid and len(polygon.interiors) == 1
+    assert len(polygon.interiors[0].coords) > 5
+    values = ["POINT (0 0)", None, raw]
+    result = transform.transform_geometries(
+        values, max_error=1000, max_vertices=batch.vertex_count + 1
+    )
+    assert shapely.equals_identical(result.geometries[2], polygon)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries(
+            values, max_error=1000, max_vertices=batch.vertex_count
+        )
+
+
+def test_default_adaptive_budget_limits_growth_across_features(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("geodetic_engine.geodesy._segments._DEFAULT_EXTRA_VERTICES", 2)
+    transform = Transformation(4326, 3857)
+    local = {"paths": [[[0, 0], [1, 0]]]}
+    crossing = {"paths": [[[170, 0], [190, 0]]]}
+    values = [local, crossing]
+    batch = read_esri_batch(values, crs=4326)
+    assert batch.transform(transform, max_error=1).vertex_count == 6
+    moved = transform.transform_geometries(values, max_error=1)
+    assert shapely.get_num_coordinates(moved.geometries).tolist() == [2, 4]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        read_esri_batch([crossing, crossing], crs=4326).transform(
+            transform, max_error=1
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries([crossing, crossing], max_error=1)
+
+
+def test_adaptive_limits_are_explicit_and_shared() -> None:
+    transform = Transformation(3413, 4326)
+    edge = "LINESTRING (-80000 -100000, 80000 -100000)"
+    fixed = transform.transform_geometry(edge, densify=80000).geometry
+    combined = transform.transform_geometry(
+        edge, densify=80000, max_error=0.01
+    ).geometry
+    assert shapely.equals_identical(
+        combined, transform.transform_geometry(edge, max_error=0.01).geometry
+    )
+    assert len(fixed.coords) < len(combined.coords)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(
+            edge, densify=80000, max_error=0.01, max_vertices=len(combined.coords) - 1
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, max_error=0.01, max_vertices=2)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        transform.transform_geometry(edge, max_error=0.01, max_refinements=1)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries(
+            [edge, "POINT (0 -100000)"], densify=80000, max_vertices=3
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, densify=1e-6, max_vertices=100)
+    for options in (
+        {"max_error": float("nan")},
+        {"max_error": 0},
+        {"max_vertices": 0},
+        {"max_refinements": -1},
+    ):
+        with pytest.raises(ValueError, match=next(iter(options))):
+            transform.transform_geometry(edge, **options)
+
+
+def test_measured_points_do_not_prevent_refining_other_edges() -> None:
+    transform = Transformation(4326, 3857)
+    point = "POINT M (2 60 7)"
+    line = "LINESTRING (0 60, 0 70)"
+    collection = f"GEOMETRYCOLLECTION ({point}, {line})"
+    result = transform.transform_geometries(
+        [point, "MULTIPOINT M ((2 60 7), (3 61 8))", line, collection], max_error=1000
+    ).geometries
+    assert result[0].m == result[3].geoms[0].m == 7
+    assert result[1].geoms[1].m == 8
+    assert len(result[2].coords) > 2
+    assert shapely.equals_identical(result[2], result[3].geoms[1])
+    with pytest.raises(GeometryError, match="M values"):
+        transform.transform_geometry(
+            "GEOMETRYCOLLECTION (POINT (0 60), LINESTRING M (0 60 7, 0 70 8))",
+            max_error=1000,
+        )
+
+
+def test_adaptive_long_geographic_segment_needs_no_refinement() -> None:
+    identity = Transformation(4326, 4326)
+    line = shapely.LineString([(170, 0), (-170, 0)])
+    single = identity.transform_geometry(
+        line, max_error=1, max_vertices=2, antimeridian=None
+    )
+    batch = read_esri_batch([{"paths": [list(line.coords)]}], crs=4326)
+    assert shapely.equals_identical(single.geometry, line)
+    np.testing.assert_array_equal(
+        batch.transform(identity, max_error=1, max_vertices=2).coordinates, line.coords
+    )
+
+
+def test_uncut_seam_must_meet_actual_chord_tolerance() -> None:
+    transform = Transformation(32660, 4326)
+    path = shapely.LineString([(600000, 7000000), (800000, 7000000)])
+    with pytest.raises(GeometryError, match="max_refinements"):
+        transform.transform_geometry(path, antimeridian=None, max_error=0.1)
+    for mode in ("split", "unwrap"):
+        moved = transform.transform_geometry(path, antimeridian=mode, max_error=0.1)
+        assert moved.geometry.length < 5
+
+
+@pytest.mark.parametrize("batch", [False, True])
+@pytest.mark.parametrize("polygon", [False, True])
+def test_seam_growth_checked_before_cutting(
+    monkeypatch: pytest.MonkeyPatch, batch: bool, polygon: bool
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    raw = (
+        {"rings": [[[170, 0], [170, 1], [190, 1], [190, 0], [170, 0]]]}
+        if polygon
+        else {"paths": [[[170, 0], [190, 1], [170, 2], [190, 3]]]}
+    )
+    transform = Transformation(4326, 3857)
+    source = read_esri_batch([raw], crs=4326)
+
+    def project(limit: int) -> int:
+        if batch:
+            return source.transform(transform, max_vertices=limit).vertex_count
+        result = transform.transform_geometry(raw, max_vertices=limit)
+        return int(shapely.get_num_coordinates(result.geometry))
+
+    assert project(10) == 10
+
+    def unexpected(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("seam materialized before the budget check")
+
+    monkeypatch.setattr(_esri, "_cut_polygon" if polygon else "_cut_line", unexpected)
+    for limit in (source.vertex_count - 1, source.vertex_count, 9):
+        with pytest.raises(GeometryError, match="max_vertices"):
+            project(limit)
+
+
+@pytest.mark.parametrize("lon,part,vertex", [(-170, 1, 1), (-175, 1, 0), (1, 0, 0)])
+def test_split_line_failure_names_original_edge(
+    monkeypatch: pytest.MonkeyPatch, lon: int, part: int, vertex: int
+) -> None:
+    transform = Transformation(4326, 3857)
+    execute = Transformation._execute
+
+    def fail(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.any(columns[0] == lon):
+            raise TransformationFailedError("failed line position")
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", fail)
+    collection = shapely.GeometryCollection(
+        [shapely.Point(1, 2), shapely.LineString([(170, 10), (190, 10)])]
+    )
+    with pytest.raises(
+        TransformationFailedError, match=f"geometry 1, part {part}, vertex {vertex}"
+    ):
+        transform.transform_geometries(
+            [None, collection], max_error=1000 if lon == -175 else None
+        )
+
+
+def test_adaptive_longitude_wrap_and_projected_units() -> None:
+    transform = Transformation(3413, 4326)
+    edge = "LINESTRING (-100001 99999, -99999 100001)"
+    result = transform.transform_geometry(
+        edge, max_error=0.001, max_vertices=2, antimeridian="unwrap"
+    )
+    assert len(result.geometry.coords) == 2
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometry(edge, max_error=0.001, max_vertices=2)
+    mercator = Transformation(4326, 3857)
+    line = "LINESTRING (0 60, 0 70)"
+    # The projected midpoint is 125855.26 metres south of the chord midpoint.
+    coarse = mercator.transform_geometry(line, max_error=125856)
+    fine = mercator.transform_geometry(line, max_error=125855)
+    assert len(coarse.geometry.coords) == 2
+    assert len(fine.geometry.coords) == 3
 
 
 @pytest.mark.parametrize(
@@ -150,6 +786,51 @@ def test_the_provenance_is_written_out_when_read(ed50_to_utm: Transformation) ->
     assert all(not len(column) for column in results._provenance.columns)
 
 
+def test_large_measured_batch_preserves_input_and_independent_provenance() -> None:
+    n = 131_073
+    rows = np.column_stack(
+        (np.linspace(5, 10, n), np.linspace(60, 62, n), np.arange(n))
+    )
+    transform = Transformation(4326, 3857)
+    batch = EsriBatch(
+        "polyline",
+        rows,
+        (np.array([0, n]), np.array([0, 1])),
+        has_m=True,
+        crs=transform.source_crs,
+    )
+    expected = transform.transform_arrays(rows[:, :2]).to_numpy()
+    rows.flags.writeable = False
+    result = batch.transform(transform)
+    assert np.array_equal(result.coordinates[:, :2], expected)
+    assert np.array_equal(result.coordinates[:, 2], rows[:, 2])
+    assert result.provenance is not None
+    result.coordinates[0, 0] = 0
+    assert np.array_equal(result.provenance.to_numpy(), expected)
+
+
+@pytest.mark.parametrize(
+    ("target", "bad", "error"),
+    [
+        (3857, "4 95", CoordinateOutOfRangeError),
+        (32631, "93 0", TransformationFailedError),
+    ],
+)
+def test_late_vertex_failure_retains_global_geometry_location(
+    target: int, bad: str, error: type[TransformationFailedError]
+) -> None:
+    transform = Transformation(4326, target)
+    first = shapely.LineString(
+        np.column_stack((np.linspace(5, 10, 70_000), np.full(70_000, 60.0)))
+    )
+    last = f"MULTILINESTRING ((1 60, 2 60), (3 60, {bad}))"
+    with pytest.raises(error, match="geometry 3, part 1, vertex 1"):
+        transform.transform_geometries(
+            [shapely.MultiLineString([first]), None, "LINESTRING EMPTY", last]
+        )
+    assert first.coords[0] == (5, 60)
+
+
 @pytest.mark.parametrize(
     "value", [None, "POINT EMPTY", "POLYGON EMPTY", "GEOMETRYCOLLECTION EMPTY"]
 )
@@ -242,20 +923,39 @@ def test_a_target_without_an_integer_code_writes_no_srid() -> None:
         result.ewkt()
 
 
+@pytest.mark.parametrize("max_error", [None, 1000])
 def test_a_failing_position_names_its_geometry_part_and_vertex(
     ed50_to_utm: Transformation,
+    max_error: float | None,
 ) -> None:
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 1, part 1, vertex 1 "
     ):
         ed50_to_utm.transform_geometries(
-            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"]
+            ["POINT (2 60)", "MULTILINESTRING ((2 60, 3 61), (2 60, 3 95))"],
+            max_error=max_error,
         )
     with pytest.raises(
         CoordinateOutOfRangeError, match="geometry 0, ring 1, vertex 2 "
     ):
         ed50_to_utm.transform_geometry(
-            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))"
+            "POLYGON ((2 60, 3 60, 3 61, 2 60), (2.1 60.1, 2.2 60.1, 2.2 95, 2.1 60.1))",
+            max_error=max_error,
+        )
+
+
+@pytest.mark.parametrize("end", [106, 132])
+def test_adaptive_midpoint_failure_names_source_segment(end: int) -> None:
+    utm = Transformation(4326, 32631)
+    with pytest.raises(
+        TransformationFailedError, match="geometry 1, part 2, vertex 0, midpoint"
+    ):
+        utm.transform_geometries(
+            [
+                None,
+                f"GEOMETRYCOLLECTION (POINT (3 60), LINESTRING Z (3 60 0, 4 60 0), LINESTRING (80 0, {end} 0))",
+            ],
+            max_error=1000,
         )
 
 

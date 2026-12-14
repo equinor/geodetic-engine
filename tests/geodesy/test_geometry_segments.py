@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pytest
 import shapely
@@ -74,6 +76,34 @@ def test_a_projected_source_draws_geodesics_on_its_geographic_crs() -> None:
     assert np.abs(np.asarray(towards) - azimuth).max() < 1e-8
 
 
+@pytest.mark.parametrize("east", [190, -170])
+def test_geodesic_polygon_is_sampled_before_projection_seam_cut(east: int) -> None:
+    transform = Transformation(4326, 3857)
+    polygon = shapely.box(170, 60, east, 65)
+    drawn = transform.transform_geometry(
+        polygon, segments="geodesic", densify=100000
+    ).geometry
+    middle = Geod(ellps="WGS84").npts(170, 60, 190, 60, 1)[0]
+    expected = transform.transform_arrays([[180, middle[1]]]).to_numpy()[0]
+    coords = shapely.get_coordinates(drawn)
+    seam = coords[np.isclose(np.abs(coords[:, 0]), expected[0])]
+    assert len(drawn.geoms) == 2
+    assert drawn.area < 3e12
+    assert seam[:, 1].min() == pytest.approx(expected[1], abs=0.001)
+
+
+def test_geodesic_line_samples_before_projection_seam_cut() -> None:
+    transform = Transformation(4326, 3857)
+    line = shapely.LineString([(170, 60), (-170, 60)])
+    drawn = transform.transform_geometry(
+        line, segments="geodesic", densify=100000
+    ).geometry
+    middle = Geod(ellps="WGS84").npts(170, 60, -170, 60, 1)[0]
+    expected = transform.transform_arrays([[180, middle[1]]]).to_numpy()[0]
+    assert len(drawn.geoms) == 2
+    np.testing.assert_allclose(drawn.geoms[0].coords[-1], expected, atol=0.001, rtol=0)
+
+
 def test_a_geodesic_across_the_antimeridian_takes_the_short_way() -> None:
     to_utm = Transformation("OGC:CRS84", "EPSG:32660")
     line = "LINESTRING (179 63, -179 63)"
@@ -82,6 +112,25 @@ def test_a_geodesic_across_the_antimeridian_takes_the_short_way() -> None:
     # Straight in longitude and latitude, the segment goes the long way round.
     long = to_utm.transform_geometry(line, densify=1)
     assert long.geometry.bounds[2] - long.geometry.bounds[0] > 5_000_000
+
+
+@pytest.mark.parametrize("west", [80, 110])
+def test_geodesic_samples_follow_latitude_first_west_axes(west: int) -> None:
+    definition = CoordinateReferenceSystem.from_user_input(4326).crs.to_json_dict()
+    definition.pop("id")
+    definition["coordinate_system"]["axis"][1]["direction"] = "west"
+    transform = Transformation(json.dumps(definition), 3857)
+    line = shapely.LineString([(10, west), (20, west)])
+    canonical = shapely.LineString([(-west, 10), (-west, 20)])
+    actual = transform.transform_geometry(
+        line, segments="geodesic", densify=100000
+    ).geometry
+    expected = (
+        Transformation(4326, 3857)
+        .transform_geometry(canonical, segments="geodesic", densify=100000)
+        .geometry
+    )
+    np.testing.assert_allclose(actual.coords, expected.coords, rtol=0, atol=1e-8)
 
 
 def test_points_and_short_segments_are_kept() -> None:
@@ -97,6 +146,48 @@ def test_points_and_short_segments_are_kept() -> None:
         )
         == 2
     )
+
+
+@pytest.mark.parametrize(
+    ("segments", "length"), [("straight", 1), ("geodesic", 120000)]
+)
+def test_short_parts_skip_subdivision_across_gaps(
+    segments: Segments, length: float
+) -> None:
+    crs = CoordinateReferenceSystem.from_user_input(4326)
+    rows = np.array([[0.0, 0.0], [1.0, 0.0], [100.0, 0.0], [100.0, 0.0]])
+    parts = np.array([0, 0, 1, 1], dtype=np.intp)
+    result, owners, origins = densify_rows(rows, parts, crs, length, segments)
+    assert result is rows and owners is parts
+    assert origins.tolist() == [0, 1, 2, 3]
+
+
+def test_regular_and_sparse_subdivision_preserve_z_and_source_indices() -> None:
+    crs = CoordinateReferenceSystem.from_user_input(3857)
+    line = np.array([[0.0, 0.0, -0.0], [3.0, 0.0, 6.0], [3.0, 3.0, 12.0]])
+    expected = np.array(
+        [
+            [0.0, 0.0, -0.0],
+            [1.0, 0.0, 2.0],
+            [2.0, 0.0, 4.0],
+            [3.0, 0.0, 6.0],
+            [3.0, 1.0, 8.0],
+            [3.0, 2.0, 10.0],
+            [3.0, 3.0, 12.0],
+        ]
+    )
+    for multipart in (False, True):
+        rows = (
+            np.vstack((line, [[100.0, 0.0, 0.0], [100.5, 0.0, 1.0]]))
+            if multipart
+            else line
+        )
+        parts = (np.arange(len(rows)) >= 3).astype(np.intp)
+        output, owners, origins = densify_rows(rows, parts, crs, 1.0, "straight")
+        assert output[:7].tobytes() == expected.tobytes()
+        assert origins.tolist() == [0, 0, 0, 1, 1, 1, 2] + ([3, 4] if multipart else [])
+        np.testing.assert_array_equal(owners, parts[origins])
+        np.testing.assert_array_equal(output[7:], rows[3:])
 
 
 def test_collections_keep_their_structure() -> None:
