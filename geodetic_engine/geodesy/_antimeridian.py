@@ -33,7 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from geodetic_engine.geodesy._failures import failing_rows
-from geodetic_engine.geodesy._segments import VERTEX_CHUNK
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK, interpolate
 from geodetic_engine.geodesy.errors import GeodesyError, GeometryError
 
 if TYPE_CHECKING:
@@ -426,7 +426,7 @@ def _cut_line(
             for step in range(abs(delta_turn)):
                 cut_x = edge + full * step * step_sign
                 share = (cut_x - before[0]) / (after[0] - before[0])
-                exit_ = before + share * (after - before)
+                exit_ = interpolate(before, after, float(share))
                 exit_[0] = edge
                 if not np.array_equal(exit_, current[-1]):
                     current.append(exit_)

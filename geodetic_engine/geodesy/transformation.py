@@ -57,6 +57,7 @@ from geodetic_engine._referencing.database import (
 )
 from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
+from geodetic_engine.geodesy._crs_tools import half_turn
 from geodetic_engine.geodesy._extent import (
     check_columns_within_area,
     extent_predicate,
@@ -4045,10 +4046,10 @@ def _range_checks(
         axis = source.axes[declared_index]
         direction = axis.direction.lower()
         if direction in _NORTHINGS:
-            limit = (math.pi / 2) / axis.unit_conversion_factor
+            limit = half_turn(axis) / 2
             checks.insert(0, (value_index, axis, limit))
         elif direction in _EASTINGS:
-            limit = (2 * math.pi) / axis.unit_conversion_factor
+            limit = 2 * half_turn(axis)
             checks.append((value_index, axis, limit))
     return checks
 

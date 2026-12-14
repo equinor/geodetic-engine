@@ -769,6 +769,18 @@ def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
     assert polygon.area == 3408
 
 
+@pytest.mark.parametrize("west", [-5, 355])
+def test_validity_rejects_shared_edges_but_allows_point_contacts(west: int) -> None:
+    shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
+    other = [[west, 0], [west, 5], [west + 5, 5], [west + 5, 0]]
+    item = {"rings": [shell, other]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_esri_batch([item], crs=4326, edges="shortest", containment="valid")
+    item["rings"][1] = [[x, y + 5] for x, y in other]
+    valid = read_esri_batch([item], crs=4326, edges="shortest", containment="valid")
+    assert valid.to_shapely()[0].is_valid
+
+
 def test_validity_checks_periodic_overlap_without_rewriting_coordinates() -> None:
     shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
     shifted = [[x + 360, y] for x, y in shell]
@@ -872,6 +884,17 @@ def test_grad_coverage_prefers_a_nonwrapping_half_turn_across_pages() -> None:
         for page in points:
             coverage.add(read_esri_batch([{"x": x, "y": 50} for x in page], crs=4807))
         assert coverage.bounds() == (0, 50, 200, 50)
+
+
+@pytest.mark.parametrize("turn", [-400, 400])
+def test_grad_full_turn_collapses_in_shortest_mode(turn: int) -> None:
+    data = {"rings": [[[0, 0], [0, 1], [turn, 1], [turn, 0], [0, 0]]]}
+    with pytest.raises(GeometryError, match="zero area"):
+        read_esri_batch([data], crs=4807, edges="shortest")
+    raw = read_esri_batch([data], crs=4807, edges="shortest", preserve=True)
+    assert raw.normalize(rings="lenient").vertex_count == 0
+    shape, _ = read_geometry(data, crs=4807, edges="shortest", esri_rings="lenient")
+    assert shape.is_empty
 
 
 def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:

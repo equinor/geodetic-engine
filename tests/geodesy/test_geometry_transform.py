@@ -136,13 +136,55 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-def test_web_mercator_keeps_turns_hidden_by_a_long_chord(direction: int) -> None:
+@pytest.mark.parametrize("limits", [{"max_target_step": 250}, {"max_error": 0.01}])
+def test_web_mercator_keeps_turns_hidden_by_a_long_chord(
+    direction: int, limits: dict[str, float]
+) -> None:
     x = float(6378137 * np.deg2rad(460)) * direction
     batch = read_esri_batch([{"paths": [[[-x, 0], [x, 0]]]}], crs=3857)
     tfm = Transformation(3857, 4326)
-    lon = batch.transform(tfm, max_target_step=250).coordinates[:, 0]
+    lon = batch.transform(tfm, **limits).coordinates[:, 0]
     assert lon[-1] - lon[0] == pytest.approx(direction * 920)
-    assert np.all((direction * np.diff(lon) > 0) & (np.abs(np.diff(lon)) <= 250))
+    assert np.all(direction * np.diff(lon) > 0)
+    if "max_target_step" in limits:
+        assert np.all(np.abs(np.diff(lon)) <= limits["max_target_step"])
+    line = tfm.transform_geometry(
+        batch.to_shapely()[0], antimeridian="unwrap", **limits
+    )
+    np.testing.assert_allclose(_flat(line.geometry)[:, 0], lon)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_shortest_datum_shift_keeps_the_hole_without_refinement(deferred: bool) -> None:
+    shell = [[-2, 48], [-2, 52], [197.9999, 52], [197.9999, 48]]
+    hole = [[97, 49], [99, 49], [99, 51], [97, 51]]
+    batch = read_esri_batch(
+        [{"rings": [shell, hole]}], crs=4807, edges="shortest", preserve=deferred
+    )
+    if deferred:
+        batch = batch.normalize()
+    tfm = Transformation(4807, 4326, operation=8094)
+    actual = batch.transform(tfm)
+    reference = batch.transform(tfm, max_source_step=50)
+    assert actual.to_shapely()[0].is_valid
+    np.testing.assert_allclose(actual.bounds, reference.bounds)
+    assert actual.coordinates[2, 0] - actual.coordinates[1, 0] > 180
+
+
+@pytest.mark.parametrize("start,end", [(-180, 0), (0, -180)])
+def test_shortest_half_turn_keeps_direction_without_refinement(
+    start: int, end: int
+) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[start, 50], [end, 50]]]}], crs=4326, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    mapped = batch.transform(tfm)
+    expected = batch.transform(tfm, max_source_step=90)
+    np.testing.assert_allclose(mapped.coordinates, expected.coordinates[[0, -1]])
+    np.testing.assert_array_equal(
+        mapped.provenance.to_numpy(), tfm.transform_arrays(batch.coordinates).to_numpy()
+    )
 
 
 @pytest.mark.parametrize("start,end", [(10, 350), (180, 360), (-360, 360)])
@@ -559,10 +601,15 @@ def test_adaptive_mixed_lines_keep_declared_dimensions_through_refinement() -> N
             assert shapely.equals_identical(part, expected)
 
 
-def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    transform = Transformation(4720, 4326, operation="EPSG:15876")
-    raw = {"rings": [[[179, -18], [179, -17], [181, -17], [181, -18], [179, -18]]]}
-    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=4720)
+@pytest.mark.parametrize("source,operation,probes", [(4720, 15876, 0), (3857, None, 2)])
+def test_crossing_probes_are_bounded(
+    monkeypatch: pytest.MonkeyPatch, source: int, operation: int | None, probes: int
+) -> None:
+    transform = Transformation(source, 4326, operation=operation)
+    scale = float(6378137 * np.deg2rad(1)) if source == 3857 else 1
+    west, east = 179 * scale, 181 * scale
+    raw = {"rings": [[[west, -18], [west, -17], [east, -17], [east, -18], [west, -18]]]}
+    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=source)
     sizes = []
     execute = Transformation._execute
 
@@ -573,7 +620,7 @@ def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Transformation, "_execute", count)
     moved = batch.transform(transform)
     assert max(sizes) <= VERTEX_CHUNK
-    assert sum(sizes) == batch.vertex_count + 2 * batch.feature_count
+    assert sum(sizes) == batch.vertex_count + probes * batch.feature_count
     assert np.ptp(moved.coordinates[:, 0]) == pytest.approx(2)
 
 
@@ -718,6 +765,34 @@ def test_unrepresentable_source_step_is_not_silently_accepted(sparse: bool) -> N
         len(tfm.transform_geometry(item, densify=limit).geometry.coords)
         == len(path) + 1
     )
+
+
+@pytest.mark.parametrize("length,sparse", [(2, False), (5, False), (2, True)])
+def test_extreme_measures_interpolate_without_overflow(
+    length: int, sparse: bool
+) -> None:
+    path = [[0, 0, -1e308], [length, 0, 1e308]]
+    if sparse:
+        path.append(path[-1])
+    batch = read_esri_batch([{"paths": [path], "hasM": True}], crs=3857)
+    with np.errstate(over="raise", invalid="raise"):
+        result = batch.transform(Transformation(3857, 3857), max_source_step=1)
+    expected = np.linspace(-1, 1, length + 1)
+    np.testing.assert_allclose(result.coordinates[: length + 1, 2] / 1e308, expected)
+    assert result.coordinates[-1, 2] == 1e308
+
+
+@pytest.mark.parametrize("source,operation", [(4326, None), (4230, 1613)])
+def test_extreme_measures_remain_finite_at_projection_seams(
+    source: int, operation: int | None
+) -> None:
+    path = [[170, 50, -1e308], [190, 55, 1e308]]
+    batch = read_esri_batch([{"paths": [path], "hasM": True}], crs=source)
+    with np.errstate(over="raise", invalid="raise"):
+        moved = batch.transform(Transformation(source, 3857, operation=operation))
+    measures = moved.coordinates[:, 2]
+    assert np.isfinite(measures).all()
+    assert np.max(np.abs(measures[1:-1])) < 1e305
 
 
 def test_rounded_source_steps_respect_part_boundaries_and_budget() -> None:

@@ -27,7 +27,7 @@ import numpy as np
 from numpy.typing import NDArray
 from pyproj import CRS, Geod, Transformer
 
-from geodetic_engine.geodesy._crs_tools import label
+from geodetic_engine.geodesy._crs_tools import half_turn, label, longitude_scale
 from geodetic_engine.geodesy._extent import (
     _geographic_horizontal_axes,
     _horizontal_raw,
@@ -92,7 +92,7 @@ def _continuous_batches(
     axes = _geographic_horizontal_axes(source)
     assert axes is not None
     col, axis, _, _ = axes
-    full = math.tau / axis.unit_conversion_factor
+    full = 2 * half_turn(axis)
 
     for start in range(0, len(rows), VERTEX_CHUNK):
         block = rows[start : start + VERTEX_CHUNK]
@@ -111,7 +111,7 @@ def _continuous_batches(
 
 def longitude_lift(
     transformation: Transformation,
-) -> Callable[[FloatArray, FloatArray, NDArray[np.bool_]], None]:
+) -> Callable[[FloatArray, FloatArray, NDArray[np.bool_] | slice], None]:
     """Lift working coordinates to the source sheet without changing provenance."""
     source, target = transformation.source_crs, transformation.target_crs
     axes = _geographic_horizontal_axes(source)
@@ -119,8 +119,8 @@ def longitude_lift(
     assert axes is not None and target_axes is not None
     col, axis, _, _ = axes
     dest, target_axis, _, _ = target_axes
-    full = math.tau / axis.unit_conversion_factor
-    period = math.tau / target_axis.unit_conversion_factor
+    full = 2 * half_turn(axis)
+    period = 2 * half_turn(target_axis)
     source_sign = -1 if axis.direction.lower() == "west" else 1
     target_sign = -1 if target_axis.direction.lower() == "west" else 1
     meridian = (
@@ -128,7 +128,9 @@ def longitude_lift(
         - _prime_meridian_degrees(_horizontal_raw(target))
     ) / 360
 
-    def lift(rows: FloatArray, moved: FloatArray, selected: NDArray[np.bool_]) -> None:
+    def lift(
+        rows: FloatArray, moved: FloatArray, selected: NDArray[np.bool_] | slice
+    ) -> None:
         expected = (rows[selected, col] * source_sign / full + meridian) * target_sign
         lon = moved[selected, dest]
         moved[selected, dest] = lon + np.rint(expected - lon / period) * period
@@ -489,19 +491,16 @@ class Refinement:
         xy = project(rows)
         assert provenance is not None
         col = axes[0] if axes is not None else 0
-        half = math.pi / axes[1].unit_conversion_factor if axes is not None else None
-        probe = axes is not None and self.wrap_longitude and self.has_step_limits
+        half = half_turn(axes[1]) if axes is not None else None
+        probe = axes is not None and self.wrap_longitude
         span: tuple[int | None, float] | None = None
-        longitude_scale = None
+        linear_longitude = None
         if probe and axes is not None:
             source_crs = transformation.source_crs
             source_axes = _geographic_horizontal_axes(source_crs)
             if source_axes is not None:
                 src_col, src_axis, _, _ = source_axes
-                scale = src_axis.unit_conversion_factor / axes[1].unit_conversion_factor
-                if src_axis.direction.lower() != axes[1].direction.lower():
-                    scale = -scale
-                longitude_scale = (src_col, scale)
+                linear_longitude = (src_col, longitude_scale(src_axis, axes[1]))
             else:
                 lat = xy[:, axes[2]]
                 max_abs_lat = (
@@ -520,7 +519,7 @@ class Refinement:
                             scale = half / limit
                             if src_axis.direction.lower() != axes[1].direction.lower():
                                 scale = -scale
-                            longitude_scale = (axis, scale)
+                            linear_longitude = (axis, scale)
                     else:
                         probe = (
                             math.hypot(np.ptp(rows[:, 0]), np.ptp(rows[:, 1])) >= limit
@@ -549,8 +548,8 @@ class Refinement:
                 # A datum shift can move a just-under-half-turn edge past
                 # the seam. Compare signed displacements, not source length.
                 expected = None
-                if longitude_scale is not None:
-                    src_col, factor = longitude_scale
+                if linear_longitude is not None:
+                    src_col, factor = linear_longitude
                     x = points[:, src_col]
                     expected = (x[a + 1] - x[a]) * factor
                 if self.max_error is None and (
@@ -611,7 +610,8 @@ class Refinement:
                 if probe and half is not None:
                     # Close endpoints can hide the long way round. A midpoint
                     # on the opposite hemisphere disambiguates the two arcs.
-                    failed |= np.abs(error[:, col]) > half / 2
+                    if self.has_step_limits:
+                        failed |= np.abs(error[:, col]) > half / 2
                     if expected is not None:
                         # Subdivide if even the seam-corrected chord lost a turn.
                         failed |= np.abs(expected - delta[:, col]) > half
@@ -698,6 +698,13 @@ class Refinement:
         projected.resize((cursor + 1, width))
         owners.resize(cursor + 1)
         return out, owners, projected, provenance
+
+
+def interpolate(
+    start: FloatArray, end: FloatArray, fraction: FloatArray | float
+) -> FloatArray:
+    """Blend finite ordinates without subtracting opposite-sign extremes."""
+    return np.where(start == end, start, (1.0 - fraction) * start + fraction * end)
 
 
 def _check_source_steps(
@@ -802,17 +809,27 @@ def densify_rows(
             # Compute in contiguous blocks, writing each strided view only once.
             for first in range(0, count - 1, VERTEX_CHUNK):
                 block = rows[first : first + VERTEX_CHUNK + 1]
-                differences = np.diff(block, axis=0)
+                differences = np.diff(block[:, :2], axis=0)
                 if strict:
                     differences /= stride
                 stop = (first + len(block) - 1) * stride
                 for offset, share in enumerate(fractions, 1):
-                    out[first * stride + offset : stop : stride] = (
-                        block[:-1] + differences * share
-                    )
+                    dest = out[first * stride + offset : stop : stride]
+                    dest[:, :2] = block[:-1, :2] + differences * share
+                    if rows.shape[1] > 2:
+                        dest[:, 2:] = interpolate(
+                            block[:-1, 2:], block[1:, 2:], offset / stride
+                        )
         else:
             interior = out[:-1].reshape(count - 1, stride, rows.shape[1])[:, 1:]
             for col in range(rows.shape[1]):
+                if col >= 2:
+                    interior[:, :, col] = interpolate(
+                        rows[:-1, None, col],
+                        rows[1:, None, col],
+                        fractions / stride if strict else fractions,
+                    )
+                    continue
                 delta = np.diff(rows[:, col])
                 if strict:
                     delta /= stride
@@ -856,11 +873,16 @@ def densify_rows(
                 lon[start] + (np.asarray(ins_lon) - lon[start] + 180.0) % 360.0 - 180.0
             )
             out[where, 0], out[where, 1] = geodesic.values(ins_lon, np.asarray(ins_lat))
-        for col in range(2 if segments == "geodesic" else 0, rows.shape[1]):
-            low = rows[start, col]
-            delta = rows[start + 1, col] - low
-            out[where, col] = low + (
-                step * (delta / pieces[start]) if strict else fraction * delta
+        else:
+            for col in range(2):
+                low = rows[start, col]
+                delta = rows[start + 1, col] - low
+                out[where, col] = low + (
+                    step * (delta / pieces[start]) if strict else fraction * delta
+                )
+        if rows.shape[1] > 2:
+            out[where, 2:] = interpolate(
+                rows[start, 2:], rows[start + 1, 2:], fraction[:, None]
             )
     if strict and budget is not None:
         return _check_source_steps(out, parts[origins], origins, budget)

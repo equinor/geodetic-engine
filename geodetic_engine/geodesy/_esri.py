@@ -42,6 +42,7 @@ from geodetic_engine.geodesy._antimeridian import (
 from geodetic_engine.geodesy._crs_tools import (
     axis_permutation,
     compound,
+    half_turn,
     integer_code,
     label,
     same_crs,
@@ -61,6 +62,7 @@ from geodetic_engine.geodesy._segments import (
     ErrorMetric,
     Refinement,
     densify_rows,
+    interpolate,
     longitude_lift,
     vertex_batches,
 )
@@ -1997,11 +1999,7 @@ def _geographic_axis_info(
     if axes is None:
         return None
     col, lon, _, lat = axes
-    return (
-        col,
-        math.pi / lon.unit_conversion_factor,
-        (math.pi / 2) / lat.unit_conversion_factor,
-    )
+    return col, half_turn(lon), half_turn(lat) / 2
 
 
 def _sorted_intervals(
@@ -2249,7 +2247,7 @@ class _DatumSeam:
         lo, hi = x[left] - seam, x[left + 1] - seam
         for _ in range(48):
             fraction = lo / (lo - hi)
-            point = a + fraction[:, None] * (b - a)
+            point = interpolate(a, b, fraction[:, None])
             shifts = self.offsets(point[:, :-1] if has_m else point)
             residual = point[:, self.col] - self.center - shifts - seam
             active = np.abs(residual) >= self.half * 1e-13
@@ -3569,24 +3567,28 @@ class EsriBatch:
         )
         if lines and not self.preserve:
             info = _geographic_axis_info(transformation.target_crs)
-            planar = self._edges == "planar" and transformation.source_crs.is_geographic
-            if planar and info is not None:
-                continuous = np.ones(len(moved), dtype=bool)
-            if info is not None and continuous is not None:
+            if (
+                info is not None
+                and _geographic_horizontal_axes(transformation.source_crs) is not None
+            ):
+                # Normalization has already resolved how each source edge runs.
+                # A datum shift can wrap it even when the target jump is < half.
                 lift = longitude_lift(transformation)
                 for start in range(0, len(moved), VERTEX_CHUNK):
                     block = slice(start, start + VERTEX_CHUNK)
-                    if continuous[block].any():
-                        lift(source.coordinates[block], moved[block], continuous[block])
-                if planar:
-                    # Keep each part on its first projected vertex's sheet.
-                    starts = source._part_starts()
-                    first = starts[:-1]
-                    col = info[0]
-                    offsets = prov.columns[col][first] - moved[first, col]
-                    if offsets.any():
-                        moved[:, col] += np.repeat(offsets, np.diff(starts))
-            if info is not None:
+                    lift(source.coordinates[block], moved[block], slice(None))
+                # Anchor ordinary parts at the first projected vertex. Extended
+                # parts already have a validated sheet, shared by all their rings.
+                starts = source._part_starts()
+                first = starts[:-1]
+                col = info[0]
+                offsets = prov.columns[col][first] - moved[first, col]
+                if continuous is not None:
+                    offsets[continuous[first]] = 0
+                if offsets.any():
+                    moved[:, col] += np.repeat(offsets, np.diff(starts))
+                result = result._remember_turns(info)
+            elif info is not None:
                 result = _unwrap_geographic_parts(
                     result,
                     source.coordinates[:, :width],
@@ -3594,10 +3596,7 @@ class EsriBatch:
                     coordinate_epoch,
                     info,
                     budget,
-                    continuous,
                 )
-            if info is not None and continuous is not None and result._extended is None:
-                result = result._remember_turns(info)
         budget.check(result.vertex_count)
         return result
 
@@ -3809,11 +3808,6 @@ class GeographicCoverage:
         if info is None:
             raise GeometryError("GeographicCoverage requires a geographic CRS")
         self._col, self._half, _ = info
-        # CRS angular conversion factors can put 200 grads a few ulps to
-        # either side of the antimeridian.
-        nearest = round(self._half)
-        if abs(nearest - self._half) <= 16 * math.ulp(self._half):
-            self._half = float(nearest)
         self._low = self._high = np.empty(0)
         self._pending_low: list[FloatArray] = []
         self._pending_high: list[FloatArray] = []
@@ -4114,22 +4108,24 @@ def _validated(
 
 
 def _periodic_overlap(shape: shapely.Geometry, col: int, full: float) -> bool:
-    """Check distinct polygon interiors on adjacent sheets without clipping them."""
+    """Reject shared interiors and boundary segments, but not point contacts."""
     bounds = shapely.bounds(shape)
     width = bounds[col + 2] - bounds[col]
-    if width <= full:
+    if width < full:
         return False
     flat = shapely.force_2d(shape)
     parts = shapely.get_parts(_swap_xy_geom(flat) if col else flat)
     tree = shapely.STRtree(parts)
-    for turn in range(1, math.ceil(width / full)):
+    for turn in range(1, math.floor(width / full) + 1):
         shifted = _shift_x(parts, turn * full)
         for i, part in enumerate(shifted):
             hits = tree.query(part)
             others = hits[hits != i]
-            if (
-                len(others)
-                and shapely.relate_pattern(part, parts[others], "T********").any()
+            if not len(others):
+                continue
+            candidates = parts[others]
+            if shapely.relate_pattern(part, candidates, "T********").any() or (
+                shapely.relate_pattern(part, candidates, "****1****").any()
             ):
                 return True
     return False
@@ -4626,9 +4622,8 @@ def _unwrap_geographic_parts(
     epoch: float | None,
     info: tuple[int, float, float],
     budget: Refinement,
-    continuous: NDArray[np.bool_] | None,
 ) -> EsriBatch:
-    """Restore continuous target longitude after projection or datum changes."""
+    """Restore continuous target longitude when source longitudes are unknown."""
     col, half, _ = info
     lon = batch.coordinates[:, col]
     if np.ptp(lon) <= half:
@@ -4638,8 +4633,6 @@ def _unwrap_geographic_parts(
     # without a single crossing, so avoid expanding offsets to vertex IDs.
     jumps = np.abs(np.diff(lon)) > half
     jumps[paths[1:-1] - 1] = False
-    if continuous is not None:
-        jumps[continuous[:-1]] = False
     edges = crossing_edges(
         lon,
         np.flatnonzero(jumps),

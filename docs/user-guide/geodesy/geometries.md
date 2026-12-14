@@ -210,8 +210,9 @@ longitude turn. For geographic targets, nearby endpoints can be the ends of
 a long path across the Pacific. If the projection or source span leaves
 that ambiguous, a midpoint probe distinguishes the two arcs. For geographic
 sources and projections with easting linear in longitude, the engine
-compares signed longitude changes in matching units. This detects turns
-that even a midpoint can miss.
+compares signed longitude changes in matching units. This also applies
+with `max_error` alone: a straight Web Mercator line can make two complete
+turns while its endpoints and midpoint all map to the same longitude.
 `max_error` always requests a midpoint test.
 
 Segments failing a target limit are bisected in the **source** CRS.
@@ -234,8 +235,9 @@ returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Point
 members are projected in blocks grouped by their Z and M dimensions. An
 invalid height on an XYZ line is not treated as an absent Z dimension.
-`EsriBatch` interpolates M linearly on inserted vertices; the Shapely geometry
-methods reject densifying measured lines and polygons. If a midpoint fails to transform, the
+`EsriBatch` interpolates M as a weighted sum of the endpoint measures,
+including at projection seams. The Shapely geometry methods reject densifying
+measured lines and polygons. If a midpoint fails to transform, the
 error identifies the starting vertex of its original source segment. The
 final geometry reuses projected endpoints and accepted midpoints, including Z.
 
@@ -435,7 +437,8 @@ does not restore the original JSON.
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
   even on a raw read; exact half-turns keep their sign, including the
-  implicit closing edge of an open ring. Editing either endpoint longitude
+  implicit closing edge of an open ring. Exact full turns, such as 400 grads,
+  collapse to a zero longitude step. Editing either endpoint longitude
   makes the current coordinates determine that closing direction.
   This policy checks the original coordinates, including points and
   multipoints, against the geographic range first: for example,
@@ -446,7 +449,8 @@ does not restore the original JSON.
   380° and cannot fit on one sheet. `EsriBatch.transform` interpolates
   along the continuous path and folds generated longitudes only for
   projection. Holes follow their exterior onto the same longitude sheet.
-  Normalized geographic batches retain the winding; a
+  Normalized geographic batches retain the resolved edge direction across
+  datum changes, even when the target chord is just under half a turn. A
   discontinuous projection such as Web Mercator splits normalized paths at
   its seam. A Shapely geometry cannot distinguish generated turns from
   invalid input, so `read_geometry` splits parts exceeding one turn of
@@ -459,8 +463,9 @@ does not restore the original JSON.
   hole has greater area than the shell. Both choose the smallest qualifying
   shell and can produce invalid geometry.
   `"valid"` uses full coverage and also rejects invalid polygon results,
-  including overlapping parts. With `edges="shortest"` it checks for overlap
-  across whole turns without moving the returned coordinates. It materializes
+  including overlapping parts. With `edges="shortest"` it checks across
+  whole turns without moving the returned coordinates. Distinct parts may
+  touch at isolated points but cannot share a boundary segment. It materializes
   Shapely objects. Use
   `rings="lenient"` on batches (or `esri_rings="lenient"` on the single
   reader) to promote unowned holes. Raw reads defer ownership entirely.

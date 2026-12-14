@@ -32,7 +32,7 @@ from pyproj import CRS
 from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
-from geodetic_engine.geodesy._crs_tools import label
+from geodetic_engine.geodesy._crs_tools import half_turn, label
 from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.operation import AppliedOperation, AreaOfUse
 
@@ -469,7 +469,7 @@ def _projected_interior_poles(
     if axes is None:
         return [], [], False
     lon_pos, _, _, lat_axis = axes
-    pole_mag = (math.pi / 2.0) / lat_axis.unit_conversion_factor
+    pole_mag = half_turn(lat_axis) / 2
     pole_rows = np.zeros((2, 2), dtype=np.float64)
     lat_col = 1 - lon_pos
     pole_rows[0, lat_col] = pole_mag
