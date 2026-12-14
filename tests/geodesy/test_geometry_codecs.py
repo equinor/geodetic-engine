@@ -731,6 +731,57 @@ def test_shortest_implicit_half_turn_keeps_the_polar_cap(start: int) -> None:
     cap = page.normalize(edges="shortest")
     assert cap.bounds == (-180, 70, 180, 90)
     assert cap.to_shapely()[0].equals(direct.to_shapely()[0])
+    assert page.normalize().bounds == cap.bounds
+    with pytest.raises(GeometryError, match="zero area"):
+        page.normalize(edges="planar")
+
+
+def test_edited_raw_endpoints_invalidate_the_implicit_half_turn() -> None:
+    raw = read_esri_batch(
+        [{"rings": [[[0, 70], [-90, 70], [180, 70]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    raw.coordinates[:, 0] = [180, 90, 0]
+    with pytest.raises(GeometryError, match="zero area"):
+        raw.normalize(edges="shortest")
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
+    shell = [
+        [-10, 10],
+        [120, 10],
+        [-120, 10],
+        [10, 10],
+        [-30, 9],
+        [-30, 0],
+        [-120, 0],
+        [120, 0],
+        [-10, 0],
+    ]
+    hole = [[354, 2], [356, 2], [356, 8], [354, 8]]
+    item = {"rings": [shell[start:] + shell[:start], hole]}
+    batch = read_esri_batch([item], crs=4326, edges="shortest")
+    polygon = batch.to_shapely()[0]
+    assert polygon.is_valid and len(polygon.interiors) == 1
+    assert polygon.area == 3408
+
+
+def test_validity_checks_periodic_overlap_without_rewriting_coordinates() -> None:
+    shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
+    shifted = [[x + 360, y] for x, y in shell]
+    item = {"rings": [shell, shifted]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_geometry(item, crs=4326, edges="shortest", containment="valid")
+    raw = read_esri_batch([item], crs=4326, preserve=True, edges="shortest")
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        raw.normalize(containment="valid")
+    raw.coordinates[4:, 1] += 10
+    result = raw.normalize(containment="valid")
+    assert result.coordinates[5, 0] == 350
+    assert len(result.to_shapely()[0].geoms) == 2
 
 
 def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> None:
@@ -793,6 +844,15 @@ def test_shortest_point_readers_validate_longitude(item: dict[str, Any]) -> None
         read_geometry(item, crs=4326, edges="shortest")
     with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
         read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_coverage_preserves_first_float_beyond_the_seam(sign: int) -> None:
+    x = sign * float(np.nextafter(180.0, np.inf))
+    expected = x - sign * 360
+    coverage = GeographicCoverage(4326)
+    coverage.add(read_esri_batch([{"x": x, "y": 0}], crs=4326))
+    assert coverage.bounds() == (expected, 0, expected, 0)
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

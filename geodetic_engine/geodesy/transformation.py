@@ -1496,14 +1496,19 @@ def available_operations(
         allow_ballpark=allow_ballpark,
         allow_superseded=allow_superseded,
     )
+    # Pin chain metadata to the registry used to build this group, even if
+    # another thread switches the search path while we describe its routes.
+    database = database_identity()
     group = _offered(source, target, search)
-    candidates = [_describe_candidate(found) for found in group.transformers]
-    withheld = [_describe_unavailable(found) for found in group.unavailable_operations]
+    candidates = [_describe_candidate(found, database) for found in group.transformers]
+    withheld = [
+        _describe_unavailable(found, database) for found in group.unavailable_operations
+    ]
     if any(_reads_only_installed_files(candidate) for candidate in withheld):
         # Withheld over the name of a grid, then, not for want of the file.
         built: dict[_StepKey, OperationCandidate] = {}
         for transformer in _built_by_file_name(source, target, search):
-            described = _describe_candidate(transformer)
+            described = _describe_candidate(transformer, database)
             built.setdefault(_step_key(described), described)
         withheld = [
             _as_built(candidate, built.get(_step_key(candidate)))
@@ -1577,7 +1582,9 @@ def _offered(
         )
 
 
-def _describe_candidate(transformer: Transformer) -> OperationCandidate:
+def _describe_candidate(
+    transformer: Transformer, database: DatabaseIdentity
+) -> OperationCandidate:
     """Describe one candidate transformer without applying or requesting it."""
     definition = transformer.to_json_dict()
     operations = _operations_of(transformer.operations, definition)
@@ -1589,6 +1596,7 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
             grid_usages(operations),
             built=True,
         ),
+        database=database,
         area=transformer.area_of_use,
         accuracy=transformer.accuracy,
         description=transformer.description,
@@ -1596,7 +1604,9 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
     )
 
 
-def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
+def _describe_unavailable(
+    operation: CoordinateOperation, database: DatabaseIdentity
+) -> OperationCandidate:
     """Describe a candidate PROJ reports it cannot build here.
 
     Its grids are the files its pipeline would read, not the names it states;
@@ -1609,6 +1619,7 @@ def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
         definition,
         _operations_of(operation.operations, definition),
         _operation_grids(operation),
+        database=database,
         area=operation.area_of_use,
         accuracy=operation.accuracy,
         description=operation.name,
@@ -1786,6 +1797,7 @@ def _candidate(
     operations: tuple[CoordinateOperation, ...],
     grids: tuple[GridUsage, ...],
     *,
+    database: DatabaseIdentity,
     area: Any,
     accuracy: float | None,
     description: str,
@@ -1832,7 +1844,7 @@ def _candidate(
         grids=grids,
         steps=steps,
         datum_steps=tuple(step for step, _ in datum),
-        datum_operation=_datum_operation(datum, definition, len(steps)),
+        datum_operation=_datum_operation(datum, definition, len(steps), database),
         projjson=json.dumps(definition) if built else "",
         usable=built and not ballpark and all(grid.available for grid in grids),
     )
@@ -1874,6 +1886,7 @@ def _datum_operation(
     datum: list[tuple[OperationStep, dict[str, Any]]],
     definition: dict[str, Any],
     step_count: int,
+    database: DatabaseIdentity,
 ) -> OperationStep | None:
     """Recover a registered chain flattened between projection conversions."""
     if not datum:
@@ -1889,7 +1902,7 @@ def _datum_operation(
     if source is None or target is None or len(ids) != len(datum):
         return None
     key = (":".join(source), *ids, ":".join(target))
-    chains = registered_chains(database_identity())
+    chains = registered_chains(database)
     if match := chains.get(key):
         return OperationStep(*match, None)
     if match := chains.get(key[::-1]):

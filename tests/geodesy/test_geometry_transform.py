@@ -135,6 +135,16 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
     )
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+def test_web_mercator_keeps_turns_hidden_by_a_long_chord(direction: int) -> None:
+    x = float(6378137 * np.deg2rad(460)) * direction
+    batch = read_esri_batch([{"paths": [[[-x, 0], [x, 0]]]}], crs=3857)
+    tfm = Transformation(3857, 4326)
+    lon = batch.transform(tfm, max_target_step=250).coordinates[:, 0]
+    assert lon[-1] - lon[0] == pytest.approx(direction * 920)
+    assert np.all((direction * np.diff(lon) > 0) & (np.abs(np.diff(lon)) <= 250))
+
+
 @pytest.mark.parametrize("start,end", [(10, 350), (180, 360), (-360, 360)])
 def test_geographic_steps_keep_planar_direction_across_datum_change(
     start: int, end: int
@@ -147,6 +157,24 @@ def test_geographic_steps_keep_planar_direction_across_datum_change(
     lon = actual.coordinates[:, 0]
     assert np.all(np.diff(lon) > 0) and np.diff(lon).max() <= 50
     assert lon[-1] - lon[0] == pytest.approx((end - start) / 0.9, abs=0.01)
+    direct = batch.transform(tfm)
+    np.testing.assert_allclose(direct.coordinates, actual.coordinates[[0, -1]])
+    np.testing.assert_allclose(
+        direct.provenance.to_numpy(), tfm.transform_arrays(batch.coordinates).to_numpy()
+    )
+
+
+def test_planar_policy_survives_raw_normalization_slicing_and_concatenation() -> None:
+    raw = read_esri_batch(
+        [{"paths": [[[10, 50], [350, 50]]]}], crs=4326, preserve=True, edges="planar"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    assert np.diff(page.normalize().transform(tfm).coordinates[:, 0])[0] > 370
+    assert (
+        np.diff(page.normalize(edges="shortest").transform(tfm).coordinates[:, 0])[0]
+        < 0
+    )
 
 
 @pytest.mark.parametrize(
@@ -672,6 +700,37 @@ def test_default_adaptive_budget_limits_growth_across_features(
         transform.transform_geometries([crossing, crossing], max_error=1)
 
 
+@pytest.mark.parametrize("sparse", [False, True])
+def test_unrepresentable_source_step_is_not_silently_accepted(sparse: bool) -> None:
+    x = 450000.0
+    y = float(np.nextafter(x, np.inf))
+    path = [[x, 0], [y, 0]]
+    if sparse:
+        path.append([y, 0])
+    item = {"paths": [path]}
+    limit = (y - x) / 2
+    tfm = Transformation(3857, 3857)
+    with pytest.raises(GeometryError, match="precision"):
+        read_esri_batch([item], crs=3857).transform(tfm, max_source_step=limit)
+    with pytest.raises(GeometryError, match="precision"):
+        tfm.transform_geometry(item, max_source_step=limit)
+    assert (
+        len(tfm.transform_geometry(item, densify=limit).geometry.coords)
+        == len(path) + 1
+    )
+
+
+def test_rounded_source_steps_respect_part_boundaries_and_budget() -> None:
+    tfm = Transformation(3857, 3857)
+    batch = read_esri_batch([{"paths": [[[0, 0], [1, 0]], [[5, 0], [5, 0]]]}], crs=3857)
+    sampled = batch.transform(tfm, max_source_step=0.1)
+    first, second = np.split(sampled.coordinates, [sampled.offsets[0][1]])
+    assert np.diff(first[:, 0]).max() <= 0.1
+    assert second.tolist() == [[5, 0], [5, 0]]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_source_step=0.1, max_vertices=sampled.vertex_count - 1)
+
+
 def test_independent_source_step_on_straight_edges_and_measures() -> None:
     tfm = Transformation(3857, 4326)
     raw = {"paths": [[[0, 0], [10_000_000, 0]]]}
@@ -861,6 +920,26 @@ def test_multiturn_ring_survives_deferred_normalization() -> None:
     assert expected.bounds[2] == pytest.approx(20037508.342789244)
     assert (
         raw.normalize(edges="shortest").transform(tfm).to_shapely()[0].equals(expected)
+    )
+
+
+@pytest.mark.parametrize("options", [{}, {"max_target_step": 25}])
+def test_multiturn_shell_lifts_its_hole_but_not_a_local_part(
+    options: dict[str, float],
+) -> None:
+    xs = [-10, 120, -120, 10]
+    shell = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    hole = [[300, 2], [330, 2], [330, 8], [300, 8]]
+    local = [[350, 40], [350, 45], [355, 45], [355, 40]]
+    batch = read_esri_batch(
+        [{"rings": [shell, hole, local]}], crs=4326, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    moved = batch.transform(tfm, **options)
+    polygon, other = moved.to_shapely()[0].geoms
+    assert polygon.is_valid and polygon.interiors[0].bounds[0] > 300
+    np.testing.assert_allclose(
+        _flat(other)[:-1], tfm.transform_arrays(local).to_numpy()
     )
 
 

@@ -200,13 +200,18 @@ these independent limits for straight edges:
 | `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
-Source subdivision happens first. With step limits alone, the engine skips
+Source subdivision happens first. `max_source_step` checks the resulting
+coordinates and bisects any intervals that rounding made too long. It raises
+`GeometryError` if no representable midpoint can meet the limit. The legacy
+`densify` option does not perform this additional check.
+With step limits alone, the engine skips
 midpoint tests for acceptable chords when the source rules out a hidden
 longitude turn. For geographic targets, nearby endpoints can be the ends of
 a long path across the Pacific. If the projection or source span leaves
 that ambiguous, a midpoint probe distinguishes the two arcs. For geographic
-sources the engine compares signed longitude changes in matching units,
-so a datum shift near a half-turn cannot silently reverse the edge.
+sources and projections with easting linear in longitude, the engine
+compares signed longitude changes in matching units. This detects turns
+that even a midpoint can miss.
 `max_error` always requests a midpoint test.
 
 Segments failing a target limit are bisected in the **source** CRS.
@@ -417,16 +422,21 @@ rejects changes to vertex rows or feature boundaries that would misalign
 provenance. Lenient path filtering removes the corresponding provenance
 rows. Raw lines and polygons must be normalized before `to_shapely()`.
 
-Choose how to interpret the coordinates at read time or when normalizing:
+`normalize()` uses the edge policy selected at read time unless you pass
+an explicit override. An override interprets the current coordinates; it
+does not restore the original JSON.
 
 - `edges="auto"` retains the mixed geographic polygon heuristics above.
   `edges="planar"` treats longitudes literally, including continuous values
-  beyond 180°. A line from −100° to 100° goes through Greenwich. To make that
+  beyond 180°. A line from −100° to 100° goes through Greenwich. Normalized
+  batches retain the direction and number of turns across geographic datum
+  changes even without refinement. To make that
   interpretation explicit for a spherical consumer, transform to the same CRS
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
   even on a raw read; exact half-turns keep their sign, including the
-  implicit closing edge of an open ring when normalized with `edges="shortest"`.
+  implicit closing edge of an open ring. Editing either endpoint longitude
+  makes the current coordinates determine that closing direction.
   This policy checks the original coordinates, including points and
   multipoints, against the geographic range first: for example,
   a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
@@ -435,7 +445,8 @@ Choose how to interpret the coordinates at read time or when normalizing:
   than 350° to 370°. A longer path such as −10°, 120°, −120°, 10° spans
   380° and cannot fit on one sheet. `EsriBatch.transform` interpolates
   along the continuous path and folds generated longitudes only for
-  projection. Normalized geographic batches retain the winding; a
+  projection. Holes follow their exterior onto the same longitude sheet.
+  Normalized geographic batches retain the winding; a
   discontinuous projection such as Web Mercator splits normalized paths at
   its seam. A Shapely geometry cannot distinguish generated turns from
   invalid input, so `read_geometry` splits parts exceeding one turn of
@@ -448,7 +459,9 @@ Choose how to interpret the coordinates at read time or when normalizing:
   hole has greater area than the shell. Both choose the smallest qualifying
   shell and can produce invalid geometry.
   `"valid"` uses full coverage and also rejects invalid polygon results,
-  including overlapping parts. It materializes Shapely objects. Use
+  including overlapping parts. With `edges="shortest"` it checks for overlap
+  across whole turns without moving the returned coordinates. It materializes
+  Shapely objects. Use
   `rings="lenient"` on batches (or `esri_rings="lenient"` on the single
   reader) to promote unowned holes. Raw reads defer ownership entirely.
 
@@ -473,7 +486,7 @@ original projected positions, before lifting longitudes onto a continuous
 path or adding overlay vertices. Slicing and
 concatenation track these positions by feature, so the provenance row count
 can differ from the output vertex count. `concatenate` checks kind, CRS,
-dimensions, preservation mode and transformation provenance, then allocates
+dimensions, preservation mode, retained edge policy and transformation provenance, then allocates
 new arrays. Input JSON, projection and refinement require new storage. For
 preallocated input use the `EsriBatch` constructor. Output sizes can change
 at seams or during refinement, so transformations allocate their own results

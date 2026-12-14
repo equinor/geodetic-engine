@@ -141,8 +141,8 @@ def _projected_span_limit(
 ) -> tuple[int | None, float] | None:
     """Source span below which an edge cannot hide a half-turn of longitude.
 
-    Returns ``(column, limit)`` for a 1D axis check, ``(None, limit)`` for a
-    2D Euclidean chord check, or ``None`` without a global scale lower bound.
+    Returns ``(column, half-turn distance)`` for linear eastings,
+    ``(None, limit)`` for a 2D chord check, or ``None`` without a scale bound.
     """
     raw = _horizontal_raw(source)
     projection = raw.coordinate_operation
@@ -158,7 +158,11 @@ def _projected_span_limit(
             scale = float(params["8805"].value)
         elif code in ("9805", "1028", "1029") and "8823" in params:
             lat_ts = params["8823"]
-            scale = math.cos(float(lat_ts.value) * lat_ts.unit_conversion_factor)
+            phi = float(lat_ts.value) * lat_ts.unit_conversion_factor
+            scale = math.cos(phi)
+            if code != "1029":
+                ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
+                scale /= math.hypot(scale, ratio * math.sin(phi))
         if not (math.isfinite(scale) and scale > 0):
             return None
         for col, index in enumerate(source.value_axis_order[:2]):
@@ -166,8 +170,7 @@ def _projected_span_limit(
             if axis.direction.lower() in ("east", "west"):
                 return (
                     col,
-                    0.99
-                    * math.pi
+                    math.pi
                     * ellipsoid.semi_major_metre
                     * scale
                     / axis.unit_conversion_factor,
@@ -489,7 +492,7 @@ class Refinement:
         half = math.pi / axes[1].unit_conversion_factor if axes is not None else None
         probe = axes is not None and self.wrap_longitude and self.has_step_limits
         span: tuple[int | None, float] | None = None
-        geographic = None
+        longitude_scale = None
         if probe and axes is not None:
             source_crs = transformation.source_crs
             source_axes = _geographic_horizontal_axes(source_crs)
@@ -498,7 +501,7 @@ class Refinement:
                 scale = src_axis.unit_conversion_factor / axes[1].unit_conversion_factor
                 if src_axis.direction.lower() != axes[1].direction.lower():
                     scale = -scale
-                geographic = (src_col, scale)
+                longitude_scale = (src_col, scale)
             else:
                 lat = xy[:, axes[2]]
                 max_abs_lat = (
@@ -507,12 +510,21 @@ class Refinement:
                 span = _projected_span_limit(source_crs, max_abs_lat)
                 if span is not None:
                     axis, limit = span
-                    extent = (
-                        np.ptp(rows[:, axis])
-                        if axis is not None
-                        else math.hypot(np.ptp(rows[:, 0]), np.ptp(rows[:, 1]))
-                    )
-                    probe = bool(extent >= limit)
+                    if axis is not None:
+                        probe = bool(np.ptp(rows[:, axis]) >= 0.99 * limit)
+                        if probe:
+                            assert half is not None
+                            src_axis = source_crs.axes[
+                                source_crs.value_axis_order[axis]
+                            ]
+                            scale = half / limit
+                            if src_axis.direction.lower() != axes[1].direction.lower():
+                                scale = -scale
+                            longitude_scale = (axis, scale)
+                    else:
+                        probe = (
+                            math.hypot(np.ptp(rows[:, 0]), np.ptp(rows[:, 1])) >= limit
+                        )
 
         def blocks(
             points: FloatArray,
@@ -537,8 +549,8 @@ class Refinement:
                 # A datum shift can move a just-under-half-turn edge past
                 # the seam. Compare signed displacements, not source length.
                 expected = None
-                if geographic is not None:
-                    src_col, factor = geographic
+                if longitude_scale is not None:
+                    src_col, factor = longitude_scale
                     x = points[:, src_col]
                     expected = (x[a + 1] - x[a]) * factor
                 if self.max_error is None and (
@@ -548,18 +560,13 @@ class Refinement:
                     if expected is not None and half is not None:
                         needed |= np.abs(expected - delta[:, col]) > half
                     elif probe and span is not None:
-                        axis_col, limit = span
-                        if axis_col is not None:
-                            x = points[:, axis_col]
-                            needed |= np.abs(x[a + 1] - x[a]) >= limit
-                        else:
-                            needed |= (
-                                np.hypot(
-                                    points[a + 1, 0] - points[a, 0],
-                                    points[a + 1, 1] - points[a, 1],
-                                )
-                                >= limit
+                        needed |= (
+                            np.hypot(
+                                points[a + 1, 0] - points[a, 0],
+                                points[a + 1, 1] - points[a, 1],
                             )
+                            >= span[1]
+                        )
                     if not needed.any():
                         yield points[:-1], moved[:-1], origins
                         continue
@@ -608,12 +615,6 @@ class Refinement:
                     if expected is not None:
                         # Subdivide if even the seam-corrected chord lost a turn.
                         failed |= np.abs(expected - delta[:, col]) > half
-                    elif span is not None and span[0] is not None:
-                        # Even the midpoint aliases the endpoints after two turns.
-                        x = points[:, span[0]]
-                        failed |= (np.abs(x[a + 1] - x[a]) >= 2 * span[1]) & (
-                            np.abs(delta[:, col]) < half
-                        )
                 if self.max_error is not None:
                     if self.error_metric == "geographic":
                         assert axes is not None
@@ -699,6 +700,38 @@ class Refinement:
         return out, owners, projected, provenance
 
 
+def _check_source_steps(
+    rows: FloatArray, parts: IndexArray, origins: IndexArray, budget: Refinement
+) -> tuple[FloatArray, IndexArray, IndexArray]:
+    """Repair rounded source intervals, or reject an unrepresentable step."""
+    limit = budget.max_source_step
+    assert limit is not None
+    failures = []
+    for start in range(0, len(rows) - 1, VERTEX_CHUNK):
+        block = rows[start : start + VERTEX_CHUNK + 1]
+        long = np.hypot(np.diff(block[:, 0]), np.diff(block[:, 1])) > limit
+        if long.any():
+            left = start + np.flatnonzero(long)
+            failures.append(left[parts[left] == parts[left + 1]])
+    if not failures:
+        return rows, parts, origins
+    left = np.concatenate(failures)
+    while len(left):
+        a, b = rows[left], rows[left + 1]
+        mid = 0.5 * a + 0.5 * b
+        if any(np.all(mid[:, :2] == end[:, :2], axis=1).any() for end in (a, b)):
+            raise GeometryError("max_source_step is smaller than coordinate precision")
+        budget.reserve(len(left))
+        rows = np.insert(rows, left + 1, mid, axis=0)
+        parts = np.insert(parts, left + 1, parts[left])
+        origins = np.insert(origins, left + 1, origins[left])
+        left += np.arange(len(left))
+        children = np.column_stack((left, left + 1)).ravel()
+        delta = rows[children + 1, :2] - rows[children, :2]
+        left = children[np.hypot(delta[:, 0], delta[:, 1]) > limit]
+    return rows, parts, origins
+
+
 def densify_rows(
     rows: FloatArray,
     parts: IndexArray,
@@ -752,6 +785,7 @@ def densify_rows(
         raise GeometryError("densify would exceed the addressable vertex count")
     if budget is not None:
         budget.reserve(int(total))
+    strict = budget is not None and budget.max_source_step is not None
 
     # Regularly sampled lines can be expanded directly into strided views,
     # without building a source index and a fraction for each new vertex.
@@ -760,13 +794,17 @@ def densify_rows(
         del lengths, edges, extra
         out = np.empty((count + int(total), rows.shape[1]))
         out[::stride] = rows
-        fractions = np.arange(1, stride) / stride
+        fractions = np.arange(1, stride, dtype=np.float64)
+        if not strict:
+            fractions /= stride
         # Loop over the smaller dimension, not the number of edges.
         if len(fractions) <= rows.shape[1]:
             # Compute in contiguous blocks, writing each strided view only once.
             for first in range(0, count - 1, VERTEX_CHUNK):
                 block = rows[first : first + VERTEX_CHUNK + 1]
                 differences = np.diff(block, axis=0)
+                if strict:
+                    differences /= stride
                 stop = (first + len(block) - 1) * stride
                 for offset, share in enumerate(fractions, 1):
                     out[first * stride + offset : stop : stride] = (
@@ -776,12 +814,17 @@ def densify_rows(
             interior = out[:-1].reshape(count - 1, stride, rows.shape[1])[:, 1:]
             for col in range(rows.shape[1]):
                 delta = np.diff(rows[:, col])
+                if strict:
+                    delta /= stride
                 np.multiply(delta[:, None], fractions, out=interior[:, :, col])
                 interior[:, :, col] += rows[:-1, None, col]
         origins = np.empty(len(out), dtype=np.intp)
         origins[:-1].reshape(-1, stride)[:] = np.arange(count - 1)[:, None]
         origins[-1] = count - 1
-        return out, np.full(len(out), parts[0], dtype=np.intp), origins
+        owners = np.full(len(out), parts[0], dtype=np.intp)
+        if strict and budget is not None:
+            return _check_source_steps(out, owners, origins, budget)
+        return out, owners, origins
 
     # Only expanding edges need interpolation. Each inserted row follows
     # its original edge start and all preceding insertions.
@@ -799,7 +842,8 @@ def densify_rows(
         if not len(where):
             continue
         start = origins[where]
-        fraction = (where - ends[start] + pieces[start]) / pieces[start]
+        step = where - ends[start] + pieces[start]
+        fraction = step / pieces[start]
         if segments == "geodesic":
             ins_lon, ins_lat, _ = geodesic.geod.fwd(
                 lon[start],
@@ -814,7 +858,12 @@ def densify_rows(
             out[where, 0], out[where, 1] = geodesic.values(ins_lon, np.asarray(ins_lat))
         for col in range(2 if segments == "geodesic" else 0, rows.shape[1]):
             low = rows[start, col]
-            out[where, col] = low + fraction * (rows[start + 1, col] - low)
+            delta = rows[start + 1, col] - low
+            out[where, col] = low + (
+                step * (delta / pieces[start]) if strict else fraction * delta
+            )
+    if strict and budget is not None:
+        return _check_source_steps(out, parts[origins], origins, budget)
     return out, parts[origins], origins
 
 

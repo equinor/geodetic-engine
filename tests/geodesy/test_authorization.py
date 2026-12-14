@@ -7,9 +7,11 @@ from pathlib import Path
 import pytest
 from pyproj import CRS, Transformer
 from pyproj.crs import CoordinateOperation
+from pyproj.transformer import TransformerGroup
 
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
+    CoordinateReferenceSystem,
     MissingCoordinateEpochError,
     OperationNotAvailableError,
     OperationRequest,
@@ -48,6 +50,28 @@ def test_datum_identity_spans_the_whole_registered_chain(
     assert [s.authority_code for s in candidate.datum_steps] == (
         ids[::-1] if source == 4326 else ids
     )
+
+
+def test_registered_chain_uses_the_group_database(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import transformation
+
+    offered = transformation._offered
+
+    def switch_after_search(
+        source: CoordinateReferenceSystem,
+        target: CoordinateReferenceSystem,
+        search: transformation._Search,
+    ) -> TransformerGroup:
+        group = offered(source, target, search)
+        monkeypatch.setattr(transformation, "database_identity", lambda: ())
+        return group
+
+    monkeypatch.setattr(transformation, "_offered", switch_after_search)
+    (candidate,) = available_operations(27573, 4326, allow_ballpark=False)
+    assert candidate.datum_operation is not None
+    assert candidate.datum_operation.authority_code == "EPSG:8094"
 
 
 def test_unreadable_optional_chain_metadata(tmp_path: Path) -> None:
