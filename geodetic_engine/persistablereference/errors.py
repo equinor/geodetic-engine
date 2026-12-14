@@ -54,3 +54,24 @@ class AmbiguousCatalogReferenceError(PersistableReferenceError):
     Raised rather than returning one of them, because each was published by a
     different catalogue record. Naming the record by its OSDU id settles it.
     """
+
+
+class BindingError(PersistableReferenceError):
+    """A CRS and a transformation cannot be bound into one early bound CRS.
+
+    A bound CRS carries the transformation from its own geodetic CRS to a hub,
+    so the transformation has to start from that geodetic CRS. One that starts
+    anywhere else would give a payload that cannot be read back, or worse, one
+    that moves coordinates on the wrong datum, so it is refused before a
+    payload is written. The message names both geodetic CRSs.
+    """
+
+
+class CatalogDatabaseError(PersistableReferenceError):
+    """The database cannot answer a catalogue lookup it is asked.
+
+    Raised for a database that records persistable references but was built
+    before the bound CRS records' pairs were recorded, so it cannot say which
+    record binds a given pair. Rebuilding it with ``geodetic-osdudb`` records
+    them.
+    """

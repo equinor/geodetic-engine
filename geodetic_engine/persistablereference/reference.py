@@ -32,6 +32,7 @@ from pyproj.exceptions import CRSError
 from geodetic_engine._referencing.abridged import scale_in_parts_per_million
 from geodetic_engine._referencing.helmert import collapse_concatenated
 from geodetic_engine.persistablereference import esriwkt, methods
+from geodetic_engine.persistablereference._binding import binding_mismatch
 from geodetic_engine.persistablereference.envelope import (
     AuthorityCode,
     Envelope,
@@ -602,18 +603,9 @@ def _bound(base: CRS, operation: OperationReference, described: str) -> CRS:
         steps[0] if len(steps) == 1 else _concatenation(steps, operation.name),
         operation.name,
     )
-    source = built.to_json_dict().get("source_crs")
-    geographic_base = base.geodetic_crs
-    if (
-        not isinstance(source, dict)
-        or geographic_base is None
-        or not geographic_base.equals(
-            CRS.from_json_dict(source), ignore_axis_order=True
-        )
-    ):
+    if (mismatch := binding_mismatch(base, built)) is not None:
         raise MalformedReferenceError(
-            f"{_described(described)} cannot bind {operation.name!r}: the "
-            "operation's source CRS does not match the base geodetic CRS"
+            f"{_described(described)} cannot bind {operation.name!r}: {mismatch}"
         )
     if len(steps) > 1:
         # A bound CRS carries one transformation, so a chain has to become one

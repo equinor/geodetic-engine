@@ -1,0 +1,256 @@
+"""The persistableReference of a CRS bound to a transformation, both named by id.
+
+An OSDU record that pins its datum shift names a CRS together with the
+transformation that ties it to WGS 84: an early bound CRS, ``EBC``.
+:func:`bound_persistable_reference` gives the payload for such a pair:
+
+* the catalogue's own string, verbatim, when the OSDU catalogue a proj.db was
+  built from publishes a bound record for the pair;
+* otherwise one generated from PROJ's definitions, but only for a pair that can
+  be bound: the transformation has to start from the CRS's geodetic CRS, and a
+  chain has to collapse into the one step a bound CRS carries.
+
+A generated payload states no ``authCode`` and no ``ver``, as
+:func:`~geodetic_engine.persistablereference.to_persistable_reference` writes
+one, and is read back before it is returned, so a payload that does not read
+back is never handed out.
+
+Example:
+    >>> from geodetic_engine.persistablereference import bound_persistable_reference
+    >>> reference = bound_persistable_reference("EPSG:23031", "EPSG:1612")  # doctest: +SKIP
+    >>> reference.catalog.identifier  # doctest: +SKIP
+    'reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612'
+    >>> bound_persistable_reference("EPSG:23029", "EPSG:1612").catalog is None  # doctest: +SKIP
+    True
+"""  # noqa: E501
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from pyproj import CRS
+from pyproj.crs import BoundCRS, CoordinateOperation
+from pyproj.exceptions import CRSError
+
+from geodetic_engine._referencing.abridged import scale_in_parts_per_million
+from geodetic_engine._referencing.database import bound_definition
+from geodetic_engine._referencing.errors import UnembeddableOperationError
+from geodetic_engine._referencing.helmert import collapse_concatenated
+from geodetic_engine.persistablereference._binding import (
+    binding_mismatch,
+    operation_label,
+)
+from geodetic_engine.persistablereference.emit import to_persistable_reference
+from geodetic_engine.persistablereference.errors import (
+    BindingError,
+    UnsupportedReferenceError,
+)
+from geodetic_engine.persistablereference.reference import (
+    CrsReference,
+    parse_persistable_reference,
+)
+from geodetic_engine.persistablereference.stored import (
+    CatalogPersistableReference,
+    Entity,
+    _object_code,
+    bound_persistable_reference_from_catalog,
+)
+
+__all__ = ["BoundPersistableReference", "bound_persistable_reference"]
+
+_TRANSFORMATION_TYPES = frozenset({"Transformation", "ConcatenatedOperation"})
+
+
+@dataclass(frozen=True, slots=True)
+class BoundPersistableReference:
+    """The persistableReference of a CRS bound to a transformation.
+
+    Attributes:
+        payload: The ``EBC`` payload: the catalogue's string verbatim, or one
+            generated from PROJ's definitions.
+        catalog: The catalogue's bound record the payload is the reference of,
+            or None when the payload was generated.
+    """
+
+    payload: str = field(repr=False)
+    catalog: CatalogPersistableReference | None
+
+    @property
+    def is_generated(self) -> bool:
+        """Whether the payload was generated rather than read from a catalogue."""
+        return self.catalog is None
+
+    def parse(self) -> CrsReference:
+        """Read the payload, to build the bound CRS it states.
+
+        Returns:
+            The reference, as
+            :func:`~geodetic_engine.persistablereference.parse_persistable_reference`
+            reads it.
+
+        Raises:
+            UnsupportedReferenceError: If the payload states something other
+                than a CRS.
+        """
+        reference = parse_persistable_reference(self.payload)
+        if not isinstance(reference, CrsReference):
+            raise UnsupportedReferenceError(
+                f"the payload states a {reference.kind.name.lower()}, not a CRS"
+            )
+        return reference
+
+
+def bound_persistable_reference(
+    crs: str, transformation: str, *, database: Path | None = None
+) -> BoundPersistableReference:
+    """The persistableReference of a CRS bound to a transformation.
+
+    The catalogue's bound record for the pair comes first, found by
+    :func:`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`,
+    and its string is returned verbatim. Otherwise the pair is checked and an
+    ``EBC`` generated from PROJ's definitions of the two:
+
+    * The transformation has to start from the CRS's geodetic CRS, ignoring
+      axis order.
+    * One stated from the hub to the CRS, such as EPSG:9690 (WGS 84 to
+      GDA2020), is refused: it would have to be applied in reverse.
+    * A concatenated transformation is collapsed into one equivalent step, as
+      a catalogue build does, and refused when it does not collapse.
+    * A method ESRI WKT cannot state exactly is refused, as
+      :func:`~geodetic_engine.persistablereference.to_persistable_reference`
+      refuses it.
+
+    Args:
+        crs: The CRS to bind, as ``"AUTH:CODE"`` or the OSDU id of the record
+            publishing it, with or without its data partition or a version
+            separator. A bound CRS is refused: it already carries a
+            transformation.
+        transformation: The transformation, named the same ways.
+        database: The proj.db to look the bound record and OSDU ids up in; the
+            first on PROJ's data path by default. Definitions are always read
+            from the database PROJ reads.
+
+    Returns:
+        The payload, with the catalogue record it came from when it did.
+
+    Raises:
+        BindingError: If the pair cannot be bound: the CRS is already bound or
+            is neither geographic nor projected, the operation is not a
+            transformation, does not start from the CRS's geodetic CRS, or is a
+            chain that does not collapse into one step.
+        UnsupportedMethodError: If ESRI WKT cannot state the transformation's
+            method or a parameter.
+        UnsupportedReferenceError: If ESRI WKT cannot state the CRS or the
+            transformation otherwise.
+        CatalogDatabaseError: If the database records persistable references
+            but was built before the pairs bound records bind were recorded.
+        AmbiguousCatalogReferenceError: If more than one active bound record
+            binds the pair, with different references.
+        ValueError: If either is not an identifier, names no object, or names
+            the other kind of object.
+
+    Example:
+        >>> reference = bound_persistable_reference("EPSG:23029", "EPSG:1612")  # doctest: +SKIP
+        >>> reference.is_generated, reference.parse().to_crs().is_bound  # doctest: +SKIP
+        (True, True)
+    """  # noqa: E501
+    found = bound_persistable_reference_from_catalog(
+        crs, transformation, database=database
+    )
+    if found is not None:
+        return BoundPersistableReference(found.payload, found)
+    base = _crs(crs, database)
+    operation = _operation(transformation, database)
+    if (mismatch := binding_mismatch(base, operation)) is not None:
+        raise BindingError(f"cannot bind {transformation} to {crs}: {mismatch}")
+    single = _single_step(operation, crs)
+    hub = CRS.from_json_dict(single.to_json_dict()["target_crs"])
+    try:
+        bound = CRS(BoundCRS(base, hub, single).to_json_dict())
+    except CRSError as error:
+        raise BindingError(
+            f"PROJ will not bind {operation_label(operation)} to {base.name}: {error}"
+        ) from error
+    payload = to_persistable_reference(bound)
+    generated = BoundPersistableReference(payload, None)
+    try:
+        read = generated.parse().to_crs()
+    except UnembeddableOperationError as error:
+        raise BindingError(
+            f"the payload binding {operation_label(operation)} to {base.name} "
+            f"does not read back: {error}"
+        ) from error
+    if not read.is_bound:
+        raise BindingError(
+            f"the payload binding {operation_label(operation)} to {base.name} "
+            "reads back as a CRS that is not bound"
+        )
+    return generated
+
+
+def _crs(value: str, database: Path | None) -> CRS:
+    """The CRS a caller named, refused when it cannot be bound."""
+    auth_name, code = _resolved(value, "crs", database)
+    if (stored := bound_definition(auth_name, code)) is not None:
+        operation = CRS.from_wkt(stored).coordinate_operation
+        raise BindingError(
+            f"{value} is a bound CRS already, binding "
+            f"{operation_label(operation) if operation else 'a transformation'}; "
+            "name the CRS it binds instead"
+        )
+    try:
+        crs = CRS.from_authority(auth_name, code)
+    except CRSError as error:
+        raise ValueError(f"{value} names no CRS PROJ knows: {error}") from error
+    if crs.is_bound:
+        raise BindingError(
+            f"{value} is a bound CRS already; name the CRS it binds instead"
+        )
+    if not (crs.is_geographic or crs.is_projected) or crs.is_compound:
+        raise BindingError(
+            f"{value} is a {crs.type_name}; an early bound CRS binds a "
+            "geographic or projected CRS"
+        )
+    return crs
+
+
+def _operation(value: str, database: Path | None) -> CoordinateOperation:
+    """The transformation a caller named, refused when it is not one."""
+    auth_name, code = _resolved(value, "operation", database)
+    try:
+        operation = CoordinateOperation.from_authority(auth_name, code)
+    except CRSError as error:
+        raise ValueError(
+            f"{value} names no coordinate operation PROJ knows: {error}"
+        ) from error
+    stated = operation.to_json_dict().get("type")
+    if stated not in _TRANSFORMATION_TYPES:
+        raise BindingError(
+            f"{value} is a {stated}, not a transformation, so there is no datum "
+            "shift to bind"
+        )
+    return operation
+
+
+def _resolved(value: str, entity: Entity, database: Path | None) -> tuple[str, str]:
+    """The authority and code an identifier names, or a ValueError saying why not."""
+    found = _object_code(value, entity, database)
+    if found is None:
+        where = "the active proj.db" if database is None else str(database)
+        raise ValueError(
+            f"{value!r} is neither AUTH:CODE nor an OSDU id {where} records"
+        )
+    return found
+
+
+def _single_step(operation: CoordinateOperation, crs: str) -> CoordinateOperation:
+    """The one step a bound CRS carries, a chain collapsed into it."""
+    try:
+        if operation.to_json_dict().get("type") == "ConcatenatedOperation":
+            return collapse_concatenated(operation)
+        return scale_in_parts_per_million(operation)
+    except UnembeddableOperationError as error:
+        raise BindingError(
+            f"cannot bind {operation_label(operation)} to {crs}: {error}"
+        ) from error
