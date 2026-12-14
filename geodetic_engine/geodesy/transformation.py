@@ -1076,6 +1076,10 @@ class Transformation:
 
 
 def _require_unmasked(values: object) -> None:
+    # MaskedArray is a subclass. Plain numeric buffers cannot hide nested
+    # masks and should not trigger NumPy's lazy import of the ma package.
+    if type(values) is np.ndarray and not values.dtype.hasobject:
+        return
     pending = [values]
     visited: set[int] = set()
     while pending:

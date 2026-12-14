@@ -123,6 +123,8 @@ def workload(case):
 
 
 def run_case(case):
+    # Keep workloads on the same logical CPU on heterogeneous machines.
+    os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
     import numpy as np
     import pyproj
     import shapely
@@ -142,12 +144,19 @@ def run_case(case):
     metrics = {}
 
     def measure(name, call):
-        for state in ("cold", "warm"):
+        start = time.perf_counter()
+        result = call()
+        metrics[f"{name}_cold_s"] = time.perf_counter() - start
+        del result
+        samples = []
+        while True:
             start = time.perf_counter()
             result = call()
-            metrics[f"{name}_{state}_s"] = time.perf_counter() - start
-            if state == "cold":
-                del result
+            samples.append(time.perf_counter() - start)
+            if len(samples) >= 3 and sum(samples) >= 0.025:
+                break
+            del result
+        metrics[f"{name}_warm_s"] = statistics.median(samples)
         return result
 
     mode = "lenient" if case == "malformed" else "strict"
