@@ -37,6 +37,27 @@ They are in PROJ's ranking order. Each is an
 | `grids` | {class}`~geodetic_engine.geodesy.GridUsage` for each grid file it reads, named as PROJ reads it |
 | `requires_epoch` | Whether it reads a coordinate epoch |
 | `steps`, `is_chained`, `references` | The individual operations, for a chain |
+| `available` | Whether PROJ built the candidate, even if it is a ballpark |
+| `datum_steps`, `datum_operation` | Datum changes in application order, and their single or registered concatenated identity when known |
+
+For a projected input the complete route can have no code even though
+the datum change does. Inspect the identity and metadata from one search:
+
+```{code-cell} python
+routes = available_operations(23031, 4326, extent=(450000, 6500000, 460000, 6510000))
+for route in routes:
+    datum = route.datum_operation
+    if datum is not None and datum.authority_code == "EPSG:1613":
+        print(datum.name, route.accuracy, route.area_of_use, route.usable)
+```
+
+For EPSG:27573 to EPSG:4326 the datum operation is EPSG:8094, not just
+its last step (EPSG:1193). When PROJ has flattened the chain, identification
+requires a unique registered sequence matching the endpoints and step IDs.
+`datum_operation` is `None` for conversions alone or an unidentified chain.
+`datum_steps` still lists individual changes. Accuracy, area, grids, epoch
+requirements and usability describe the offered route. No candidate is
+automatically authorized: pass the chosen candidate as `operation=`.
 
 ## Filtering
 

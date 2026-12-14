@@ -3,6 +3,24 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- Esri readers can preserve open, ungrouped rings and defer normalization.
+  Choose polygon containment and geographic edge semantics, slice and
+  concatenate batches, and accumulate exact page coverage with
+  `GeographicCoverage` (#79).
+- Geometry transformations accept independent source, target, longitude
+  and latitude step limits and a latitude-weighted midpoint error metric.
+  Esri batches interpolate measures during refinement (#79).
+- Operation candidates expose the datum operation and its steps separately
+  from projection conversions, including registered chains (#79).
+
+### Changed
+
+- Importing geodesy and geometry no longer loads pandas (#79).
+
 ## 0.5.1 - 2026-12-14
 
 ### Added
