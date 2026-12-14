@@ -612,43 +612,6 @@ CREATE TABLE geodetic_engine_osdu_persistable_reference(
 
 `geodetic-osdudb inspect` counts the references by kind.
 
-### Bound CRS pairs
-
-Each bound CRS record also has the CRS and the transformation it binds recorded
-against its id, as its `SourceCRS` and `Transformation` state them. This is
-what finds the catalogue's bound record for a pair
-({ref}`bound-persistable-reference`). proj.db cannot answer that by itself: the
-`BOUNDCRS` it stores keeps the base CRS's code, but a chain the build collapsed
-into one step has no code.
-
-```sql
-CREATE TABLE geodetic_engine_osdu_bound_crs(
-    scheme TEXT NOT NULL,                    -- 'OSDU'
-    identifier TEXT NOT NULL,                -- the bound record's id
-    base_crs_auth_name TEXT NOT NULL,        -- its SourceCRS, e.g. EPSG:23031
-    base_crs_code TEXT NOT NULL,
-    transformation_auth_name TEXT NOT NULL,  -- its Transformation, e.g. EPSG:1612
-    transformation_code TEXT NOT NULL,
-    source TEXT,
-    PRIMARY KEY (scheme, identifier),
-    FOREIGN KEY (scheme, identifier)
-        REFERENCES geodetic_engine_osdu_object_identifier(scheme, identifier)
-        ON DELETE CASCADE
-);
-```
-
-Pairs are recorded with the ids, whether or not references are, and follow the
-same append rules: the same pair again changes nothing, and a different one for
-a recorded id is refused unless `--overwrite-rows` is given. A pair goes with
-its id when the id is moved or removed. Validation checks each pair belongs to
-an id naming a CRS. The report's `identifiers` section counts them under
-`bound_crs_pairs`, and `geodetic-osdudb inspect` counts them by scheme.
-
-A database built before pairs were recorded still answers every other lookup,
-but asking it for the bound record of a pair raises
-{class}`~geodetic_engine.persistablereference.CatalogDatabaseError`. Build it
-again to record them.
-
 ## Errors
 
 On top of the {doc}`projdb` errors it shares:

@@ -41,7 +41,6 @@ from typing import Any
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import ProjDbBuildError
 from geodetic_engine.projdb.schema import (
-    BOUND_CRS_TABLE,
     IDENTIFIER_TABLE,
     PERSISTABLE_REFERENCE_TABLE,
     identifier_alias_source,
@@ -164,10 +163,8 @@ def _validate_in_process(
         _check_foreign_keys(connection)
         identifiers = _check_identifiers(connection)
         references = _check_persistable_references(connection)
-        pairs = _check_bound_crs_pairs(connection)
         logger.info(
-            "integrity, foreign key, identifier, persistable reference and bound "
-            "CRS pair checks passed"
+            "integrity, foreign key, identifier and persistable reference checks passed"
         )
         if imported is None:
             crs_keys = _custom_objects(connection, _CRS_TABLES, authority_list)
@@ -199,7 +196,6 @@ def _validate_in_process(
         "operations_checked": len(operation_keys),
         "identifiers_checked": identifiers,
         "persistable_references_checked": references,
-        "bound_crs_pairs_checked": pairs,
         "grids": grids,
         "missing_grids": missing,
     }
@@ -327,40 +323,6 @@ def _check_persistable_references(connection: sqlite3.Connection) -> int:
             f"of object than the one their id names: {'; '.join(mismatched[:5])}"
         )
     return count
-
-
-def _check_bound_crs_pairs(connection: sqlite3.Connection) -> int:
-    """Check every recorded bound CRS pair belongs to a record naming a CRS.
-
-    The foreign key ties each pair to a recorded id; a pair recorded for an id
-    that names a transformation would make a lookup by the pair hand back a
-    transformation's reference as a bound CRS's.
-
-    Returns:
-        How many pairs were checked; 0 when the database records none.
-    """
-    if not connection.execute(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-        (BOUND_CRS_TABLE,),
-    ).fetchone():
-        return 0
-    misplaced = connection.execute(
-        f"SELECT b.scheme, b.identifier, i.table_name FROM {BOUND_CRS_TABLE} b "
-        f"JOIN {IDENTIFIER_TABLE} i "
-        "ON i.scheme = b.scheme AND i.identifier = b.identifier "
-        "WHERE i.table_name NOT IN ('geodetic_crs', 'projected_crs')"
-    ).fetchall()
-    if misplaced:
-        sample = "; ".join(
-            f"{scheme} {identifier!r} names a {table}"
-            for scheme, identifier, table in misplaced[:5]
-        )
-        raise ProjDbBuildError(
-            f"{len(misplaced)} bound CRS pairs are recorded for ids that do not "
-            f"name a geodetic or projected CRS: {sample}"
-        )
-    (count,) = connection.execute(f"SELECT COUNT(*) FROM {BOUND_CRS_TABLE}").fetchone()
-    return int(count)
 
 
 def _custom_objects(

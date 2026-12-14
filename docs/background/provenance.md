@@ -92,10 +92,6 @@ reference states the kind of object its id names. The build report lists every
 record that states none, or one that could not be used. See
 {ref}`osdu-persistable-references`.
 
-And it holds `geodetic_engine_osdu_bound_crs`, the CRS and the transformation
-each bound CRS record states it binds, keyed and tied to the identifier table
-the same way. Validation checks each belongs to an id naming a CRS.
-
 ## Caching and the search path
 
 Resolution caches are keyed by database path and generation, so a changed

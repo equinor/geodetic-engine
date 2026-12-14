@@ -26,11 +26,6 @@ Public entry points:
   an OSDU catalogue publishes, as a proj.db built by
   :mod:`geodetic_engine.osdudb` recorded them, for one object, as a listing,
   or as a file.
-* :func:`bound_persistable_reference_from_catalog` -- the catalogue's bound
-  CRS record binding a CRS to a transformation, found by the pair.
-* :func:`bound_persistable_reference` -- the early bound payload of a CRS and
-  a transformation named by id: the catalogue's string when it publishes one,
-  otherwise generated, for a pair that can be bound.
 * :func:`pretty_persistable_reference` -- any reference laid out for reading,
   its embedded ESRI WKT optionally included.
 
@@ -58,10 +53,6 @@ Example:
     True
 """
 
-from geodetic_engine.persistablereference.bound import (
-    BoundPersistableReference,
-    bound_persistable_reference,
-)
 from geodetic_engine.persistablereference.emit import (
     geogtran,
     to_persistable_reference,
@@ -73,8 +64,6 @@ from geodetic_engine.persistablereference.envelope import (
 )
 from geodetic_engine.persistablereference.errors import (
     AmbiguousCatalogReferenceError,
-    BindingError,
-    CatalogDatabaseError,
     MalformedReferenceError,
     PersistableReferenceError,
     UnresolvableGridError,
@@ -94,7 +83,6 @@ from geodetic_engine.persistablereference.stored import (
     CatalogPersistableReference,
     Entity,
     ExportFormat,
-    bound_persistable_reference_from_catalog,
     export_persistable_references_from_catalog,
     missing_reference_reason,
     persistable_reference_from_catalog,
@@ -106,9 +94,6 @@ __all__ = [
     "AmbiguousCatalogReferenceError",
     "AnyReference",
     "AuthorityCode",
-    "BindingError",
-    "BoundPersistableReference",
-    "CatalogDatabaseError",
     "CatalogPersistableReference",
     "CrsReference",
     "Entity",
@@ -122,8 +107,6 @@ __all__ = [
     "UnresolvableGridError",
     "UnsupportedMethodError",
     "UnsupportedReferenceError",
-    "bound_persistable_reference",
-    "bound_persistable_reference_from_catalog",
     "export_persistable_references_from_catalog",
     "geogtran",
     "looks_like_reference",

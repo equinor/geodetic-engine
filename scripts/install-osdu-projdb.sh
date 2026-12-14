@@ -23,9 +23,8 @@
 #
 # build/proj.db is reused when it already holds the committed catalogue, so a
 # rebuilt container builds nothing. A catalogue changed by --update, or by a
-# pull that brought a newer one, is imported again, as is any with --force, or
-# one built before the pairs bound CRSs bind were recorded. A database that
-# also holds another source's import, such as the Georepository
+# pull that brought a newer one, is imported again, as is any with --force. A
+# database that also holds another source's import, such as the Georepository
 # register's, is added to and never replaced, unless it was built for another
 # PROJ release or database layout than the installed one, after a PROJ upgrade
 # say. PROJ cannot open a database of another layout at all, and one of another
@@ -187,13 +186,6 @@ osdu_references() {
     local count
     count="$(query "$1" "SELECT count(*) FROM geodetic_engine_osdu_persistable_reference WHERE scheme = 'OSDU'")"
     echo "${count:-0}"
-}
-
-# Whether a database records the CRS and transformation each bound CRS record
-# binds. One built before they were recorded holds the catalogue, but cannot
-# find a bound record by its pair, so the catalogue is imported again.
-records_bound_pairs() {
-    [[ "$(query "$1" "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'geodetic_engine_osdu_bound_crs'")" == 1 ]]
 }
 
 built_here() {
@@ -404,10 +396,6 @@ if $check_only; then
         if ! holds_version "$BUILT_DB" "$committed"; then
             echo "note: build/proj.db does not hold the committed OSDU catalogue" \
                 "(${committed}); run scripts/install-osdu-projdb.sh to import it" >&2
-        elif ! records_bound_pairs "$BUILT_DB"; then
-            echo "note: build/proj.db was built before the pairs bound CRSs bind" \
-                "were recorded; run scripts/install-osdu-projdb.sh to import the" \
-                "OSDU catalogue again" >&2
         fi
     fi
     report ""
@@ -441,15 +429,10 @@ if [[ ! -f "$catalog" ]]; then
     failure="The official OSDU catalogue ${catalog#"${REPO_ROOT}/"} does not exist."
 else
     version="$(version_of "$catalog")"
-    if ! $force && holds_version "$BUILT_DB" "$version" \
-        && records_bound_pairs "$BUILT_DB"; then
+    if ! $force && holds_version "$BUILT_DB" "$version"; then
         echo "build/proj.db already holds the official OSDU catalogue (${version});" \
             "--force imports it again"
     else
-        if ! $force && holds_version "$BUILT_DB" "$version"; then
-            echo "build/proj.db holds the official OSDU catalogue (${version})," \
-                "but not the pairs its bound CRSs bind; importing it again"
-        fi
         build=(--source osdu --catalog "$catalog")
         # Keep what other sources imported. A changed official catalogue
         # replaces what it restates, custom definitions included; those are

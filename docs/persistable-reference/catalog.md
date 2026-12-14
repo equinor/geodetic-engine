@@ -8,11 +8,8 @@ page reads them back: one at a time, as a listing, or as an export file.
 **Use it when** you are writing an OSDU record that names a CRS or a
 transformation, and the string in it should be the one the catalogue publishes,
 not one generated from PROJ's definition. A generated payload describes the
-same CRS but is not the same bytes. The lookups never fill a reference the
-catalogue does not state in with a generated one. Only
-{ref}`bound_persistable_reference() <bound-persistable-reference>` generates
-one, for a CRS and a transformation the catalogue publishes no bound record
-for, and it says when it has.
+same CRS but is not the same bytes. The two are never mixed: a reference the
+catalogue does not state is never filled in with a generated one.
 
 ```{admonition} Needs a database built from a catalogue
 :class: note
@@ -209,79 +206,6 @@ Transformation(late.payload, "EPSG:4326")
 # AmbiguousOperationError: EPSG:23031 to EPSG:4326 involves a datum change;
 # every datum operation must be named explicitly. ...
 ```
-
-(bound-persistable-reference)=
-## A CRS bound to a transformation
-
-An OSDU record that pins its datum shift names a CRS together with a
-transformation. {func}`~geodetic_engine.persistablereference.bound_persistable_reference`
-gives the early bound (`EBC`) persistable reference of the pair. Both are
-named the way a lookup names them: `AUTH:CODE`, or the id of the record
-publishing it, with or without its partition or a version separator.
-
-```python
-from geodetic_engine.persistablereference import (
-    bound_persistable_reference,
-    bound_persistable_reference_from_catalog,
-)
-
-# Published: the catalogue's bound record, found by the pair it binds.
-reference = bound_persistable_reference("EPSG:23031", "EPSG:1612")
-reference
-# BoundPersistableReference(record='reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612', generated=False)
-reference.persistable_reference  # the string exactly as the record publishes it
-reference.record.name  # 'ED50 * EPSG-Nor N62 2001 / UTM zone 31N [23031,1612]'
-
-# The same pair, named by record ids.
-by_id = bound_persistable_reference(
-    "opendes:reference-data--CoordinateReferenceSystem:Projected:EPSG::23031:",
-    "opendes:reference-data--CoordinateTransformation:EPSG::1612:",
-)
-by_id.persistable_reference == reference.persistable_reference  # True
-
-# Not published: generated from PROJ's definitions.
-generated = bound_persistable_reference("EPSG:23029", "EPSG:1612")
-generated.record  # None
-generated.is_generated  # True
-print(generated.pretty(wkt=True))  # laid out for reading, published or generated
-
-# Refused: ETRS89 to WGS 84 (1) does not start from ED50.
-bound_persistable_reference("EPSG:23031", "EPSG:1149")
-# BindingError: cannot bind EPSG:1149 to EPSG:23031: EPSG:1149 transforms from
-# ETRS89, and ED50 / UTM zone 31N is on ED50
-```
-
-The catalogue's string always comes first, verbatim. The bound record is found
-by the CRS and the transformation it states it binds, not by its id, so a chain
-the build collapsed into one step is found too. When the catalogue publishes
-no bound record for the pair, the pair is checked and one generated:
-
-- The transformation has to start from the CRS's geodetic CRS, ignoring axis
-  order. The error names both.
-- A transformation stated from the hub to the CRS, such as EPSG:9690 (WGS 84 to
-  GDA2020), is refused with a message of its own: it would have to be applied
-  in reverse, which a bound CRS cannot yet state.
-- A concatenated transformation is collapsed into one equivalent step, as the
-  build does, and refused when it does not collapse.
-- A method ESRI WKT cannot state exactly is refused, as
-  {func}`~geodetic_engine.persistablereference.to_persistable_reference`
-  refuses it. There is no approximate payload.
-- A CRS that is already bound, or that is neither geographic nor projected, is
-  refused.
-
-A generated one states no `authCode` and no `ver`, and is read back before it
-is returned. It describes the same bound CRS but is not a catalogue's string,
-so `record` is `None`. Every refusal raises
-{class}`~geodetic_engine.persistablereference.BindingError`, and an identifier
-that names nothing raises `ValueError`.
-
-{func}`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`
-is the lookup alone. It returns the bound record's
-{class}`~geodetic_engine.persistablereference.CatalogPersistableReference`, or
-`None` when the catalogue publishes none for the pair. A database built before
-the build recorded the pairs raises
-{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` rather than
-answer `None`: build it again with `geodetic-osdudb`.
 
 ## Listing and exporting
 

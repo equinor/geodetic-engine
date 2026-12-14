@@ -35,14 +35,12 @@ from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.projjson import has_inverted_step
 from geodetic_engine.persistablereference import esriwkt, methods
-from geodetic_engine.persistablereference._binding import binding_mismatch
 from geodetic_engine.persistablereference.envelope import (
     AuthorityCode,
     JsonObject,
     Kind,
 )
 from geodetic_engine.persistablereference.errors import (
-    BindingError,
     MalformedReferenceError,
     UnsupportedMethodError,
     UnsupportedReferenceError,
@@ -81,8 +79,6 @@ def to_persistable_reference(
         UnsupportedReferenceError: If the object is one this dialect cannot
             state, such as a chain whose steps do not join.
         MalformedReferenceError: If PROJ will not write the CRS as ESRI WKT.
-        BindingError: If a bound CRS's transformation does not start from its
-            base CRS's geodetic CRS, so the payload could not be read back.
 
     Example:
         >>> from geodetic_engine.persistablereference import (
@@ -172,20 +168,11 @@ def _crs_payload(crs: CRS, name: str) -> JsonObject:
             f"{_described(crs.name)} is a bound CRS PROJ states neither a base "
             f"CRS nor a transformation for"
         )
-    late_bound = _late_bound(base, "")
-    single = _operation_payload(operation, "")
-    # Last, so a part ESRI cannot state is refused for that first. A payload
-    # binding a transformation from another datum would not read back.
-    if (mismatch := binding_mismatch(base, operation)) is not None:
-        raise BindingError(
-            f"{_described(crs.name)} cannot be written as an early bound CRS: "
-            f"{mismatch}"
-        )
     return {
         "type": Kind.EARLY_BOUND_CRS.value,
         "name": name or crs.name,
-        "lateBoundCRS": late_bound,
-        "singleCT": single,
+        "lateBoundCRS": _late_bound(base, ""),
+        "singleCT": _operation_payload(operation, ""),
     }
 
 

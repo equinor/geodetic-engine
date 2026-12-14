@@ -60,12 +60,9 @@ from geodetic_engine._referencing.database import (
     CRS_OBJECT_TABLES,
     OPERATION_OBJECT_TABLES,
     StoredReferenceRow,
-    bound_pairs_present,
-    bound_reference_rows,
     database_file,
     persistable_references_present,
     recorded_identifiers,
-    recorded_object,
     stored_reference_rows,
     unrecorded_reference_reasons,
 )
@@ -85,7 +82,6 @@ from geodetic_engine.persistablereference.envelope import (
 )
 from geodetic_engine.persistablereference.errors import (
     AmbiguousCatalogReferenceError,
-    CatalogDatabaseError,
     MalformedReferenceError,
 )
 from geodetic_engine.persistablereference.reference import (
@@ -97,7 +93,6 @@ __all__ = [
     "CatalogPersistableReference",
     "Entity",
     "ExportFormat",
-    "bound_persistable_reference_from_catalog",
     "export_persistable_references_from_catalog",
     "missing_reference_reason",
     "persistable_reference_from_catalog",
@@ -375,74 +370,6 @@ def persistable_reference_from_catalog(
         database=database,
     )
     return _single(rows, target.described)
-
-
-def bound_persistable_reference_from_catalog(
-    crs: str,
-    transformation: str,
-    *,
-    database: Path | None = None,
-) -> CatalogPersistableReference | None:
-    """The persistableReference of the catalogue's bound CRS binding a pair.
-
-    An OSDU catalogue publishes a CRS bound to a transformation as a record of
-    its own. This finds that record by the CRS and the transformation it binds,
-    as the record states them, rather than by its own id or code, and returns
-    its reference: the catalogue's string, verbatim.
-
-    Args:
-        crs: The CRS being bound, as ``"AUTH:CODE"`` or the OSDU id of the
-            record publishing it, with or without its data partition or a
-            version separator, or its bare ``data.ID``.
-        transformation: The transformation, named the same ways.
-        database: The proj.db to read; the first on PROJ's data path by
-            default. An OSDU id is resolved against it too.
-
-    Returns:
-        The bound CRS record's reference, or None when the database records no
-        persistable references, no bound record binds the pair, or an OSDU id
-        given names no record in it.
-
-    Raises:
-        CatalogDatabaseError: If the database records persistable references
-            but was built before the pairs bound records bind were recorded.
-            Rebuild it with ``geodetic-osdudb``.
-        AmbiguousCatalogReferenceError: If more than one active bound record
-            binds the pair, with different references.
-        ValueError: If either is neither an OSDU id nor ``"AUTH:CODE"``, or is
-            the OSDU id of the other kind of record.
-
-    Example:
-        >>> bound_persistable_reference_from_catalog(
-        ...     "EPSG:23031", "EPSG:1612"
-        ... ).identifier  # doctest: +SKIP
-        'reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612'
-    """
-    base = _object_code(crs, "crs", database)
-    operation = _object_code(transformation, "operation", database)
-    if not persistable_references_present(database):
-        return None
-    if not bound_pairs_present(database):
-        where = "the active proj.db" if database is None else str(database)
-        raise CatalogDatabaseError(
-            f"{where} records persistable references but not which CRS and "
-            "transformation each bound CRS record binds, so the bound record of "
-            f"{crs} and {transformation} cannot be looked up: it was built "
-            "before those were recorded. Rebuild it with geodetic-osdudb"
-        )
-    if base is None or operation is None:
-        return None
-    rows = bound_reference_rows(
-        SCHEME,
-        base_auth_name=base[0],
-        base_code=base[1],
-        transformation_auth_name=operation[0],
-        transformation_code=operation[1],
-        database=database,
-    )
-    return _single(
-        rows, f"the bound CRS of {base[0]}:{base[1]} and {operation[0]}:{operation[1]}"
-    )
 
 
 def persistable_references_from_catalog(
@@ -738,40 +665,6 @@ def _crs_target(crs: ResolvedCrs | CRS) -> _Target | None:
         return None
     auth_name, code = authority
     return _Target(f"{auth_name}:{code}", tables, auth_name=auth_name, code=code)
-
-
-def _object_code(
-    value: object, entity: Entity, database: Path | None
-) -> tuple[str, str] | None:
-    """The authority and code a caller named an object by, ids resolved.
-
-    Returns:
-        The object's ``(auth_name, code)``, or None for an OSDU id the
-        database records no object for.
-
-    Raises:
-        ValueError: If the value is not an identifier, or is the OSDU id of
-            the other kind of record.
-    """
-    if not isinstance(value, str):
-        raise ValueError(
-            f"give the {_described_entity(entity)} as an OSDU record id or "
-            f"AUTH:CODE, not {type(value).__name__}"
-        )
-    target = _target(value, entity)
-    if target is None:
-        return None
-    if target.osdu is None:
-        return str(target.auth_name), str(target.code)
-    if not _entity_matches(target.osdu, target.tables):
-        raise ValueError(
-            f"{value!r} is the OSDU id of a {target.osdu.described}, not of a "
-            f"{_described_entity(entity)}"
-        )
-    found = recorded_object(SCHEME, target.osdu.candidates(), database=database)
-    if found is None or (target.tables and found.table_name not in target.tables):
-        return None
-    return found.auth_name, found.code
 
 
 def _tables(entity: Entity | None) -> frozenset[str] | None:

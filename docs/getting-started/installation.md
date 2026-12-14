@@ -214,8 +214,7 @@ scripts/install-osdu-projdb.sh
 
 A rebuilt container reuses `build/proj.db` when it already holds the committed
 catalogue. When a pull brings a newer one, the next start says so and the next
-run imports it, as it does for a database built before the pairs bound CRSs
-bind were recorded. `--force` imports it again regardless. CI builds the
+run imports it. `--force` imports it again regardless. CI builds the
 documentation the same way, and runs the tests with the stock database only.
 
 A `build/proj.db` built for another PROJ release or database layout than the

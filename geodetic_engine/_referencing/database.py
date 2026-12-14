@@ -80,10 +80,6 @@ _LEGACY_IDENTIFIER_TABLE = "geodetic_engine_object_identifier"
 # against the record's id. Spelled here for the same reason again.
 _PERSISTABLE_REFERENCE_TABLE = "geodetic_engine_osdu_persistable_reference"
 
-# Where a build records the CRS and transformation each bound CRS record binds,
-# against the record's id. Spelled here for the same reason again.
-_BOUND_CRS_TABLE = "geodetic_engine_osdu_bound_crs"
-
 # The object_view vocabulary an identifier can point into, split by what kind
 # of object a caller asked for.
 CRS_OBJECT_TABLES = frozenset(
@@ -693,89 +689,6 @@ def unrecorded_reference_reasons(database: Path | None = None) -> Mapping[str, s
     return {} if found is None else _reference_gaps(found)
 
 
-def bound_pairs_present(database: Path | None = None) -> bool:
-    """Whether a database records the pair each bound CRS record binds.
-
-    A database built before pairs were recorded can still hold the bound
-    records' references, but cannot say which record binds a given pair.
-
-    Args:
-        database: The proj.db to read; PROJ's first by default.
-    """
-    found = database_file(database)
-    return found is not None and _bound_pairs_recorded(found)
-
-
-def recorded_object(
-    scheme: str, identifiers: tuple[str, ...], *, database: Path | None = None
-) -> IdentifiedObject | None:
-    """The object the first of several identifiers names in a database.
-
-    Like :func:`identified_object`, but for any database file, not only the
-    one PROJ reads.
-
-    Args:
-        scheme: The identifying scheme, for example ``"OSDU"``.
-        identifiers: The identifiers to try, in order.
-        database: The proj.db to read; PROJ's first by default.
-
-    Returns:
-        The object, or None when the database records none of them.
-    """
-    found = database_file(database)
-    if found is None:
-        return None
-    for identifier in identifiers:
-        if (named := _recorded_object(found, scheme, identifier)) is not None:
-            return named
-    return None
-
-
-def bound_reference_rows(
-    scheme: str,
-    *,
-    base_auth_name: str,
-    base_code: str,
-    transformation_auth_name: str,
-    transformation_code: str,
-    database: Path | None = None,
-) -> tuple[StoredReferenceRow, ...]:
-    """The persistable references of the bound CRS records binding one pair.
-
-    Matched on the codes the bound records state for their CRS and their
-    transformation, the authorities without case.
-
-    Args:
-        scheme: The identifying scheme, for example ``"OSDU"``.
-        base_auth_name: The authority of the CRS being bound.
-        base_code: Its code.
-        transformation_auth_name: The authority of the transformation.
-        transformation_code: Its code.
-        database: The proj.db to read; PROJ's first by default.
-
-    Returns:
-        The references, ordered by record id; empty when the database records
-        no pairs or no references.
-    """
-    found = database_file(database)
-    if found is None or not _bound_pairs_recorded(found):
-        return ()
-    return _stored_rows(
-        found,
-        "i.scheme = ? AND b.base_crs_auth_name = ? COLLATE NOCASE "
-        "AND b.base_crs_code = ? AND b.transformation_auth_name = ? COLLATE NOCASE "
-        "AND b.transformation_code = ?",
-        (
-            scheme,
-            base_auth_name,
-            str(base_code),
-            transformation_auth_name,
-            str(transformation_code),
-        ),
-        bound=True,
-    )
-
-
 _STORED_COLUMNS = (
     "i.identifier, i.table_name, i.auth_name, i.code, i.deprecated, r.kind, "
     "r.name, r.stated_auth_name, r.stated_code, r.version, r.sha256, "
@@ -794,70 +707,18 @@ def _references_recorded(found: DatabaseFile) -> bool:
         return False
 
 
-@lru_cache(maxsize=8)
-def _bound_pairs_recorded(found: DatabaseFile) -> bool:
-    """Whether one database file has the bound CRS pair table."""
-    try:
-        with closing(_read_only(found)) as connection:
-            return _has_table(connection, _BOUND_CRS_TABLE)
-    except sqlite3.Error as error:
-        logger.debug("could not read %s: %s", found[0], error)
-        return False
-
-
-@lru_cache(maxsize=1024)
-def _recorded_object(
-    found: DatabaseFile, scheme: str, identifier: str
-) -> IdentifiedObject | None:
-    """Look one identifier up in one database file."""
-    try:
-        with closing(_read_only(found)) as connection:
-            if not _has_table(connection, _IDENTIFIER_TABLE):
-                return None
-            row = connection.execute(
-                f"SELECT table_name, auth_name, code, deprecated FROM "
-                f"{_IDENTIFIER_TABLE} WHERE scheme = ? AND identifier = ?",
-                (scheme, identifier),
-            ).fetchone()
-    except sqlite3.Error as error:
-        logger.debug("could not read identifiers of %s: %s", found[0], error)
-        return None
-    if row is None:
-        return None
-    table_name, auth_name, code, deprecated = row
-    return IdentifiedObject(
-        table_name=str(table_name),
-        auth_name=str(auth_name),
-        code=str(code),
-        deprecated=bool(deprecated),
-    )
-
-
 @lru_cache(maxsize=256)
 def _stored_rows(
-    found: DatabaseFile,
-    where: str,
-    parameters: tuple[str, ...],
-    *,
-    bound: bool = False,
+    found: DatabaseFile, where: str, parameters: tuple[str, ...]
 ) -> tuple[StoredReferenceRow, ...]:
-    """Run one filtered query for persistable references, once per database.
-
-    With ``bound`` the bound CRS pair table is joined as ``b``.
-    """
+    """Run one filtered query for persistable references, once per database."""
     if not _references_recorded(found):
         return ()
-    joined = (
-        f"JOIN {_BOUND_CRS_TABLE} b "
-        "ON b.scheme = i.scheme AND b.identifier = i.identifier "
-        if bound
-        else ""
-    )
     statement = (
         f"SELECT {_STORED_COLUMNS} FROM {_IDENTIFIER_TABLE} i "
         f"JOIN {_PERSISTABLE_REFERENCE_TABLE} r "
         "ON r.scheme = i.scheme AND r.identifier = i.identifier "
-        f"{joined}WHERE {where} ORDER BY i.identifier"
+        f"WHERE {where} ORDER BY i.identifier"
     )
     try:
         with closing(_read_only(found)) as connection:

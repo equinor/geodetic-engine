@@ -31,9 +31,6 @@ from geodetic_engine.projdb.errors import (
 )
 from geodetic_engine.projdb.schema import (
     AUTHORITY_COLUMN,
-    BOUND_CRS_COLUMNS,
-    BOUND_CRS_DDL,
-    BOUND_CRS_TABLE,
     FOREIGN_AUTHORITY_ALLOWED,
     IDENTIFIER_COLUMNS,
     IDENTIFIER_DDL,
@@ -781,76 +778,6 @@ class ProjDbWriter:
 
         if written:
             self.inserted[PERSISTABLE_REFERENCE_TABLE] += written
-        return written, unchanged
-
-    def write_bound_crs_pairs(self, rows: Sequence[Row]) -> tuple[int, int]:
-        """Record the CRS and transformation each bound CRS record binds, by id.
-
-        Like a persistableReference, a pair annotates the record an identifier
-        names, so the record's identifier must already be recorded, and the
-        authority guard does not apply. Recording the same pair again changes
-        nothing. Recording a different pair for an id that already has one is
-        refused unless ``overwrite_rows`` is configured, since a lookup by the
-        earlier pair would otherwise silently stop finding the record.
-
-        Args:
-            rows: Mappings with every column of ``BOUND_CRS_COLUMNS``.
-
-        Returns:
-            How many pairs were written and how many were already recorded
-            unchanged.
-
-        Raises:
-            ForeignAuthorityCollision: If an id already has a different pair
-                and ``overwrite_rows`` is not configured.
-            MissingReferencedObjectError: If a row's identifier is not recorded
-                in the identifier table.
-        """
-        for statement in (*IDENTIFIER_DDL, *BOUND_CRS_DDL):
-            self.connection.execute(statement)
-        columns = ", ".join(BOUND_CRS_COLUMNS)
-        placeholders = ", ".join("?" * len(BOUND_CRS_COLUMNS))
-        compared = BOUND_CRS_COLUMNS[2:6]
-        written = unchanged = 0
-        for row in rows:
-            scheme, identifier = str(row["scheme"]), str(row["identifier"])
-            existing = self.connection.execute(
-                f"SELECT {', '.join(compared)} FROM {BOUND_CRS_TABLE} "
-                "WHERE scheme = ? AND identifier = ?",
-                (scheme, identifier),
-            ).fetchone()
-            if existing is not None:
-                stated = tuple(str(row[column]) for column in compared)
-                if tuple(str(value) for value in existing) == stated:
-                    unchanged += 1
-                    continue
-                if not self._config.overwrite_rows:
-                    raise ForeignAuthorityCollision(
-                        f"{scheme} record {identifier!r} is already recorded as "
-                        f"binding {existing[0]}:{existing[1]} to "
-                        f"{existing[2]}:{existing[3]}; refusing to record it as "
-                        f"binding {stated[0]}:{stated[1]} to {stated[2]}:"
-                        f"{stated[3]}.{_OVERWRITE_HINT}"
-                    )
-                self.connection.execute(
-                    f"DELETE FROM {BOUND_CRS_TABLE} "
-                    "WHERE scheme = ? AND identifier = ?",
-                    (scheme, identifier),
-                )
-            try:
-                self.connection.execute(
-                    f"INSERT INTO {BOUND_CRS_TABLE} ({columns}) "
-                    f"VALUES ({placeholders})",
-                    tuple(row.get(column) for column in BOUND_CRS_COLUMNS),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise MissingReferencedObjectError(
-                    f"a bound CRS pair was given for {scheme} record "
-                    f"{identifier!r}, whose id this database does not record: {exc}"
-                ) from exc
-            written += 1
-        if written:
-            self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
 
     def persistable_reference_recorded(self, scheme: str, identifier: str) -> bool:

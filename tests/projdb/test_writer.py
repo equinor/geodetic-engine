@@ -24,7 +24,6 @@ from geodetic_engine.projdb.errors import (
     SchemaDriftError,
 )
 from geodetic_engine.projdb.schema import (
-    BOUND_CRS_TABLE,
     BUILD_HISTORY_TABLE,
     IDENTIFIER_TABLE,
     LEGACY_IDENTIFIER_TABLE,
@@ -933,79 +932,3 @@ def test_a_reference_states_a_kind_there_is(config: ProjDbBuildConfig) -> None:
     ):
         writer.write_identifiers([_identifier()])
         writer.write_persistable_references([_reference(kind="XYZ")])
-
-
-def _pair(transformation_code: str = "1612", **row: Any) -> dict[str, Any]:
-    """A bound CRS pair, recorded against the id :func:`_identifier` records."""
-    return {
-        "scheme": "OSDU",
-        "identifier": _identifier()["identifier"],
-        "base_crs_auth_name": "EPSG",
-        "base_crs_code": "23031",
-        "transformation_auth_name": "EPSG",
-        "transformation_code": transformation_code,
-        "source": "CRS_CT.json",
-    } | row
-
-
-def _pairs(database: Path) -> list[tuple[Any, ...]]:
-    with closing(sqlite3.connect(database)) as connection:
-        return connection.execute(
-            f"SELECT identifier, base_crs_code, transformation_code FROM "
-            f"{BOUND_CRS_TABLE}"
-        ).fetchall()
-
-
-def test_a_bound_crs_pair_is_recorded_once(config: ProjDbBuildConfig) -> None:
-    with ProjDbWriter(config) as writer:
-        writer.write_identifiers([_identifier()])
-        assert writer.write_bound_crs_pairs([_pair()]) == (1, 0)
-        assert writer.write_bound_crs_pairs([_pair()]) == (0, 1)
-        writer.commit()
-    assert _pairs(config.output_db) == [(_identifier()["identifier"], "23031", "1612")]
-
-
-def test_a_bound_crs_pair_for_an_unrecorded_id_is_refused(
-    config: ProjDbBuildConfig,
-) -> None:
-    with (
-        ProjDbWriter(config) as writer,
-        pytest.raises(MissingReferencedObjectError, match="does not record"),
-    ):
-        writer.write_bound_crs_pairs([_pair()])
-
-
-def test_a_bound_crs_pair_is_not_silently_replaced(config: ProjDbBuildConfig) -> None:
-    with ProjDbWriter(config) as writer:
-        writer.write_identifiers([_identifier()])
-        writer.write_bound_crs_pairs([_pair()])
-        writer.commit()
-    appending = make_config(config.base_proj_db, config.output_db, append=True)
-    with (
-        ProjDbWriter(appending) as writer,
-        pytest.raises(ForeignAuthorityCollision, match="EPSG:23031 to EPSG:1612"),
-    ):
-        writer.write_bound_crs_pairs([_pair("1613")])
-    overwriting = make_config(
-        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
-    )
-    with ProjDbWriter(overwriting) as writer:
-        assert writer.write_bound_crs_pairs([_pair("1613")]) == (1, 0)
-        writer.commit()
-    assert _pairs(config.output_db) == [(_identifier()["identifier"], "23031", "1613")]
-
-
-def test_moving_an_id_takes_its_bound_crs_pair_away_with_it(
-    config: ProjDbBuildConfig,
-) -> None:
-    with ProjDbWriter(config) as writer:
-        writer.write_identifiers([_identifier()])
-        writer.write_bound_crs_pairs([_pair()])
-        writer.commit()
-    overwriting = make_config(
-        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
-    )
-    with ProjDbWriter(overwriting) as writer:
-        writer.write_identifiers([_identifier(code="23032")])
-        writer.commit()
-    assert _pairs(config.output_db) == []
