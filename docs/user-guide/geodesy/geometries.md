@@ -202,8 +202,8 @@ these independent limits for straight edges:
 
 Source subdivision happens first. `max_source_step` checks the resulting
 coordinates after following a curved projection seam. It bisects intervals
-that rounding or seam adjustment made too long and keeps the new samples
-on the same side of the seam. It raises
+that rounding or seam adjustment made too long, within `max_refinements`,
+and keeps the new samples on the same side of the seam. It raises
 `GeometryError` if no representable midpoint can meet the limit. The legacy
 `densify` option does not perform this additional check.
 With step limits alone, the engine skips

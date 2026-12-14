@@ -835,12 +835,28 @@ def test_extreme_measures_remain_finite_at_projection_seams(
 def test_rounded_source_steps_respect_part_boundaries_and_budget() -> None:
     tfm = Transformation(3857, 3857)
     batch = read_esri_batch([{"paths": [[[0, 0], [1, 0]], [[5, 0], [5, 0]]]}], crs=3857)
-    sampled = batch.transform(tfm, max_source_step=0.1)
+    exact = batch.transform(tfm, max_source_step=0.25, max_refinements=0)
+    assert exact.offsets[0].tolist() == [0, 5, 7]
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(tfm, max_source_step=0.1, max_refinements=0)
+    sampled = batch.transform(tfm, max_source_step=0.1, max_refinements=1)
     first, second = np.split(sampled.coordinates, [sampled.offsets[0][1]])
     assert np.diff(first[:, 0]).max() <= 0.1
     assert second.tolist() == [[5, 0], [5, 0]]
     with pytest.raises(GeometryError, match="max_vertices"):
         batch.transform(tfm, max_source_step=0.1, max_vertices=sampled.vertex_count - 1)
+
+
+@pytest.mark.parametrize("limit", ["max_longitude_step", "max_target_step"])
+def test_seam_chord_rounding_bisects_instead_of_failing_validation(limit: str) -> None:
+    fwd = Transformation(4326, 3857)
+    inv = Transformation(3857, 4326)
+    x1 = float(fwd.transform_arrays([[np.nextafter(179.0, 0.0), 0.0]]).to_numpy()[0, 0])
+    x2 = float(6378137 * np.deg2rad(181.0))
+    batch = read_esri_batch([{"paths": [[[x1, 0.0], [x2, 0.0]]]}], crs=3857)
+    moved = batch.transform(inv, **{limit: 2.0})
+    assert moved.vertex_count == 3
+    assert np.max(np.abs(np.diff(moved.coordinates[:, 0]))) <= 2.0
 
 
 def test_independent_source_step_on_straight_edges_and_measures() -> None:

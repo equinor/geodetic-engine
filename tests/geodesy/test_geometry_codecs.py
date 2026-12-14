@@ -748,6 +748,98 @@ def test_edited_raw_endpoints_invalidate_the_implicit_half_turn() -> None:
         raw.normalize(edges="shortest")
 
 
+def test_shortest_half_turn_boundaries_and_distant_sheet_directions() -> None:
+    just_over = float(np.nextafter(180.0, np.inf))
+    line = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [just_over, 0.0]]]}], crs=4326, edges="shortest"
+    )
+    assert line.coordinates[1, 0] < 0 and abs(line.coordinates[1, 0]) < 180
+    ring = [[0.0, 70.0], [-90.0, 70.0], [-just_over, 70.0]]
+    direct_ring = read_esri_batch([{"rings": [ring]}], crs=4326, edges="shortest")
+    raw_ring = read_esri_batch(
+        [{"rings": [ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw_ring.normalize().to_shapely()[0].equals(direct_ring.to_shapely()[0])
+
+    # An exact eastward half-turn shifted onto another sheet rounds past 180.
+    for xs in (
+        [0.0, 120.0, -120.0, 0.0, 120.0, -120.0, -179.9, 0.1],
+        [100.0, -255.9, -75.9],
+    ):
+        raw = read_esri_batch(
+            [{"paths": [[[x, 5.0] for x in xs]]}],
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        other = read_esri_batch(
+            [{"paths": [[[0.0, 0.0], [1.0, 0.0]]]}],
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        page = EsriBatch.concatenate([other, raw]).slice(1)
+        norm = page.normalize()
+        assert norm.coordinates[-1, 0] - norm.coordinates[-2, 0] > 0
+        page.coordinates[-1, 0] = xs[-1] + 0.1
+        edited = page.normalize()
+        assert edited.coordinates[-1, 0] - edited.coordinates[-2, 0] < 0
+
+    shifted_ring = [
+        [100.0, 0.0],
+        [100.0, 10.0],
+        [-255.9, 10.0],
+        [-75.9, 10.0],
+        [-75.9, 0.0],
+        [-170.0, 0.0],
+        [100.0, 0.0],
+    ]
+    direct_poly = read_esri_batch(
+        [{"rings": [shifted_ring]}], crs=4326, edges="shortest"
+    )
+    raw_poly = read_esri_batch(
+        [{"rings": [shifted_ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw_poly.normalize().to_shapely()[0].equals(direct_poly.to_shapely()[0])
+
+
+def test_representative_containment_keeps_wide_planar_island_in_notched_hole() -> None:
+    world = [[-180, -50], [-180, 50], [0, 50], [180, 50], [180, -50], [0, -50]]
+    hole = [
+        [-150, -30],
+        [0, -30],
+        [150, -30],
+        [150, 30],
+        [20, 30],
+        [20, 10],
+        [-20, 10],
+        [-20, 30],
+        [-150, 30],
+    ]
+    island = [[-100, -20], [-100, 20], [100, 20], [100, -20]]
+    batch = read_esri_batch(
+        [{"rings": [world, hole, island]}], crs=4326, containment="representative"
+    )
+    shape = batch.to_shapely()[0]
+    assert len(shape.geoms) == 2
+    assert len(shape.geoms[0].interiors) == 1
+    assert shape.geoms[1].bounds == (-100, -20, 100, 20)
+
+
+def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
+    shell = [[170, 0], [170, 10], [-170, 10], [-170, 0]]
+    rotated = shell[2:] + shell[:2]
+    hole = [[172, 2], [178, 2], [178, 8], [172, 8]]
+    direct = read_esri_batch(
+        [{"rings": [shell, shell, hole]}], crs=4326, edges="shortest"
+    )
+    shifted = read_esri_batch(
+        [{"rings": [rotated, shell, hole]}], crs=4326, edges="shortest"
+    )
+    assert np.diff(direct.offsets[1]).tolist() == [2, 1]
+    assert np.diff(shifted.offsets[1]).tolist() == [2, 1]
+
+
 @pytest.mark.parametrize("start", [0, 2])
 def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
     shell = [
@@ -849,7 +941,9 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
 def test_raw_points_retain_the_shortest_policy_after_edits(
     item: dict[str, Any],
 ) -> None:
+    direct = read_esri_batch([item], crs=4326, edges="shortest")
     raw = read_esri_batch([item], crs=4326, preserve=True, edges="shortest")
+    assert EsriBatch.concatenate([direct, raw.normalize()]).feature_count == 2
     page = EsriBatch.concatenate([raw, raw]).slice(1)
     page.coordinates[-1, 0] = 400
     with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
@@ -895,6 +989,17 @@ def test_shortest_point_readers_validate_longitude(item: dict[str, Any]) -> None
         read_geometry(item, crs=4326, edges="shortest")
     with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
         read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [{"paths": [[[400, 0]]]}, {"rings": [[[400, 0], [401, 0]]]}],
+)
+def test_shortest_lenient_reader_validates_dropped_short_parts(
+    item: dict[str, Any],
+) -> None:
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_esri_batch([item], crs=4326, edges="shortest", rings="lenient")
 
 
 @pytest.mark.parametrize("sign", [-1, 1])

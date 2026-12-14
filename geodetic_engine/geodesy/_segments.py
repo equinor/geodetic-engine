@@ -333,7 +333,7 @@ class Refinement:
     def _check_depth(self, depth: int) -> None:
         if depth >= self.max_refinements:
             raise GeometryError(
-                "cannot meet target step or midpoint error limits within "
+                "cannot meet step or midpoint error limits within "
                 f"max_refinements={self.max_refinements}"
             )
 
@@ -626,7 +626,10 @@ class Refinement:
                         across = across[
                             np.abs(error[across, col]) > 0.5 * np.abs(step[across])
                         ]
-                        wrapped = (step[across] + half) % (2 * half) - half
+                        turns = np.rint(step[across] / (2 * half))
+                        wrapped = (
+                            work[a[across] + 1, col] - turns * (2 * half)
+                        ) - work[a[across], col]
                         step[across] = wrapped
                         error[across, col] = (
                             middle[across, col] - work[a[across], col] - 0.5 * wrapped
@@ -760,7 +763,9 @@ def _check_source_steps(
     if not failures:
         return rows, parts, origins
     left = np.concatenate(failures)
+    depth = 0
     while len(left):
+        budget._check_depth(depth)
         a, b = rows[left], rows[left + 1]
         mid = 0.5 * a + 0.5 * b
         if budget.follow_seam is not None:
@@ -775,6 +780,7 @@ def _check_source_steps(
         children = np.column_stack((left, left + 1)).ravel()
         delta = rows[children + 1, :2] - rows[children, :2]
         left = children[np.hypot(delta[:, 0], delta[:, 1]) > limit]
+        depth += 1
     return rows, parts, origins
 
 
