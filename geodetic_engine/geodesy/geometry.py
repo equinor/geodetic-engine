@@ -345,8 +345,9 @@ def read_geometry(
             )
             if preserve:
                 return batch, batch.crs
+            batch = batch._split_extended()
             if batch.vertex_count:
-                return batch._split_extended().to_shapely()[0], batch.crs
+                return batch.to_shapely()[0], batch.crs
             kind = _WKB_POLYGON if batch.kind == "polygon" else _WKB_LINE_STRING
             return _empty_geometry(
                 kind, has_z=batch.has_z, has_m=batch.has_m
@@ -366,6 +367,8 @@ def read_geometry(
             f"the geometry states {label(stated)}, not crs, {label(given)}"
         )
     known = stated if stated is not None else given
+    if edges == "shortest" and _geographic_axis_info(known) is None:
+        raise GeometryError("shortest edges require a geographic CRS")
     if axis_order == "crs" and geometry is not None and not already_xy:
         geometry = _permute(_objects([geometry]), _require_crs(known), True)[0]
     return geometry, known

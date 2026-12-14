@@ -773,6 +773,8 @@ def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> 
     """Unwrap each run independently, keeping the sign of half-turn ties."""
     if len(lon) < 2:
         return
+    if not np.isfinite(lon).all():
+        raise GeometryError("shortest edges require finite longitudes")
     delta = np.diff(lon, prepend=lon[0])
     delta[offsets[:-1]] = 0
     # Converting angular units (notably grads) can round a half-turn down.
@@ -2038,11 +2040,12 @@ def _circular_bounds(
     if gaps[i] <= eps:
         return -half, south, half, north
     if prefer_nonwrapping:
-        if gaps[-1] == gaps[i]:
+        tie = 16 * math.ulp(period)
+        if gaps[i] - gaps[-1] <= tie:
             i = len(gaps) - 1
-        elif ends[0] == -half and gaps[0] == gaps[i]:
+        elif ends[0] <= -half + tie and gaps[i] - gaps[0] <= tie:
             return float(starts[1]), south, half, north
-        elif starts[-1] == half and gaps[-2] == gaps[i]:
+        elif starts[-1] >= half - tie and gaps[i] - gaps[-2] <= tie:
             return -half, south, float(ends[-2]), north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
     if west == half and east == -half:
@@ -3208,7 +3211,14 @@ class EsriBatch:
                 mask = np.repeat(touches, np.diff(starts))
                 relative = lon[mask] - center - shifts[mask]
                 coords[mask, col] += _seam_adjustment(relative, width)
-            source = replace(self, coordinates=coords)
+            source = replace(
+                self,
+                coordinates=coords,
+                _extended=_extended_longitudes(coords, info)
+                if self._extended is not None
+                else None,
+                _closing=None,
+            )
         if not len(affected) or width is None:
             return source
         if self.kind == "polyline":
@@ -3262,6 +3272,8 @@ class EsriBatch:
             self,
             coordinates=np.vstack(chunks),
             offsets=(_offsets(np.concatenate(lengths)), _offsets(feature_counts)),
+            _extended=None,
+            _closing=None,
         )
 
     def _cut_parts(
@@ -3275,11 +3287,12 @@ class EsriBatch:
         datum: _DatumSeam | None = None,
         splits: list[tuple[int, int]] | None = None,
         budget: Refinement | None = None,
+        seam_name: str = "the projection seam",
     ) -> EsriBatch:
         """Repack only split parts, copying intervening coordinate runs as blocks."""
         if self.has_m:
             raise GeometryError(
-                "splitting a polygon at the projection seam would lose M values"
+                f"splitting a polygon at {seam_name} would lose M values"
             )
         col, half, pole = info
         rings, parts, features = self.offsets
@@ -3358,6 +3371,8 @@ class EsriBatch:
                 self,
                 coordinates=self.coordinates[:0],
                 offsets=(empty, empty, _offsets(feature_counts)),
+                _extended=None,
+                _closing=None,
             )
         return replace(
             self,
@@ -3367,6 +3382,8 @@ class EsriBatch:
                 _offsets(np.concatenate(counts)),
                 _offsets(feature_counts),
             ),
+            _extended=None,
+            _closing=None,
         )
 
     def transform(
@@ -3528,7 +3545,8 @@ class EsriBatch:
                 lift = longitude_lift(transformation)
                 for start in range(0, len(moved), VERTEX_CHUNK):
                     block = slice(start, start + VERTEX_CHUNK)
-                    lift(source.coordinates[block], moved[block], continuous[block])
+                    if continuous[block].any():
+                        lift(source.coordinates[block], moved[block], continuous[block])
             if info is not None:
                 result = _unwrap_geographic_parts(
                     result,
@@ -3601,12 +3619,10 @@ class EsriBatch:
             np.logical_or.reduceat(outside, self._part_starts()[:-1])
         )
         if self.kind == "polyline":
-            split = self._cut_paths(
+            return self._cut_paths(
                 affected, info, 0, half, None, [], Refinement(None, None, 0)
             )
-        else:
-            split = self._cut_parts(affected, info)
-        return replace(split, _extended=None)
+        return self._cut_parts(affected, info, seam_name="the antimeridian")
 
     def to_shapely(self) -> NDArray[np.object_]:
         """Materialize one Shapely geometry (or ``None`` for empty) per feature."""
@@ -3760,7 +3776,34 @@ class GeographicCoverage:
         if abs(nearest - self._half) <= 16 * math.ulp(self._half):
             self._half = float(nearest)
         self._low = self._high = np.empty(0)
+        self._pending_low: list[FloatArray] = []
+        self._pending_high: list[FloatArray] = []
+        self._pending = 0
         self._south, self._north = math.inf, -math.inf
+
+    def _coalesce(self) -> None:
+        if not self._pending_low:
+            return
+        if len(self._low):
+            self._pending_low.append(self._low)
+            self._pending_high.append(self._high)
+        low = (
+            self._pending_low[0]
+            if len(self._pending_low) == 1
+            else np.concatenate(self._pending_low)
+        )
+        high = (
+            self._pending_high[0]
+            if len(self._pending_high) == 1
+            else np.concatenate(self._pending_high)
+        )
+        starts, ends = _sorted_intervals(low, high, self._half)
+        gaps = starts[1:] > ends[:-1]
+        self._low = starts[np.r_[True, gaps]]
+        self._high = ends[np.r_[gaps, True]]
+        self._pending_low.clear()
+        self._pending_high.clear()
+        self._pending = 0
 
     def add(self, batch: EsriBatch) -> None:
         """Snapshot a page's intervals and latitude extrema, not its coordinates."""
@@ -3771,19 +3814,26 @@ class GeographicCoverage:
         if not np.isfinite(batch.coordinates[:, :2]).all():
             raise GeometryError("coverage requires finite horizontal coordinates")
         lat = batch.coordinates[:, 1 - self._col]
-        low, high = batch._longitude_intervals(batch.coordinates[:, self._col])
-        if len(self._low):
-            low = np.concatenate((self._low, low))
-            high = np.concatenate((self._high, high))
-        starts, ends = _sorted_intervals(low, high, self._half)
-        gaps = starts[1:] > ends[:-1]
-        self._low = starts[np.r_[True, gaps]]
-        self._high = ends[np.r_[gaps, True]]
         self._south = min(self._south, float(lat.min()))
         self._north = max(self._north, float(lat.max()))
+        if (
+            len(self._low) == 1
+            and self._low[0] == -self._half
+            and self._high[0] == self._half
+        ):
+            return
+        low, high = batch._longitude_intervals(batch.coordinates[:, self._col])
+        if low is high:
+            low = high = low.copy()
+        self._pending_low.append(low)
+        self._pending_high.append(high)
+        self._pending += len(low)
+        if self._pending >= max(len(self._low), 64):
+            self._coalesce()
 
     def bounds(self) -> tuple[float, float, float, float] | None:
         """Return the tightest envelope so far, or None before any vertices."""
+        self._coalesce()
         if not len(self._low):
             return None
         west, south, east, north = _circular_bounds(
@@ -3956,6 +4006,9 @@ def read_esri_batch(
     final_m = empty_m if has_m is None else has_m
     width = 2 + final_z + final_m
 
+    axis_info = _geographic_axis_info(resolved_crs)
+    if edges == "shortest" and axis_info is None:
+        raise GeometryError("shortest edges require a geographic CRS")
     if final_kind == "point":
         return _batch_points(
             decoded,
@@ -3974,9 +4027,6 @@ def read_esri_batch(
             crs=resolved_crs,
             preserve=preserve,
         )
-    axis_info = _geographic_axis_info(resolved_crs)
-    if edges == "shortest" and axis_info is None:
-        raise GeometryError("shortest edges require a geographic CRS")
     if final_kind == "polyline" or preserve:
         return _batch_paths(
             decoded,

@@ -80,6 +80,36 @@ def test_step_only_skips_accepted_midpoints(
     assert sorted(calls) == [0, 1, 3, 5]
 
 
+@pytest.mark.parametrize(
+    ("source", "operation", "pts"),
+    [
+        (32631, None, [[450000, 6500000], [450010, 6500000], [450020, 6500000]]),
+        (23031, 1613, [[450000, 6500000], [450010, 6500000], [450020, 6500000]]),
+        (3413, None, [[-80000, -100000], [-79990, -100000], [-79980, -100000]]),
+        (27573, 8094, [[600000, 3200000], [600010, 3200000], [600020, 3200000]]),
+    ],
+)
+def test_step_only_skips_accepted_midpoints_for_projected_sources(
+    source: int,
+    operation: int | None,
+    pts: list[list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    tfm = Transformation(source, 4326, operation=operation)
+    batch = read_esri_batch([{"paths": [pts]}], crs=source)
+    result = batch.transform(tfm, max_target_step=1.0)
+    assert result.vertex_count == len(pts)
+    assert calls == [len(pts)]
+
+
 @pytest.mark.parametrize("limit", ["max_longitude_step", "max_target_step"])
 def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
     source = "+proj=merc +lon_0=180 +datum=WGS84 +units=m +type=crs"
@@ -96,6 +126,13 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
     assert single.area == pytest.approx(expected.to_shapely()[0].area)
     with pytest.raises(GeometryError, match="max_vertices"):
         batch.transform(tfm, max_vertices=batch.vertex_count, **{limit: 30})
+    tiny_scale = "+proj=merc +lon_0=180 +k_0=1e-6 +datum=WGS84 +units=m +type=crs"
+    tiny_tfm = Transformation(tiny_scale, 4326)
+    tiny_line = read_esri_batch([{"paths": [[[-19, 0], [19, 0]]]}], crs=tiny_scale)
+    tiny_actual = tiny_line.transform(tiny_tfm, **{limit: 30})
+    assert (
+        tiny_actual.vertex_count == 17 and tiny_actual.bounds[0] > tiny_actual.bounds[2]
+    )
 
 
 @pytest.mark.parametrize("start,end", [(10, 350), (180, 360), (-360, 360)])

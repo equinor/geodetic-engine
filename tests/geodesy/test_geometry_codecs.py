@@ -742,6 +742,39 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     assert coverage.bounds() == (0, 0, 180, 2)
     coverage.add(read_esri_batch([{"paths": [[[-100, 0], [180, 1]]]}], crs=4326))
     assert coverage.bounds() == (-100, 0, 180, 2)
+    # Canonicalized half-turn ties (359.9 -> -0.1 ± ulp) still prefer non-wrapping.
+    for pts in ([[179.9, 0], [359.9, 0]], [[0.1, 0], [180.1, 0]]):
+        tie = GeographicCoverage(4326)
+        tie.add(read_esri_batch([{"points": pts}], crs=4326))
+        west, _, east, _ = tie.bounds()
+        assert west < east
+    # Latitude extrema still update after full-world longitude coverage is reached.
+    world = GeographicCoverage(4326)
+    world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))
+    world.add(read_esri_batch([{"x": 0, "y": -5}, {"x": 10, "y": 35}], crs=4326))
+    assert world.bounds() == (-180, -5, 180, 35)
+
+
+def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:
+    with pytest.raises(GeometryError, match="geographic CRS"):
+        read_esri_batch([{"x": 0, "y": 0}], crs=3857, edges="shortest")
+    with pytest.raises(GeometryError, match="geographic CRS"):
+        read_geometry({"x": 0, "y": 0}, crs=3857, edges="shortest")
+    raw = EsriBatch(
+        "polyline",
+        np.array([[0.0, 0.0], [float("inf"), 0.0]]),
+        (np.array([0, 2]), np.array([0, 1])),
+        crs=CoordinateReferenceSystem.from_user_input(4326),
+        preserve=True,
+    )
+    with pytest.raises(GeometryError, match="finite longitudes"):
+        raw.normalize(edges="shortest")
+    xs = [-10, 120, -120, 10]
+    ring_m = [[x, 10, i] for i, x in enumerate(xs)] + [
+        [x, 0, i] for i, x in enumerate(reversed(xs))
+    ]
+    with pytest.raises(GeometryError, match="antimeridian"):
+        read_geometry({"rings": [ring_m], "hasM": True}, crs=4326, edges="shortest")
 
 
 def test_grad_coverage_prefers_a_nonwrapping_half_turn_across_pages() -> None:
