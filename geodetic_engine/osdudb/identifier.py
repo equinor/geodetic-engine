@@ -18,7 +18,12 @@ objects is reported and recorded for neither.
 
 A bound CRS record also has the CRS and the transformation it binds recorded
 against its id, as its ``SourceCRS`` and ``Transformation`` state them, so the
-catalogue's bound record can be found by the pair a caller names.
+catalogue's bound record can be found by the pair a caller names. A pair is
+recorded for the bound CRS the database holds. When this build did not
+assemble a record's bound CRS, because it left the record out or does not
+import its authority, the one an earlier build wrote is still there under the
+id, binding what it bound then. A different pair stated now is not recorded
+for it: the earlier pair and reference stay with the earlier bound CRS.
 
 This runs after every object has been written, because the identifier table,
 like PROJ's ``alias_name``, refuses a row for an object that does not exist.
@@ -83,6 +88,12 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         an id names.
     """
     skipped = {(item.auth_name, item.code): item.reason for item in context.skipped}
+    left_out = {
+        item.identifier: item.reason
+        for item in context.skipped
+        if item.identifier is not None
+    }
+    imported = {name.casefold() for name in context.config.authorities}
     source = catalogue_source(context)
     unmapped: list[dict[str, str]] = []
     warnings: list[dict[str, str]] = []
@@ -144,6 +155,34 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
                 "source": source,
             }
         )
+        if record.type == BOUND_CRS:
+            if identifier in left_out:
+                unassembled: str | None = (
+                    f"this build left {record.auth_name}:{record.code} out "
+                    f"({left_out[identifier]})"
+                )
+            elif record.auth_name.casefold() not in imported:
+                unassembled = f"this build does not import {record.auth_name}"
+            else:
+                unassembled = None
+            if unassembled is not None and context.writer.binds_another_pair(
+                SCHEME, identifier, _stated_pair(record)
+            ):
+                # The bound CRS under this id is the one an earlier build
+                # wrote, binding what it bound then, not what the record
+                # states now.
+                warnings.append(
+                    {
+                        "identifier": identifier,
+                        "warning": (
+                            f"{unassembled}, so the bound CRS an earlier build "
+                            "wrote is kept as it was, with the pair and the "
+                            "persistableReference recorded for it, which are "
+                            "not what the record states now"
+                        ),
+                    }
+                )
+                continue
         context.recorded_identifiers[identifier] = record
         warnings.extend(_drift(context, record, table))
 
@@ -160,12 +199,9 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
     pairs, incomplete = _bound_pairs(context, source)
     warnings.extend(incomplete)
     pairs_written, _ = context.writer.write_bound_crs_pairs(pairs)
-    # Once the objects are final: a record restated as an unbound CRS, or
-    # without the pair it binds, keeps its id, so the pair recorded for it
-    # would otherwise outlive the binding it stated.
-    context.writer.remove_stale_bound_crs_pairs(
-        SCHEME, [item["identifier"] for item in incomplete]
-    )
+    # Once the objects are final: a record restated as an unbound CRS keeps
+    # its id, so the pair recorded for it would otherwise outlive the binding.
+    context.writer.remove_stale_bound_crs_pairs(SCHEME)
     logger.info(
         "%s ids: %d recorded (%d written by this build, %d aliases), %d naming "
         "nothing in this database, %d bound CRS pairs (%d written)",
@@ -212,9 +248,8 @@ def _bound_pairs(
     for identifier, record in context.recorded_identifiers.items():
         if record.type != BOUND_CRS:
             continue
-        base = tr.authority_code(record.data.get("SourceCRS"))
-        operation = tr.authority_code(record.data.get("Transformation"))
-        if None in (*base, *operation):
+        pair = _stated_pair(record)
+        if None in pair:
             warnings.append(
                 {
                     "identifier": identifier,
@@ -226,18 +261,29 @@ def _bound_pairs(
                 }
             )
             continue
+        base_auth, base_code, operation_auth, operation_code = pair
         rows.append(
             {
                 "scheme": SCHEME,
                 "identifier": identifier,
-                "base_crs_auth_name": base[0],
-                "base_crs_code": base[1],
-                "transformation_auth_name": operation[0],
-                "transformation_code": operation[1],
+                "base_crs_auth_name": base_auth,
+                "base_crs_code": base_code,
+                "transformation_auth_name": operation_auth,
+                "transformation_code": operation_code,
                 "source": source,
             }
         )
     return rows, warnings
+
+
+def _stated_pair(
+    record: Record,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """The authority and code of the CRS and of the transformation a record binds."""
+    return (
+        *tr.authority_code(record.data.get("SourceCRS")),
+        *tr.authority_code(record.data.get("Transformation")),
+    )
 
 
 def _retired(

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import sqlite3
 from contextlib import closing
@@ -31,6 +32,7 @@ from geodetic_engine.persistablereference import (
     bound_persistable_reference_from_catalog,
 )
 from geodetic_engine.persistablereference import bound as bound_module
+from geodetic_engine.persistablereference import stored as stored_module
 from geodetic_engine.projdb.schema import (
     BOUND_CRS_TABLE,
     IDENTIFIER_TABLE,
@@ -102,6 +104,8 @@ def stock() -> Path:
     [
         ("EPSG:23031", "EPSG:1612"),
         ("epsg:23031", "EPSG:1612"),
+        # One code to PROJ, which would generate for it, so one code here.
+        ("EPSG:023031", "EPSG:01612"),
         (
             f"opendes:{CRS_ENTITY}:Projected:EPSG::23031:",
             f"opendes:{CT_ENTITY}:EPSG::1612:",
@@ -212,14 +216,13 @@ def test_a_conversion_is_not_a_transformation(stock: Path) -> None:
         bound_persistable_reference("EPSG:23031", "EPSG:16031", database=stock)
 
 
-def test_a_bound_crs_is_not_bound_again(official: Path) -> None:
+@pytest.mark.parametrize("crs", [BOUND_ID, "OSDU:023031023"], ids=["id", "code"])
+def test_a_bound_crs_is_not_bound_again(official: Path, crs: str) -> None:
     """PROJ unwraps a bound CRS's code, so the database's definition is asked."""
     with pytest.raises(BindingError, match="bound CRS already, binding EPSG:1612"):
         reading_proj_data(
             official.parent,
-            lambda: bound_persistable_reference(
-                BOUND_ID, "EPSG:1613", database=official
-            ),
+            lambda: bound_persistable_reference(crs, "EPSG:1613", database=official),
         )
 
 
@@ -354,6 +357,59 @@ def test_an_id_is_resolved_from_the_former_identifier_table_too(
     )
     assert reference.is_generated
     assert json.loads(reference.persistable_reference)["name"] == "ED50 / UTM zone 29N"
+
+
+def test_a_database_replaced_while_it_is_read_is_read_again(
+    official: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Else the pair is looked up where the bound records were never counted."""
+    current = tmp_path / "current" / "proj.db"
+    current.parent.mkdir()
+    shutil.copyfile(official, current)
+    outdated = _altered(official, tmp_path, f"DROP TABLE {BOUND_CRS_TABLE}")
+    counted = stored_module.unpaired_bound_records
+
+    def then_replaced(scheme: str, found: object) -> tuple[str, ...]:
+        answer = counted(scheme, found)  # type: ignore[arg-type]
+        if outdated.exists():
+            os.replace(outdated, current)
+        return answer
+
+    monkeypatch.setattr(stored_module, "unpaired_bound_records", then_replaced)
+    with pytest.raises(CatalogDatabaseError, match="3 bound CRS record"):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=current)
+
+
+def test_a_database_replaced_on_every_read_is_not_answered_for(
+    official: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    current = tmp_path / "proj.db"
+    shutil.copyfile(official, current)
+    counted = stored_module.unpaired_bound_records
+    reads: list[int] = []
+
+    def then_touched(scheme: str, found: object) -> tuple[str, ...]:
+        answer = counted(scheme, found)  # type: ignore[arg-type]
+        reads.append(len(reads))
+        os.utime(current, ns=(len(reads), len(reads)))
+        return answer
+
+    monkeypatch.setattr(stored_module, "unpaired_bound_records", then_touched)
+    with pytest.raises(CatalogDatabaseError, match="replaced each of the 3 times"):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=current)
+    assert len(reads) == 3
+
+
+def test_a_generated_reference_takes_an_authority_in_any_case(stock: Path) -> None:
+    """PROJ looks an operation up under the authority exactly as it is given."""
+    registered = bound_persistable_reference(
+        "IGNF:MOP90G", "IGNF:TSG1003_MOP90G_TO_RGPFG", database=stock
+    )
+    respelled = bound_persistable_reference(
+        "ignf:MOP90G", "Ignf:TSG1003_MOP90G_TO_RGPFG", database=stock
+    )
+    assert respelled.is_generated
+    assert respelled.persistable_reference == registered.persistable_reference
 
 
 def test_a_generated_chain_is_collapsed_and_verified_once(

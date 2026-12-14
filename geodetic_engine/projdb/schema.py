@@ -548,6 +548,8 @@ JOIN {PERSISTABLE_REFERENCE_TABLE} r
 # two": the BOUNDCRS WKT it stores keeps the base CRS's code, but a chain is
 # collapsed into one step that has no code. Codes are as the record states them,
 # not resolved, so a lookup by a pair never depends on how a definition reads.
+# They are spelled as proj.db stores a code, "001" as "1", which is what a
+# record id resolves to and so what a pair is looked up by.
 BOUND_CRS_TABLE: Final = "geodetic_engine_osdu_bound_crs"
 
 BOUND_CRS_COLUMNS: Final[tuple[str, ...]] = (

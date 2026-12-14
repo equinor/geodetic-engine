@@ -22,7 +22,7 @@ from typing import Any
 
 from filelock import FileLock
 
-from geodetic_engine._referencing.database import names_bound_crs
+from geodetic_engine._referencing.database import names_bound_crs, stored_code
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import (
     ForeignAuthorityCollision,
@@ -806,7 +806,9 @@ class ProjDbWriter:
         Like a persistableReference, a pair annotates the record an identifier
         names, so the record's identifier must already be recorded, and the
         authority guard does not apply. Recording the same pair again changes
-        nothing.
+        nothing, and it is the same pair however it is spelled: an authority
+        in another case, as a lookup matches it, or a code as proj.db stores
+        one, which is how it is written, ``"001"`` as ``"1"``.
 
         A reference found by a pair must have been recorded for that pair, so
         the reference of an id follows its pair:
@@ -850,7 +852,8 @@ class ProjDbWriter:
         written = unchanged = 0
         for row in rows:
             scheme, identifier = str(row["scheme"]), str(row["identifier"])
-            stated = tuple(str(row[column]) for column in compared)
+            stated = _pair([row[column] for column in compared])
+            written_as = {**row, **dict(zip(compared, stated, strict=True))}
             binding = f"{stated[0]}:{stated[1]} to {stated[2]}:{stated[3]}"
             existing = self.connection.execute(
                 f"SELECT {', '.join(compared)} FROM {BOUND_CRS_TABLE} "
@@ -858,7 +861,7 @@ class ProjDbWriter:
                 (scheme, identifier),
             ).fetchone()
             if existing is not None:
-                if tuple(str(value) for value in existing) == stated:
+                if _same_pair(_pair(existing), stated):
                     unchanged += 1
                     continue
                 previous = f"{existing[0]}:{existing[1]} to {existing[2]}:{existing[3]}"
@@ -889,7 +892,7 @@ class ProjDbWriter:
                 self.connection.execute(
                     f"INSERT INTO {BOUND_CRS_TABLE} ({columns}) "
                     f"VALUES ({placeholders})",
-                    tuple(row.get(column) for column in BOUND_CRS_COLUMNS),
+                    tuple(written_as.get(column) for column in BOUND_CRS_COLUMNS),
                 )
             except sqlite3.IntegrityError as exc:
                 raise MissingReferencedObjectError(
@@ -901,19 +904,38 @@ class ProjDbWriter:
             self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
 
-    def remove_stale_bound_crs_pairs(
-        self, scheme: str, unstated: Sequence[str] = ()
-    ) -> int:
-        """Remove the pairs of records that no longer bind what is recorded.
+    def binds_another_pair(
+        self, scheme: str, identifier: str, pair: Sequence[str | None]
+    ) -> bool:
+        """Whether an id has a pair recorded that is not the one given.
 
-        Two kinds of record keep their id, so nothing else removes their pair:
+        Args:
+            scheme: The identifying scheme, for example ``"OSDU"``.
+            identifier: The id of a bound CRS record.
+            pair: The authority and code of a CRS, then those of a
+                transformation. With any of them missing it is no pair, and so
+                not the one recorded.
 
-        * One restated as an unbound CRS: its object is rebuilt without the
-          BOUNDCRS. Left alone, a lookup by the pair would find a CRS that
-          binds nothing.
-        * One that no longer states both the CRS and the transformation it
-          binds. Left alone, the pair would go on finding whatever reference
-          the record now publishes.
+        Returns:
+            False when no pair is recorded for the id.
+        """
+        if not self._table_exists(BOUND_CRS_TABLE):
+            return False
+        recorded = self.connection.execute(
+            f"SELECT {', '.join(BOUND_CRS_COLUMNS[2:6])} FROM {BOUND_CRS_TABLE} "
+            "WHERE scheme = ? AND identifier = ?",
+            (scheme, identifier),
+        ).fetchone()
+        if recorded is None:
+            return False
+        return None in pair or not _same_pair(_pair(recorded), _pair(pair))
+
+    def remove_stale_bound_crs_pairs(self, scheme: str) -> int:
+        """Remove the pairs of records that no longer name a bound CRS.
+
+        A record restated as an unbound CRS keeps its id, and its object is
+        rebuilt without the BOUNDCRS, so nothing else removes its pair. Left
+        alone, a lookup by the pair would find a CRS that binds nothing.
 
         The persistableReference recorded for such an id stated the earlier
         binding, so it is removed with the pair, and reported as removed or,
@@ -921,8 +943,6 @@ class ProjDbWriter:
 
         Args:
             scheme: The identifying scheme, for example ``"OSDU"``.
-            unstated: The ids of bound CRS records this build read that state
-                no complete pair.
 
         Returns:
             How many pairs were removed.
@@ -934,7 +954,7 @@ class ProjDbWriter:
         """
         if not self._table_exists(BOUND_CRS_TABLE):
             return 0
-        unbound = [
+        stale = [
             str(identifier)
             for (identifier,) in self.connection.execute(
                 f"SELECT b.identifier FROM {BOUND_CRS_TABLE} b "
@@ -945,23 +965,14 @@ class ProjDbWriter:
                 (scheme,),
             )
         ]
-        incomplete = [
-            identifier
-            for identifier in unstated
-            if self.connection.execute(
-                f"SELECT 1 FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
-                (scheme, identifier),
-            ).fetchone()
-        ]
-        stale = list(dict.fromkeys([*unbound, *incomplete]))
         if not stale:
             return 0
         if not self._config.overwrite_rows:
             raise ForeignAuthorityCollision(
                 f"{len(stale)} {scheme} record(s) recorded as binding a CRS to a "
-                "transformation no longer name a bound CRS, or no longer state "
-                f"both: {', '.join(stale[:5])}. The build is aborted rather than "
-                f"changing what a lookup by their pair finds.{_OVERWRITE_HINT}"
+                f"transformation no longer name a bound CRS: {', '.join(stale[:5])}. "
+                "The build is aborted rather than changing what a lookup by "
+                f"their pair finds.{_OVERWRITE_HINT}"
             )
         for identifier in stale:
             self.connection.execute(
@@ -1227,6 +1238,28 @@ def _assert_known_table(table: str) -> None:
             f"{table!r} is not a table this builder writes; add it to "
             "TABLE_COLUMNS with its exact column list first"
         )
+
+
+def _pair(values: Sequence[Any]) -> tuple[str, str, str, str]:
+    """A pair's two authorities and codes, the codes as proj.db stores a code.
+
+    The identifier table gives ``"001"`` back as ``"1"``, so a pair found by
+    what an id resolves to has to be recorded under the same spelling.
+    """
+    base, base_code, operation, operation_code = map(str, values)
+    return base, stored_code(base_code), operation, stored_code(operation_code)
+
+
+def _same_pair(
+    recorded: tuple[str, str, str, str], stated: tuple[str, str, str, str]
+) -> bool:
+    """Whether two pairs are one, their authorities compared without case."""
+    return (
+        recorded[0].casefold(),
+        recorded[1],
+        recorded[2].casefold(),
+        recorded[3],
+    ) == (stated[0].casefold(), stated[1], stated[2].casefold(), stated[3])
 
 
 def _same(stored: Any, stated: Any) -> bool:

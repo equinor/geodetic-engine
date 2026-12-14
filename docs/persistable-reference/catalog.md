@@ -217,7 +217,9 @@ An OSDU record that pins its datum shift names a CRS together with a
 transformation. {func}`~geodetic_engine.persistablereference.bound_persistable_reference`
 gives the early bound (`EBC`) persistable reference of the pair. Both are
 named the way a lookup names them: `AUTH:CODE`, or the id of the record
-publishing it, with or without its partition or a version separator.
+publishing it, with or without its partition or a version separator. An
+authority is taken in any case and a code as proj.db stores one, so
+`epsg:023031` names `EPSG:23031`.
 
 ```python
 from geodetic_engine.persistablereference import (
@@ -285,10 +287,18 @@ functions raise
 {class}`~geodetic_engine.persistablereference.CatalogDatabaseError` rather than
 generate as if nothing were published:
 
-- The database cannot be read. A `database=` that is not a file raises
-  `FileNotFoundError`.
+- The database cannot be read, or is replaced every time it is read. One
+  replaced while it is read is read again from the start, so the pair is never
+  looked up in a database other than the one checked. A `database=` that is
+  not a file raises `FileNotFoundError`.
 - It lacks the pair of any bound record: one built before pairs were recorded,
   perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
+- It holds a bound CRS of the catalogue under no OSDU id, because its record
+  states none or shares one with another record. A pair is recorded against
+  the record's id, so this one's is recorded nowhere. Give the record an id of
+  its own and import the catalogue again. Only records a catalogue build read
+  count: a bound CRS of another source, such as an organisation's register,
+  has no OSDU id either and publishes nothing.
 - An active bound record binds the pair, but no early bound reference is
   recorded for it: the record states none or an unusable one, the database was
   built with references off, or the reference it publishes is not early bound.

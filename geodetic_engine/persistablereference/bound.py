@@ -39,6 +39,7 @@ from geodetic_engine._referencing.database import (
     DatabaseIdentity,
     bound_definition,
     database_identity,
+    registered_authority,
 )
 from geodetic_engine._referencing.errors import UnembeddableOperationError
 from geodetic_engine._referencing.helmert import collapse_concatenated
@@ -57,9 +58,7 @@ from geodetic_engine.persistablereference.reference import (
 )
 from geodetic_engine.persistablereference.stored import (
     CatalogPersistableReference,
-    Entity,
-    _object_code,
-    bound_persistable_reference_from_catalog,
+    _bound_lookup,
     pretty_persistable_reference,
 )
 
@@ -154,8 +153,9 @@ def bound_persistable_reference(
     Args:
         crs: The CRS to bind, as ``"AUTH:CODE"`` or the OSDU id of the record
             publishing it, with or without its data partition or a version
-            separator. A bound CRS is refused: it already carries a
-            transformation.
+            separator. The authority is taken in any case and the code as
+            proj.db stores one, so ``"epsg:023031"`` is ``"EPSG:23031"``. A
+            bound CRS is refused: it already carries a transformation.
         transformation: The transformation, named the same ways.
         database: The proj.db to look the bound record and OSDU ids up in; the
             first on PROJ's data path by default. Definitions are always read
@@ -191,19 +191,19 @@ def bound_persistable_reference(
         >>> reference.is_generated, reference.parse().to_crs().is_bound  # doctest: +SKIP
         (True, True)
     """  # noqa: E501
-    found = bound_persistable_reference_from_catalog(
-        crs, transformation, database=database
-    )
-    if found is not None:
+    # One lookup answers for both: the codes generated from are the ones the
+    # pair was looked up by, read from the same database.
+    found = _bound_lookup(crs, transformation, database)
+    if found.reference is not None:
         return BoundPersistableReference(
-            persistable_reference=found.payload, record=found
+            persistable_reference=found.reference.payload, record=found.reference
         )
     return BoundPersistableReference(
         persistable_reference=_generated(
             crs,
             transformation,
-            _resolved(crs, "crs", database),
-            _resolved(transformation, "operation", database),
+            _named(crs, found.base, database),
+            _named(transformation, found.operation, database),
             database_identity(),
         ),
         record=None,
@@ -225,8 +225,8 @@ def _generated(
     hundreds of transformations each time. A refusal is raised again on every
     call, since an exception is not kept.
     """
-    base = _crs(crs, base_code)
-    operation = _operation(transformation, operation_code)
+    base = _crs(crs, base_code, identity)
+    operation = _operation(transformation, operation_code, identity)
     if (mismatch := binding_mismatch(base, operation)) is not None:
         raise BindingError(f"cannot bind {transformation} to {crs}: {mismatch}")
     single = _single_step(operation, crs)
@@ -253,9 +253,9 @@ def _generated(
     return generated
 
 
-def _crs(value: str, code: tuple[str, str]) -> CRS:
+def _crs(value: str, code: tuple[str, str], identity: DatabaseIdentity) -> CRS:
     """The CRS a caller named, refused when it cannot be bound."""
-    auth_name, number = code
+    auth_name, number = registered_authority(code[0], identity), code[1]
     if (stored := bound_definition(auth_name, number)) is not None:
         operation = CRS.from_wkt(stored).coordinate_operation
         raise BindingError(
@@ -279,10 +279,19 @@ def _crs(value: str, code: tuple[str, str]) -> CRS:
     return crs
 
 
-def _operation(value: str, code: tuple[str, str]) -> CoordinateOperation:
-    """The transformation a caller named, refused when it is not one."""
+def _operation(
+    value: str, code: tuple[str, str], identity: DatabaseIdentity
+) -> CoordinateOperation:
+    """The transformation a caller named, refused when it is not one.
+
+    PROJ looks an operation up under the authority exactly as given, where a
+    catalogue lookup matches it without case, so it is given the spelling the
+    database registers: ``"ignf"`` finds what ``"IGNF"`` does.
+    """
     try:
-        operation = CoordinateOperation.from_authority(*code)
+        operation = CoordinateOperation.from_authority(
+            registered_authority(code[0], identity), code[1]
+        )
     except CRSError as error:
         raise ValueError(
             f"{value} names no coordinate operation PROJ knows: {error}"
@@ -296,15 +305,16 @@ def _operation(value: str, code: tuple[str, str]) -> CoordinateOperation:
     return operation
 
 
-def _resolved(value: str, entity: Entity, database: Path | None) -> tuple[str, str]:
-    """The authority and code an identifier names, or a ValueError saying why not."""
-    found = _object_code(value, entity, database)
-    if found is None:
+def _named(
+    value: str, code: tuple[str, str] | None, database: Path | None
+) -> tuple[str, str]:
+    """The authority and code an identifier named, or a ValueError for none."""
+    if code is None:
         where = "the active proj.db" if database is None else str(database)
         raise ValueError(
             f"{value!r} is neither AUTH:CODE nor an OSDU id {where} records"
         )
-    return found
+    return code
 
 
 def _single_step(operation: CoordinateOperation, crs: str) -> CoordinateOperation:

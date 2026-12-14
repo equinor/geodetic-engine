@@ -9,7 +9,8 @@ All notable changes to this project are documented here. The format follows
 
 - `bound_persistable_reference(crs, transformation)` gives the early bound
   persistable reference of a CRS bound to a transformation, both named by
-  `AUTH:CODE` or OSDU record id. It returns the catalogue's bound record
+  `AUTH:CODE` or OSDU record id, the authority in any case and the code as
+  proj.db stores one. It returns the catalogue's bound record
   verbatim when the OSDU catalogue publishes one for the pair. Otherwise it
   generates an `EBC`, but only for a pair that can be bound: the
   transformation must start from the CRS's geodetic CRS, one stated from the
@@ -24,8 +25,9 @@ All notable changes to this project are documented here. The format follows
   each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
   catalogue again to look bound records up by their pair. A reference is
   generated only once the database can tell the catalogue publishes no bound
-  record for the pair. One that lacks the pair of any bound record, cannot be
-  read, or has no early bound reference for the record binding the pair raises
+  record for the pair. One that lacks the pair of any bound record, holds a
+  bound CRS of the catalogue under no OSDU id, cannot be read, or has no early
+  bound reference for the record binding the pair raises
   `CatalogDatabaseError` instead (#78).
 
 ### Changed

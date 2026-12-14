@@ -1093,31 +1093,6 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9100", database=output_db
             )
 
-    def test_a_bound_record_restated_without_its_pair_loses_pair_and_reference(
-        self, run: Build, output_db: Path
-    ) -> None:
-        """Else the earlier pair would find whatever the record now publishes."""
-        run(*referenced_catalogue())
-        geographic_entry, helmert_entry, *_ = referenced_catalogue()
-        restated = BOUND_REFERENCE | {"name": "Example 2020 * restated"}
-        entries = (
-            geographic_entry,
-            helmert_entry,
-            referenced(
-                with_id(bound(Transformation={"Name": "unnamed"}), BOUND_ID), restated
-            ),
-        )
-        with pytest.raises(ProjDbBuildError, match="no longer state"):
-            run(*entries, append=True)
-        report = run(*entries, append=True, overwrite_rows=True)
-        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
-        assert report.overrides["bound_crs_pairs_removed"] == [BOUND_ID]
-        assert references(output_db)[BOUND_ID][-1] == payload(restated)
-        with pytest.raises(CatalogDatabaseError, match="1 bound CRS record"):
-            bound_persistable_reference_from_catalog(
-                "OSDU:4100", "OSDU:9100", database=output_db
-            )
-
     def test_a_reference_from_before_pairs_is_kept_only_for_the_binding_it_states(
         self, run: Build, output_db: Path
     ) -> None:
@@ -1167,6 +1142,111 @@ class TestOsduIds:
         assert changed.overrides["persistable_references_removed"] == [BOUND_ID]
         with pytest.raises(CatalogDatabaseError, match="no persistable reference"):
             bound_persistable_reference_from_catalog(*pair, database=output_db)
+
+    def test_a_pair_is_found_however_its_codes_are_spelled(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """A record id resolves to the code proj.db stores, ``04100`` as 4100."""
+        zero_padded = bound(SourceCRS=authority_code(AUTHORITY, "04100"))
+        run(
+            with_id(geographic(Code="04100"), GEOGRAPHIC_ID),
+            helmert(),
+            referenced(with_id(zero_padded, BOUND_ID), BOUND_REFERENCE),
+        )
+        for pair in (
+            (GEOGRAPHIC_ID, "OSDU:9100"),
+            ("OSDU:04100", "OSDU:9100"),
+            ("osdu:4100", "OSDU:09100"),
+        ):
+            found = bound_persistable_reference_from_catalog(*pair, database=output_db)
+            assert found is not None, pair
+            assert found.identifier == BOUND_ID
+
+    def test_a_bound_record_without_an_id_is_not_generated_for(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Its bound CRS is in the database and its pair nowhere, so none can be told."""
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        report = run(
+            geographic_entry, helmert_entry, referenced(bound(), BOUND_REFERENCE)
+        )
+        assert report.identifiers["bound_crs_pairs"] == 0
+        with pytest.raises(
+            CatalogDatabaseError, match="OSDU:4100001: the record states no id"
+        ):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "EPSG:1612", database=output_db
+            )
+
+    def test_a_bound_crs_of_another_source_is_no_catalogue_record(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """A register's bound CRSs have no OSDU id either, and publish nothing."""
+        run(*referenced_catalogue())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            columns = ", ".join(
+                row[1]
+                for row in connection.execute("PRAGMA table_info(geodetic_crs)")
+                if row[1] != "code"
+            )
+            connection.execute(
+                f"INSERT INTO geodetic_crs ({columns}, code) SELECT {columns}, "
+                "4100002 FROM geodetic_crs WHERE auth_name = 'OSDU' AND code = 4100001"
+            )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert found.identifier == BOUND_ID
+        assert (
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "EPSG:1612", database=output_db
+            )
+            is None
+        )
+
+    @pytest.mark.parametrize(
+        ("restatement", "authorities"),
+        [
+            ({"Transformation": authority_code(AUTHORITY, 9999)}, [AUTHORITY]),
+            ({"Transformation": {"Name": "unnamed"}}, [AUTHORITY]),
+            ({"SourceCRS": authority_code("EPSG", 4230)}, ["ANOTHER"]),
+        ],
+        ids=["cannot-be-assembled", "states-no-pair", "authority-not-imported"],
+    )
+    @pytest.mark.parametrize("overwrite_rows", [False, True])
+    def test_a_bound_crs_this_build_did_not_assemble_keeps_its_pair_and_reference(
+        self,
+        run: Build,
+        output_db: Path,
+        restatement: dict[str, Any],
+        authorities: list[str],
+        overwrite_rows: bool,
+    ) -> None:
+        """It still binds what an earlier build wrote, not what the record states now."""
+        run(*referenced_catalogue())
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            referenced(
+                with_id(bound(**restatement), BOUND_ID),
+                BOUND_REFERENCE | {"name": "Example 2020 * restated"},
+            ),
+            append=True,
+            overwrite_rows=overwrite_rows,
+            authorities=frozenset(authorities),
+        )
+        assert BOUND_ID in {
+            item["identifier"] for item in report.identifiers["warnings"]
+        }
+        assert report.overrides["bound_crs_pairs"] == []
+        assert report.overrides["persistable_references_removed"] == []
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert found.payload == payload(BOUND_REFERENCE)
 
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
         self, run: Build, output_db: Path

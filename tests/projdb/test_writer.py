@@ -995,6 +995,33 @@ def test_a_bound_crs_pair_is_not_silently_replaced(config: ProjDbBuildConfig) ->
     assert _pairs(config.output_db) == [(_identifier()["identifier"], "23031", "1613")]
 
 
+def test_a_pair_spelled_another_way_is_the_same_pair(
+    config: ProjDbBuildConfig,
+) -> None:
+    """An authority in another case, a code with a leading zero: as a lookup takes them."""
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_bound_crs_pairs([_pair(base_crs_code="023031")])
+        writer.write_persistable_references([_reference()])
+        writer.commit()
+    # Written as proj.db stores a code, which is what the id of a CRS resolves to.
+    assert _pairs(config.output_db) == [(_identifier()["identifier"], "23031", "1612")]
+    respelled = _pair(
+        "01612", base_crs_auth_name="epsg", transformation_auth_name="Epsg"
+    )
+    appending = make_config(config.base_proj_db, config.output_db, append=True)
+    with ProjDbWriter(appending) as writer:
+        assert writer.write_bound_crs_pairs([respelled]) == (0, 1)
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
+    )
+    with ProjDbWriter(overwriting) as writer:
+        assert writer.write_bound_crs_pairs([respelled]) == (0, 1)
+        assert writer.overrides()["persistable_references_removed"] == []
+        writer.commit()
+    assert len(_references(config.output_db)) == 1
+
+
 def test_moving_an_id_takes_its_bound_crs_pair_away_with_it(
     config: ProjDbBuildConfig,
 ) -> None:

@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+from pyproj.database import get_authorities
+
 from geodetic_engine._search_path import DatabaseIdentity as DatabaseIdentity
 from geodetic_engine._search_path import database_identity as database_identity
 from geodetic_engine._sqlite import read_only
@@ -45,6 +47,8 @@ _CRS_TABLES = (
 )
 
 _BOUND_KEYWORD = "BOUNDCRS"
+# The tables a bound CRS is stored in: that of the CRS it wraps.
+_BOUND_TABLES = ("geodetic_crs", "projected_crs")
 
 # Extensions a grid file is published under, by any of the authorities whose
 # grids PROJ references. A name ending in anything else is a name, not a file.
@@ -105,6 +109,52 @@ OPERATION_OBJECT_TABLES = frozenset(
         "concatenated_operation",
     }
 )
+
+
+@lru_cache(maxsize=32)
+def registered_authority(authority: str, identity: DatabaseIdentity) -> str:
+    """Spell an authority the way the PROJ database does.
+
+    PROJ matches authority names case-sensitively, so a request written as
+    ``"EXAMPLE:3000034"`` or ``"example:3000034"`` has to be resolved against
+    the spelling ``proj.db`` actually stores (such as ``"Example"``) before it can be
+    looked up or turned into a URN. Uppercasing instead would leave every
+    authority whose registered name is not uppercase unreachable.
+
+    Args:
+        authority: Authority as the caller wrote it.
+        identity: The databases PROJ reads, which the spelling is kept for.
+
+    Returns:
+        The registered spelling, or the authority unchanged when PROJ knows
+        no authority by that name.
+    """
+    folded = authority.casefold()
+    for registered in get_authorities():
+        if registered.casefold() == folded:
+            return registered
+    return authority
+
+
+@lru_cache(maxsize=4096)
+def stored_code(code: str) -> str:
+    """Spell a code the way proj.db stores it.
+
+    PROJ declares every code column ``INTEGER_OR_TEXT``, which SQLite gives
+    integer affinity: ``"001"`` is stored, and compared, as the integer 1, and
+    that is what a record id resolves to. A code kept as text has to be spelled
+    the same way to be found by it. SQLite is asked, rather than its rule
+    restated here.
+
+    Example:
+        >>> stored_code("001"), stored_code("23031"), stored_code("LAMB93")
+        ('1', '23031', 'LAMB93')
+    """
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.execute("CREATE TABLE stored(code INTEGER_OR_TEXT)")
+        connection.execute("INSERT INTO stored VALUES (?)", (code,))
+        (stored,) = connection.execute("SELECT code FROM stored").fetchone()
+    return str(stored)
 
 
 @lru_cache(maxsize=32)
@@ -709,9 +759,31 @@ class BoundRecord:
     reference: StoredReferenceRow | None
 
 
-def unpaired_bound_records(
-    scheme: str, *, database: Path | None = None
-) -> tuple[str, ...]:
+def required_database_file(database: Path | None = None) -> DatabaseFile:
+    """Identify a database file that has to be there.
+
+    The readers below take the file identified rather than a path, so that a
+    caller can read several facts from one database and then check that it is
+    still the one it identified. A database replaced between two reads would
+    otherwise have one fact of each.
+
+    Args:
+        database: The proj.db to read; PROJ's first by default.
+
+    Raises:
+        FileNotFoundError: If there is no such database.
+    """
+    found = database_file(database)
+    if found is None:
+        raise FileNotFoundError(
+            "no proj.db is on PROJ's data path"
+            if database is None
+            else f"{database} is not a proj.db file"
+        )
+    return found
+
+
+def unpaired_bound_records(scheme: str, found: DatabaseFile) -> tuple[str, ...]:
     """The recorded bound CRS ids that have no pair recorded for them.
 
     A lookup by pair can only say a pair is unpublished when every bound
@@ -724,21 +796,49 @@ def unpaired_bound_records(
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
-        database: The proj.db to read; PROJ's first by default.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
 
     Returns:
         The ids naming a ``BOUNDCRS`` with no pair, sorted; empty when the
         database records no ids.
 
     Raises:
-        FileNotFoundError: If there is no such database.
         sqlite3.Error: If the database cannot be read.
     """
-    return _unpaired_bound_records(_required_file(database), scheme)
+    return _unpaired_bound_records(found, scheme)
+
+
+def unidentified_bound_records(
+    scheme: str, found: DatabaseFile
+) -> tuple[tuple[str, str], ...]:
+    """The bound CRSs a catalogue build wrote without recording an id for them.
+
+    A pair is recorded against the id of the record stating it, so a bound
+    record whose id could not be recorded, because it states none or shares
+    one with another record, has its bound CRS in the database and its pair
+    nowhere. No id names it, so :func:`unpaired_bound_records` does not see it.
+
+    Told from the build history: the report of a build that records ids lists
+    every record it recorded none for. Only those are looked for, so a bound
+    CRS of another source, such as an organisation's register, is not taken
+    for one, however many of them the database holds without an id.
+
+    Args:
+        scheme: The identifying scheme, for example ``"OSDU"``.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+
+    Returns:
+        Each such bound CRS as ``"AUTH:CODE"`` with why the build recorded no
+        id for it, sorted; empty when the database has no build history.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return _unidentified_bound_records(found, scheme)
 
 
 def recorded_object(
-    scheme: str, identifiers: tuple[str, ...], *, database: Path | None = None
+    scheme: str, identifiers: tuple[str, ...], found: DatabaseFile
 ) -> IdentifiedObject | None:
     """The object the first of several identifiers names in a database.
 
@@ -749,16 +849,14 @@ def recorded_object(
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
         identifiers: The identifiers to try, in order.
-        database: The proj.db to read; PROJ's first by default.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
 
     Returns:
         The object, or None when the database records none of them.
 
     Raises:
-        FileNotFoundError: If there is no such database.
         sqlite3.Error: If the database cannot be read.
     """
-    found = _required_file(database)
     for identifier in identifiers:
         if (named := _recorded_object(found, scheme, identifier)) is not None:
             return named
@@ -767,12 +865,12 @@ def recorded_object(
 
 def bound_records(
     scheme: str,
+    found: DatabaseFile,
     *,
     base_auth_name: str,
     base_code: str,
     transformation_auth_name: str,
     transformation_code: str,
-    database: Path | None = None,
 ) -> tuple[BoundRecord, ...]:
     """The bound CRS records binding one pair, with their references.
 
@@ -783,21 +881,21 @@ def bound_records(
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
         base_auth_name: The authority of the CRS being bound.
-        base_code: Its code.
+        base_code: Its code, spelled as :func:`stored_code` spells it, which
+            is how a pair is recorded.
         transformation_auth_name: The authority of the transformation.
-        transformation_code: Its code.
-        database: The proj.db to read; PROJ's first by default.
+        transformation_code: Its code, spelled the same way.
 
     Returns:
         The records, ordered by id; empty when no recorded pair matches.
 
     Raises:
-        FileNotFoundError: If there is no such database.
         sqlite3.Error: If the database cannot be read.
     """
     return _bound_records(
-        _required_file(database),
+        found,
         scheme,
         base_auth_name,
         str(base_code),
@@ -806,16 +904,19 @@ def bound_records(
     )
 
 
-def _required_file(database: Path | None) -> DatabaseFile:
-    """Identify a database file that has to be there."""
-    found = database_file(database)
-    if found is None:
-        raise FileNotFoundError(
-            "no proj.db is on PROJ's data path"
-            if database is None
-            else f"{database} is not a proj.db file"
-        )
-    return found
+def forget_bound_lookups() -> None:
+    """Drop what the readers above keep for the files they were given.
+
+    For a caller that finds the database was replaced while it read: what it
+    read under the earlier file's identity may be of either file.
+    """
+    for kept in (
+        _unpaired_bound_records,
+        _unidentified_bound_records,
+        _recorded_object,
+        _bound_records,
+    ):
+        kept.cache_clear()
 
 
 _STORED_COLUMNS = (
@@ -850,7 +951,7 @@ def names_bound_crs(alias: str) -> str:
         f"({alias}.table_name = '{table}' AND EXISTS (SELECT 1 FROM {table} o "
         f"WHERE o.auth_name = {alias}.auth_name AND o.code = {alias}.code "
         f"AND ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'))"
-        for table in ("geodetic_crs", "projected_crs")
+        for table in _BOUND_TABLES
     )
 
 
@@ -888,6 +989,91 @@ def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> tuple[str, ...]
             (scheme,),
         ).fetchall()
     return tuple(str(identifier) for (identifier,) in rows)
+
+
+@lru_cache(maxsize=8)
+def _unidentified_bound_records(
+    found: DatabaseFile, scheme: str
+) -> tuple[tuple[str, str], ...]:
+    """The bound CRSs of one database file that a build recorded no id for.
+
+    A failed read is raised, not cached and not answered with none.
+    """
+    with closing(_read_only(found)) as connection:
+        unmapped = _unmapped_records(connection, scheme)
+        table = _identifier_table(connection)
+        unidentified = [
+            (f"{auth_name}:{code}", reason)
+            for (auth_name, code, name), reason in unmapped.items()
+            if _is_unidentified_bound_crs(
+                connection, table, scheme, auth_name, code, name
+            )
+        ]
+    return tuple(sorted(unidentified))
+
+
+def _unmapped_records(
+    connection: sqlite3.Connection, scheme: str
+) -> dict[tuple[str, str, str], str]:
+    """Why each build of a scheme recorded no id for a record, by object and name.
+
+    Later reports win, being the later word on a record.
+    """
+    unmapped: dict[tuple[str, str, str], str] = {}
+    if not _has_table(connection, _BUILD_HISTORY_TABLE):
+        return unmapped
+    reports = connection.execute(
+        f"SELECT report FROM {_BUILD_HISTORY_TABLE} ORDER BY sequence"
+    ).fetchall()
+    for (report,) in reports:
+        try:
+            stated = json.loads(report).get("identifiers") or {}
+            entries = stated.get("unmapped") if stated.get("scheme") == scheme else None
+        except (ValueError, AttributeError):
+            continue
+        for entry in entries if isinstance(entries, list) else ():
+            if not isinstance(entry, dict):
+                continue
+            auth_name, code, name = (
+                str(entry.get(part) or "") for part in ("auth_name", "code", "name")
+            )
+            if auth_name and code and name:
+                unmapped[(auth_name, code, name)] = str(
+                    entry.get("reason") or "its id is not recorded"
+                )
+    return unmapped
+
+
+def _is_unidentified_bound_crs(
+    connection: sqlite3.Connection,
+    identifiers: str | None,
+    scheme: str,
+    auth_name: str,
+    code: str,
+    name: str,
+) -> bool:
+    """Whether a bound CRS is there under a name with no id of a scheme naming it.
+
+    The name is matched too, so that the bound CRS is the one the record was
+    written as, not another object that happens to have its code.
+    """
+    for table in _BOUND_TABLES:
+        unnamed = (
+            ""
+            if identifiers is None
+            else f" AND NOT EXISTS (SELECT 1 FROM {identifiers} i WHERE i.scheme = ? "
+            f"AND i.table_name = '{table}' AND i.auth_name = o.auth_name "
+            "AND i.code = o.code)"
+        )
+        row = connection.execute(
+            f"SELECT 1 FROM {table} o WHERE o.auth_name = ? AND o.code = ? "
+            f"AND o.name = ? AND ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'"
+            f"{unnamed}",
+            (auth_name, code, name, *(() if identifiers is None else (scheme,))),
+        ).fetchone()
+        if row is not None:
+            return True
+    return False
 
 
 @lru_cache(maxsize=1024)
