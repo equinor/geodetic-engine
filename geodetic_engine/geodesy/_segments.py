@@ -43,6 +43,7 @@ type Segments = Literal["straight", "geodesic"]
 
 SEGMENTS: Final = ("straight", "geodesic")
 VERTEX_CHUNK: Final = 1 << 14
+_DEFAULT_EXTRA_VERTICES: Final = 1_000_000
 
 
 def vertex_batches(
@@ -102,22 +103,25 @@ class Refinement:
     follow_seam: Callable[[FloatArray, IndexArray, FloatArray], None] | None = None
 
     def __post_init__(self) -> None:
-        if self.max_error is not None:
-            if (
-                isinstance(self.max_error, bool)
-                or not isinstance(self.max_error, int | float)
-                or not math.isfinite(self.max_error)
-                or self.max_error <= 0
-            ):
-                raise ValueError("max_error must be a finite positive number")
-            if self.max_vertices is None:
-                self.max_vertices = 1_000_000
+        if self.max_error is not None and (
+            isinstance(self.max_error, bool)
+            or not isinstance(self.max_error, int | float)
+            or not math.isfinite(self.max_error)
+            or self.max_error <= 0
+        ):
+            raise ValueError("max_error must be a finite positive number")
         if self.max_vertices is not None and (
             type(self.max_vertices) is not int or self.max_vertices < 1
         ):
             raise ValueError("max_vertices must be a positive integer")
         if type(self.max_refinements) is not int or self.max_refinements < 0:
             raise ValueError("max_refinements must be a non-negative integer")
+
+    def reserve_input(self, count: int) -> None:
+        """Set the default growth allowance once; explicit limits remain absolute."""
+        if self.max_error is not None and self.max_vertices is None:
+            self.max_vertices = count + _DEFAULT_EXTRA_VERTICES
+        self.reserve(count)
 
     def check(self, count: int) -> None:
         if self.max_vertices is not None and count > self.max_vertices:

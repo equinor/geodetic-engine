@@ -24,6 +24,10 @@ All notable changes to this project are documented here. The format follows
 
 - Faster Esri JSON processing and lower peak memory use for large geometry
   transformations and polygons with many holes (#73).
+- An Esri JSON hole must now be fully covered by its shell. A first vertex
+  inside the shell no longer suffices. Strict mode raises `GeometryError`
+  for an unenclosed hole; lenient mode treats it as a separate exterior
+  ring. Overlapping parts can still make the result invalid (#73).
 - The default well trajectory method, `AzimuthalEquidistant`, computes a
   trajectory about ten times as fast, and `interpolate()` and `resample()`
   take under a millisecond where each took as long as computing it. A well
@@ -54,9 +58,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- Scalar and batch transformations split lines and polygons at projection
-  seams instead of drawing them across the map. Antimeridian cuts preserve
-  polygon holes and polar caps (#73).
+- When projecting from a geographic CRS, scalar and batch transformations
+  split unwrapped lines and polygons at discontinuous projection seams,
+  including when both CRSs use the Paris prime meridian. Antimeridian cuts
+  preserve polygon holes and polar caps (#73).
 - Esri JSON now treats legacy WKID 102113 as Web Mercator and preserves
   the original identifier on export (#73).
 - The pyproj wheel build and the devcontainer image no longer fail when

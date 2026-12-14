@@ -514,7 +514,7 @@ def _esri_polygon(
     for index, ring in enumerate(raw_rings):
         pts = _array(ring)
         if len(pts) < 3:
-            if not strict:
+            if not pts or not strict:
                 continue
             raise GeometryError(
                 f"ring {index} is not a ring: a ring needs at least 3 positions, "
@@ -1978,13 +1978,17 @@ def _seam_adjustment(relative: FloatArray, width: float) -> FloatArray:
     return np.clip(relative, -width, width) - relative
 
 
-def _projection_center(transformation: Transformation, half: float) -> float:
-    """Projection central meridian in source longitude units and direction."""
+def _projection_window(
+    transformation: Transformation,
+    info: tuple[int, float, float],
+    epoch: float | None,
+) -> tuple[float, float, _DatumSeam | None]:
+    """Projection center, safe half-width and datum shift in source coordinates."""
+    _, half, _ = info
     source = transformation.source_crs
     target = _horizontal_raw(transformation.target_crs)
-    center = _prime_meridian_degrees(target) - _prime_meridian_degrees(
-        _horizontal_raw(source)
-    )
+    meridian = _prime_meridian_degrees(_horizontal_raw(source))
+    center = _prime_meridian_degrees(target) - meridian
     conversion = target.coordinate_operation
     if conversion is not None:
         for param in conversion.params:
@@ -1993,12 +1997,16 @@ def _projection_center(transformation: Transformation, half: float) -> float:
                     float(param.value) * param.unit_conversion_factor
                 )
                 break
-    if not center:
-        return 0.0
-    axes = _geographic_horizontal_axes(source)
-    if axes and axes[1].direction.lower() == "west":
-        center = -center
-    return ((center + 180) % 360 - 180) * half / 180
+    if center:
+        axes = _geographic_horizontal_axes(source)
+        if axes and axes[1].direction.lower() == "west":
+            center = -center
+        center = ((center + 180) % 360 - 180) * half / 180
+    datum = _datum_seam(transformation, info, epoch, center)
+    # Even with a shared non-Greenwich meridian, PROJ can wrap both exact
+    # endpoints onto the same side during the intermediate longitude rotation.
+    limit = _inner_half(half) if meridian or center or datum is not None else half
+    return center, limit, datum
 
 
 @lru_cache(maxsize=128)
@@ -2247,6 +2255,7 @@ def _projection_seam(
     axis_info: tuple[int, float, float],
     coordinate_epoch: float | None,
     center: float,
+    limit: float,
     datum: _DatumSeam | None,
 ) -> float | None:
     """Return the usable half-width of a split projection, or None if continuous."""
@@ -2257,38 +2266,31 @@ def _projection_seam(
         ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
     if datum is not None:
         center += float(datum.offsets(ends[:1])[0])
-        inner = _inner_half(half)
-        ends[:, col] = (center - inner, center + inner)
+    else:
+        try:
+            columns = transformation.transform_arrays(
+                ends, coordinate_epoch=coordinate_epoch
+            ).columns
+        except TransformationFailedError:
+            # A synthetic endpoint can be singular (e.g. transverse Mercator
+            # at the equator). Only split at a demonstrated discontinuity.
+            ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
+            columns, failed = failing_rows(transformation, ends, coordinate_epoch)
+            if failed.any():
+                return None
+        if any(
+            not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7) for a, b in columns[:2]
+        ):
+            return half
+    if limit < half:
+        # Probe just inside the wrap tolerance to distinguish a map-width
+        # jump from local variation.
+        ends[:, col] = (center - limit, center + limit)
         columns, failed = failing_rows(transformation, ends, coordinate_epoch)
         if not failed.any() and any(
             not math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-3) for a, b in columns[:2]
         ):
-            return inner
-        return None
-    try:
-        columns = transformation.transform_arrays(
-            ends, coordinate_epoch=coordinate_epoch
-        ).columns
-    except TransformationFailedError:
-        # A synthetic endpoint can be singular (e.g. transverse Mercator
-        # at the equator). Only split at a demonstrated discontinuity.
-        ends[:, 1 - col] = math.copysign(pole / 2, position[1 - col])
-        columns, failed = failing_rows(transformation, ends, coordinate_epoch)
-        if failed.any():
-            return None
-    if any(not math.isclose(a, b, rel_tol=1e-10, abs_tol=1e-7) for a, b in columns[:2]):
-        return half
-    if center:
-        # PROJ can normalize both exact endpoints onto the same side before
-        # subtracting a nonzero central meridian. Stay just inside its wrap
-        # tolerance, and distinguish a map-width jump from local variation.
-        inner = _inner_half(half)
-        ends[:, col] = (center - inner, center + inner)
-        columns, failed = failing_rows(transformation, ends, coordinate_epoch)
-        if not failed.any() and any(
-            not math.isclose(a, b, rel_tol=1e-8, abs_tol=1e-3) for a, b in columns[:2]
-        ):
-            return inner
+            return limit
     return None
 
 
@@ -2341,7 +2343,7 @@ def _split_unwrapped_path(
     for i, piece in enumerate(pieces):
         if col:
             pieces[i] = piece = _swap_xy_coords(piece)
-        if center or datum is not None:
+        if center or width < half or datum is not None:
             piece[:, col] = np.clip(piece[:, col], -width, width) + center
             if datum is not None:
                 piece[:, col] += datum.offsets(piece[:, :-1] if has_m else piece)
@@ -2397,7 +2399,7 @@ def _split_unwrapped_polygon(
     result = _cut_projection_polygon(
         lines, half, pole, int(shapely.get_num_coordinates(polygon)), budget
     )
-    if center or datum is not None:
+    if center or width < half or datum is not None:
         coords = shapely.get_coordinates(result, include_z=bool(shapely.has_z(result)))
         coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
         if datum is not None:
@@ -2738,9 +2740,9 @@ class EsriBatch:
         if info is None:
             return self
         col, half, _ = info
-        center = _projection_center(transformation, half)
-        datum = _datum_seam(transformation, info, coordinate_epoch, center)
-        limit = _inner_half(half) if center or datum is not None else half
+        center, limit, datum = _projection_window(
+            transformation, info, coordinate_epoch
+        )
         lon = self.coordinates[:, col]
         if not len(lon) or (
             datum is None
@@ -2799,6 +2801,7 @@ class EsriBatch:
                 info,
                 coordinate_epoch,
                 center,
+                limit,
                 datum,
             )
             if width is not None and datum is not None:
@@ -2929,7 +2932,7 @@ class EsriBatch:
             if not len(pieces):
                 continue
             _, coords, offsets = shapely.to_ragged_array(pieces, include_z=self.has_z)
-            if center or datum is not None:
+            if center or width < half or datum is not None:
                 coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
                 if datum is not None:
                     coords[:, 0] += datum.offsets(
@@ -2972,15 +2975,16 @@ class EsriBatch:
         All coordinates go through
         :meth:`~geodetic_engine.geodesy.Transformation.transform_arrays` (or
         :meth:`~geodetic_engine.geodesy.Transformation.transform_batches` for
-        larger batches). Paths crossing a discontinuous projection seam
+        larger batches). Geographic paths crossing a discontinuous projection seam
         split before refinement, interpolating Z and M. Only polygons needing a
         projection seam split require Shapely. Such splits reject M values;
         otherwise measures are carried through unchanged.
 
         ``max_error`` adaptively bisects straight edges using the horizontal
         midpoint error in target CRS units. ``max_vertices`` applies across all
-        features (default 1,000,000 when refining); ``max_refinements`` limits
-        bisections per edge. Measured paths and polygons cannot be densified.
+        features and defaults to the input count plus 1,000,000 when refining.
+        ``max_refinements`` limits bisections per edge. Measured paths and
+        polygons cannot be densified.
 
         Raises:
             GeometryError: If this batch states a CRS other than
@@ -2988,7 +2992,7 @@ class EsriBatch:
                 not match the geometry width.
         """
         budget = Refinement(max_error, max_vertices, max_refinements)
-        budget.reserve(self.vertex_count)
+        budget.reserve_input(self.vertex_count)
         if self.crs is not None and not same_crs(self.crs, transformation.source_crs):
             raise GeometryError(
                 f"the batch is in {label(self.crs)}, but the transformation is "
@@ -3228,7 +3232,7 @@ def read_esri_batch(
             counterclockwise rings or degenerate rings/paths; ``"lenient"``
             promotes unenclosed counterclockwise rings to outer rings and drops
             degenerate rings (fewer than 3 positions) and paths (fewer than 2
-            positions).
+            positions). Both modes skip empty rings and paths.
 
     Returns:
         An :class:`EsriBatch` holding contiguous ``float64`` coordinates and
@@ -3516,7 +3520,7 @@ def _batch_polygons(
             except GeometryError as error:
                 raise GeometryError(f"geometry {f_idx}: {error}") from error
             if len(pts) < 3:
-                if not strict:
+                if not pts or not strict:
                     continue
                 raise GeometryError(
                     f"geometry {f_idx}: ring {r_idx} is not a ring: a ring "

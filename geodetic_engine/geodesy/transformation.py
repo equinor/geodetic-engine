@@ -818,8 +818,8 @@ class Transformation:
                 after any fixed ``densify`` step. This samples midpoints, not
                 the maximum deviation along the entire curve.
             max_vertices: Total vertex limit across the call, including points,
-                closed rings and inserted vertices. Defaults to 1,000,000 with
-                ``max_error`` and no limit otherwise.
+                closed rings and inserted vertices. Defaults to the input count
+                plus 1,000,000 with ``max_error`` and no limit otherwise.
             max_refinements: Maximum adaptive bisections per edge. Failure to
                 meet either budget raises ``GeometryError``.
             segments: What a segment is in the source CRS: ``"straight"``, as
@@ -1435,6 +1435,10 @@ def available_operations(
         :attr:`~geodetic_engine.geodesy.operation.OperationCandidate.authority_code`
         where it has one.
 
+    Raises:
+        ValueError: If ``extent`` is invalid or cannot be converted to
+            geographic coordinates in the source datum.
+
     Example:
         >>> candidates = available_operations("EPSG:4230", "EPSG:4326")
         >>> candidates[0].authority_code
@@ -1447,7 +1451,11 @@ def available_operations(
     """
     source = CoordinateReferenceSystem.from_user_input(source_crs)
     target = CoordinateReferenceSystem.from_user_input(target_crs)
-    covers = None if extent is None else extent_predicate(source, extent)
+    covers = (
+        None
+        if extent is None
+        else extent_predicate(source, extent, require_conversion=True)
+    )
     search = _Search(
         authority=authority,
         accuracy=accuracy,

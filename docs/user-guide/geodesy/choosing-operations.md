@@ -104,10 +104,18 @@ antimeridian. Converted or wrapped endpoints allow for rounding. At a pole,
 longitude is immaterial; an extent that also includes nonpolar latitudes
 still has to fit the longitude bounds.
 
-After constructing a `Transformation`, inspect `tfm.area_of_use`, pre-check
-source coordinates or extents with `tfm.within_area_of_use(...)`, or read
-`result.within_area_of_use` on `TransformationResult` and
-`ArrayTransformationResult`.
+`available_operations` returns `()` when no candidate covers a valid extent.
+An invalid extent or one that cannot be converted raises `ValueError`.
+Check the source units and `xy` order. Swapped axes cannot be detected if
+the resulting coordinates are still in range and convertible.
+
+After constructing a `Transformation`, inspect `tfm.area_of_use` or call
+`tfm.within_area_of_use(...)` with source coordinates or an extent.
+For an operation with a known area, this coverage check returns `False`
+if the positions cannot be converted.
+`TransformationResult`, `ArrayTransformationResult` and a transformed
+`EsriBatch` already hold the coordinates to check, so read
+`result.within_area_of_use` as a property, without parentheses.
 
 The bounding box is coarse. It is the rectangle around the area, so a point
 inside the box can still be outside the area described in words. Read

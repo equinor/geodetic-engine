@@ -191,10 +191,12 @@ requested tolerance from being met.
 Combine it with `densify` to sample long edges before testing their midpoints.
 
 `transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
-these adaptive options. `max_vertices` counts all features together, including
-points, ring closures and vertices inserted at projection seams (default one
-million with `max_error`, unlimited otherwise). `max_refinements` allows 12 bisections per
-edge by default. Exceeding either limit raises `GeometryError` rather than
+these adaptive options. With `max_error`, the default vertex limit is the
+input count plus one million across all features. Without `max_error` there
+is no default limit. An explicit `max_vertices` caps the total, including
+points, ring closures and vertices inserted at projection seams.
+`max_refinements` allows 12 bisections per edge by default.
+Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Point
 members are projected in blocks grouped by their Z and M dimensions. An
@@ -222,9 +224,10 @@ Esri JSON alike. A ring round a pole, as a polar projection draws one, is
 closed along the antimeridian through the pole enclosing the smaller spherical
 cap (north for a tie). This uses the area swept by straight longitude/latitude
 edges, so extra samples on an edge do not change the choice. Splitting follows the target
-longitude axis even for latitude-first, west-positive coordinates. Before
-projection across a discontinuous seam, `antimeridian="split"` cuts unwrapped
-lines and polygons, including those inside nested geometry collections.
+longitude axis even for latitude-first, west-positive coordinates. When
+projecting from a geographic CRS, `antimeridian="split"` cuts unwrapped
+lines and polygons at discontinuous projection seams, including those inside
+nested geometry collections. It does not cut projected-to-projected inputs.
 Scalar and batch transformations use the same path cutter, so a continuous
 path from a geographic batch can be projected directly as a Shapely line.
 The seam depends on the source prime meridian and the projection's central
@@ -289,12 +292,15 @@ planar shells can gain collinear vertices so that a later `cut_antimeridian`
 preserves the long edges. Custom geographic
 CRSs with west- or south-positive axes use `wkt2` to retain those directions.
 
-Real-world ArcGIS layers occasionally hold unenclosed counterclockwise rings;
+Esri readers skip empty rings and paths. Real-world ArcGIS layers
+occasionally hold unenclosed counterclockwise rings;
 pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
 `transform_geometries` to treat unenclosed counterclockwise rings as outer
 rings and drop short paths, zero-area rings and holes coincident with their
 exterior instead of raising `GeometryError`. Both modes require coverage of
 the entire hole, including across longitude sheets, not just an interior point.
+Even a slight protrusion makes a ring unenclosed. Lenient mode does not
+repair overlaps, so the resulting multipolygon can still be invalid.
 
 For large homogeneous ArcGIS Feature Service layers feeding NumPy or WebGL
 pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
@@ -316,8 +322,9 @@ and polar caps for geographic CRSs. Polyline bounds cover straight segments:
 vertex as applicable. It transforms large inputs and checks seam midpoints in
 blocks of at most 16,384 positions. This bounds temporary projection buffers,
 not total memory: the output coordinates and independent provenance columns
-still scale with the vertex count. For projections such as Web Mercator, unwrapped
-paths and polygons crossing the seam are split before adaptive refinement
+still scale with the vertex count. When projecting from a geographic CRS to
+a projection such as Web Mercator, unwrapped paths and polygons crossing
+the seam are split before adaptive refinement
 and projection. Paths retain their direction, with Z and M interpolated at
 the cut. Only affected polygons need Shapely for this step. For static
 Helmert shifts, the engine skips

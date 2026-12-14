@@ -293,12 +293,25 @@ def _validate_extent(extent: Sequence[float]) -> tuple[float, float, float, floa
     return xmin, ymin, xmax, ymax
 
 
+def _unconvertible_extent(
+    crs: CoordinateReferenceSystem, require_conversion: bool
+) -> Callable[[AreaOfUse], bool]:
+    if require_conversion:
+        raise ValueError(
+            f"cannot convert extent from {label(crs)} to geographic coordinates; "
+            "check source units and xy order"
+        )
+    return lambda _area: False
+
+
 def _geographic_extent_predicate(
     geog: CoordinateReferenceSystem,
     xmin: float,
     ymin: float,
     xmax: float,
     ymax: float,
+    *,
+    require_conversion: bool,
 ) -> Callable[[AreaOfUse], bool]:
     """Exact analytic coverage test for a geographic extent against ``AreaOfUse``."""
     axes = _geographic_horizontal_axes(geog)
@@ -344,8 +357,12 @@ def _geographic_extent_predicate(
         e_deg = lon_max if unit_lon else lon_max * lon_scale
 
     lon_limit = 360.0 if unit_lon else 360.0 + _NORMALIZATION_TOL
-    if abs(w_deg) > lon_limit or abs(e_deg) > lon_limit:
-        return lambda _area: False
+    lat_limit = 90.0 if unit_lat else 90.0 + _NORMALIZATION_TOL
+    if (
+        max(abs(w_deg), abs(e_deg)) > lon_limit
+        or max(abs(s_lat), abs(n_lat)) > lat_limit
+    ):
+        return _unconvertible_extent(geog, require_conversion)
 
     if w_deg <= e_deg:
         b_span = e_deg - w_deg
@@ -658,6 +675,7 @@ def extent_predicate(
     extent: Sequence[float],
     *,
     samples: int = _EXTENT_SAMPLES,
+    require_conversion: bool = False,
 ) -> Callable[[AreaOfUse], bool]:
     """Return a predicate testing whether an :class:`AreaOfUse` covers ``extent``.
 
@@ -669,9 +687,13 @@ def extent_predicate(
     to capture sub-grid latitude/longitude extrema, checked for enclosed poles,
     and verified along continuous adjacent grid-edge longitude arcs.
 
+    Unconvertible positions fail coverage checks. Operation searches set
+    ``require_conversion`` to distinguish these from a valid extent with no match.
+
     Raises:
-        ValueError: If ``extent`` is malformed, ``samples < 2``, or ``crs`` is
-            not a geographic or projected CRS (or compound CRS with one).
+        ValueError: If ``extent`` is malformed, required conversion fails,
+            ``samples < 2``, or ``crs`` is not a geographic or projected CRS
+            (or compound CRS with one).
     """
     if samples < 2:
         raise ValueError(f"samples must be at least 2, not {samples!r}")
@@ -687,7 +709,9 @@ def extent_predicate(
             raise ValueError(
                 f"extent requires a geographic or projected CRS, not {label(crs)}"
             )
-        return _geographic_extent_predicate(geog, xmin, ymin, xmax, ymax)
+        return _geographic_extent_predicate(
+            geog, xmin, ymin, xmax, ymax, require_conversion=require_conversion
+        )
 
     if xmin > xmax:
         raise ValueError(f"extent xmin ({xmin}) must not exceed xmax ({xmax})")
@@ -713,7 +737,7 @@ def extent_predicate(
         )
     lons, lats = converted
     if not (bool(np.isfinite(lons).all()) and bool(np.isfinite(lats).all())):
-        return lambda _area: False
+        return _unconvertible_extent(crs, require_conversion)
 
     lons_2d = lons.reshape(len(gy), len(gx))
     lats_2d = lats.reshape(len(gy), len(gx))
@@ -721,7 +745,7 @@ def extent_predicate(
         _refine_projected_extrema(crs, xmin, ymin, xmax, ymax, gx, gy, lons_2d, lats_2d)
     )
     if not refined_ok:
-        return lambda _area: False
+        return _unconvertible_extent(crs, require_conversion)
     all_lons = np.concatenate((lons, extra_lons)) if len(extra_lons) else lons
     all_lats = np.concatenate((lats, extra_lats)) if len(extra_lats) else lats
 

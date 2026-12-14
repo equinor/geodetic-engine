@@ -11,6 +11,9 @@ import pytest
 import shapely
 from hypothesis import given
 from hypothesis import strategies as st
+from pyproj import CRS
+from pyproj.crs import ProjectedCRS
+from pyproj.crs.coordinate_operation import MercatorAConversion
 from pyproj.transformer import TransformerGroup
 
 from geodetic_engine.geodesy import (
@@ -839,19 +842,40 @@ def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
 
 
 @pytest.mark.parametrize("west,shift", [(0, 0), (170, -360)])
-def test_lenient_protruding_ring_is_not_a_hole(west: int, shift: int) -> None:
+@pytest.mark.parametrize("overhang", [1, 1e-6])
+def test_protruding_ring_is_not_a_hole(west: int, shift: int, overhang: float) -> None:
     x = west + shift
+    east = x + 10 + overhang
     raw = {
         "rings": [
             [[west, 0], [west, 10], [west + 10, 10], [west + 10, 0], [west, 0]],
-            [[x + 8, 2], [x + 11, 2], [x + 11, 4], [x + 8, 4], [x + 8, 2]],
+            [[x + 8, 2], [east, 2], [east, 4], [x + 8, 4], [x + 8, 2]],
         ]
     }
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_geometry(raw, crs=4326)
+    with pytest.raises(GeometryError, match="inside no clockwise ring"):
+        read_esri_batch([raw], crs=4326)
     single, _ = read_geometry(raw, crs=4326, esri_rings="lenient")
     batch = read_esri_batch([raw], crs=4326, rings="lenient")
     for geom in (single, batch.to_shapely()[0]):
         assert geom.geom_type == "MultiPolygon"
-        assert [part.area for part in geom.geoms] == [100, 6]
+        assert [part.area for part in geom.geoms] == pytest.approx(
+            [100, 4 + 2 * overhang], abs=1e-12
+        )
+
+
+def test_empty_esri_rings_are_skipped() -> None:
+    empty = {"rings": [[]]}
+    mixed = {"rings": [[], _ESRI_SQUARE, [], _ESRI_HOLE]}
+    geom, _ = read_geometry(empty)
+    assert geom.geom_type == "Polygon" and geom.is_empty
+    moved = Transformation(3857, 3857).transform_geometries([empty, mixed]).geometries
+    assert moved[0].geom_type == "Polygon" and moved[0].is_empty
+    assert moved[1].area == 96
+    assert read_esri_batch([empty]).vertex_count == 0
+    batch = read_esri_batch([empty, mixed]).to_shapely()
+    assert batch[0] is None and batch[1].equals(moved[1])
 
 
 def test_world_hole_matching_does_not_clip_invalid_latitudes() -> None:
@@ -2352,6 +2376,27 @@ def test_fiji_datum_change_keeps_polygon_longitudes_continuous(holed: bool) -> N
         assert geoms[i].is_valid and geoms[i].equals(expected)
         assert geoms[i].area == pytest.approx(1.64 if holed else 2, abs=1e-5)
     assert moved.bounds[0] > moved.bounds[2]
+
+
+@pytest.mark.parametrize("east", [200, 210])
+def test_projection_seam_on_shared_paris_meridian(east: int) -> None:
+    target = ProjectedCRS(conversion=MercatorAConversion(), geodetic_crs=CRS(4807))
+    transform = Transformation(4807, target)
+    path = [[190, 50], [east, 50]]
+    ring = [[190, 50], [190, 51], [east, 51], [east, 50], [190, 50]]
+    width = np.deg2rad(9) * target.ellipsoid.semi_major_metre
+    for raw in ({"paths": [path]}, {"rings": [ring]}):
+        batch = read_esri_batch([raw], crs=4807)
+        for result in (
+            transform.transform_geometry(raw).geometry,
+            batch.transform(transform).to_shapely()[0],
+        ):
+            parts = shapely.get_parts(result)
+            assert len(parts) == (1 if east == 200 else 2)
+            for part in parts:
+                assert part.bounds[2] - part.bounds[0] == pytest.approx(
+                    width, abs=0.001
+                )
 
 
 @pytest.mark.parametrize("east", [171, 181])

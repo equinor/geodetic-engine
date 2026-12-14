@@ -79,13 +79,11 @@ from geodetic_engine.geodesy._esri import (
     EsriBatch,
     EsriKind,
     EsriRings,
-    _datum_seam,
     _geographic_axis_info,
-    _inner_half,
     _offsets,
     _polyline_geometry,
-    _projection_center,
     _projection_seam,
+    _projection_window,
     _seam_adjustment,
     _sheet_offsets,
     _source_vertex,
@@ -232,7 +230,8 @@ def read_geometry(
             (default) raises :class:`~geodetic_engine.geodesy.GeometryError` on
             unenclosed counterclockwise rings or degenerate rings/paths;
             ``"lenient"`` treats unenclosed counterclockwise rings as outer
-            rings and drops degenerate rings/paths.
+            rings and drops degenerate rings/paths. Both modes skip empty
+            rings and paths.
 
     Returns:
         The geometry, ``xy``, and the CRS it is in: the one it states (an
@@ -857,8 +856,8 @@ def _transform(
             geometries[need_perm] = _permute(geometries[need_perm], source, True)
     projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
     originals: dict[int, shapely.Geometry] = {}
-    if budget.max_vertices is not None:
-        budget.reserve(int(shapely.get_num_coordinates(geometries).sum()))
+    if max_vertices is not None or max_error is not None:
+        budget.reserve_input(int(shapely.get_num_coordinates(geometries).sum()))
     if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
         info = _geographic_axis_info(source)
         if info is not None:
@@ -993,9 +992,7 @@ def _split_projection_seam(
     if not len(indices):
         return
     bounds = shapely.bounds(geometries[indices])
-    center = _projection_center(transformation, half)
-    datum = _datum_seam(transformation, info, epoch, center)
-    limit = _inner_half(half) if center or datum is not None else half
+    center, limit, datum = _projection_window(transformation, info, epoch)
     if datum is not None and datum.displacement is not None:
         latitude = np.maximum(np.abs(bounds[:, 1 - col]), np.abs(bounds[:, 3 - col]))
         candidates = datum.candidates(
@@ -1066,7 +1063,9 @@ def _split_projection_seam(
         has_z = bool(shapely.has_z(geom))
         if not checked and (touches[0] or np.isnan(offset)):
             vertex = shapely.get_coordinates(geom, include_z=has_z)[0]
-            seam = _projection_seam(transformation, vertex, info, epoch, center, datum)
+            seam = _projection_seam(
+                transformation, vertex, info, epoch, center, limit, datum
+            )
             if seam is not None and datum is not None:
                 budget.follow_seam = datum.follow
             checked = True

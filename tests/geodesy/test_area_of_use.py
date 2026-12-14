@@ -273,6 +273,22 @@ def test_available_operations_extent_antimeridian_and_validation() -> None:
         available_operations("EPSG:3855", "EPSG:4979", extent=(0.0, 0.0, 1.0, 1.0))
 
 
+@pytest.mark.parametrize(
+    "source,extent",
+    [
+        (4230, (60, 120, 61, 121)),
+        (4807, (0, 99, 1, 101)),
+        (4326, (360, 0, 361, 1)),
+        (32631, (20000000, 450000, 20010000, 460000)),
+    ],
+)
+def test_unconvertible_extent_raises(
+    source: int, extent: tuple[int, int, int, int]
+) -> None:
+    with pytest.raises(ValueError, match="extent"):
+        available_operations(source, 4326, extent=extent)
+
+
 # -- Transformation & Result area_of_use / within_area_of_use -----------------
 
 
@@ -524,6 +540,10 @@ def test_projected_extent_detects_narrow_longitude_gap_between_samples() -> None
 def test_within_area_of_use_unconvertible_coords_and_missing_x() -> None:
     """Unconvertible projected/geocentric points return False; missing x raises ValueError."""
     tfm_proj = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613")
+    assert (
+        tfm_proj.within_area_of_use(extent=(20000000, 450000, 20010000, 460000))
+        is False
+    )
     assert tfm_proj.within_area_of_use(x=[np.nan], y=[6500000.0]) is False
     assert (
         tfm_proj.within_area_of_use(x=[450000.0, np.nan], y=[6500000.0, 6500000.0])

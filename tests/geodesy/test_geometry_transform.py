@@ -503,6 +503,26 @@ def test_adaptive_polygon_offsets_and_shared_budget() -> None:
         )
 
 
+def test_default_adaptive_budget_limits_growth_across_features(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("geodetic_engine.geodesy._segments._DEFAULT_EXTRA_VERTICES", 2)
+    transform = Transformation(4326, 3857)
+    local = {"paths": [[[0, 0], [1, 0]]]}
+    crossing = {"paths": [[[170, 0], [190, 0]]]}
+    values = [local, crossing]
+    batch = read_esri_batch(values, crs=4326)
+    assert batch.transform(transform, max_error=1).vertex_count == 6
+    moved = transform.transform_geometries(values, max_error=1)
+    assert shapely.get_num_coordinates(moved.geometries).tolist() == [2, 4]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        read_esri_batch([crossing, crossing], crs=4326).transform(
+            transform, max_error=1
+        )
+    with pytest.raises(GeometryError, match="max_vertices"):
+        transform.transform_geometries([crossing, crossing], max_error=1)
+
+
 def test_adaptive_limits_are_explicit_and_shared() -> None:
     transform = Transformation(3413, 4326)
     edge = "LINESTRING (-80000 -100000, 80000 -100000)"

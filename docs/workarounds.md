@@ -22,6 +22,7 @@ Each issue links to its full entry below.
 | [`always_xy` leaves an engineering CRS in declared order](#always_xy-leaves-an-engineering-crs-in-declared-order) | Adds the missing axis swap to the pipeline |
 | [PROJ reads a Similarity transformation's ordinates in declared axis order](#proj-reads-a-similarity-transformations-ordinates-in-declared-axis-order) | Picks the reading that lands inside the area of use |
 | [pyproj reads and writes radians as degrees](#pyproj-reads-and-writes-radians-as-degrees) | Scales a radian end's values so that pyproj's conversion cancels; `ENU` writes radians as a number |
+| [PROJ maps both edges of a projection to one side](#proj-maps-both-edges-of-a-projection-to-one-side) | Probes just inside the seam and keeps each part on its own side |
 | [A bound CRS looked up by code comes back unbound](#a-bound-crs-looked-up-by-code-comes-back-unbound) | Rebuilds the bound CRS from its stored definition |
 | [A bound CRS cannot carry a concatenated operation](#a-bound-crs-cannot-carry-a-concatenated-operation) | Collapses a chain of Helmert steps into one, checked to 1 mm |
 | [A parts-per-billion scale is exported unconverted in a bound CRS](#a-parts-per-billion-scale-is-exported-unconverted-in-a-bound-crs) | Restates every scale in ppm before embedding |
@@ -257,6 +258,34 @@ Remove when
   `test_the_pipelines_replay_the_placement` in
   `tests/welltrajectory/test_methods.py` the placement's. pyproj still
   converts.
+
+### PROJ maps both edges of a projection to one side
+
+Symptom
+: Projecting `LINESTRING (190 50, 210 50)` from EPSG:4807 to Mercator on
+  NTF (Paris) draws a line across the map instead of two short segments.
+
+Cause
+: PROJ can normalize both exact endpoints to the same longitude during a
+  meridian rotation. Even when the source and target share the Paris prime
+  meridian, both -200 and +200 grads project to the western edge.
+
+What the package does
+: Probes just inside both edges. If they project to opposite sides, it
+  places the cut endpoints just inside their respective edges too.
+
+Code
+: `_projection_window` and `_projection_seam` in `geodetic_engine/geodesy/_esri.py`,
+  shared by scalar and batch transformations.
+
+Upstream
+: None referenced.
+
+Remove when
+: PROJ preserves distinct sides at exact seam longitudes after meridian
+  rotations. Check `test_projection_seam_on_shared_paris_meridian` and
+  `test_exact_seam_endpoints_stay_on_their_side` in
+  `tests/geodesy/test_geometry_codecs.py` without the inset.
 
 ### A bound CRS looked up by code comes back unbound
 
