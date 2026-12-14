@@ -213,8 +213,11 @@ limits, under the same vertex and refinement budgets. Parts are independent
 and repeated positions are retained. The step limits and `max_error` default
 to no refinement. When any is set, the default vertex limit is the input count plus one million
 across all features. `densify` alone still has no default limit.
-An explicit `max_vertices` caps the total, including
-points, ring closures and vertices inserted at projection seams.
+An explicit `max_vertices` caps the total, including points, ring closures
+and vertices inserted at projection seams. For a target polar overlay the
+engine counts the actual replacement rings, including any extra subdivision
+of closure edges. Repeated input vertices removed by the overlay are not
+counted again. The input must also fit the budget.
 `max_refinements` allows 12 bisections per edge by default.
 Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
@@ -421,7 +424,12 @@ Choose how to interpret the coordinates at read time or when normalizing:
   a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
   would exceed the CRS's one-turn longitude limit, the entire run can move
   by a whole turn. For example, 350° to 10° becomes −10° to 10° rather
-  than 350° to 370°. Use planar for intentional whole-turn edges.
+  than 350° to 370°. A longer path such as −10°, 120°, −120°, 10° spans
+  380° and cannot fit on one sheet. `EsriBatch.transform` interpolates
+  along the continuous path and folds generated longitudes only for
+  projection. Geographic results retain the winding; a discontinuous
+  projection such as Web Mercator splits normalized paths at its seam.
+  Use planar for intentional whole-turn edges.
 - `containment="covers"` checks the entire hole, including its boundary.
   `"representative"` instead checks its bounding box and one point on its
   surface. It can accept a hole crossing a concave notch even when the

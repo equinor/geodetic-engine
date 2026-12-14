@@ -637,6 +637,119 @@ def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
     assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
 
 
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "longitudes",
+    [
+        [-10, 120, -120, 10],
+        [0, 120, -120, 0, 120, -120, 0, 120],
+    ],
+)
+def test_continuous_multiturn_transform(direction: int, longitudes: list[int]) -> None:
+    path = [[x * direction, 5, i] for i, x in enumerate(longitudes)]
+    batch = read_esri_batch(
+        [None, {"paths": [path], "hasM": True}], crs=4326, edges="shortest"
+    )
+    original = batch.coordinates.copy()
+    assert np.max(np.abs(original[:, 0])) > 360
+    identity = Transformation(4326, 4326)
+    mapped = batch.transform(identity)
+    np.testing.assert_allclose(mapped.coordinates, original)
+    dense = batch.transform(
+        identity, max_source_step=45, max_longitude_step=25, max_error=1e-7
+    )
+    assert np.all(direction * np.diff(dense.coordinates[:, 0]) > 0)
+    assert np.max(np.abs(np.diff(dense.coordinates[:, 0]))) <= 25
+    np.testing.assert_allclose(dense.coordinates[[0, -1]], original[[0, -1]])
+    mercator = Transformation(4326, 3857)
+    projected = mapped.slice(1).transform(mercator)
+    assert len(projected.offsets[0]) > 2
+    for start, stop in zip(
+        projected.offsets[0][:-1], projected.offsets[0][1:], strict=True
+    ):
+        assert np.all(direction * np.diff(projected.coordinates[start:stop, 0]) > 0)
+    keep = np.flatnonzero(projected.coordinates[:, 2] % 1 == 0)
+    expected = mercator.transform_arrays(np.asarray(path)[:, :2]).to_numpy()
+    np.testing.assert_allclose(projected.coordinates[keep, :2], expected, atol=1e-7)
+    np.testing.assert_array_equal(batch.coordinates, original)
+
+
+def test_multiturn_reprojection_preserves_range_checks_and_path_boundaries() -> None:
+    path = [[-10, 70], [120, 70], [-120, 70], [10, 70]]
+    raw = read_esri_batch([{"paths": [path]}], crs=4326, preserve=True)
+    continuous = raw.normalize(edges="shortest")
+    local = read_esri_batch([{"paths": [[[2, 60], [3, 60]]]}], crs=4326)
+    combined = EsriBatch.concatenate([local, continuous])
+    polar = Transformation(4326, 3413)
+    projected = combined.transform(polar, max_target_step=5_000_000)
+    np.testing.assert_allclose(
+        projected.slice(1).coordinates,
+        polar.transform_arrays(path).to_numpy(),
+        atol=1e-7,
+    )
+    combined.coordinates[-1, 0] = 400
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        combined.transform(polar)
+
+
+def test_multiturn_ring_survives_deferred_normalization() -> None:
+    xs = [-10, 120, -120, 10]
+    ring = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    data = [{"rings": [ring]}]
+    direct = read_esri_batch(data, crs=4326, edges="shortest")
+    raw = read_esri_batch(data, crs=4326, preserve=True, edges="shortest")
+    tfm = Transformation(4326, 3857)
+    expected = direct.transform(tfm).to_shapely()[0]
+    assert expected.is_valid
+    assert expected.bounds[0] == pytest.approx(-20037508.342789244)
+    assert expected.bounds[2] == pytest.approx(20037508.342789244)
+    assert (
+        raw.normalize(edges="shortest").transform(tfm).to_shapely()[0].equals(expected)
+    )
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"max_source_step": 40, "max_target_step": 25}]
+)
+def test_multiturn_datum_change_keeps_other_paths_on_their_own_sheet(
+    options: dict[str, float],
+) -> None:
+    tfm = Transformation(4326, 4807, operation=8094)
+    path = [[x, 50] for x in [-10, 120, -120, 10]]
+    local = [[350, 50], [351, 50]]
+    batch = read_esri_batch([{"paths": [path, local]}], crs=4326, edges="shortest")
+    moved = batch.transform(tfm, **options)
+    first, second = np.split(moved.coordinates, [moved.offsets[0][1]])
+    assert np.all(np.diff(first[:, 0]) > 0)
+    assert first[-1, 0] - first[0, 0] > 400
+    np.testing.assert_allclose(second, tfm.transform_arrays(local).to_numpy())
+    restored = moved.transform(Transformation(4807, 4326, operation=8094))
+    np.testing.assert_allclose(
+        restored.coordinates[[0, len(first) - 1], 0], [-10, 370], atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("repeats", [(3,), (0, 6), (6, 0)])
+def test_polar_budget_counts_actual_overlay_vertices(repeats: tuple[int, ...]) -> None:
+    t = 100_000
+    polygons = [
+        {"rings": [[[-t, -t]] * (n + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]}
+        for n in repeats
+    ]
+    batch = read_esri_batch(polygons, crs=3413)
+    tfm = Transformation(3413, 4326)
+    expected = batch.transform(tfm, max_latitude_step=30)
+    assert expected.vertex_count == batch.vertex_count
+    result = batch.transform(
+        tfm, max_latitude_step=30, max_vertices=expected.vertex_count
+    )
+    np.testing.assert_array_equal(result.coordinates, expected.coordinates)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(
+            tfm, max_latitude_step=30, max_vertices=expected.vertex_count - 1
+        )
+
+
 @pytest.mark.parametrize("batch", [True, False])
 def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
     t = 1_000_000

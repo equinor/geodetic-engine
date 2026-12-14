@@ -28,7 +28,11 @@ from numpy.typing import NDArray
 from pyproj import CRS, Geod, Transformer
 
 from geodetic_engine.geodesy._crs_tools import label
-from geodetic_engine.geodesy._extent import _geographic_horizontal_axes
+from geodetic_engine.geodesy._extent import (
+    _geographic_horizontal_axes,
+    _horizontal_raw,
+    _prime_meridian_degrees,
+)
 from geodetic_engine.geodesy._failures import first_failure, relocated
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
@@ -52,8 +56,13 @@ def vertex_batches(
     rows: FloatArray,
     epoch: float | None,
     locate: Callable[[int], str],
+    *,
+    continuous: NDArray[np.bool_] | None = None,
 ) -> Iterator[ArrayTransformationResult]:
     """Transform spatial columns in bounded blocks, including an empty width probe."""
+    if continuous is not None and len(rows):
+        yield from _continuous_batches(transformation, rows, epoch, locate, continuous)
+        return
     start = 0
     try:
         for result in _blocks(transformation, rows, epoch):
@@ -69,6 +78,55 @@ def vertex_batches(
                 raise
             row, failed = start + failure.index, failure.error
         raise relocated(failed, locate(row)) from error
+
+
+def _continuous_batches(
+    transformation: Transformation,
+    rows: FloatArray,
+    epoch: float | None,
+    locate: Callable[[int], str],
+    continuous: NDArray[np.bool_],
+) -> Iterator[ArrayTransformationResult]:
+    """Fold validated multi-turn coordinates only at the PROJ boundary."""
+    source = transformation.source_crs
+    target = transformation.target_crs
+    axes = _geographic_horizontal_axes(source)
+    assert axes is not None
+    col, axis, _, _ = axes
+    full = math.tau / axis.unit_conversion_factor
+    target_axes = _geographic_horizontal_axes(target)
+    if target_axes is not None:
+        dest, target_axis, _, _ = target_axes
+        period = math.tau / target_axis.unit_conversion_factor
+        source_sign = -1 if axis.direction.lower() == "west" else 1
+        target_sign = -1 if target_axis.direction.lower() == "west" else 1
+        meridian = (
+            _prime_meridian_degrees(_horizontal_raw(source))
+            - _prime_meridian_degrees(_horizontal_raw(target))
+        ) / 360
+
+    for start in range(0, len(rows), VERTEX_CHUNK):
+        block = rows[start : start + VERTEX_CHUNK]
+        selected = continuous[start : start + len(block)]
+        lon = block[:, col]
+        outside = selected & (np.abs(lon) > full)
+        if outside.any():
+            block = block.copy()
+            block[outside, col] -= np.rint(lon[outside] / full) * full
+
+        def location(index: int, start: int = start) -> str:
+            return locate(start + index)
+
+        result = next(vertex_batches(transformation, block, epoch, location))
+        if target_axes is not None:
+            # Lift the actual datum result to the corresponding target sheet.
+            # Interpolation and midpoint checks stay on the continuous path.
+            expected = (lon[selected] * source_sign / full + meridian) * target_sign
+            longitude = result.columns[dest]
+            longitude[selected] += (
+                np.rint(expected - longitude[selected] / period) * period
+            )
+        yield result
 
 
 def _blocks(
@@ -214,6 +272,7 @@ class Refinement:
         part_has_z: NDArray[np.bool_] | None = None,
         *,
         has_m: bool = False,
+        continuous: NDArray[np.bool_] | None = None,
     ) -> tuple[FloatArray, IndexArray, FloatArray, ArrayTransformationResult]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
         target = transformation.target_crs
@@ -228,11 +287,16 @@ class Refinement:
             xy = np.empty_like(points)
             for start in range(0, len(points), chunk):
                 block = points[start : start + chunk]
+                span = slice(start, start + len(block))
+                winding = None
+                if continuous is not None:
+                    winding = (
+                        continuous[span] if edges is None else continuous[edges[span]]
+                    )
                 # Only declared XY members have padding. A NaN in an XYZ
                 # member must reach the same validation as an ordinary vertex.
                 groups: tuple[tuple[IndexArray | slice, int], ...]
                 if part_has_z is not None:
-                    span = slice(start, start + len(block))
                     owners = parts[span] if edges is None else parts[edges[span]]
                     flat = ~part_has_z[owners]
                     groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
@@ -259,7 +323,13 @@ class Refinement:
                         return locate(row, False)
 
                     block_result = next(
-                        vertex_batches(transformation, values, epoch, location)
+                        vertex_batches(
+                            transformation,
+                            values,
+                            epoch,
+                            location,
+                            continuous=None if winding is None else winding[selection],
+                        )
                     )
                     provenance = provenance or block_result
                     cols = block_result.columns
