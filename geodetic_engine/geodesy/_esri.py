@@ -3750,7 +3750,8 @@ def _batch_points(
     crs: CoordinateReferenceSystem | None,
     preserve: bool,
 ) -> EsriBatch:
-    rows: list[tuple[float, ...]] = []
+    coords = np.empty((len(items), width), dtype=np.float64)
+    count = 0
     f_offsets = np.empty(len(items) + 1, dtype=np.int64)
     f_offsets[0] = 0
     for index, item in enumerate(items):
@@ -3758,23 +3759,18 @@ def _batch_points(
             x, y = item.get("x"), item.get("y")
             if not _is_empty_coord(x):
                 try:
-                    vx, vy = _number(x), _number(y)
-                    if has_z and has_m:
-                        rows.append((vx, vy, _number(item["z"]), _number(item["m"])))
-                    elif has_z:
-                        rows.append((vx, vy, _number(item["z"])))
-                    elif has_m:
-                        rows.append((vx, vy, _number(item["m"])))
-                    else:
-                        rows.append((vx, vy))
+                    coords[count, 0] = _number(x)
+                    coords[count, 1] = _number(y)
+                    if has_z:
+                        coords[count, 2] = _number(item["z"])
+                    if has_m:
+                        coords[count, -1] = _number(item["m"])
+                    count += 1
                 except GeometryError as error:
                     raise GeometryError(f"geometry {index}: {error}") from error
-        f_offsets[index + 1] = len(rows)
-    coords = (
-        np.array(rows, dtype=np.float64)
-        if rows
-        else np.empty((0, width), dtype=np.float64)
-    )
+        f_offsets[index + 1] = count
+    if count < len(items):
+        coords.resize((count, width))
     return EsriBatch(
         "point", coords, (f_offsets,), has_z, has_m, crs, preserve=preserve
     )
