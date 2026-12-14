@@ -413,7 +413,7 @@ parse_persistable_reference(WGS84_TO_ETRS89_TIME_SPECIFIC).to_operation()
 | {class}`~geodetic_engine.persistablereference.UnsupportedMethodError` | The method or a parameter has no exact equivalent (table above) |
 | {class}`~geodetic_engine.persistablereference.UnresolvableGridError` | A grid-based transformation names a grid PROJ's database has no mapping for |
 | {class}`~geodetic_engine.persistablereference.BindingError` | A CRS and a transformation cannot be bound: the transformation does not start from the CRS's geodetic CRS, is stated from the hub, or is a chain that does not collapse into one step |
-| {class}`~geodetic_engine.persistablereference.CatalogDatabaseError` | A database built before bound CRS pairs were recorded is asked for the bound record of a pair |
+| {class}`~geodetic_engine.persistablereference.CatalogDatabaseError` | A database cannot say whether the catalogue publishes a bound record for a pair, or records no early bound reference for the one it does |
 
 All derive from
 {class}`~geodetic_engine.persistablereference.PersistableReferenceError`.

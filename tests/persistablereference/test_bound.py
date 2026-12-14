@@ -31,7 +31,12 @@ from geodetic_engine.persistablereference import (
     bound_persistable_reference_from_catalog,
 )
 from geodetic_engine.persistablereference import bound as bound_module
-from geodetic_engine.projdb.schema import BOUND_CRS_TABLE, LEGACY_IDENTIFIER_TABLE
+from geodetic_engine.projdb.schema import (
+    BOUND_CRS_TABLE,
+    IDENTIFIER_TABLE,
+    LEGACY_IDENTIFIER_TABLE,
+    PERSISTABLE_REFERENCE_TABLE,
+)
 from tests.support import installed_proj_db, reading_proj_data
 
 CATALOGUE = (
@@ -247,12 +252,75 @@ def test_a_database_built_before_pairs_were_recorded_says_to_rebuild(
     official: Path, tmp_path: Path
 ) -> None:
     """Generating there instead would hand out a string the catalogue does not."""
-    outdated = tmp_path / "proj.db"
-    shutil.copyfile(official, outdated)
-    with closing(sqlite3.connect(outdated)) as connection, connection:
-        connection.execute(f"DROP TABLE {BOUND_CRS_TABLE}")
+    outdated = _altered(official, tmp_path, f"DROP TABLE {BOUND_CRS_TABLE}")
     with pytest.raises(CatalogDatabaseError, match="3 bound CRS record"):
         bound_persistable_reference("EPSG:23031", "EPSG:1612", database=outdated)
+
+
+def _altered(database: Path, directory: Path, *statements: str) -> Path:
+    """A copy of a built database, changed by the statements given."""
+    altered = directory / "proj.db"
+    shutil.copyfile(database, altered)
+    with closing(sqlite3.connect(altered)) as connection, connection:
+        for statement in statements:
+            connection.execute(statement)
+    return altered
+
+
+@pytest.mark.parametrize(
+    ("statement", "message"),
+    [
+        (
+            f"DELETE FROM {PERSISTABLE_REFERENCE_TABLE} "
+            f"WHERE identifier = '{BOUND_ID}'",
+            "no persistable reference for it",
+        ),
+        (
+            f"DROP TABLE {PERSISTABLE_REFERENCE_TABLE}",
+            "records no persistable references",
+        ),
+    ],
+    ids=["none-for-the-record", "none-recorded"],
+)
+def test_a_published_pair_without_its_reference_is_not_generated_for(
+    official: Path, tmp_path: Path, statement: str, message: str
+) -> None:
+    """The catalogue binds the pair, so a generated string would not be its own."""
+    altered = _altered(official, tmp_path, statement)
+    with pytest.raises(CatalogDatabaseError, match=message):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=altered)
+
+
+def test_an_inactive_record_does_not_speak_for_an_active_one(
+    official: Path, tmp_path: Path
+) -> None:
+    """An active record publishing no early bound reference is not passed over."""
+    other = f"{CRS_ENTITY}:BoundProjected:EPSG::23032_EPSG::8047"
+    altered = _altered(
+        official,
+        tmp_path,
+        # Two records binding one pair: an inactive one publishing an EBC,
+        # and the active one publishing an LBC.
+        f"UPDATE {BOUND_CRS_TABLE} SET base_crs_code = '23031', "
+        f"transformation_code = '1612' WHERE identifier = '{other}'",
+        f"UPDATE {IDENTIFIER_TABLE} SET deprecated = 1 WHERE identifier = '{other}'",
+        f"UPDATE {PERSISTABLE_REFERENCE_TABLE} SET kind = 'LBC' "
+        f"WHERE identifier = '{BOUND_ID}'",
+    )
+    with pytest.raises(CatalogDatabaseError, match="not early bound"):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=altered)
+
+
+@pytest.mark.parametrize(
+    "crs", ["EPSG:23029", f"{CRS_ENTITY}:Projected:EPSG::23029"], ids=["code", "id"]
+)
+def test_a_database_that_cannot_be_read_is_not_taken_for_an_empty_one(
+    tmp_path: Path, crs: str
+) -> None:
+    corrupt = tmp_path / "proj.db"
+    corrupt.write_bytes(b"not a database " * 64)
+    with pytest.raises(CatalogDatabaseError, match="cannot be read"):
+        bound_persistable_reference(crs, "EPSG:1612", database=corrupt)
 
 
 def test_a_database_that_is_not_there_is_not_taken_for_an_empty_one(

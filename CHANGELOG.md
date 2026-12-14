@@ -22,10 +22,11 @@ All notable changes to this project are documented here. The format follows
   by its own id or code (#78).
 - A database built by `geodetic-osdudb` records the CRS and transformation
   each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
-  catalogue again to look bound records up by their pair. A database that
-  lacks the pair of any bound record, built earlier or appended to since,
-  raises `CatalogDatabaseError` rather than generating as if nothing were
-  published (#78).
+  catalogue again to look bound records up by their pair. A reference is
+  generated only once the database can tell the catalogue publishes no bound
+  record for the pair. One that lacks the pair of any bound record, cannot be
+  read, or has no early bound reference for the record binding the pair raises
+  `CatalogDatabaseError` instead (#78).
 
 ### Changed
 

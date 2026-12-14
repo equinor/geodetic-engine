@@ -1081,6 +1081,93 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9100", database=output_db
             )
 
+    def test_a_bound_record_stating_no_reference_is_not_generated_for(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The lookup says why none is recorded, from the build's own report."""
+        run(*identified_catalogue())
+        with pytest.raises(
+            CatalogDatabaseError, match="states no persistableReference"
+        ):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_a_bound_record_restated_without_its_pair_loses_pair_and_reference(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Else the earlier pair would find whatever the record now publishes."""
+        run(*referenced_catalogue())
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        restated = BOUND_REFERENCE | {"name": "Example 2020 * restated"}
+        entries = (
+            geographic_entry,
+            helmert_entry,
+            referenced(
+                with_id(bound(Transformation={"Name": "unnamed"}), BOUND_ID), restated
+            ),
+        )
+        with pytest.raises(ProjDbBuildError, match="no longer state"):
+            run(*entries, append=True)
+        report = run(*entries, append=True, overwrite_rows=True)
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        assert report.overrides["bound_crs_pairs_removed"] == [BOUND_ID]
+        assert references(output_db)[BOUND_ID][-1] == payload(restated)
+        with pytest.raises(CatalogDatabaseError, match="1 bound CRS record"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_a_reference_from_before_pairs_is_kept_only_for_the_binding_it_states(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Recording pairs later must not pair a reference with another binding."""
+
+        def before_pairs() -> None:
+            with closing(sqlite3.connect(output_db)) as connection, connection:
+                connection.execute("DROP TABLE geodetic_engine_osdu_bound_crs")
+
+        pair = ("OSDU:4100", "OSDU:9100")
+        run(*referenced_catalogue())
+        before_pairs()
+        # Neither the bound CRS nor the reference is restated: it cannot be told.
+        with pytest.raises(ProjDbBuildError, match="did not record the same"):
+            run(*referenced_catalogue(), append=True, osdu_persistable_references=False)
+        # The same reference again: the record stating the pair publishes it.
+        run(*referenced_catalogue(), append=True)
+        found = bound_persistable_reference_from_catalog(*pair, database=output_db)
+        assert found is not None
+        assert found.payload == payload(BOUND_REFERENCE)
+        # The bound CRS exactly as it was: its binding is the one recorded for.
+        before_pairs()
+        kept = run(
+            *referenced_catalogue(),
+            append=True,
+            overwrite_rows=True,
+            osdu_persistable_references=False,
+        )
+        assert kept.overrides["persistable_references_removed"] == []
+        assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+        # Restated with another shift: what the reference binds is not on record.
+        before_pairs()
+        geographic_entry, _, bound_entry, *others = referenced_catalogue()
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        assert shifted != CUSTOM_TRANSFORMATION_WKT
+        changed = run(
+            geographic_entry,
+            with_id(helmert(OGCWellKnownText2=shifted), HELMERT_ID),
+            bound_entry,
+            *others,
+            append=True,
+            overwrite_rows=True,
+            osdu_persistable_references=False,
+        )
+        assert changed.overrides["persistable_references_removed"] == [BOUND_ID]
+        with pytest.raises(CatalogDatabaseError, match="no persistable reference"):
+            bound_persistable_reference_from_catalog(*pair, database=output_db)
+
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
         self, run: Build, output_db: Path
     ) -> None:

@@ -174,14 +174,15 @@ def bound_persistable_reference(
             method or a parameter.
         UnsupportedReferenceError: If ESRI WKT cannot state the CRS or the
             transformation otherwise.
-        CatalogDatabaseError: If the database records persistable references
-            but not the pair of every bound record, or the bound record binding
-            the pair publishes a reference that is not early bound. See
+        CatalogDatabaseError: If the database cannot say whether the
+            catalogue publishes a bound record for the pair, or has no early
+            bound reference for the one it does, rather than generate where
+            the catalogue may publish one. See
             :func:`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`.
         AmbiguousCatalogReferenceError: If more than one active bound record
             binds the pair, with different references.
-        FileNotFoundError: If ``database`` is given and is not a file, rather
-            than generate as if that catalogue published nothing.
+        FileNotFoundError: If ``database`` is given and is not a file, or none
+            is given and no proj.db is on PROJ's data path.
         ValueError: If either is not an identifier, names no object, or names
             the other kind of object.
 

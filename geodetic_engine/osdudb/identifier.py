@@ -160,9 +160,12 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
     pairs, incomplete = _bound_pairs(context, source)
     warnings.extend(incomplete)
     pairs_written, _ = context.writer.write_bound_crs_pairs(pairs)
-    # Once the objects are final: a record restated as an unbound CRS keeps its
-    # id, so its pair would otherwise outlive the binding it stated.
-    context.writer.remove_stale_bound_crs_pairs(SCHEME)
+    # Once the objects are final: a record restated as an unbound CRS, or
+    # without the pair it binds, keeps its id, so the pair recorded for it
+    # would otherwise outlive the binding it stated.
+    context.writer.remove_stale_bound_crs_pairs(
+        SCHEME, [item["identifier"] for item in incomplete]
+    )
     logger.info(
         "%s ids: %d recorded (%d written by this build, %d aliases), %d naming "
         "nothing in this database, %d bound CRS pairs (%d written)",

@@ -116,6 +116,12 @@ class ProjDbWriter:
         self._displaced_references: dict[tuple[str, str], str] = {}
         self._replaced_pairs: list[dict[str, str]] = []
         self._removed_pairs: list[str] = []
+        # Objects this build stated exactly as an earlier build wrote them.
+        self._restated: set[tuple[str, str, str]] = set()
+        # Ids given their first pair while an earlier build's reference is
+        # recorded for them, with the binding, until this build records that
+        # reference again: only then is it known to state the pair.
+        self._unsettled_bindings: dict[tuple[str, str], str] = {}
 
     def is_base_object(self, table: str, auth: str, code: str) -> bool:
         """Whether a key belongs to the protected base database."""
@@ -391,6 +397,7 @@ class ProjDbWriter:
         # An axis is part of its coordinate system and is reported with it.
         reported = table != "axis"
         if not changed:
+            self._restated.add((table, auth, code))
             if reported:
                 self._unchanged += 1
             return True
@@ -738,6 +745,8 @@ class ProjDbWriter:
             ).fetchone()
             if existing is not None:
                 if str(existing[0]) == str(row["sha256"]):
+                    # The record stating this id's pair publishes this reference.
+                    self._unsettled_bindings.pop((scheme, identifier), None)
                     unchanged += 1
                     continue
                 if not self._config.overwrite_rows:
@@ -797,12 +806,28 @@ class ProjDbWriter:
         Like a persistableReference, a pair annotates the record an identifier
         names, so the record's identifier must already be recorded, and the
         authority guard does not apply. Recording the same pair again changes
-        nothing. Recording a different pair for an id that already has one is
-        refused unless ``overwrite_rows`` is configured, since a lookup by the
-        earlier pair would otherwise silently stop finding the record. When it
-        is replaced, the persistableReference recorded for the id stated the
-        earlier binding, so it is removed with it and reported, as removed or,
-        once this build records another for the id, as replaced.
+        nothing.
+
+        A reference found by a pair must have been recorded for that pair, so
+        the reference of an id follows its pair:
+
+        * Recording a different pair for an id that already has one is refused
+          unless ``overwrite_rows`` is configured, since a lookup by the
+          earlier pair would otherwise silently stop finding the record. When
+          it is replaced, the persistableReference recorded for the id stated
+          the earlier binding, so it is removed with it.
+        * Recording the first pair for an id that already has a reference, as
+          in a database built before pairs were recorded, leaves that
+          reference alone only when it is known to state the pair. That is
+          when this build restated the bound CRS exactly as it was, so the
+          binding is the one the reference was recorded for, or when this
+          build goes on to record the same reference again, so the record
+          stating the pair is the one publishing it. Otherwise which binding
+          it states is not on record: it is removed or, without
+          ``overwrite_rows``, :meth:`commit` refuses the build.
+
+        A reference removed this way is reported as removed or, once this
+        build records another for the id, as replaced.
 
         Args:
             rows: Mappings with every column of ``BOUND_CRS_COLUMNS``.
@@ -825,31 +850,26 @@ class ProjDbWriter:
         written = unchanged = 0
         for row in rows:
             scheme, identifier = str(row["scheme"]), str(row["identifier"])
+            stated = tuple(str(row[column]) for column in compared)
+            binding = f"{stated[0]}:{stated[1]} to {stated[2]}:{stated[3]}"
             existing = self.connection.execute(
                 f"SELECT {', '.join(compared)} FROM {BOUND_CRS_TABLE} "
                 "WHERE scheme = ? AND identifier = ?",
                 (scheme, identifier),
             ).fetchone()
             if existing is not None:
-                stated = tuple(str(row[column]) for column in compared)
                 if tuple(str(value) for value in existing) == stated:
                     unchanged += 1
                     continue
+                previous = f"{existing[0]}:{existing[1]} to {existing[2]}:{existing[3]}"
                 if not self._config.overwrite_rows:
                     raise ForeignAuthorityCollision(
                         f"{scheme} record {identifier!r} is already recorded as "
-                        f"binding {existing[0]}:{existing[1]} to "
-                        f"{existing[2]}:{existing[3]}; refusing to record it as "
-                        f"binding {stated[0]}:{stated[1]} to {stated[2]}:"
-                        f"{stated[3]}.{_OVERWRITE_HINT}"
+                        f"binding {previous}; refusing to record it as binding "
+                        f"{binding}.{_OVERWRITE_HINT}"
                     )
                 self._replaced_pairs.append(
-                    {
-                        "identifier": identifier,
-                        "previous": f"{existing[0]}:{existing[1]} to "
-                        f"{existing[2]}:{existing[3]}",
-                        "now": f"{stated[0]}:{stated[1]} to {stated[2]}:{stated[3]}",
-                    }
+                    {"identifier": identifier, "previous": previous, "now": binding}
                 )
                 self.connection.execute(
                     f"DELETE FROM {BOUND_CRS_TABLE} "
@@ -857,6 +877,14 @@ class ProjDbWriter:
                     (scheme, identifier),
                 )
                 self._displace_reference(scheme, identifier)
+            elif self._reference_binding_untold(scheme, identifier):
+                if self._config.overwrite_rows:
+                    self._displace_reference(scheme, identifier)
+                else:
+                    # Not removed without overwrite_rows. Recording the same
+                    # reference again in this build settles it; commit()
+                    # refuses what is left.
+                    self._unsettled_bindings[(scheme, identifier)] = binding
             try:
                 self.connection.execute(
                     f"INSERT INTO {BOUND_CRS_TABLE} ({columns}) "
@@ -873,13 +901,28 @@ class ProjDbWriter:
             self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
 
-    def remove_stale_bound_crs_pairs(self, scheme: str) -> int:
-        """Remove the pairs of ids that no longer name a bound CRS.
+    def remove_stale_bound_crs_pairs(
+        self, scheme: str, unstated: Sequence[str] = ()
+    ) -> int:
+        """Remove the pairs of records that no longer bind what is recorded.
 
-        A record restated as an unbound CRS under the same id leaves its
-        object in place, rebuilt without the BOUNDCRS, and its id unchanged,
-        so nothing else removes its pair. Left alone, a lookup by that pair
-        would find a CRS that binds nothing.
+        Two kinds of record keep their id, so nothing else removes their pair:
+
+        * One restated as an unbound CRS: its object is rebuilt without the
+          BOUNDCRS. Left alone, a lookup by the pair would find a CRS that
+          binds nothing.
+        * One that no longer states both the CRS and the transformation it
+          binds. Left alone, the pair would go on finding whatever reference
+          the record now publishes.
+
+        The persistableReference recorded for such an id stated the earlier
+        binding, so it is removed with the pair, and reported as removed or,
+        once this build records another for the id, as replaced.
+
+        Args:
+            scheme: The identifying scheme, for example ``"OSDU"``.
+            unstated: The ids of bound CRS records this build read that state
+                no complete pair.
 
         Returns:
             How many pairs were removed.
@@ -891,7 +934,7 @@ class ProjDbWriter:
         """
         if not self._table_exists(BOUND_CRS_TABLE):
             return 0
-        stale = [
+        unbound = [
             str(identifier)
             for (identifier,) in self.connection.execute(
                 f"SELECT b.identifier FROM {BOUND_CRS_TABLE} b "
@@ -902,27 +945,69 @@ class ProjDbWriter:
                 (scheme,),
             )
         ]
+        incomplete = [
+            identifier
+            for identifier in unstated
+            if self.connection.execute(
+                f"SELECT 1 FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
+                (scheme, identifier),
+            ).fetchone()
+        ]
+        stale = list(dict.fromkeys([*unbound, *incomplete]))
         if not stale:
             return 0
         if not self._config.overwrite_rows:
             raise ForeignAuthorityCollision(
                 f"{len(stale)} {scheme} record(s) recorded as binding a CRS to a "
-                f"transformation no longer name a bound CRS: {', '.join(stale[:5])}. "
-                "The build is aborted rather than changing what a lookup by "
-                f"their pair finds.{_OVERWRITE_HINT}"
+                "transformation no longer name a bound CRS, or no longer state "
+                f"both: {', '.join(stale[:5])}. The build is aborted rather than "
+                f"changing what a lookup by their pair finds.{_OVERWRITE_HINT}"
             )
-        self.connection.executemany(
-            f"DELETE FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
-            [(scheme, identifier) for identifier in stale],
-        )
+        for identifier in stale:
+            self.connection.execute(
+                f"DELETE FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
+                (scheme, identifier),
+            )
+            self._displace_reference(scheme, identifier)
         self._removed_pairs.extend(stale)
         return len(stale)
 
+    def _refuse_unsettled_bindings(self) -> None:
+        """Refuse to publish a reference a lookup by pair could wrongly find."""
+        if not self._unsettled_bindings:
+            return
+        named = "; ".join(
+            f"{identifier!r} ({binding})"
+            for (_, identifier), binding in list(self._unsettled_bindings.items())[:5]
+        )
+        raise ForeignAuthorityCollision(
+            f"{len(self._unsettled_bindings)} bound CRS record(s) have a "
+            "persistableReference an earlier build recorded without the pair "
+            f"they bind: {named}. Whether it states the pair recorded now "
+            "cannot be told, since this build did not record the same "
+            "reference again. Record persistable references in this build, or "
+            "let it assemble each bound CRS again to tell."
+            f"{_OVERWRITE_HINT}"
+        )
+
+    def _reference_binding_untold(self, scheme: str, identifier: str) -> bool:
+        """Whether an id without a pair has a reference stating an unknown binding.
+
+        Not so when this build restated the object the id names exactly as it
+        was: the bound CRS, and so its binding, is then the one the reference
+        was recorded for.
+        """
+        if self._reference_digest(scheme, identifier) is None:
+            return False
+        named = self.recorded_identifier(scheme, identifier)
+        return named is None or named[:3] not in self._restated
+
     def _displace_reference(self, scheme: str, identifier: str) -> None:
-        """Remove the reference of an id whose definition changed, reporting it.
+        """Remove the reference of an id whose binding changed, reporting it.
 
         Reported as removed, unless this build records another for the id, in
-        which case it is reported as replaced.
+        which case it is reported as replaced, or as nothing when it is the
+        same reference again.
         """
         digest = self._reference_digest(scheme, identifier)
         if digest is None:
@@ -1068,9 +1153,13 @@ class ProjDbWriter:
             publish: False validates staging without replacing the output.
 
         Raises:
+            ForeignAuthorityCollision: If a bound CRS record was given its first
+                pair while it has a reference an earlier build recorded that
+                this build could not show to state that pair.
             ProjDbBuildError: On Windows, if the published database cannot be
                 replaced, most often because another process has it open.
         """
+        self._refuse_unsettled_bindings()
         self.connection.execute("COMMIT")
         assert self._staging is not None
         if validate is not None:

@@ -70,10 +70,15 @@ class BindingError(PersistableReferenceError):
 class CatalogDatabaseError(PersistableReferenceError):
     """The database cannot answer a catalogue lookup it is asked.
 
-    Raised for a database that records persistable references but not the pair
-    of every bound CRS record, so it cannot say that no record binds a given
-    pair: one built before pairs were recorded, perhaps since appended to.
-    Importing the catalogue again with ``geodetic-osdudb`` records them. Also
-    raised when the bound record binding a pair publishes a reference that is
-    not early bound, and so states no transformation.
+    Raised by a lookup of the bound CRS record binding a pair, so that a
+    reference is never generated where the catalogue may publish one:
+
+    * The database cannot be read.
+    * It records bound CRS records without the pair they bind, so it cannot
+      say that no record binds a given pair: one built before pairs were
+      recorded, perhaps since appended to. Importing the catalogue again with
+      ``geodetic-osdudb`` records them.
+    * An active bound record binds the pair, but no early bound reference is
+      recorded for it: the record states none or an unusable one, references
+      were not recorded, or the one it publishes is not early bound.
     """

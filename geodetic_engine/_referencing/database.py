@@ -693,24 +693,48 @@ def unrecorded_reference_reasons(database: Path | None = None) -> Mapping[str, s
     return {} if found is None else _reference_gaps(found)
 
 
-def unpaired_bound_records(scheme: str, *, database: Path | None = None) -> int:
-    """How many recorded bound CRS ids have no pair recorded for them.
+@dataclass(frozen=True, slots=True)
+class BoundRecord:
+    """A bound CRS record binding a pair, with the reference recorded for it.
+
+    Attributes:
+        identifier: The id of the bound CRS record, without the data partition.
+        deprecated: Whether the identifying scheme marks the record inactive.
+        reference: The persistable reference recorded for the record, or None
+            when the database records none for it.
+    """
+
+    identifier: str
+    deprecated: bool
+    reference: StoredReferenceRow | None
+
+
+def unpaired_bound_records(
+    scheme: str, *, database: Path | None = None
+) -> tuple[str, ...]:
+    """The recorded bound CRS ids that have no pair recorded for them.
 
     A lookup by pair can only say a pair is unpublished when every bound
     record has its pair recorded. A database built before pairs were
     recorded has none, and appending another catalogue to it records only
     that catalogue's, so the table existing is not enough.
 
+    Unlike the lookups by id, a database that cannot be read is not answered
+    for with "none": the caller would take that for a complete database.
+
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
         database: The proj.db to read; PROJ's first by default.
 
     Returns:
-        The number of ids naming a ``BOUNDCRS`` with no pair; 0 when the
+        The ids naming a ``BOUNDCRS`` with no pair, sorted; empty when the
         database records no ids.
+
+    Raises:
+        FileNotFoundError: If there is no such database.
+        sqlite3.Error: If the database cannot be read.
     """
-    found = database_file(database)
-    return 0 if found is None else _unpaired_bound_records(found, scheme)
+    return _unpaired_bound_records(_required_file(database), scheme)
 
 
 def recorded_object(
@@ -719,7 +743,8 @@ def recorded_object(
     """The object the first of several identifiers names in a database.
 
     Like :func:`identified_object`, but for any database file, not only the
-    one PROJ reads.
+    one PROJ reads, and without taking a database that cannot be read for one
+    that records no such identifier.
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
@@ -728,17 +753,19 @@ def recorded_object(
 
     Returns:
         The object, or None when the database records none of them.
+
+    Raises:
+        FileNotFoundError: If there is no such database.
+        sqlite3.Error: If the database cannot be read.
     """
-    found = database_file(database)
-    if found is None:
-        return None
+    found = _required_file(database)
     for identifier in identifiers:
         if (named := _recorded_object(found, scheme, identifier)) is not None:
             return named
     return None
 
 
-def bound_reference_rows(
+def bound_records(
     scheme: str,
     *,
     base_auth_name: str,
@@ -746,11 +773,13 @@ def bound_reference_rows(
     transformation_auth_name: str,
     transformation_code: str,
     database: Path | None = None,
-) -> tuple[StoredReferenceRow, ...]:
-    """The persistable references of the bound CRS records binding one pair.
+) -> tuple[BoundRecord, ...]:
+    """The bound CRS records binding one pair, with their references.
 
     Matched on the codes the bound records state for their CRS and their
-    transformation, the authorities without case.
+    transformation, the authorities without case. A record is returned whether
+    or not a reference is recorded for it, so a pair the catalogue publishes
+    without a usable reference is told apart from one it does not publish.
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
@@ -761,32 +790,42 @@ def bound_reference_rows(
         database: The proj.db to read; PROJ's first by default.
 
     Returns:
-        The references, ordered by record id; empty when the database records
-        no pairs or no references.
+        The records, ordered by id; empty when no recorded pair matches.
+
+    Raises:
+        FileNotFoundError: If there is no such database.
+        sqlite3.Error: If the database cannot be read.
     """
-    found = database_file(database)
-    if found is None or not _bound_pairs_recorded(found):
-        return ()
-    return _stored_rows(
-        found,
-        "i.scheme = ? AND b.base_crs_auth_name = ? COLLATE NOCASE "
-        "AND b.base_crs_code = ? AND b.transformation_auth_name = ? COLLATE NOCASE "
-        "AND b.transformation_code = ?",
-        (
-            scheme,
-            base_auth_name,
-            str(base_code),
-            transformation_auth_name,
-            str(transformation_code),
-        ),
-        bound=True,
+    return _bound_records(
+        _required_file(database),
+        scheme,
+        base_auth_name,
+        str(base_code),
+        transformation_auth_name,
+        str(transformation_code),
     )
+
+
+def _required_file(database: Path | None) -> DatabaseFile:
+    """Identify a database file that has to be there."""
+    found = database_file(database)
+    if found is None:
+        raise FileNotFoundError(
+            "no proj.db is on PROJ's data path"
+            if database is None
+            else f"{database} is not a proj.db file"
+        )
+    return found
 
 
 _STORED_COLUMNS = (
     "i.identifier, i.table_name, i.auth_name, i.code, i.deprecated, r.kind, "
     "r.name, r.stated_auth_name, r.stated_code, r.version, r.sha256, "
     "r.persistable_reference, r.source"
+)
+# The same columns for a database that has no persistable reference table.
+_UNREFERENCED_COLUMNS = (
+    "i.identifier, i.table_name, i.auth_name, i.code, i.deprecated" + ", NULL" * 8
 )
 
 
@@ -796,17 +835,6 @@ def _references_recorded(found: DatabaseFile) -> bool:
     try:
         with closing(_read_only(found)) as connection:
             return _has_table(connection, _PERSISTABLE_REFERENCE_TABLE)
-    except sqlite3.Error as error:
-        logger.debug("could not read %s: %s", found[0], error)
-        return False
-
-
-@lru_cache(maxsize=8)
-def _bound_pairs_recorded(found: DatabaseFile) -> bool:
-    """Whether one database file has the bound CRS pair table."""
-    try:
-        with closing(_read_only(found)) as connection:
-            return _has_table(connection, _BOUND_CRS_TABLE)
     except sqlite3.Error as error:
         logger.debug("could not read %s: %s", found[0], error)
         return False
@@ -826,55 +854,59 @@ def names_bound_crs(alias: str) -> str:
     )
 
 
+def _identifier_table(connection: sqlite3.Connection) -> str | None:
+    """The identifier table a database has: the current one, else the former."""
+    return next(
+        (
+            candidate
+            for candidate in (_IDENTIFIER_TABLE, _LEGACY_IDENTIFIER_TABLE)
+            if _has_table(connection, candidate)
+        ),
+        None,
+    )
+
+
 @lru_cache(maxsize=8)
-def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> int:
-    """Count the bound CRS ids of one database file that have no pair."""
-    try:
-        with closing(_read_only(found)) as connection:
-            if not _has_table(connection, _IDENTIFIER_TABLE):
-                return 0
-            unpaired = (
-                f" AND NOT EXISTS (SELECT 1 FROM {_BOUND_CRS_TABLE} b "
-                "WHERE b.scheme = i.scheme AND b.identifier = i.identifier)"
-                if _has_table(connection, _BOUND_CRS_TABLE)
-                else ""
-            )
-            (count,) = connection.execute(
-                f"SELECT count(*) FROM {_IDENTIFIER_TABLE} i WHERE i.scheme = ? "
-                f"AND ({names_bound_crs('i')}){unpaired}",
-                (scheme,),
-            ).fetchone()
-    except sqlite3.Error as error:
-        logger.debug("could not read bound CRS pairs of %s: %s", found[0], error)
-        return 0
-    return int(count)
+def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> tuple[str, ...]:
+    """The bound CRS ids of one database file that have no pair.
+
+    A failed read is raised, not cached and not answered with none.
+    """
+    with closing(_read_only(found)) as connection:
+        table = _identifier_table(connection)
+        if table is None:
+            return ()
+        unpaired = (
+            f" AND NOT EXISTS (SELECT 1 FROM {_BOUND_CRS_TABLE} b "
+            "WHERE b.scheme = i.scheme AND b.identifier = i.identifier)"
+            if _has_table(connection, _BOUND_CRS_TABLE)
+            else ""
+        )
+        rows = connection.execute(
+            f"SELECT i.identifier FROM {table} i WHERE i.scheme = ? "
+            f"AND ({names_bound_crs('i')}){unpaired} ORDER BY i.identifier",
+            (scheme,),
+        ).fetchall()
+    return tuple(str(identifier) for (identifier,) in rows)
 
 
 @lru_cache(maxsize=1024)
 def _recorded_object(
     found: DatabaseFile, scheme: str, identifier: str
 ) -> IdentifiedObject | None:
-    """Look one identifier up in one database file, the former table too."""
-    try:
-        with closing(_read_only(found)) as connection:
-            table = next(
-                (
-                    candidate
-                    for candidate in (_IDENTIFIER_TABLE, _LEGACY_IDENTIFIER_TABLE)
-                    if _has_table(connection, candidate)
-                ),
-                None,
-            )
-            if table is None:
-                return None
-            row = connection.execute(
-                f"SELECT table_name, auth_name, code, deprecated FROM {table} "
-                "WHERE scheme = ? AND identifier = ?",
-                (scheme, identifier),
-            ).fetchone()
-    except sqlite3.Error as error:
-        logger.debug("could not read identifiers of %s: %s", found[0], error)
-        return None
+    """Look one identifier up in one database file, the former table too.
+
+    A failed read is raised, not cached and not answered with none.
+    """
+    with closing(_read_only(found)) as connection:
+        table = _identifier_table(connection)
+        if table is None:
+            return None
+        row = connection.execute(
+            f"SELECT table_name, auth_name, code, deprecated FROM {table} "
+            "WHERE scheme = ? AND identifier = ?",
+            (scheme, identifier),
+        ).fetchone()
     if row is None:
         return None
     table_name, auth_name, code, deprecated = row
@@ -887,30 +919,68 @@ def _recorded_object(
 
 
 @lru_cache(maxsize=256)
-def _stored_rows(
+def _bound_records(
     found: DatabaseFile,
-    where: str,
-    parameters: tuple[str, ...],
-    *,
-    bound: bool = False,
-) -> tuple[StoredReferenceRow, ...]:
-    """Run one filtered query for persistable references, once per database.
+    scheme: str,
+    base_auth_name: str,
+    base_code: str,
+    transformation_auth_name: str,
+    transformation_code: str,
+) -> tuple[BoundRecord, ...]:
+    """The bound records of one database file binding one pair.
 
-    With ``bound`` the bound CRS pair table is joined as ``b``.
+    The reference is joined from the left, so a record without one is still
+    found. A failed read is raised, not cached and not answered with none.
     """
+    with closing(_read_only(found)) as connection:
+        if not _has_table(connection, _BOUND_CRS_TABLE):
+            return ()
+        referenced = _has_table(connection, _PERSISTABLE_REFERENCE_TABLE)
+        reference = (
+            f"LEFT JOIN {_PERSISTABLE_REFERENCE_TABLE} r "
+            "ON r.scheme = i.scheme AND r.identifier = i.identifier "
+            if referenced
+            else ""
+        )
+        rows = connection.execute(
+            f"SELECT {_STORED_COLUMNS if referenced else _UNREFERENCED_COLUMNS} "
+            f"FROM {_BOUND_CRS_TABLE} b JOIN {_IDENTIFIER_TABLE} i "
+            f"ON i.scheme = b.scheme AND i.identifier = b.identifier {reference}"
+            "WHERE b.scheme = ? AND b.base_crs_auth_name = ? COLLATE NOCASE "
+            "AND b.base_crs_code = ? "
+            "AND b.transformation_auth_name = ? COLLATE NOCASE "
+            "AND b.transformation_code = ? ORDER BY i.identifier",
+            (
+                scheme,
+                base_auth_name,
+                base_code,
+                transformation_auth_name,
+                transformation_code,
+            ),
+        ).fetchall()
+    return tuple(
+        BoundRecord(
+            identifier=str(row[0]),
+            deprecated=bool(row[4]),
+            # The digest is never NULL in a reference row, so NULL is no row.
+            reference=None if row[10] is None else _stored_reference(row),
+        )
+        for row in rows
+    )
+
+
+@lru_cache(maxsize=256)
+def _stored_rows(
+    found: DatabaseFile, where: str, parameters: tuple[str, ...]
+) -> tuple[StoredReferenceRow, ...]:
+    """Run one filtered query for persistable references, once per database."""
     if not _references_recorded(found):
         return ()
-    joined = (
-        f"JOIN {_BOUND_CRS_TABLE} b "
-        "ON b.scheme = i.scheme AND b.identifier = i.identifier "
-        if bound
-        else ""
-    )
     statement = (
         f"SELECT {_STORED_COLUMNS} FROM {_IDENTIFIER_TABLE} i "
         f"JOIN {_PERSISTABLE_REFERENCE_TABLE} r "
         "ON r.scheme = i.scheme AND r.identifier = i.identifier "
-        f"{joined}WHERE {where} ORDER BY i.identifier"
+        f"WHERE {where} ORDER BY i.identifier"
     )
     try:
         with closing(_read_only(found)) as connection:
@@ -918,37 +988,40 @@ def _stored_rows(
     except sqlite3.Error as error:
         logger.debug("could not read persistable references of %s: %s", found[0], error)
         return ()
-    return tuple(
-        StoredReferenceRow(
-            identifier=str(identifier),
-            table_name=str(table_name),
-            auth_name=str(auth_name),
-            code=str(code),
-            deprecated=bool(deprecated),
-            kind=str(kind),
-            name=_optional(name),
-            stated_auth_name=_optional(stated_auth_name),
-            stated_code=_optional(stated_code),
-            version=_optional(version),
-            sha256=str(digest),
-            payload=str(payload),
-            source=_optional(source),
-        )
-        for (
-            identifier,
-            table_name,
-            auth_name,
-            code,
-            deprecated,
-            kind,
-            name,
-            stated_auth_name,
-            stated_code,
-            version,
-            digest,
-            payload,
-            source,
-        ) in rows
+    return tuple(_stored_reference(row) for row in rows)
+
+
+def _stored_reference(row: tuple[object, ...]) -> StoredReferenceRow:
+    """One row of ``_STORED_COLUMNS`` as the reference it records."""
+    (
+        identifier,
+        table_name,
+        auth_name,
+        code,
+        deprecated,
+        kind,
+        name,
+        stated_auth_name,
+        stated_code,
+        version,
+        digest,
+        payload,
+        source,
+    ) = row
+    return StoredReferenceRow(
+        identifier=str(identifier),
+        table_name=str(table_name),
+        auth_name=str(auth_name),
+        code=str(code),
+        deprecated=bool(deprecated),
+        kind=str(kind),
+        name=_optional(name),
+        stated_auth_name=_optional(stated_auth_name),
+        stated_code=_optional(stated_code),
+        version=_optional(version),
+        sha256=str(digest),
+        payload=str(payload),
+        source=_optional(source),
     )
 
 

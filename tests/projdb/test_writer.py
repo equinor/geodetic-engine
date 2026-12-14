@@ -1017,8 +1017,8 @@ def test_a_changed_pair_takes_the_reference_stating_the_old_one_with_it(
     """Even with references off, so a lookup by the new pair finds none."""
     with ProjDbWriter(config) as writer:
         writer.write_identifiers([_identifier()])
-        writer.write_persistable_references([_reference()])
         writer.write_bound_crs_pairs([_pair()])
+        writer.write_persistable_references([_reference()])
         writer.commit()
     overwriting = make_config(
         config.base_proj_db, config.output_db, append=True, overwrite_rows=True
@@ -1041,8 +1041,8 @@ def test_a_changed_pair_with_a_new_reference_reports_it_replaced(
 ) -> None:
     with ProjDbWriter(config) as writer:
         writer.write_identifiers([_identifier()])
-        writer.write_persistable_references([_reference()])
         writer.write_bound_crs_pairs([_pair()])
+        writer.write_persistable_references([_reference()])
         writer.commit()
     overwriting = make_config(
         config.base_proj_db, config.output_db, append=True, overwrite_rows=True
@@ -1074,12 +1074,16 @@ def test_a_pair_whose_id_names_no_bound_crs_is_removed_only_when_overwriting(
     overwriting = make_config(
         config.base_proj_db, config.output_db, overwrite_rows=True
     )
+    identifier = _identifier()["identifier"]
     with ProjDbWriter(overwriting) as writer:
         writer.write_identifiers([_identifier()])
         writer.write_bound_crs_pairs([_pair()])
+        writer.write_persistable_references([_reference()])
         assert writer.remove_stale_bound_crs_pairs("OSDU") == 1
-        assert writer.overrides()["bound_crs_pairs_removed"] == [
-            _identifier()["identifier"]
-        ]
+        overrides = writer.overrides()
         writer.commit()
+    assert overrides["bound_crs_pairs_removed"] == [identifier]
+    # The reference stated the binding, so it goes with the pair.
+    assert overrides["persistable_references_removed"] == [identifier]
     assert _pairs(config.output_db) == []
+    assert _references(config.output_db) == []

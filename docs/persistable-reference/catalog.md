@@ -278,14 +278,21 @@ that names nothing raises `ValueError`.
 {func}`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`
 is the lookup alone. It returns the bound record's
 {class}`~geodetic_engine.persistablereference.CatalogPersistableReference`, or
-`None` when the catalogue publishes none for the pair. Rather than answer `None`
-without knowing, it raises
-{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` for a
-database that lacks the pair of any bound record: one built before pairs were
-recorded, perhaps appended to since. Import the catalogue again with
-`geodetic-osdudb`. It raises the same if the bound record publishes a reference
-that is not early bound, and `FileNotFoundError` for a `database=` that is not a
-file. Both functions refuse rather than generate as if nothing were published.
+`None` when the database can tell that the catalogue publishes none for the
+pair. A reference is only generated after that. When the database cannot tell,
+or has no early bound reference for the record that binds the pair, both
+functions raise
+{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` rather than
+generate as if nothing were published:
+
+- The database cannot be read. A `database=` that is not a file raises
+  `FileNotFoundError`.
+- It lacks the pair of any bound record: one built before pairs were recorded,
+  perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
+- An active bound record binds the pair, but no early bound reference is
+  recorded for it: the record states none or an unusable one, the database was
+  built with references off, or the reference it publishes is not early bound.
+  An inactive record binding the same pair is not returned in its place.
 
 A generated reference is kept for each pair and database, so asking again costs
 well under a millisecond. Collapsing a chain takes tens of milliseconds the
