@@ -27,6 +27,7 @@ Example:
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 from pyproj import CRS
@@ -34,7 +35,11 @@ from pyproj.crs import BoundCRS, CoordinateOperation
 from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.abridged import scale_in_parts_per_million
-from geodetic_engine._referencing.database import bound_definition
+from geodetic_engine._referencing.database import (
+    DatabaseIdentity,
+    bound_definition,
+    database_identity,
+)
 from geodetic_engine._referencing.errors import UnembeddableOperationError
 from geodetic_engine._referencing.helmert import collapse_concatenated
 from geodetic_engine.persistablereference._binding import (
@@ -170,9 +175,13 @@ def bound_persistable_reference(
         UnsupportedReferenceError: If ESRI WKT cannot state the CRS or the
             transformation otherwise.
         CatalogDatabaseError: If the database records persistable references
-            but was built before the pairs bound records bind were recorded.
+            but not the pair of every bound record, or the bound record binding
+            the pair publishes a reference that is not early bound. See
+            :func:`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`.
         AmbiguousCatalogReferenceError: If more than one active bound record
             binds the pair, with different references.
+        FileNotFoundError: If ``database`` is given and is not a file, rather
+            than generate as if that catalogue published nothing.
         ValueError: If either is not an identifier, names no object, or names
             the other kind of object.
 
@@ -188,8 +197,35 @@ def bound_persistable_reference(
         return BoundPersistableReference(
             persistable_reference=found.payload, record=found
         )
-    base = _crs(crs, database)
-    operation = _operation(transformation, database)
+    return BoundPersistableReference(
+        persistable_reference=_generated(
+            crs,
+            transformation,
+            _resolved(crs, "crs", database),
+            _resolved(transformation, "operation", database),
+            database_identity(),
+        ),
+        record=None,
+    )
+
+
+@lru_cache(maxsize=256)
+def _generated(
+    crs: str,
+    transformation: str,
+    base_code: tuple[str, str],
+    operation_code: tuple[str, str],
+    identity: DatabaseIdentity,
+) -> str:
+    """Generate, check and read back the persistable reference of a pair.
+
+    Kept per pair and per database PROJ reads definitions from (``identity``):
+    collapsing a chain verifies it against PROJ's own rendering of the chain,
+    hundreds of transformations each time. A refusal is raised again on every
+    call, since an exception is not kept.
+    """
+    base = _crs(crs, base_code)
+    operation = _operation(transformation, operation_code)
     if (mismatch := binding_mismatch(base, operation)) is not None:
         raise BindingError(f"cannot bind {transformation} to {crs}: {mismatch}")
     single = _single_step(operation, crs)
@@ -200,11 +236,9 @@ def bound_persistable_reference(
         raise BindingError(
             f"PROJ will not bind {operation_label(operation)} to {base.name}: {error}"
         ) from error
-    generated = BoundPersistableReference(
-        persistable_reference=to_persistable_reference(bound), record=None
-    )
+    generated = to_persistable_reference(bound)
     try:
-        read = generated.parse().to_crs()
+        read = BoundPersistableReference(generated, None).parse().to_crs()
     except UnembeddableOperationError as error:
         raise BindingError(
             f"the persistable reference binding {operation_label(operation)} to "
@@ -218,10 +252,10 @@ def bound_persistable_reference(
     return generated
 
 
-def _crs(value: str, database: Path | None) -> CRS:
+def _crs(value: str, code: tuple[str, str]) -> CRS:
     """The CRS a caller named, refused when it cannot be bound."""
-    auth_name, code = _resolved(value, "crs", database)
-    if (stored := bound_definition(auth_name, code)) is not None:
+    auth_name, number = code
+    if (stored := bound_definition(auth_name, number)) is not None:
         operation = CRS.from_wkt(stored).coordinate_operation
         raise BindingError(
             f"{value} is a bound CRS already, binding "
@@ -229,7 +263,7 @@ def _crs(value: str, database: Path | None) -> CRS:
             "name the CRS it binds instead"
         )
     try:
-        crs = CRS.from_authority(auth_name, code)
+        crs = CRS.from_authority(auth_name, number)
     except CRSError as error:
         raise ValueError(f"{value} names no CRS PROJ knows: {error}") from error
     if crs.is_bound:
@@ -244,11 +278,10 @@ def _crs(value: str, database: Path | None) -> CRS:
     return crs
 
 
-def _operation(value: str, database: Path | None) -> CoordinateOperation:
+def _operation(value: str, code: tuple[str, str]) -> CoordinateOperation:
     """The transformation a caller named, refused when it is not one."""
-    auth_name, code = _resolved(value, "operation", database)
     try:
-        operation = CoordinateOperation.from_authority(auth_name, code)
+        operation = CoordinateOperation.from_authority(*code)
     except CRSError as error:
         raise ValueError(
             f"{value} names no coordinate operation PROJ knows: {error}"

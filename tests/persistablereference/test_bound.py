@@ -16,7 +16,9 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from pyproj.crs import CoordinateOperation
 
+from geodetic_engine._referencing.helmert import collapse_concatenated
 from geodetic_engine.geodesy import Transformation
 from geodetic_engine.osdudb.build import build
 from geodetic_engine.osdudb.catalog import OsduCatalog
@@ -28,7 +30,8 @@ from geodetic_engine.persistablereference import (
     bound_persistable_reference,
     bound_persistable_reference_from_catalog,
 )
-from geodetic_engine.projdb.schema import BOUND_CRS_TABLE
+from geodetic_engine.persistablereference import bound as bound_module
+from geodetic_engine.projdb.schema import BOUND_CRS_TABLE, LEGACY_IDENTIFIER_TABLE
 from tests.support import installed_proj_db, reading_proj_data
 
 CATALOGUE = (
@@ -248,5 +251,55 @@ def test_a_database_built_before_pairs_were_recorded_says_to_rebuild(
     shutil.copyfile(official, outdated)
     with closing(sqlite3.connect(outdated)) as connection, connection:
         connection.execute(f"DROP TABLE {BOUND_CRS_TABLE}")
-    with pytest.raises(CatalogDatabaseError, match="Rebuild it with geodetic-osdudb"):
+    with pytest.raises(CatalogDatabaseError, match="3 bound CRS record"):
         bound_persistable_reference("EPSG:23031", "EPSG:1612", database=outdated)
+
+
+def test_a_database_that_is_not_there_is_not_taken_for_an_empty_one(
+    tmp_path: Path,
+) -> None:
+    """Generating would hand out a string where the catalogue may publish one."""
+    with pytest.raises(FileNotFoundError, match=r"is not a proj\.db file"):
+        bound_persistable_reference(
+            "EPSG:23031", "EPSG:1612", database=tmp_path / "proj.db"
+        )
+
+
+def test_an_id_is_resolved_from_the_former_identifier_table_too(
+    tmp_path: Path,
+) -> None:
+    """As geodesy resolves one, from a database built before the table's rename."""
+    legacy = tmp_path / "proj.db"
+    shutil.copyfile(installed_proj_db(), legacy)
+    with closing(sqlite3.connect(legacy)) as connection, connection:
+        connection.execute(
+            f"CREATE TABLE {LEGACY_IDENTIFIER_TABLE} (scheme, identifier, "
+            "table_name, auth_name, code, deprecated, source)"
+        )
+        connection.execute(
+            f"INSERT INTO {LEGACY_IDENTIFIER_TABLE} VALUES "
+            "('OSDU', ?, 'projected_crs', 'EPSG', 23029, 0, NULL)",
+            (f"{CRS_ENTITY}:Projected:EPSG::23029",),
+        )
+    reference = bound_persistable_reference(
+        f"{CRS_ENTITY}:Projected:EPSG::23029", "EPSG:1612", database=legacy
+    )
+    assert reference.is_generated
+    assert json.loads(reference.persistable_reference)["name"] == "ED50 / UTM zone 29N"
+
+
+def test_a_generated_chain_is_collapsed_and_verified_once(
+    stock: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def counted(operation: CoordinateOperation) -> CoordinateOperation:
+        calls.append(operation.name)
+        return collapse_concatenated(operation)
+
+    bound_module._generated.cache_clear()
+    monkeypatch.setattr(bound_module, "collapse_concatenated", counted)
+    first = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=stock)
+    again = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=stock)
+    assert again.persistable_reference == first.persistable_reference
+    assert calls == ["Chos Malal 1914 to WGS 84 (1)"]

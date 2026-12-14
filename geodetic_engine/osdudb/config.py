@@ -129,8 +129,9 @@ class OsduBuildConfig:
             names. Enabled by default. When disabled, nothing is written to
             that table and whatever an earlier build recorded there is left as
             it was, except the reference of an id that ``overwrite_rows`` moves
-            to another object or removes: that stated the earlier object, so it
-            goes with it and the build reports it removed.
+            to another object or removes, or whose bound CRS pair it replaces:
+            that stated the earlier object or binding, so it goes with it and
+            the build reports it removed.
         source_file: The config file the settings were read from, if any.
     """
 

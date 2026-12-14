@@ -14,14 +14,18 @@ All notable changes to this project are documented here. The format follows
   generates an `EBC`, but only for a pair that can be bound: the
   transformation must start from the CRS's geodetic CRS, one stated from the
   hub to the CRS is refused, and a concatenated transformation is collapsed
-  into one step or refused. `BindingError` names both geodetic CRSs (#78).
+  into one step or refused. `BindingError` names both geodetic CRSs. A
+  generated reference is kept per pair and database, so a repeated request
+  costs under a millisecond (#78).
 - `bound_persistable_reference_from_catalog(crs, transformation)` finds the
   catalogue's bound record by the CRS and transformation it binds, rather than
   by its own id or code (#78).
 - A database built by `geodetic-osdudb` records the CRS and transformation
-  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Rebuild a
-  database to look bound records up by their pair; an older one raises
-  `CatalogDatabaseError` (#78).
+  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
+  catalogue again to look bound records up by their pair. A database that
+  lacks the pair of any bound record, built earlier or appended to since,
+  raises `CatalogDatabaseError` rather than generating as if nothing were
+  published (#78).
 
 ### Changed
 

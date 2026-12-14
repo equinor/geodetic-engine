@@ -22,6 +22,7 @@ from typing import Any
 
 from filelock import FileLock
 
+from geodetic_engine._referencing.database import names_bound_crs
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import (
     ForeignAuthorityCollision,
@@ -113,6 +114,8 @@ class ProjDbWriter:
         # The digest of each reference removed with an identifier that moved
         # to another object, so one recorded again is reported as replaced.
         self._displaced_references: dict[tuple[str, str], str] = {}
+        self._replaced_pairs: list[dict[str, str]] = []
+        self._removed_pairs: list[str] = []
 
     def is_base_object(self, table: str, auth: str, code: str) -> bool:
         """Whether a key belongs to the protected base database."""
@@ -436,9 +439,12 @@ class ProjDbWriter:
             (or ``axes``, ``steps``) that did; ``unchanged``, how many objects
             this build stated exactly as they already were; ``identifiers``,
             each id that now names a different object or nothing, or changed
-            its inactive flag; and
+            its inactive flag;
             ``persistable_references`` and ``persistable_references_removed``,
-            each record id whose reference was replaced or removed.
+            each record id whose reference was replaced or removed; and
+            ``bound_crs_pairs`` and ``bound_crs_pairs_removed``, each bound
+            CRS record whose pair was replaced, or removed because its id no
+            longer names a bound CRS.
         """
         objects = {
             (item["table"], item["auth_name"], item["code"]): item
@@ -473,6 +479,8 @@ class ProjDbWriter:
             "identifiers": list(self._moved_identifiers),
             "persistable_references": list(self._replaced_references),
             "persistable_references_removed": list(self._removed_references),
+            "bound_crs_pairs": list(self._replaced_pairs),
+            "bound_crs_pairs_removed": list(self._removed_pairs),
         }
 
     def write_identifiers(
@@ -791,7 +799,10 @@ class ProjDbWriter:
         authority guard does not apply. Recording the same pair again changes
         nothing. Recording a different pair for an id that already has one is
         refused unless ``overwrite_rows`` is configured, since a lookup by the
-        earlier pair would otherwise silently stop finding the record.
+        earlier pair would otherwise silently stop finding the record. When it
+        is replaced, the persistableReference recorded for the id stated the
+        earlier binding, so it is removed with it and reported, as removed or,
+        once this build records another for the id, as replaced.
 
         Args:
             rows: Mappings with every column of ``BOUND_CRS_COLUMNS``.
@@ -832,11 +843,20 @@ class ProjDbWriter:
                         f"binding {stated[0]}:{stated[1]} to {stated[2]}:"
                         f"{stated[3]}.{_OVERWRITE_HINT}"
                     )
+                self._replaced_pairs.append(
+                    {
+                        "identifier": identifier,
+                        "previous": f"{existing[0]}:{existing[1]} to "
+                        f"{existing[2]}:{existing[3]}",
+                        "now": f"{stated[0]}:{stated[1]} to {stated[2]}:{stated[3]}",
+                    }
+                )
                 self.connection.execute(
                     f"DELETE FROM {BOUND_CRS_TABLE} "
                     "WHERE scheme = ? AND identifier = ?",
                     (scheme, identifier),
                 )
+                self._displace_reference(scheme, identifier)
             try:
                 self.connection.execute(
                     f"INSERT INTO {BOUND_CRS_TABLE} ({columns}) "
@@ -852,6 +872,68 @@ class ProjDbWriter:
         if written:
             self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
+
+    def remove_stale_bound_crs_pairs(self, scheme: str) -> int:
+        """Remove the pairs of ids that no longer name a bound CRS.
+
+        A record restated as an unbound CRS under the same id leaves its
+        object in place, rebuilt without the BOUNDCRS, and its id unchanged,
+        so nothing else removes its pair. Left alone, a lookup by that pair
+        would find a CRS that binds nothing.
+
+        Returns:
+            How many pairs were removed.
+
+        Raises:
+            ForeignAuthorityCollision: If there is one and ``overwrite_rows`` is
+                not configured, since removing it changes what a lookup by the
+                pair finds.
+        """
+        if not self._table_exists(BOUND_CRS_TABLE):
+            return 0
+        stale = [
+            str(identifier)
+            for (identifier,) in self.connection.execute(
+                f"SELECT b.identifier FROM {BOUND_CRS_TABLE} b "
+                f"JOIN {IDENTIFIER_TABLE} i "
+                "ON i.scheme = b.scheme AND i.identifier = b.identifier "
+                f"WHERE b.scheme = ? AND NOT ({names_bound_crs('i')}) "
+                "ORDER BY b.identifier",
+                (scheme,),
+            )
+        ]
+        if not stale:
+            return 0
+        if not self._config.overwrite_rows:
+            raise ForeignAuthorityCollision(
+                f"{len(stale)} {scheme} record(s) recorded as binding a CRS to a "
+                f"transformation no longer name a bound CRS: {', '.join(stale[:5])}. "
+                "The build is aborted rather than changing what a lookup by "
+                f"their pair finds.{_OVERWRITE_HINT}"
+            )
+        self.connection.executemany(
+            f"DELETE FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
+            [(scheme, identifier) for identifier in stale],
+        )
+        self._removed_pairs.extend(stale)
+        return len(stale)
+
+    def _displace_reference(self, scheme: str, identifier: str) -> None:
+        """Remove the reference of an id whose definition changed, reporting it.
+
+        Reported as removed, unless this build records another for the id, in
+        which case it is reported as replaced.
+        """
+        digest = self._reference_digest(scheme, identifier)
+        if digest is None:
+            return
+        self.connection.execute(
+            f"DELETE FROM {PERSISTABLE_REFERENCE_TABLE} "
+            "WHERE scheme = ? AND identifier = ?",
+            (scheme, identifier),
+        )
+        self._displaced_references[(scheme, identifier)] = digest
+        self._removed_references.append(identifier)
 
     def persistable_reference_recorded(self, scheme: str, identifier: str) -> bool:
         """Whether a persistableReference is already recorded for a record id."""

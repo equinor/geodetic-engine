@@ -28,7 +28,9 @@ from geodetic_engine.osdudb.catalog import (
     OsduCatalog,
 )
 from geodetic_engine.persistablereference import (
+    CatalogDatabaseError,
     Kind,
+    bound_persistable_reference_from_catalog,
     persistable_reference_from_catalog,
 )
 from geodetic_engine.projdb.cli import inspect_database
@@ -1044,6 +1046,53 @@ class TestOsduIds:
         assert inspect_database(output_db)["bound_crs_pairs_by_scheme"] == {"OSDU": 1}
         again = run(*identified_catalogue(), append=True)
         assert again.identifiers["bound_crs_pairs_written"] == 0
+
+    def test_appending_to_a_build_from_before_pairs_does_not_fake_them(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The table it creates says nothing of the bound records already there."""
+        run(*referenced_catalogue())
+        pair = ("OSDU:4100", "OSDU:9100")
+        found = bound_persistable_reference_from_catalog(*pair, database=output_db)
+        assert found is not None
+        assert found.identifier == BOUND_ID
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            connection.execute("DROP TABLE geodetic_engine_osdu_bound_crs")
+        run(epsg_projected(), append=True)
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        with pytest.raises(CatalogDatabaseError, match="1 bound CRS record"):
+            bound_persistable_reference_from_catalog(*pair, database=output_db)
+
+    def test_a_bound_record_publishing_no_early_bound_reference_is_refused(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The build records it with a warning; as a bound reference it binds nothing."""
+        geographic_entry, helmert_entry, bound_entry, *_ = identified_catalogue()
+        report = run(
+            referenced(geographic_entry, GEOGRAPHIC_REFERENCE),
+            referenced(helmert_entry, HELMERT_REFERENCE),
+            referenced(bound_entry, GEOGRAPHIC_REFERENCE),
+        )
+        assert BOUND_ID in {
+            item["identifier"] for item in report.persistable_references["warnings"]
+        }
+        with pytest.raises(CatalogDatabaseError, match="not early bound"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
+        self, run: Build, output_db: Path
+    ) -> None:
+        run(*identified_catalogue())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            connection.execute(
+                "INSERT INTO geodetic_engine_osdu_bound_crs VALUES "
+                "('OSDU', ?, 'EPSG', '23031', 'EPSG', '1612', NULL)",
+                (EPSG_PROJECTED_ID,),
+            )
+        with pytest.raises(ProjDbBuildError, match="do not name a bound CRS"):
+            validate(output_db, authorities=[AUTHORITY])
 
     def test_ids_resolve_through_geodesy(self, run: Build, output_db: Path) -> None:
         """The point of recording them: an OSDU id works where a code does."""

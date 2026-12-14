@@ -1009,3 +1009,77 @@ def test_moving_an_id_takes_its_bound_crs_pair_away_with_it(
         writer.write_identifiers([_identifier(code="23032")])
         writer.commit()
     assert _pairs(config.output_db) == []
+
+
+def test_a_changed_pair_takes_the_reference_stating_the_old_one_with_it(
+    config: ProjDbBuildConfig,
+) -> None:
+    """Even with references off, so a lookup by the new pair finds none."""
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_persistable_references([_reference()])
+        writer.write_bound_crs_pairs([_pair()])
+        writer.commit()
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
+    )
+    with ProjDbWriter(overwriting) as writer:
+        writer.write_bound_crs_pairs([_pair("1613")])
+        overrides = writer.overrides()
+        writer.commit()
+    assert _references(config.output_db) == []
+    assert overrides["persistable_references_removed"] == [_identifier()["identifier"]]
+    (replaced,) = overrides["bound_crs_pairs"]
+    assert (replaced["previous"], replaced["now"]) == (
+        "EPSG:23031 to EPSG:1612",
+        "EPSG:23031 to EPSG:1613",
+    )
+
+
+def test_a_changed_pair_with_a_new_reference_reports_it_replaced(
+    config: ProjDbBuildConfig,
+) -> None:
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_persistable_references([_reference()])
+        writer.write_bound_crs_pairs([_pair()])
+        writer.commit()
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
+    )
+    restated = _PAYLOAD.replace("PE_10_9_1", "PE_10_9_2")
+    with ProjDbWriter(overwriting) as writer:
+        writer.write_bound_crs_pairs([_pair("1613")])
+        writer.write_persistable_references([_reference(restated)])
+        overrides = writer.overrides()
+        writer.commit()
+    assert _references(config.output_db) == [
+        (_identifier()["identifier"], "LBC", restated)
+    ]
+    assert overrides["persistable_references_removed"] == []
+    assert [item["identifier"] for item in overrides["persistable_references"]] == [
+        _identifier()["identifier"]
+    ]
+
+
+def test_a_pair_whose_id_names_no_bound_crs_is_removed_only_when_overwriting(
+    config: ProjDbBuildConfig,
+) -> None:
+    """EPSG:23031 is not a BOUNDCRS, as a bound record restated unbound is not."""
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_bound_crs_pairs([_pair()])
+        with pytest.raises(ForeignAuthorityCollision, match="no longer name a bound"):
+            writer.remove_stale_bound_crs_pairs("OSDU")
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, overwrite_rows=True
+    )
+    with ProjDbWriter(overwriting) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_bound_crs_pairs([_pair()])
+        assert writer.remove_stale_bound_crs_pairs("OSDU") == 1
+        assert writer.overrides()["bound_crs_pairs_removed"] == [
+            _identifier()["identifier"]
+        ]
+        writer.commit()
+    assert _pairs(config.output_db) == []

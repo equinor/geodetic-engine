@@ -33,7 +33,15 @@ from tests.osdudb.conftest import (
     authority_code,
     write_catalog,
 )
-from tests.osdudb.test_build import geographic, projected, with_id
+from tests.osdudb.test_build import (
+    BOUND_ID,
+    HELMERT_ID,
+    bound,
+    geographic,
+    helmert,
+    projected,
+    with_id,
+)
 from tests.support import URI_SYNTAX_DIRECTORIES, installed_proj_db
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -222,15 +230,31 @@ def test_the_committed_catalogue_is_built_offline_and_rebuilt_when_it_changes(
     assert _name(built, "geodetic_crs", "4100") == "Example 2020"
 
 
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        "DROP TABLE geodetic_engine_osdu_bound_crs",
+        # What appending another catalogue to such a build leaves: the table,
+        # without the pairs of the bound records it already held.
+        "DELETE FROM geodetic_engine_osdu_bound_crs",
+    ],
+    ids=["no-table", "appended-to"],
+)
 def test_a_build_from_before_bound_crs_pairs_is_imported_again(
-    checkout: Path, stock: Path, tmp_path: Path
+    checkout: Path, stock: Path, tmp_path: Path, dropped: str
 ) -> None:
     """It holds the catalogue, but cannot find a bound record by its pair."""
-    _commit(checkout, FIRST, with_id(geographic(), GEOGRAPHIC_ID))
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
     built = checkout / "build/proj.db"
     assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
     with closing(sqlite3.connect(built)) as connection, connection:
-        connection.execute("DROP TABLE geodetic_engine_osdu_bound_crs")
+        connection.execute(dropped)
 
     checked = _run(checkout, stock, _offline_runner(tmp_path), "--check")
     assert "built before the pairs bound CRSs bind were recorded" in checked.stderr
@@ -239,8 +263,8 @@ def test_a_build_from_before_bound_crs_pairs_is_imported_again(
     assert "but not the pairs its bound CRSs bind; importing it again" in again.stdout
     with closing(sqlite3.connect(built)) as connection:
         assert connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE name = 'geodetic_engine_osdu_bound_crs'"
-        ).fetchone()
+            "SELECT identifier FROM geodetic_engine_osdu_bound_crs"
+        ).fetchall() == [(BOUND_ID,)]
     rerun = _run(checkout, stock, _offline_runner(tmp_path))
     assert "already holds the official OSDU catalogue" in rerun.stdout
 

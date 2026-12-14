@@ -38,6 +38,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+from geodetic_engine._referencing.database import names_bound_crs
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import ProjDbBuildError
 from geodetic_engine.projdb.schema import (
@@ -330,11 +331,11 @@ def _check_persistable_references(connection: sqlite3.Connection) -> int:
 
 
 def _check_bound_crs_pairs(connection: sqlite3.Connection) -> int:
-    """Check every recorded bound CRS pair belongs to a record naming a CRS.
+    """Check every recorded bound CRS pair belongs to a record naming one.
 
-    The foreign key ties each pair to a recorded id; a pair recorded for an id
-    that names a transformation would make a lookup by the pair hand back a
-    transformation's reference as a bound CRS's.
+    The foreign key ties each pair to a recorded id. A pair recorded for an id
+    that names a transformation, or a CRS that is not bound, would make a
+    lookup by the pair hand back a reference that binds nothing.
 
     Returns:
         How many pairs were checked; 0 when the database records none.
@@ -348,7 +349,7 @@ def _check_bound_crs_pairs(connection: sqlite3.Connection) -> int:
         f"SELECT b.scheme, b.identifier, i.table_name FROM {BOUND_CRS_TABLE} b "
         f"JOIN {IDENTIFIER_TABLE} i "
         "ON i.scheme = b.scheme AND i.identifier = b.identifier "
-        "WHERE i.table_name NOT IN ('geodetic_crs', 'projected_crs')"
+        f"WHERE NOT ({names_bound_crs('i')})"
     ).fetchall()
     if misplaced:
         sample = "; ".join(
@@ -357,7 +358,7 @@ def _check_bound_crs_pairs(connection: sqlite3.Connection) -> int:
         )
         raise ProjDbBuildError(
             f"{len(misplaced)} bound CRS pairs are recorded for ids that do not "
-            f"name a geodetic or projected CRS: {sample}"
+            f"name a bound CRS: {sample}"
         )
     (count,) = connection.execute(f"SELECT COUNT(*) FROM {BOUND_CRS_TABLE}").fetchone()
     return int(count)

@@ -639,15 +639,24 @@ CREATE TABLE geodetic_engine_osdu_bound_crs(
 
 Pairs are recorded with the ids, whether or not references are, and follow the
 same append rules: the same pair again changes nothing, and a different one for
-a recorded id is refused unless `--overwrite-rows` is given. A pair goes with
-its id when the id is moved or removed. Validation checks each pair belongs to
-an id naming a CRS. The report's `identifiers` section counts them under
+a recorded id is refused unless `--overwrite-rows` is given. When it is
+replaced, the reference recorded for the id stated the earlier binding, so it is
+removed with it, even with references off, and reported as removed, or as
+replaced once the build records another. A pair goes with its id when the id is
+moved or removed. A pair whose id no longer names a bound CRS, such as a bound
+record restated as an unbound CRS under the same id, is removed with
+`--overwrite-rows` and refused otherwise. Replaced and removed pairs are listed
+under the report's `overrides`. Validation checks each pair belongs to an id
+naming a bound CRS. The report's `identifiers` section counts them under
 `bound_crs_pairs`, and `geodetic-osdudb inspect` counts them by scheme.
 
-A database built before pairs were recorded still answers every other lookup,
-but asking it for the bound record of a pair raises
-{class}`~geodetic_engine.persistablereference.CatalogDatabaseError`. Build it
-again to record them.
+A lookup by pair can only tell that a pair is unpublished when every bound
+record has its pair recorded. A database built before pairs were recorded has
+none, and appending another catalogue to it creates the table without them. So
+while any OSDU id naming a bound CRS has no pair, asking for the bound record of
+a pair raises {class}`~geodetic_engine.persistablereference.CatalogDatabaseError`;
+every other lookup still works. Import the catalogue that published them again
+to record them. `scripts/install-osdu-projdb.sh` does so by itself.
 
 ## Errors
 

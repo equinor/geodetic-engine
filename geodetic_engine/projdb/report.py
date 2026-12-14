@@ -67,9 +67,11 @@ class BuildReport:
             did (``objects``), how many objects were stated exactly as they
             already were (``unchanged``), every id that now names a different
             object or nothing, or changed its inactive flag (``identifiers``),
-            and every record id whose persistableReference was replaced or
+            every record id whose persistableReference was replaced or
             removed (``persistable_references``,
-            ``persistable_references_removed``).
+            ``persistable_references_removed``), and every bound CRS record
+            whose pair was replaced or removed (``bound_crs_pairs``,
+            ``bound_crs_pairs_removed``).
     """
 
     built_at: str
@@ -325,6 +327,22 @@ def _log_overrides(overrides: dict[str, Any]) -> None:
     if removed := overrides.get("persistable_references_removed"):
         logger.warning(
             "%d persistableReference(s) an earlier build recorded were REMOVED:",
+            len(removed),
+        )
+        for level, identifier in _listed(removed):
+            logger.log(level, "  %s", identifier)
+    if pairs := overrides.get("bound_crs_pairs"):
+        logger.warning(
+            "%d bound CRS record(s) an earlier build recorded now bind another pair:",
+            len(pairs),
+        )
+        for level, item in _listed(pairs):
+            logger.log(level, "  %s", item["identifier"])
+            logger.log(level, "      %s -> %s", item["previous"], item["now"])
+    if removed := overrides.get("bound_crs_pairs_removed"):
+        logger.warning(
+            "%d bound CRS pair(s) an earlier build recorded were REMOVED, their "
+            "ids no longer naming a bound CRS:",
             len(removed),
         )
         for level, identifier in _listed(removed):

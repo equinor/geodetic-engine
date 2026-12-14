@@ -278,10 +278,19 @@ that names nothing raises `ValueError`.
 {func}`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`
 is the lookup alone. It returns the bound record's
 {class}`~geodetic_engine.persistablereference.CatalogPersistableReference`, or
-`None` when the catalogue publishes none for the pair. A database built before
-the build recorded the pairs raises
-{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` rather than
-answer `None`: build it again with `geodetic-osdudb`.
+`None` when the catalogue publishes none for the pair. Rather than answer `None`
+without knowing, it raises
+{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` for a
+database that lacks the pair of any bound record: one built before pairs were
+recorded, perhaps appended to since. Import the catalogue again with
+`geodetic-osdudb`. It raises the same if the bound record publishes a reference
+that is not early bound, and `FileNotFoundError` for a `database=` that is not a
+file. Both functions refuse rather than generate as if nothing were published.
+
+A generated reference is kept for each pair and database, so asking again costs
+well under a millisecond. Collapsing a chain takes tens of milliseconds the
+first time, since the collapsed step is checked against PROJ's own rendering of
+the chain.
 
 ## Listing and exporting
 

@@ -693,17 +693,24 @@ def unrecorded_reference_reasons(database: Path | None = None) -> Mapping[str, s
     return {} if found is None else _reference_gaps(found)
 
 
-def bound_pairs_present(database: Path | None = None) -> bool:
-    """Whether a database records the pair each bound CRS record binds.
+def unpaired_bound_records(scheme: str, *, database: Path | None = None) -> int:
+    """How many recorded bound CRS ids have no pair recorded for them.
 
-    A database built before pairs were recorded can still hold the bound
-    records' references, but cannot say which record binds a given pair.
+    A lookup by pair can only say a pair is unpublished when every bound
+    record has its pair recorded. A database built before pairs were
+    recorded has none, and appending another catalogue to it records only
+    that catalogue's, so the table existing is not enough.
 
     Args:
+        scheme: The identifying scheme, for example ``"OSDU"``.
         database: The proj.db to read; PROJ's first by default.
+
+    Returns:
+        The number of ids naming a ``BOUNDCRS`` with no pair; 0 when the
+        database records no ids.
     """
     found = database_file(database)
-    return found is not None and _bound_pairs_recorded(found)
+    return 0 if found is None else _unpaired_bound_records(found, scheme)
 
 
 def recorded_object(
@@ -805,18 +812,64 @@ def _bound_pairs_recorded(found: DatabaseFile) -> bool:
         return False
 
 
+def names_bound_crs(alias: str) -> str:
+    """SQL true when the identifier row ``alias`` names a ``BOUNDCRS``.
+
+    proj.db stores a bound CRS as a geodetic or projected CRS row whose text
+    definition is the whole ``BOUNDCRS`` WKT.
+    """
+    return " OR ".join(
+        f"({alias}.table_name = '{table}' AND EXISTS (SELECT 1 FROM {table} o "
+        f"WHERE o.auth_name = {alias}.auth_name AND o.code = {alias}.code "
+        f"AND ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'))"
+        for table in ("geodetic_crs", "projected_crs")
+    )
+
+
+@lru_cache(maxsize=8)
+def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> int:
+    """Count the bound CRS ids of one database file that have no pair."""
+    try:
+        with closing(_read_only(found)) as connection:
+            if not _has_table(connection, _IDENTIFIER_TABLE):
+                return 0
+            unpaired = (
+                f" AND NOT EXISTS (SELECT 1 FROM {_BOUND_CRS_TABLE} b "
+                "WHERE b.scheme = i.scheme AND b.identifier = i.identifier)"
+                if _has_table(connection, _BOUND_CRS_TABLE)
+                else ""
+            )
+            (count,) = connection.execute(
+                f"SELECT count(*) FROM {_IDENTIFIER_TABLE} i WHERE i.scheme = ? "
+                f"AND ({names_bound_crs('i')}){unpaired}",
+                (scheme,),
+            ).fetchone()
+    except sqlite3.Error as error:
+        logger.debug("could not read bound CRS pairs of %s: %s", found[0], error)
+        return 0
+    return int(count)
+
+
 @lru_cache(maxsize=1024)
 def _recorded_object(
     found: DatabaseFile, scheme: str, identifier: str
 ) -> IdentifiedObject | None:
-    """Look one identifier up in one database file."""
+    """Look one identifier up in one database file, the former table too."""
     try:
         with closing(_read_only(found)) as connection:
-            if not _has_table(connection, _IDENTIFIER_TABLE):
+            table = next(
+                (
+                    candidate
+                    for candidate in (_IDENTIFIER_TABLE, _LEGACY_IDENTIFIER_TABLE)
+                    if _has_table(connection, candidate)
+                ),
+                None,
+            )
+            if table is None:
                 return None
             row = connection.execute(
-                f"SELECT table_name, auth_name, code, deprecated FROM "
-                f"{_IDENTIFIER_TABLE} WHERE scheme = ? AND identifier = ?",
+                f"SELECT table_name, auth_name, code, deprecated FROM {table} "
+                "WHERE scheme = ? AND identifier = ?",
                 (scheme, identifier),
             ).fetchone()
     except sqlite3.Error as error:

@@ -60,13 +60,13 @@ from geodetic_engine._referencing.database import (
     CRS_OBJECT_TABLES,
     OPERATION_OBJECT_TABLES,
     StoredReferenceRow,
-    bound_pairs_present,
     bound_reference_rows,
     database_file,
     persistable_references_present,
     recorded_identifiers,
     recorded_object,
     stored_reference_rows,
+    unpaired_bound_records,
     unrecorded_reference_reasons,
 )
 from geodetic_engine._referencing.osdu_id import (
@@ -399,14 +399,19 @@ def bound_persistable_reference_from_catalog(
             default. An OSDU id is resolved against it too.
 
     Returns:
-        The bound CRS record's reference, or None when the database records no
-        persistable references, no bound record binds the pair, or an OSDU id
-        given names no record in it.
+        The bound CRS record's reference, always an early bound one, or None
+        when the database records no persistable references, no bound record
+        binds the pair, or an OSDU id given names no record in it.
 
     Raises:
+        FileNotFoundError: If ``database`` is given and is not a file. Looking
+            the pair up nowhere would read as the catalogue not publishing it.
         CatalogDatabaseError: If the database records persistable references
-            but was built before the pairs bound records bind were recorded.
-            Rebuild it with ``geodetic-osdudb``.
+            but not the pair of every bound record: it was built before pairs
+            were recorded, perhaps since appended to. Import the catalogue
+            again with ``geodetic-osdudb``. Also if the bound record binding
+            the pair publishes a reference that is not early bound, and so
+            states no transformation.
         AmbiguousCatalogReferenceError: If more than one active bound record
             binds the pair, with different references.
         ValueError: If either is neither an OSDU id nor ``"AUTH:CODE"``, or is
@@ -418,17 +423,20 @@ def bound_persistable_reference_from_catalog(
         ... ).identifier  # doctest: +SKIP
         'reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612'
     """
+    if database is not None and database_file(database) is None:
+        raise FileNotFoundError(f"{database} is not a proj.db file")
     base = _object_code(crs, "crs", database)
     operation = _object_code(transformation, "operation", database)
     if not persistable_references_present(database):
         return None
-    if not bound_pairs_present(database):
-        where = "the active proj.db" if database is None else str(database)
+    where = "the active proj.db" if database is None else str(database)
+    if unpaired := unpaired_bound_records(SCHEME, database=database):
         raise CatalogDatabaseError(
-            f"{where} records persistable references but not which CRS and "
-            "transformation each bound CRS record binds, so the bound record of "
-            f"{crs} and {transformation} cannot be looked up: it was built "
-            "before those were recorded. Rebuild it with geodetic-osdudb"
+            f"{where} records {unpaired} bound CRS record(s) without the CRS and "
+            "transformation they bind, so whether a bound record binds "
+            f"{crs} and {transformation} cannot be told: it was built before "
+            "those were recorded, perhaps since appended to. Import the "
+            "catalogue again with geodetic-osdudb"
         )
     if base is None or operation is None:
         return None
@@ -440,8 +448,17 @@ def bound_persistable_reference_from_catalog(
         transformation_code=operation[1],
         database=database,
     )
+    bound = [row for row in rows if row.kind == Kind.EARLY_BOUND_CRS.value]
+    if rows and not bound:
+        stated = ", ".join(f"{row.identifier!r} ({row.kind})" for row in rows)
+        raise CatalogDatabaseError(
+            f"the catalogue's bound record of {crs} and {transformation} in "
+            f"{where} publishes a persistable reference that is not early "
+            f"bound, and so states no transformation: {stated}"
+        )
     return _single(
-        rows, f"the bound CRS of {base[0]}:{base[1]} and {operation[0]}:{operation[1]}"
+        bound,
+        f"the bound CRS of {base[0]}:{base[1]} and {operation[0]}:{operation[1]}",
     )
 
 

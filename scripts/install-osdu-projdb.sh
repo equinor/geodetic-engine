@@ -24,14 +24,15 @@
 # build/proj.db is reused when it already holds the committed catalogue, so a
 # rebuilt container builds nothing. A catalogue changed by --update, or by a
 # pull that brought a newer one, is imported again, as is any with --force, or
-# one built before the pairs bound CRSs bind were recorded. A database that
-# also holds another source's import, such as the Georepository
-# register's, is added to and never replaced, unless it was built for another
-# PROJ release or database layout than the installed one, after a PROJ upgrade
-# say. PROJ cannot open a database of another layout at all, and one of another
-# release holds that release's EPSG dataset, so it is never linked: it is moved
-# to build/proj.db.stale and the official catalogue is built from scratch.
-# Whatever another source had imported into it has to be built again.
+# one built before the pairs bound CRSs bind were recorded, or appended to
+# since. A database that also holds another source's import, such as the
+# Georepository register's, is added to and never replaced, unless it was built
+# for another PROJ release or database layout than the installed one, after a
+# PROJ upgrade say. PROJ cannot open a database of another layout at all, and
+# one of another release holds that release's EPSG dataset, so it is never
+# linked: it is moved to build/proj.db.stale and the official catalogue is built
+# from scratch. Whatever another source had imported into it has to be built
+# again.
 #
 # Catalogues of your own are built on top, after the official one, every time:
 # each *.json in local/catalogs/custom/ in name order, then each --custom. Each
@@ -190,10 +191,14 @@ osdu_references() {
 }
 
 # Whether a database records the CRS and transformation each bound CRS record
-# binds. One built before they were recorded holds the catalogue, but cannot
-# find a bound record by its pair, so the catalogue is imported again.
+# binds: the table exists and no OSDU id naming a BOUNDCRS lacks a pair, as
+# lookups require. One built before they were recorded holds the catalogue but
+# cannot find a bound record by its pair, and appending another catalogue to
+# it creates the table without them, so the catalogue is imported again.
 records_bound_pairs() {
-    [[ "$(query "$1" "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'geodetic_engine_osdu_bound_crs'")" == 1 ]]
+    [[ "$(query "$1" "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'geodetic_engine_osdu_bound_crs'")" == 1 ]] || return 1
+    local bound="ltrim(o.text_definition) LIKE 'BOUNDCRS%' AND o.auth_name = i.auth_name AND o.code = i.code"
+    [[ "$(query "$1" "SELECT count(*) FROM geodetic_engine_osdu_object_identifier i WHERE i.scheme = 'OSDU' AND ((i.table_name = 'geodetic_crs' AND EXISTS (SELECT 1 FROM geodetic_crs o WHERE ${bound})) OR (i.table_name = 'projected_crs' AND EXISTS (SELECT 1 FROM projected_crs o WHERE ${bound}))) AND NOT EXISTS (SELECT 1 FROM geodetic_engine_osdu_bound_crs b WHERE b.scheme = i.scheme AND b.identifier = i.identifier)")" == 0 ]]
 }
 
 built_here() {
