@@ -474,11 +474,15 @@ def densify_rows(
         fractions = np.arange(1, stride) / stride
         # Loop over the smaller dimension, not the number of edges.
         if len(fractions) <= rows.shape[1]:
-            for offset, share in enumerate(fractions, 1):
-                dest = out[offset::stride]
-                np.subtract(rows[1:], rows[:-1], out=dest)
-                dest *= share
-                dest += rows[:-1]
+            # Compute in contiguous blocks, writing each strided view only once.
+            for first in range(0, count - 1, VERTEX_CHUNK):
+                block = rows[first : first + VERTEX_CHUNK + 1]
+                differences = np.diff(block, axis=0)
+                stop = (first + len(block) - 1) * stride
+                for offset, share in enumerate(fractions, 1):
+                    out[first * stride + offset : stop : stride] = (
+                        block[:-1] + differences * share
+                    )
         else:
             interior = out[:-1].reshape(count - 1, stride, rows.shape[1])[:, 1:]
             for col in range(rows.shape[1]):
