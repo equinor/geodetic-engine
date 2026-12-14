@@ -391,7 +391,9 @@ def test_a_database_replaced_on_every_read_is_not_answered_for(
     def then_touched(scheme: str, found: object) -> tuple[str, ...]:
         answer = counted(scheme, found)  # type: ignore[arg-type]
         reads.append(len(reads))
-        os.utime(current, ns=(len(reads), len(reads)))
+        # A second apart: file systems keep times to different resolutions.
+        stamp = (1_600_000_000 + len(reads)) * 1_000_000_000
+        os.utime(current, ns=(stamp, stamp))
         return answer
 
     monkeypatch.setattr(stored_module, "unpaired_bound_records", then_touched)
