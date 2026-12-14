@@ -1,0 +1,262 @@
+"""Compare two checkouts on Linux: python scripts/compare_esri.py BASELINE."""
+
+import json
+import os
+import platform
+import resource
+import statistics
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+IMPORTS = (
+    "import geodetic_engine",
+    "import geodetic_engine.geodesy",
+    "import geodetic_engine.geodesy.geometry",
+    "from geodetic_engine.geodesy.geometry import read_esri_batch",
+)
+CASES = (
+    "points",
+    "multipoint",
+    "geographic",
+    "ed50",
+    "mercator",
+    "long_line",
+    "polygons",
+    "shells",
+    "holes",
+    "seams",
+    "malformed",
+    "densify",
+)
+REPEATS = 5
+
+
+def import_workers(root, statement, count):
+    # Hold all interpreters alive until the parent has sampled shared pages.
+    code = (
+        "import time,sys\nstart=time.perf_counter()\n"
+        + statement
+        + "\nprint(time.perf_counter()-start, flush=True)\nsys.stdin.readline()"
+    )
+    workers = [
+        subprocess.Popen(
+            [sys.executable, "-c", code],
+            cwd=root,
+            text=True,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+        )
+        for _ in range(count)
+    ]
+    try:
+        times = [float(p.stdout.readline()) for p in workers]
+        memory = defaultdict(int)
+        for worker in workers:
+            for line in (
+                Path(f"/proc/{worker.pid}/smaps_rollup").read_text().splitlines()
+            ):
+                key, *fields = line.split()
+                if key in ("Rss:", "Pss:", "Private_Clean:", "Private_Dirty:"):
+                    memory[key] += int(fields[0])
+        return {
+            "seconds": statistics.median(times),
+            "rss_kib": memory["Rss:"],
+            "pss_kib": memory["Pss:"],
+            "private_kib": memory["Private_Clean:"] + memory["Private_Dirty:"],
+        }
+    finally:
+        for worker in workers:
+            worker.stdin.close()
+            worker.wait()
+
+
+def workload(case):
+    import numpy as np
+
+    def box(x, y, size):
+        return [[x, y], [x, y + size], [x + size, y + size], [x + size, y], [x, y]]
+
+    if case == "points":
+        return [{"x": i % 90, "y": 60} for i in range(100_000)], 4326
+    if case == "multipoint":
+        return [{"points": [[5.0, 60.0], [6.0, 61.0]] * 1_000_000}], 4326
+    if case == "polygons":
+        ring = np.linspace(0, -2 * np.pi, 20)
+        rows = np.column_stack((np.cos(ring), np.sin(ring))).tolist()
+        rows[-1] = rows[0]
+        return [{"rings": [rows]}] * 100_000, 3857
+    if case == "shells":
+        rings = []
+        for i in range(5000):
+            rings.extend([box(i * 5, 0, 4), box(i * 5 + 1, 1, 1)[::-1]])
+        return [{"rings": rings}], 3857
+    if case == "holes":
+        holes = [
+            box(i * 2 + 1, j * 2 + 1, 1)[::-1] for i in range(40) for j in range(40)
+        ]
+        return [{"rings": [box(0, 0, 82), *holes]}], 3857
+    if case == "seams":
+        cap = [[0, 70], [-90, 70], [-180, 70], [90, 70], [0, 70]]
+        hole = [[0, 80], [90, 80], [-180, 80], [-90, 80], [0, 80]]
+        return [
+            None,
+            {"rings": [cap]},
+            {"rings": [cap, hole]},
+            {"rings": [[[170, 0], [170, 5], [-170, 5], [-170, 0], [170, 0]]]},
+        ] * 100, 4326
+    if case == "malformed":
+        return [
+            {"rings": [box(0, 0, 3), box(2, 2, 2)[::-1], [[0, 0], [1, 1], [2, 2]]]}
+        ] * 100, 3857
+    if case == "densify":
+        return [{"paths": [[[0, 0], [1_999_997, 0]]]}], 3857
+    count = {"long_line": 1_999_998, "mercator": 1_000_000}.get(case, 100_000)
+    source = {"ed50": 23031, "geographic": 4326}.get(case, 3857)
+    rows = np.linspace([450000, 6500000], [460000, 6510000], count)
+    if source == 4326:
+        rows = np.linspace([5, 60], [10, 62], count)
+    return [{"paths": [rows.tolist()]}], source
+
+
+def run_case(case):
+    import numpy as np
+    import pyproj
+    import shapely
+
+    import geodetic_engine
+    from geodetic_engine.geodesy import Transformation
+    from geodetic_engine.geodesy._segments import densify_rows
+    from geodetic_engine.geodesy.geometry import read_esri_batch
+
+    assert Path(geodetic_engine.__file__).resolve().parents[1] == Path.cwd()
+    items, source = workload(case)
+    tfm = Transformation(
+        source,
+        3857 if source == 4326 else 4326,
+        operation=1613 if source == 23031 else None,
+    )
+    metrics = {}
+
+    def measure(name, call):
+        for state in ("cold", "warm"):
+            start = time.perf_counter()
+            result = call()
+            metrics[f"{name}_{state}_s"] = time.perf_counter() - start
+            if state == "cold":
+                del result
+        return result
+
+    mode = "lenient" if case == "malformed" else "strict"
+    batch = measure("parse", lambda: read_esri_batch(items, crs=source, rings=mode))
+    moved = measure("transform", lambda: batch.transform(tfm))
+    if case == "densify":
+        parts = np.zeros(2, dtype=np.intp)
+        dense, _, _ = measure(
+            "densify",
+            lambda: densify_rows(batch.coordinates, parts, batch.crs, 1.0, "straight"),
+        )
+        assert len(dense) == 1_999_998
+    metrics["peak_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return {
+        "metrics": metrics,
+        "vertices": batch.vertex_count,
+        "features": batch.feature_count,
+        "versions": {
+            "numpy": np.__version__,
+            "shapely": shapely.__version__,
+            "pyproj": pyproj.__version__,
+            "PROJ": pyproj.proj_version_str,
+        },
+        "databases": [digest for _, digest in moved.provenance.database_fingerprints],
+    }
+
+
+def summary(samples):
+    result = {}
+    for key in samples[0]:
+        values = [s[key] for s in samples]
+        center = statistics.median(values)
+        result[key] = {
+            "median": center,
+            "mad": statistics.median(abs(v - center) for v in values),
+        }
+    return result
+
+
+def compare(baseline):
+    roots = {"baseline": baseline, "candidate": ROOT}
+    report = {
+        "repeats": REPEATS,
+        "python": platform.python_version(),
+        "platform": platform.platform(),
+        "cpu": next(
+            line.split(":")[1].strip()
+            for line in Path("/proc/cpuinfo").read_text().splitlines()
+            if line.startswith("model name")
+        ),
+        "logical_cpus": os.cpu_count(),
+        "revisions": {
+            name: subprocess.check_output(
+                ["git", "rev-parse", "HEAD"], cwd=root, text=True
+            ).strip()
+            for name, root in roots.items()
+        },
+        "imports": {},
+        "workloads": {},
+    }
+
+    def alternating(call):
+        samples = defaultdict(list)
+        for i in range(REPEATS):
+            for label in reversed(roots) if i % 2 else roots:
+                samples[label].append(call(roots[label]))
+        return {label: summary(values) for label, values in samples.items()}
+
+    for statement in IMPORTS:
+        for count in (1, 2, 4):
+            report["imports"][f"{statement} / {count}"] = alternating(
+                lambda root, s=statement, n=count: import_workers(root, s, n)
+            )
+    for case in CASES:
+        print(case, file=sys.stderr, flush=True)
+        workload_report = {}
+
+        def sample(root, case=case, row=workload_report):
+            output = subprocess.check_output(
+                [sys.executable, str(Path(__file__).resolve()), "--case", case],
+                cwd=root,
+            )
+            data = json.loads(output)
+            for key in ("versions", "databases"):
+                assert report.setdefault(key, data[key]) == data[key]
+            for key in ("vertices", "features"):
+                assert row.setdefault(key, data[key]) == data[key]
+            return data["metrics"]
+
+        for label, metrics in alternating(sample).items():
+            for phase in ("parse", "transform", "densify"):
+                key = phase + "_warm_s"
+                if key in metrics:
+                    seconds = metrics[key]["median"]
+                    count = (
+                        1_999_998 if phase == "densify" else workload_report["vertices"]
+                    )
+                    metrics[phase + "_vertices_s"] = round(count / seconds)
+                    metrics[phase + "_features_s"] = round(
+                        workload_report["features"] / seconds
+                    )
+            workload_report[label] = metrics
+        report["workloads"][case] = workload_report
+    return report
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--case":
+        sys.path.insert(0, str(Path.cwd()))
+        print(json.dumps(run_case(sys.argv[2])))
+    else:
+        print(json.dumps(compare(Path(sys.argv[1]).resolve()), indent=2))
