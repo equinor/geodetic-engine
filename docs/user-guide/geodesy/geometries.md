@@ -201,7 +201,9 @@ these independent limits for straight edges:
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
 Source subdivision happens first. `max_source_step` checks the resulting
-coordinates and bisects any intervals that rounding made too long. It raises
+coordinates after following a curved projection seam. It bisects intervals
+that rounding or seam adjustment made too long and keeps the new samples
+on the same side of the seam. It raises
 `GeometryError` if no representable midpoint can meet the limit. The legacy
 `densify` option does not perform this additional check.
 With step limits alone, the engine skips
@@ -437,8 +439,8 @@ does not restore the original JSON.
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
   even on a raw read; exact half-turns keep their sign, including the
-  implicit closing edge of an open ring. Exact full turns, such as 400 grads,
-  collapse to a zero longitude step. Editing either endpoint longitude
+  implicit closing edge of an open ring. Exact full turns, such as 400 grads
+  or −0.1° to 359.9°, collapse to a zero longitude step. Editing either endpoint longitude
   makes the current coordinates determine that closing direction.
   This policy checks the original coordinates, including points and
   multipoints, against the geographic range first: for example,
@@ -450,7 +452,10 @@ does not restore the original JSON.
   along the continuous path and folds generated longitudes only for
   projection. Holes follow their exterior onto the same longitude sheet.
   Normalized geographic batches retain the resolved edge direction across
-  datum changes, even when the target chord is just under half a turn. A
+  datum changes, even when the target chord is just under half a turn.
+  Near a displaced pole, the engine checks the affected parts in the target
+  CRS and closes rings around the target pole when necessary. It checks
+  target step limits on the final coordinates. A
   discontinuous projection such as Web Mercator splits normalized paths at
   its seam. A Shapely geometry cannot distinguish generated turns from
   invalid input, so `read_geometry` splits parts exceeding one turn of

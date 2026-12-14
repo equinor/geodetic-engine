@@ -554,6 +554,43 @@ def test_measured_path_follows_shifted_projection_seam() -> None:
     assert 0 < exit_[2] < 1
 
 
+@pytest.mark.parametrize("batch", [True, False])
+def test_source_limit_is_checked_after_following_the_datum_seam(
+    batch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Place the Mercator seam inside EPSG:1613's North Sea area of use.
+    tfm = Transformation(
+        4230, "+proj=merc +lon_0=-177 +datum=WGS84 +units=m +type=crs", operation=1613
+    )
+    polygon = {"rings": [[[2.5, 57], [2.5, 61], [3.5, 61], [3.5, 57], [2.5, 57]]]}
+    limit = 2.0000000031
+    calls = []
+    execute = Transformation._execute
+
+    def capture(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is tfm and kwargs["errcheck"]:
+            calls.append(np.column_stack(columns).copy())
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", capture)
+    if batch:
+        result = read_esri_batch([polygon], crs=4230).transform(
+            tfm, max_source_step=limit
+        )
+        offsets = result.offsets[0]
+    else:
+        shape = tfm.transform_geometry(polygon, max_source_step=limit).geometry
+        offsets = np.cumsum([0, *(len(p.exterior.coords) for p in shape.geoms)])
+    rows = calls[-1]
+    assert len(rows) == offsets[-1]
+    for ring in np.split(rows, offsets[1:-1]):
+        assert np.hypot(*np.diff(ring, axis=0).T).max() <= limit
+    with pytest.raises(GeometryError, match="max_vertices"):
+        read_esri_batch([polygon], crs=4230).transform(
+            tfm, max_source_step=limit, max_vertices=len(rows) - 1
+        )
+
+
 def test_batch_unwrap_keeps_measures_and_long_straight_edges() -> None:
     raw = {"hasM": True, "paths": [[[600000, 7000000, 5], [800000, 7000000, 7]]]}
     moved = read_esri_batch([raw], crs=32660).transform(Transformation(32660, 4326))
@@ -1037,6 +1074,47 @@ def test_multiturn_datum_change_keeps_other_paths_on_their_own_sheet(
     np.testing.assert_allclose(
         restored.coordinates[[0, len(first) - 1], 0], [-10, 370], atol=1e-6
     )
+
+
+@pytest.mark.parametrize("west,east,sign", [(40, 100, 1), (-180, -130, -1)])
+@pytest.mark.parametrize(
+    "options", [{}, {"max_longitude_step": 30}, {"max_target_step": 10}]
+)
+def test_displaced_pole_preserves_cap_and_step_limits(
+    west: int, east: int, sign: int, options: dict[str, float]
+) -> None:
+    tfm = Transformation(9057, 9056, operation="ESRI:108469")
+    low, high = sorted([sign * 89.99999985, sign * 89.99999993])
+    ring = [[west, low], [west, high], [east, high], [east, low], [west, low]]
+    item = {"rings": [ring]}
+    local = {"rings": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]}
+    batch = read_esri_batch([local, item, None], crs=9057)
+    moved = batch.transform(tfm, **options)
+    cap = moved.slice(1, 2)
+    expected = tfm.transform_geometry(item, **options).geometry
+    assert cap.to_shapely()[0].equals(expected)
+    assert cap.bounds[0::2] == (-180, 180)
+    assert sign * 90 in cap.bounds[1::2]
+    assert cap.provenance.count < cap.vertex_count
+    np.testing.assert_array_equal(
+        moved.slice(0, 1).coordinates,
+        batch.slice(0, 1).transform(tfm, **options).coordinates,
+    )
+    if options:
+        delta = np.diff(cap.coordinates, axis=0)
+        assert np.max(np.abs(delta[:, 0])) <= options.get("max_longitude_step", 180)
+        assert np.hypot(*delta.T).max() <= options.get("max_target_step", 180)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, **options, max_vertices=moved.vertex_count - 1)
+
+
+def test_displaced_pole_does_not_introduce_a_jump_after_line_refinement() -> None:
+    tfm = Transformation(9057, 9056, operation="ESRI:108469")
+    line = {"paths": [[[40, 89.99999993], [100, 89.99999993]]]}
+    batch = read_esri_batch([line], crs=9057)
+    result = batch.transform(tfm, max_longitude_step=30)
+    assert np.max(np.abs(np.diff(result.coordinates[:, 0]))) <= 30
+    np.testing.assert_array_equal(result.coordinates, result.provenance.to_numpy())
 
 
 @pytest.mark.parametrize("repeats", [(3,), (0, 6), (6, 0)])

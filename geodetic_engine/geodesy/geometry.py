@@ -1851,18 +1851,12 @@ def _densify(
         original_parts = parts
         origins = None
         if length is not None:
-            original_rows = rows
             try:
                 rows, parts, origins = densify_rows(
                     rows, parts, transformation.source_crs, length, segments, budget
                 )
             except ValueError as error:
                 raise GeometryError(str(error)) from error
-            if budget.follow_seam is not None and rows is not original_rows:
-                at = np.flatnonzero(origins[1:] == origins[:-1]) + 1
-                samples = rows[at]
-                budget.follow_seam(original_rows, origins[at], samples)
-                rows[at] = samples
         if not budget.adaptive:
             return rows, parts
 

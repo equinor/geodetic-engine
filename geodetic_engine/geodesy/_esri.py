@@ -781,9 +781,12 @@ def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> 
     turns = np.sign(delta) * np.ceil(
         (np.abs(delta) - half - 4 * math.ulp(half)) / (2 * half)
     )
+    full = 2 * half
+    same = delta == turns * full
+    same[offsets[:-1]] = False
+    has_full_turn = np.any(same & (turns != 0))
     np.cumsum(turns, out=turns)
     turns -= np.repeat(turns[offsets[:-1]], np.diff(offsets))
-    full = 2 * half
     unwrapped = lon - turns * full
     # Original coordinates have already passed the CRS range checks.
     # A 350 -> 10 edge would otherwise reach 370. Move the whole run.
@@ -796,6 +799,14 @@ def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> 
             run = slice(offsets[i], offsets[i + 1])
             shift = np.rint((low[i] + high[i]) / (2 * full))
             unwrapped[run] = lon[run] - (turns[run] + shift) * full
+    if has_full_turn:
+        # A full-turn difference can be exact even when subtracting the
+        # period from an endpoint is not (e.g. 359.9 - 360 != -0.1).
+        anchors = np.maximum.accumulate(np.where(same, 0, np.arange(len(lon))))
+        first, last = offsets[:-1], offsets[1:] - 1
+        closed = last[lon[first] == lon[last]]
+        unwrapped[anchors[closed]] = unwrapped[closed]
+        unwrapped[same] = unwrapped[anchors[same]]
     lon[:] = unwrapped
 
 
@@ -3511,17 +3522,10 @@ class EsriBatch:
                     max_source_step,
                     "straight",
                     budget,
+                    has_m=self.has_m,
                 )
                 if refined is source.coordinates:
                     origins = None
-                if origins is not None and budget.follow_seam is not None:
-                    at = np.flatnonzero(origins[1:] == origins[:-1]) + 1
-                    samples = refined[at, :width]
-                    budget.follow_seam(
-                        source.coordinates[:, :width], origins[at], samples
-                    )
-                    refined[at, :width] = samples
-                    del at, samples
             if budget.adaptive:
                 refined, owners, moved, metadata = budget.refine(
                     refined,
@@ -3567,16 +3571,28 @@ class EsriBatch:
         )
         if lines and not self.preserve:
             info = _geographic_axis_info(transformation.target_crs)
-            if (
+            check_rows = None
+            lift_source = (
                 info is not None
                 and _geographic_horizontal_axes(transformation.source_crs) is not None
-            ):
+            )
+            if lift_source and info is not None:
                 # Normalization has already resolved how each source edge runs.
                 # A datum shift can wrap it even when the target jump is < half.
                 lift = longitude_lift(transformation)
                 for start in range(0, len(moved), VERTEX_CHUNK):
                     block = slice(start, start + VERTEX_CHUNK)
-                    lift(source.coordinates[block], moved[block], slice(None))
+                    residual = lift(
+                        source.coordinates[block], moved[block], slice(None)
+                    )
+                    # A displaced pole can change winding. If the residual
+                    # jumps by half a turn, at least one end is a quarter
+                    # turn from its expected longitude.
+                    suspect = np.abs(residual) >= 0.25
+                    if suspect.any():
+                        if check_rows is None:
+                            check_rows = np.zeros(len(moved), dtype=bool)
+                        check_rows[block] = suspect
                 # Anchor ordinary parts at the first projected vertex. Extended
                 # parts already have a validated sheet, shared by all their rings.
                 starts = source._part_starts()
@@ -3587,8 +3603,13 @@ class EsriBatch:
                     offsets[continuous[first]] = 0
                 if offsets.any():
                     moved[:, col] += np.repeat(offsets, np.diff(starts))
-                result = result._remember_turns(info)
-            elif info is not None:
+                if check_rows is not None:
+                    affected = np.logical_or.reduceat(check_rows, first)
+                    check_rows = np.repeat(affected, np.diff(starts))
+                    moved[check_rows, col] = prov.columns[col][check_rows]
+                else:
+                    result = result._remember_turns(info)
+            if info is not None and (check_rows is not None or not lift_source):
                 result = _unwrap_geographic_parts(
                     result,
                     source.coordinates[:, :width],
@@ -3596,6 +3617,11 @@ class EsriBatch:
                     coordinate_epoch,
                     info,
                     budget,
+                    check_rows,
+                )
+            if info is not None and budget.has_step_limits:
+                budget.check_target_steps(
+                    result.coordinates, result.offsets[0], info[0]
                 )
         budget.check(result.vertex_count)
         return result
@@ -4622,24 +4648,27 @@ def _unwrap_geographic_parts(
     epoch: float | None,
     info: tuple[int, float, float],
     budget: Refinement,
+    check_rows: NDArray[np.bool_] | None,
 ) -> EsriBatch:
-    """Restore continuous target longitude when source longitudes are unknown."""
+    """Resolve target crossings after inverse projection or near a displaced pole."""
     col, half, _ = info
     lon = batch.coordinates[:, col]
     if np.ptp(lon) <= half:
-        return batch
+        return batch if check_rows is None else batch._remember_turns(info)
     paths = batch.offsets[0]
     # Check only jumps within paths. A global layer may span the world
     # without a single crossing, so avoid expanding offsets to vertex IDs.
     jumps = np.abs(np.diff(lon)) > half
     jumps[paths[1:-1] - 1] = False
+    if check_rows is not None:
+        jumps &= check_rows[:-1]
     edges = crossing_edges(
         lon,
         np.flatnonzero(jumps),
         lambda at: middles(transformation, rows, at, epoch, longitude_column=col),
     )
     if not len(edges):
-        return batch
+        return batch if check_rows is None else batch._remember_turns(info)
     shift = edge_turns(lon, paths, edges)
     if batch.kind == "polyline":
         lon += shift * (2 * half)

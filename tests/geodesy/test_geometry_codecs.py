@@ -897,6 +897,31 @@ def test_grad_full_turn_collapses_in_shortest_mode(turn: int) -> None:
     assert shape.is_empty
 
 
+@pytest.mark.parametrize("crs,turn", [(4326, 360), (4807, 400)])
+def test_fractional_full_turn_collapse_is_rotation_invariant(
+    crs: int, turn: int
+) -> None:
+    west, east = -0.1, turn - 0.1
+    ring = [[west, 0], [west, 1], [east, 1], [east, 0]]
+    for i in range(len(ring)):
+        item = {"rings": [ring[i:] + ring[:i]]}
+        with pytest.raises(GeometryError, match="zero area"):
+            read_esri_batch([item], crs=crs, edges="shortest")
+        raw = read_esri_batch([item], crs=crs, edges="shortest", preserve=True)
+        assert raw.normalize(rings="lenient").vertex_count == 0
+        assert (
+            read_esri_batch(
+                [item], crs=crs, edges="shortest", rings="lenient"
+            ).vertex_count
+            == 0
+        )
+    # An actual small displacement is not a full turn.
+    near = float(np.nextafter(east, west))
+    data = {"paths": [[[west, 0], [near, 0]]]}
+    batch = read_esri_batch([data], crs=crs, edges="shortest")
+    assert batch.coordinates[0, 0] != batch.coordinates[1, 0]
+
+
 def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
     points = [{"x": x, "y": 0} for x in [0, 100, 160, 210, 290]]
     for split in range(6):

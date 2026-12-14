@@ -111,8 +111,8 @@ def _continuous_batches(
 
 def longitude_lift(
     transformation: Transformation,
-) -> Callable[[FloatArray, FloatArray, NDArray[np.bool_] | slice], None]:
-    """Lift working coordinates to the source sheet without changing provenance."""
+) -> Callable[[FloatArray, FloatArray, NDArray[np.bool_] | slice], FloatArray]:
+    """Lift working coordinates and return the residual datum shift in turns."""
     source, target = transformation.source_crs, transformation.target_crs
     axes = _geographic_horizontal_axes(source)
     target_axes = _geographic_horizontal_axes(target)
@@ -130,10 +130,13 @@ def longitude_lift(
 
     def lift(
         rows: FloatArray, moved: FloatArray, selected: NDArray[np.bool_] | slice
-    ) -> None:
+    ) -> FloatArray:
         expected = (rows[selected, col] * source_sign / full + meridian) * target_sign
         lon = moved[selected, dest]
-        moved[selected, dest] = lon + np.rint(expected - lon / period) * period
+        difference = expected - lon / period
+        turns = np.rint(difference)
+        moved[selected, dest] = lon + turns * period
+        return turns - difference
 
     return lift
 
@@ -312,6 +315,20 @@ class Refinement:
         if self.max_latitude_step is not None:
             failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
         return failed
+
+    def check_target_steps(
+        self, rows: FloatArray, offsets: IndexArray, lon: int
+    ) -> None:
+        """Check final chords after longitude lifting and polar overlays."""
+        for start in range(0, len(rows) - 1, VERTEX_CHUNK):
+            block = rows[start : start + VERTEX_CHUNK + 1, :2]
+            failed = self._long_steps(np.diff(block, axis=0), lon)
+            if failed.any():
+                right = start + np.flatnonzero(failed) + 1
+                if np.any(offsets[np.searchsorted(offsets, right)] != right):
+                    raise GeometryError(
+                        "final geometry exceeds the requested target step limits"
+                    )
 
     def _check_depth(self, depth: int) -> None:
         if depth >= self.max_refinements:
@@ -552,10 +569,22 @@ class Refinement:
                     src_col, factor = linear_longitude
                     x = points[:, src_col]
                     expected = (x[a + 1] - x[a]) * factor
+                source_failed = None
+                if (
+                    depth
+                    and self.follow_seam is not None
+                    and self.max_source_step is not None
+                ):
+                    chord = points[a + 1, :2] - points[a, :2]
+                    source_failed = (
+                        np.hypot(chord[:, 0], chord[:, 1]) > self.max_source_step
+                    )
                 if self.max_error is None and (
                     not probe or span is not None or expected is not None
                 ):
                     needed = self._long_steps(delta, col)
+                    if source_failed is not None:
+                        needed |= source_failed
                     if expected is not None and half is not None:
                         needed |= np.abs(expected - delta[:, col]) > half
                     elif probe and span is not None:
@@ -572,6 +601,8 @@ class Refinement:
                     a, delta = a[needed], delta[needed]
                     if expected is not None:
                         expected = expected[needed]
+                    if source_failed is not None:
+                        source_failed = source_failed[needed]
                 samples = 0.5 * points[a] + 0.5 * points[a + 1]
                 if self.follow_seam is not None:
                     width = rows.shape[1] - has_m
@@ -607,6 +638,8 @@ class Refinement:
                             2 * half
                         ) - half
                 failed = self._long_steps(delta, col)
+                if source_failed is not None:
+                    failed |= source_failed
                 if probe and half is not None:
                     # Close endpoints can hide the long way round. A midpoint
                     # on the opposite hemisphere disambiguates the two arcs.
@@ -708,9 +741,13 @@ def interpolate(
 
 
 def _check_source_steps(
-    rows: FloatArray, parts: IndexArray, origins: IndexArray, budget: Refinement
+    rows: FloatArray,
+    parts: IndexArray,
+    origins: IndexArray,
+    budget: Refinement,
+    width: int,
 ) -> tuple[FloatArray, IndexArray, IndexArray]:
-    """Repair rounded source intervals, or reject an unrepresentable step."""
+    """Repair intervals lengthened by rounding or following a curved seam."""
     limit = budget.max_source_step
     assert limit is not None
     failures = []
@@ -726,6 +763,8 @@ def _check_source_steps(
     while len(left):
         a, b = rows[left], rows[left + 1]
         mid = 0.5 * a + 0.5 * b
+        if budget.follow_seam is not None:
+            budget.follow_seam(rows[:, :width], left, mid[:, :width])
         if any(np.all(mid[:, :2] == end[:, :2], axis=1).any() for end in (a, b)):
             raise GeometryError("max_source_step is smaller than coordinate precision")
         budget.reserve(len(left))
@@ -746,6 +785,8 @@ def densify_rows(
     length: float,
     segments: Segments,
     budget: Refinement | None = None,
+    *,
+    has_m: bool = False,
 ) -> tuple[FloatArray, IndexArray, IndexArray]:
     """``rows`` with vertices between them, no segment longer than ``length``.
 
@@ -757,6 +798,7 @@ def densify_rows(
             in metres along the ellipsoid for geodesics.
         segments: ``"straight"`` or ``"geodesic"``.
         budget: Optional shared allowance for inserted vertices.
+        has_m: Exclude the trailing measure from datum seam calculations.
 
     Returns:
         The positions with those inserted, the part each is on, and for each
@@ -793,6 +835,19 @@ def densify_rows(
     if budget is not None:
         budget.reserve(int(total))
     strict = budget is not None and budget.max_source_step is not None
+
+    def finish(
+        out: FloatArray, owners: IndexArray, origins: IndexArray
+    ) -> tuple[FloatArray, IndexArray, IndexArray]:
+        width = rows.shape[1] - has_m
+        if budget is not None and budget.follow_seam is not None:
+            at = np.flatnonzero(origins[1:] == origins[:-1]) + 1
+            samples = out[at, :width]
+            budget.follow_seam(rows[:, :width], origins[at], samples)
+            out[at, :width] = samples
+        if strict and budget is not None:
+            return _check_source_steps(out, owners, origins, budget, width)
+        return out, owners, origins
 
     # Regularly sampled lines can be expanded directly into strided views,
     # without building a source index and a fraction for each new vertex.
@@ -839,9 +894,7 @@ def densify_rows(
         origins[:-1].reshape(-1, stride)[:] = np.arange(count - 1)[:, None]
         origins[-1] = count - 1
         owners = np.full(len(out), parts[0], dtype=np.intp)
-        if strict and budget is not None:
-            return _check_source_steps(out, owners, origins, budget)
-        return out, owners, origins
+        return finish(out, owners, origins)
 
     # Only expanding edges need interpolation. Each inserted row follows
     # its original edge start and all preceding insertions.
@@ -884,9 +937,7 @@ def densify_rows(
             out[where, 2:] = interpolate(
                 rows[start, 2:], rows[start + 1, 2:], fraction[:, None]
             )
-    if strict and budget is not None:
-        return _check_source_steps(out, parts[origins], origins, budget)
-    return out, parts[origins], origins
+    return finish(out, parts[origins], origins)
 
 
 def require_length(length: object) -> None:
