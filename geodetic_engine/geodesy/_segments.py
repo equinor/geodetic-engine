@@ -134,14 +134,14 @@ class Refinement:
 
     @property
     def adaptive(self) -> bool:
-        return any(
-            limit is not None
-            for limit in (
-                self.max_error,
-                self.max_target_step,
-                self.max_longitude_step,
-                self.max_latitude_step,
-            )
+        return self.max_error is not None or self.has_step_limits
+
+    @property
+    def has_step_limits(self) -> bool:
+        return (
+            self.max_target_step is not None
+            or self.max_longitude_step is not None
+            or self.max_latitude_step is not None
         )
 
     def validate_target(self, target: CoordinateReferenceSystem) -> None:
@@ -167,6 +167,42 @@ class Refinement:
     def reserve(self, count: int) -> None:
         self.check(self.used + count)
         self.used += count
+
+    def _long_steps(self, delta: FloatArray, lon: int) -> NDArray[np.bool_]:
+        failed = np.zeros(len(delta), dtype=bool)
+        if self.max_target_step is not None:
+            failed |= np.hypot(delta[:, 0], delta[:, 1]) > self.max_target_step
+        if self.max_longitude_step is not None:
+            failed |= np.abs(delta[:, lon]) > self.max_longitude_step
+        if self.max_latitude_step is not None:
+            failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
+        return failed
+
+    def _reserve_refinement(self, depth: int, count: int) -> None:
+        if depth == self.max_refinements:
+            raise GeometryError(
+                "cannot meet target step or midpoint error limits within "
+                f"max_refinements={self.max_refinements}"
+            )
+        self.reserve(count)
+
+    def refine_closure(
+        self, rows: FloatArray, parts: IndexArray, lon: int
+    ) -> tuple[FloatArray, IndexArray]:
+        """Bisect newly generated seam and pole edges, which have no source chord."""
+        active = np.flatnonzero(parts[1:] == parts[:-1])
+        for depth in range(self.max_refinements + 1):
+            delta = rows[active + 1, :2] - rows[active, :2]
+            left = active[self._long_steps(delta, lon)]
+            if not len(left):
+                break
+            self._reserve_refinement(depth, len(left))
+            mid = 0.5 * rows[left] + 0.5 * rows[left + 1]
+            rows = np.insert(rows, left + 1, mid, axis=0)
+            parts = np.insert(parts, left + 1, parts[left])
+            left += np.arange(len(left))
+            active = np.column_stack((left, left + 1)).ravel()
+        return rows, parts
 
     def refine(
         self,
@@ -283,7 +319,7 @@ class Refinement:
                         residual[outside] = (residual[outside] + half) % (
                             2 * half
                         ) - half
-                failed = np.zeros(len(a), dtype=bool)
+                failed = self._long_steps(delta, axes[0] if axes is not None else 0)
                 if self.max_error is not None:
                     if self.error_metric == "geographic":
                         assert axes is not None
@@ -295,21 +331,9 @@ class Refinement:
                     else:
                         distance = np.hypot(error[:, 0], error[:, 1])
                     failed |= ~(distance <= self.max_error)
-                if self.max_target_step is not None:
-                    failed |= np.hypot(delta[:, 0], delta[:, 1]) > self.max_target_step
-                if axes is not None:
-                    if self.max_longitude_step is not None:
-                        failed |= np.abs(delta[:, axes[0]]) > self.max_longitude_step
-                    if self.max_latitude_step is not None:
-                        failed |= np.abs(delta[:, axes[2]]) > self.max_latitude_step
                 if not failed.any():
                     continue
-                if depth == self.max_refinements:
-                    raise GeometryError(
-                        "cannot meet target step or midpoint error limits within "
-                        f"max_refinements={self.max_refinements}"
-                    )
-                self.reserve(int(failed.sum()))
+                self._reserve_refinement(depth, int(failed.sum()))
                 indices.append(a[failed])
                 parents.append(source[failed])
                 projected.append(mid[failed])

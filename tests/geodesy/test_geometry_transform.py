@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+from types import ModuleType
 from typing import Any
 
 import numpy as np
@@ -558,6 +560,61 @@ def test_independent_source_step_on_straight_edges_and_measures() -> None:
         refined.coordinates[:, 2:], [[0, 1], [0, 1], [1, 2], [2, 3], [4, 5], [6, 7]]
     )
     assert len(refined.provenance.columns) == 3
+
+
+def test_list_transform_while_pandas_is_partially_imported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "pandas", ModuleType("pandas"))
+    result = Transformation(4326, 3857).transform_geometries(["POINT (0 0)"])
+    assert result.geometries == [shapely.Point(0, 0)]
+
+
+@pytest.mark.parametrize("limit", ["max_target_step", "max_longitude_step"])
+def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[600000, 7000000], [800000, 7000000]]]}], crs=32660, preserve=True
+    )
+    tfm = Transformation(32660, 4326)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(tfm, **{limit: 1})
+    continuous = batch.normalize().transform(tfm, **{limit: 1})
+    assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
+    t = 1_000_000
+    polygon = {"rings": [[[-t, -t], [-t, t], [t, t], [t, -t], [-t, -t]]]}
+    tfm = Transformation(3413, 4326)
+    options = {
+        "max_longitude_step": 15,
+        "max_latitude_step": 0.5,
+        "max_target_step": 12,
+    }
+
+    def project(max_vertices: int) -> np.ndarray:
+        if batch:
+            return (
+                read_esri_batch([polygon], crs=3413)
+                .transform(tfm, **options, max_vertices=max_vertices)
+                .coordinates
+            )
+        return shapely.get_coordinates(
+            tfm.transform_geometry(
+                polygon, **options, max_vertices=max_vertices
+            ).geometry
+        )
+
+    rows = project(1000)
+    delta = np.diff(rows, axis=0)
+    assert np.max(np.abs(delta[:, 0])) <= 15
+    assert np.max(np.abs(delta[:, 1])) <= 0.5
+    assert np.max(np.linalg.norm(delta, axis=1)) <= 12
+    assert rows[:, 1].max() == 90
+    np.testing.assert_array_equal(project(len(rows)), rows)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        project(len(rows) - 1)
 
 
 def test_target_step_limits_and_geographic_metric() -> None:

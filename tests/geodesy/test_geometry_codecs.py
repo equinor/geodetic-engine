@@ -519,6 +519,74 @@ def test_raw_rings_can_be_normalized_after_reading() -> None:
     assert moved.offsets[0].tolist() == [0, 5, 10]
 
 
+def test_normalization_cannot_mix_transformed_features_in_provenance() -> None:
+    raw = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 10], [10, 0]]]}, {"rings": [[[80, 50]]]}],
+        crs=4326,
+        preserve=True,
+    )
+    moved = raw.transform(Transformation(4326, 3857))
+    # Closing the triangle and dropping the singleton cancel in the total count.
+    with pytest.raises(GeometryError, match="normalize before"):
+        moved.normalize(rings="lenient")
+    with pytest.raises(GeometryError, match="normalize before"):
+        moved.slice(0, 1).normalize()
+    paths = read_esri_batch(
+        [{"paths": [[[80, 50]]]}, {"paths": [[[1, 2], [3, 4]]]}],
+        crs=4326,
+        preserve=True,
+    ).transform(Transformation(4326, 3857))
+    filtered = paths.normalize(rings="lenient").slice(1)
+    np.testing.assert_array_equal(filtered.provenance.to_numpy(), filtered.coordinates)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"x": None, "y": None},
+        {"points": [], "hasZ": True},
+        {"paths": [[]], "hasM": True},
+        {"rings": [], "hasZ": True, "hasM": True},
+    ],
+)
+def test_single_esri_options_preserve_typed_empty_geometries(
+    item: dict[str, Any],
+) -> None:
+    expected, _ = read_geometry(item)
+    actual, _ = read_geometry(
+        json.dumps(item), crs=4326, edges="planar", containment="valid"
+    )
+    assert actual is not None and actual.is_empty
+    assert actual.wkb == expected.wkb
+    assert read_geometry(None, edges="planar")[0] is None
+
+
+def test_single_empty_keeps_the_selected_edge_policy() -> None:
+    band = {"rings": [[[0, 0], [0, 1], [360, 1], [360, 0], [0, 0]]]}
+    shape, _ = read_geometry(band, crs=4326, edges="shortest", esri_rings="lenient")
+    assert shape is not None and shape.is_empty and shape.geom_type == "Polygon"
+
+
+def test_representative_ownership_does_not_require_a_larger_shell_area() -> None:
+    shell = [
+        [0, 0],
+        [0, 10],
+        [0.1, 10],
+        [0.1, 3.5],
+        [9.9, 3.5],
+        [9.9, 10],
+        [10, 10],
+        [10, 0],
+    ]
+    hole = [[0.25, 0.25], [9.75, 0.25], [9.75, 6.25], [0.25, 6.25]]
+    data = {"rings": [shell, hole]}
+    with pytest.raises(GeometryError, match="inside no clockwise"):
+        read_esri_batch([data])
+    assert read_esri_batch([data], containment="representative").offsets[
+        1
+    ].tolist() == [0, 2]
+
+
 def test_ownership_by_representative_point_is_opt_in_and_rotation_invariant() -> None:
     shell = [
         [0, 0],
@@ -561,7 +629,7 @@ def test_explicit_geographic_edge_directions() -> None:
     assert [0, 20] in dense.coordinates.tolist()
     paths = [[[175, 0], [-175, 0]], [[0, 0], [180, 0], [0, 0]], [[350, 1], [10, 1]]]
     short = read_esri_batch([{"paths": paths}], crs=4326, edges="shortest")
-    assert short.coordinates[:, 0].tolist() == [175, 185, 0, 180, 0, 350, 370]
+    assert short.coordinates[:, 0].tolist() == [175, 185, 0, 180, 0, -10, 10]
     crossing = [
         [[170, 0], [170, 20], [-170, 20], [-170, 0]],
         [[175, 5], [-175, 5], [-175, 10], [175, 10]],
@@ -569,6 +637,27 @@ def test_explicit_geographic_edge_directions() -> None:
     wrapped = read_esri_batch([{"rings": crossing}], crs=4326, edges="shortest")
     assert wrapped.bounds == (170, 0, -170, 20)
     assert wrapped.to_shapely()[0].area == 350
+
+
+def test_shortest_edges_across_greenwich_transform_regardless_of_ring_start() -> None:
+    tfm = Transformation(4326, 3857)
+    line = read_esri_batch(
+        [{"paths": [[[350, 0], [10, 0]]]}], crs=4326, edges="shortest"
+    )
+    expected = tfm.transform_arrays([[-10, 0], [10, 0]]).to_numpy()
+    np.testing.assert_allclose(line.transform(tfm).coordinates, expected)
+    ring = [[350, 0], [350, 5], [10, 5], [10, 0]]
+    hole = [[355, 1], [5, 1], [5, 4], [355, 4]]
+    reference = None
+    for i in range(len(ring)):
+        data = {"rings": [ring[i:] + ring[:i], hole]}
+        batch = read_esri_batch([data], crs=4326, edges="shortest")
+        assert batch.bounds == (-10, 0, 10, 5)
+        projected = batch.transform(tfm).to_shapely()[0]
+        assert len(projected.interiors) == 1
+        if reference is not None:
+            assert reference.equals(projected)
+        reference = projected
 
 
 def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:

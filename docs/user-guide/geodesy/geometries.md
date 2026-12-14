@@ -200,9 +200,12 @@ these independent limits for straight edges:
 | `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
-Source subdivision happens first. Only segments failing a target limit are
-bisected, in the **source** CRS. Parts are independent and repeated positions
-are retained. The step limits and `max_error` default to no refinement. When
+Source subdivision happens first. Segments failing a target limit are
+bisected in the **source** CRS. Seam and pole edges created by cutting have
+no source segment. They are subdivided in the target CRS to meet the step
+limits, under the same vertex and refinement budgets. Parts are independent
+and repeated positions are retained. The step limits and `max_error` default
+to no refinement. When
 any is set, the default vertex limit is the input count plus one million
 across all features. `densify` alone still has no default limit.
 An explicit `max_vertices` caps the total, including
@@ -371,6 +374,8 @@ in input order, including repeated vertices, singleton paths, self-intersections
 and collinear rings. Empty features still have an offset entry. Esri's flat
 `rings` list states no owners: each raw ring occupies one part. No shell,
 hole or pole is inferred. A polar annulus therefore remains two winding rings.
+Without `preserve=True`, the single reader keeps typed empty geometries
+distinct from `None`, including when selecting an edge or containment policy.
 
 ```{code-cell} python
 from geodetic_engine.geodesy.geometry import EsriBatch, read_geometry
@@ -383,10 +388,16 @@ assert len(polygon.exterior.coords) == 5
 ```
 
 Raw transformation maps the supplied vertices without splitting projection
-seams, closing caps or unwrapping the target. This is not a planar rendering
-of a seam crossing. Raw bounds cover supplied runs only. Call `normalize()`
-before projection for conventional source-CRS ownership and seam handling.
-Raw lines and polygons must be normalized before `to_shapely()`.
+seams, closing caps or unwrapping the target. Refinement tests the actual
+uncut chord. If a jump from 179° to −179° cannot meet a requested step or
+error limit, the transformation raises `GeometryError` rather than measuring
+it as a 2° step. Raw bounds cover supplied runs only.
+
+Call `normalize()` **before** transforming for conventional source-CRS
+ownership and seam handling. After transformation, polygon normalization
+rejects changes to vertex rows or feature boundaries that would misalign
+provenance. Lenient path filtering removes the corresponding provenance
+rows. Raw lines and polygons must be normalized before `to_shapely()`.
 
 Choose how to interpret the coordinates at read time or when normalizing:
 
@@ -396,12 +407,15 @@ Choose how to interpret the coordinates at read time or when normalizing:
   interpretation explicit for a spherical consumer, transform to the same CRS
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
-  even on a raw read; exact half-turns keep their sign. Use planar for
-  intentional whole-turn edges.
+  even on a raw read; exact half-turns keep their sign. If unwrapping
+  would exceed the CRS's one-turn longitude limit, the entire run can move
+  by a whole turn. For example, 350° to 10° becomes −10° to 10° rather
+  than 350° to 370°. Use planar for intentional whole-turn edges.
 - `containment="covers"` checks the entire hole, including its boundary.
   `"representative"` instead checks its bounding box and one point on its
-  surface. It can accept a hole crossing a concave notch. Both use the
-  smallest enclosing shell and can produce invalid geometry.
+  surface. It can accept a hole crossing a concave notch even when the
+  hole has greater area than the shell. Both choose the smallest qualifying
+  shell and can produce invalid geometry.
   `"valid"` uses full coverage and also rejects invalid polygon results,
   including overlapping parts. It materializes Shapely objects. Use
   `rings="lenient"` on batches (or `esri_rings="lenient"` on the single

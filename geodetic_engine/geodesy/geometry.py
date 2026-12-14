@@ -75,6 +75,8 @@ from geodetic_engine.geodesy._crs_tools import (
 )
 from geodetic_engine.geodesy._esri import (
     _HELMERT_HEIGHT_LIMIT,
+    _WKB_LINE_STRING,
+    _WKB_POLYGON,
     ESRI_RINGS,
     Containment,
     EsriBatch,
@@ -82,6 +84,7 @@ from geodetic_engine.geodesy._esri import (
     EsriRings,
     GeographicCoverage,
     GeographicEdges,
+    _empty_geometry,
     _geographic_axis_info,
     _offsets,
     _polyline_geometry,
@@ -93,6 +96,7 @@ from geodetic_engine.geodesy._esri import (
     _split_unwrapped_path,
     _split_unwrapped_polygon,
     _swap_xy_coords,
+    _validate_policies,
     esri_reference,
     from_esri,
     read_esri_batch,
@@ -301,19 +305,33 @@ def read_geometry(
     if preserve is not False or containment != "covers" or edges != "auto":
         if format not in (None, "esrijson") or axis_order != "xy":
             raise ValueError("Esri topology options require Esri JSON in xy order")
-        if value is not None and not isinstance(
-            value, Mapping | str | bytes | bytearray
-        ):
+        _validate_policies(esri_rings, containment, edges)
+        if isinstance(value, str | bytes | bytearray):
+            value = _json(value)
+            if not isinstance(value, Mapping):
+                raise GeometryError("Esri JSON is a JSON object")
+        if value is not None and not isinstance(value, Mapping):
             raise TypeError("expected an Esri JSON geometry")
-        batch = read_esri_batch(
-            [value],
-            crs=crs,
-            rings=esri_rings,
-            preserve=preserve,
-            containment=containment,
-            edges=edges,
-        )
-        return (batch if preserve else batch.to_shapely()[0]), batch.crs
+        if preserve is not False or (
+            value is not None and ("paths" in value or "rings" in value)
+        ):
+            batch = read_esri_batch(
+                [value],
+                crs=crs,
+                rings=esri_rings,
+                preserve=preserve,
+                containment=containment,
+                edges=edges,
+            )
+            if preserve:
+                return batch, batch.crs
+            if batch.vertex_count:
+                return batch.to_shapely()[0], batch.crs
+            kind = _WKB_POLYGON if batch.kind == "polygon" else _WKB_LINE_STRING
+            return _empty_geometry(
+                kind, has_z=batch.has_z, has_m=batch.has_m
+            ), batch.crs
+        format = "esrijson"
     given = None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
     geometry, stated, already_xy = _read(
         value,
@@ -986,7 +1004,9 @@ def _transform(
             transformation, geometries, coordinate_epoch, originals
         )
     if antimeridian is not None:
-        moved = _wrap(moved, geometries, transformation, coordinate_epoch, antimeridian)
+        moved = _wrap(
+            moved, geometries, transformation, coordinate_epoch, antimeridian, budget
+        )
     if budget.max_vertices is not None:
         budget.check(int(shapely.get_num_coordinates(moved).sum()))
     if orient is not None:
@@ -1189,8 +1209,8 @@ def _items(
             "transform_geometries takes a sequence, array or Series of "
             "geometries; transform one geometry with transform_geometry"
         )
-    pd = sys.modules.get("pandas")
-    if pd is not None and isinstance(values, pd.Series):
+    series = getattr(sys.modules.get("pandas"), "Series", None)
+    if series is not None and isinstance(values, series):
         stated = None
         kind: Literal["series", "geoseries"] = "series"
         if type(values).__module__.split(".")[0] == "geopandas":
@@ -2034,6 +2054,7 @@ def _wrap(
     transformation: Transformation,
     coordinate_epoch: float | None,
     mode: Antimeridian,
+    budget: Refinement,
 ) -> ObjectArray:
     """``moved`` cut at the target CRS's antimeridian where it crosses it, or unwrapped.
 
@@ -2073,6 +2094,18 @@ def _wrap(
         mode,
         bounds,
     )
+    if budget.has_step_limits:
+        budget.reserve(int(shapely.get_num_coordinates(out).sum()) - budget.used)
+
+        def refine_closure(
+            members: NDArray[np.intp],
+            positions: FloatArray,
+            parts: NDArray[np.intp],
+            part_has_z: NDArray[np.bool_] | None,
+        ) -> tuple[FloatArray, NDArray[np.intp]]:
+            return budget.refine_closure(positions, parts, col)
+
+        out[suspects] = _with_lines(out[suspects], refine_closure)
     return out
 
 

@@ -776,7 +776,21 @@ def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> 
     turns = np.sign(delta) * np.maximum(0, np.ceil((np.abs(delta) - half) / (2 * half)))
     np.cumsum(turns, out=turns)
     turns -= np.repeat(turns[offsets[:-1]], np.diff(offsets))
-    lon -= turns * (2 * half)
+    full = 2 * half
+    unwrapped = lon - turns * full
+    # A 350 -> 10 edge would otherwise reach 370. Move the whole run,
+    # never individual vertices, and do not disguise invalid input.
+    if unwrapped.max() > full or unwrapped.min() < -full:
+        starts = offsets[:-1]
+        low = np.minimum.reduceat(unwrapped, starts)
+        high = np.maximum.reduceat(unwrapped, starts)
+        outside = (low < -full) | (high > full)
+        valid = np.maximum.reduceat(np.abs(lon), starts) <= full
+        for i in np.flatnonzero(outside & valid):
+            run = slice(offsets[i], offsets[i + 1])
+            shift = np.rint((low[i] + high[i]) / (2 * full))
+            unwrapped[run] = lon[run] - (turns[run] + shift) * full
+    lon[:] = unwrapped
 
 
 def _prepare_geographic_rings(
@@ -1382,7 +1396,9 @@ def _try_pair_rings(
                         ring = orig_indices[int(hole_idx[coincident[0]])]
                         raise GeometryError(f"ring {ring} coincides with its exterior")
                     duplicates.update(coincident.tolist())
-            better = (area > inner) & (area < best_area[h])
+            better = area < best_area[h]
+            if containment != "representative":
+                better &= area > inner
             h, o, area = h[better], o[better], area[better]
             if not len(h):
                 continue
@@ -2613,6 +2629,8 @@ class EsriBatch:
         """Close and group raw rings or validate raw paths without re-reading JSON.
 
         Normalize before projection if ownership is defined in the source CRS.
+        After transformation, polygon normalization must preserve the vertex
+        rows and their feature boundaries to retain the original provenance.
         May share the input coordinate buffer when no changes are needed.
         """
         if not self.preserve:
@@ -2640,6 +2658,18 @@ class EsriBatch:
                 containment=containment,
                 shortest=edges == "shortest",
             )
+            if self.provenance is not None:
+                rings_out, parts_out, features_out = polygons.offsets
+                if not np.array_equal(
+                    offsets[parts[features]], rings_out[parts_out[features_out]]
+                ) or (
+                    polygons.coordinates is not self.coordinates
+                    and not np.array_equal(self.coordinates, polygons.coordinates)
+                ):
+                    raise GeometryError(
+                        "polygon normalization would misalign provenance; "
+                        "normalize before transforming"
+                    )
             return replace(
                 _validated(polygons, containment), provenance=self.provenance
             )
@@ -2648,16 +2678,24 @@ class EsriBatch:
         paths, features = self.offsets
         keep = np.diff(paths) >= 2
         coords = self.coordinates
+        prov = self.provenance
         if not keep.all():
             if rings == "strict":
                 raise GeometryError("a line needs at least 2 positions")
+            if prov is not None:
+                kept_rows = np.repeat(keep, np.diff(paths))
+                prov = replace(prov, columns=tuple(c[kept_rows] for c in prov.columns))
             coords, paths = _gather_slices(coords, paths[:-1][keep], paths[1:][keep])
             features = _offsets(keep.astype(np.int64))[features]
         if edges == "shortest" and info is not None:
             coords = coords.copy()
             _shortest_longitudes(coords[:, info[0]], paths, info[1])
         return replace(
-            self, coordinates=coords, offsets=(paths, features), preserve=False
+            self,
+            coordinates=coords,
+            offsets=(paths, features),
+            preserve=False,
+            provenance=prov,
         )
 
     def slice(self, start: int | None = None, stop: int | None = None) -> EsriBatch:
@@ -3132,6 +3170,13 @@ class EsriBatch:
             if not len(pieces):
                 continue
             _, coords, offsets = shapely.to_ragged_array(pieces, include_z=self.has_z)
+            sizes = np.diff(offsets[0])
+            if shift is not None and budget is not None and budget.has_step_limits:
+                # Target cap overlays are longitude-first here. Only expand
+                # the affected rings, not all other features in the page.
+                owners = np.repeat(np.arange(len(sizes), dtype=np.intp), sizes)
+                coords, owners = budget.refine_closure(coords, owners, 0)
+                sizes = np.bincount(owners)
             if center or width < half or datum is not None:
                 coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
                 if datum is not None:
@@ -3139,7 +3184,7 @@ class EsriBatch:
                         _swap_xy_coords(coords) if col else coords
                     )
             chunks.append(_swap_xy_coords(coords) if col else coords)
-            lengths.append(np.diff(offsets[0]))
+            lengths.append(sizes)
             counts.append(np.diff(offsets[1]))
         if not chunks:
             empty = np.zeros(1, dtype=np.int64)
@@ -3205,6 +3250,7 @@ class EsriBatch:
             max_error,
             max_vertices,
             max_refinements,
+            wrap_longitude=not self.preserve,
             max_source_step=max_source_step,
             max_target_step=max_target_step,
             max_longitude_step=max_longitude_step,
@@ -3297,6 +3343,7 @@ class EsriBatch:
                     transformation,
                     coordinate_epoch,
                     info,
+                    budget,
                 )
         budget.check(result.vertex_count)
         return result
@@ -4171,6 +4218,7 @@ def _unwrap_geographic_parts(
     transformation: Transformation,
     epoch: float | None,
     info: tuple[int, float, float],
+    budget: Refinement,
 ) -> EsriBatch:
     """Restore continuous target longitude after projection or datum changes."""
     col, half, _ = info
@@ -4214,7 +4262,12 @@ def _unwrap_geographic_parts(
             else:
                 path += round((shell_center - center) / (2 * half)) * (2 * half)
     if caps:
-        return batch._cut_parts(np.asarray(caps, dtype=np.intp), info, shift)
+        return batch._cut_parts(
+            np.asarray(caps, dtype=np.intp),
+            info,
+            shift,
+            budget=budget if budget.has_step_limits else None,
+        )
     return batch
 
 
