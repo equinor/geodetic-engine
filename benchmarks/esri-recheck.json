@@ -5,8 +5,8 @@
   "cpu": "13th Gen Intel(R) Core(TM) i9-13950HX",
   "logical_cpus": 32,
   "revisions": {
-    "baseline": "c827904803effbe3f1c8a0a581180d1c05c9ab47",
-    "candidate": "2e35fab4db54184d9f473e8aaf3d9fba450cfa18"
+    "baseline": "7bec7a0bc68963d3f104bda8d2cca0e0b5dd3ba6",
+    "candidate": "0d65a86970bb00973ec5d3a7d7ddffcdd7c41f33"
   },
   "imports": {},
   "workloads": {
@@ -16,12 +16,12 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.14168237301055342,
-          "mad": 0.001193642005091533
+          "median": 0.12546339799882844,
+          "mad": 0.0018547720101196319
         },
         "transform_warm_s": {
-          "median": 0.13183927698992193,
-          "mad": 0.004626890004146844
+          "median": 0.13291715100058354,
+          "mad": 0.006347315007587895
         },
         "live_bytes": {
           "median": 64015159,
@@ -32,20 +32,20 @@
           "mad": 0
         },
         "peak_kib": {
-          "median": 206880,
-          "mad": 196
+          "median": 207036,
+          "mad": 160
         },
-        "transform_vertices_s": 7584993,
+        "transform_vertices_s": 7523484,
         "transform_features_s": 8
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.12935806100722402,
-          "mad": 0.0026282870094291866
+          "median": 0.13446956701227464,
+          "mad": 0.005163359019206837
         },
         "transform_warm_s": {
-          "median": 0.1258983290172182,
-          "mad": 0.0018707180279307067
+          "median": 0.13016664001042955,
+          "mad": 0.004196400026557967
         },
         "live_bytes": {
           "median": 64015159,
@@ -56,10 +56,10 @@
           "mad": 0
         },
         "peak_kib": {
-          "median": 206880,
-          "mad": 40
+          "median": 207016,
+          "mad": 56
         },
-        "transform_vertices_s": 7942917,
+        "transform_vertices_s": 7682460,
         "transform_features_s": 8
       }
     },
@@ -69,50 +69,50 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.36020816999371164,
-          "mad": 0.02288170700194314
+          "median": 0.41159741798765026,
+          "mad": 0.05356144200777635
         },
         "transform_warm_s": {
-          "median": 0.4152279459813144,
-          "mad": 0.010200688004260883
+          "median": 0.42753059198730625,
+          "mad": 0.013482443988323212
         },
         "live_bytes": {
           "median": 64015767,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 135828401,
+          "median": 135828577,
           "mad": 0
         },
         "peak_kib": {
-          "median": 254824,
-          "mad": 192
+          "median": 254832,
+          "mad": 88
         },
-        "transform_vertices_s": 2408316,
+        "transform_vertices_s": 2339014,
         "transform_features_s": 2
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.36216767301084474,
-          "mad": 0.013080384029308334
+          "median": 0.4300648439966608,
+          "mad": 0.014195718977134675
         },
         "transform_warm_s": {
-          "median": 0.43152699500205927,
-          "mad": 0.001321278017712757
+          "median": 0.4253632389882114,
+          "mad": 0.0022924259828869253
         },
         "live_bytes": {
-          "median": 64015767,
+          "median": 64015783,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 135828545,
+          "median": 135828809,
           "mad": 0
         },
         "peak_kib": {
-          "median": 255012,
-          "mad": 24
+          "median": 255268,
+          "mad": 196
         },
-        "transform_vertices_s": 2317352,
+        "transform_vertices_s": 2350932,
         "transform_features_s": 2
       }
     },
@@ -122,12 +122,12 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.0676174710097257,
-          "mad": 0.0014694609853904694
+          "median": 0.08351037901593372,
+          "mad": 0.006787526013795286
         },
         "transform_warm_s": {
-          "median": 0.06683965297997929,
-          "mad": 0.0019228409801144153
+          "median": 0.07814083399716765,
+          "mad": 0.008129508991260082
         },
         "live_bytes": {
           "median": 32008306,
@@ -138,20 +138,20 @@
           "mad": 0
         },
         "peak_kib": {
-          "median": 128472,
-          "mad": 132
+          "median": 128772,
+          "mad": 76
         },
-        "transform_vertices_s": 14961179,
-        "transform_features_s": 15
+        "transform_vertices_s": 12797406,
+        "transform_features_s": 13
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.069367541000247,
-          "mad": 0.0019015979778487235
+          "median": 0.072703857003944,
+          "mad": 0.0038164470170158893
         },
         "transform_warm_s": {
-          "median": 0.07122545700985938,
-          "mad": 0.004170749976765364
+          "median": 0.07079149998025969,
+          "mad": 0.0030524829926434904
         },
         "live_bytes": {
           "median": 32008306,
@@ -162,10 +162,10 @@
           "mad": 0
         },
         "peak_kib": {
-          "median": 128560,
-          "mad": 204
+          "median": 128740,
+          "mad": 104
         },
-        "transform_vertices_s": 14039924,
+        "transform_vertices_s": 14125990,
         "transform_features_s": 14
       }
     }

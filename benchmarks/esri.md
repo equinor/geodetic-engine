@@ -1,8 +1,8 @@
 # Esri batch and operation discovery comparison with main
 
 The [full run](esri.json) compares `009a6e6` (main, same tree as v0.5.1)
-with `2e35fab`. The [public refinement run](esri-recheck.json) compares
-`c827904` (before the seam and discovery fixes) with `2e35fab`:
+with `0d65a86`. The [public refinement run](esri-recheck.json) compares
+`7bec7a0` (before the final winding and closure fixes) with `0d65a86`:
 main did not expose source and target step controls.
 These are local measurements, not service latency guarantees.
 
@@ -13,7 +13,7 @@ same `PROJ_DATA` for both versions. The script only reads the other checkout.
 
 ```sh
 git worktree add --detach /tmp/geodetic-79-baseline 009a6e6
-git worktree add --detach /tmp/geodetic-79-reviewed c827904
+git worktree add --detach /tmp/geodetic-79-reviewed 7bec7a0
 export OPENBLAS_NUM_THREADS=1
 uv run --no-sync python scripts/compare_esri.py --refinement /tmp/geodetic-79-reviewed > benchmarks/esri-recheck.json
 uv run --no-sync python scripts/compare_esri.py /tmp/geodetic-79-baseline > benchmarks/esri.json
@@ -44,17 +44,18 @@ starts with a fresh process. The EPSG:23031 search uses the source extent
 
 | EPSG route | Candidates | First ms | Warm ms | Warm change |
 |---|---:|---:|---:|---:|
-| 23031 to 4326 | 5 | 114.85 / 117.87 | 55.18 / 50.57 | -8.4% |
-| 4230 to 4326 | 43 | 36.33 / 37.10 | 39.17 / 39.63 | +1.2% |
-| 4267 to 4326 | 79 | 106.68 / 107.32 | 89.07 / 88.65 | -0.5% |
-| 4326 to 3857 | 1 | 2.34 / 2.09 | 0.80 / 0.66 | -17.0% |
-| 27573 to 4326 | 2 | 7.20 / 7.45 | 3.64 / 3.99 | +9.5% |
+| 23031 to 4326 | 5 | 114.32 / 108.89 | 53.46 / 45.96 | -14.0% |
+| 4230 to 4326 | 43 | 34.32 / 35.20 | 47.06 / 34.90 | -25.8% |
+| 4267 to 4326 | 79 | 102.13 / 104.30 | 81.00 / 79.54 | -1.8% |
+| 4326 to 3857 | 1 | 2.48 / 2.04 | 0.69 / 0.65 | -5.9% |
+| 27573 to 4326 | 2 | 7.43 / 6.80 | 4.63 / 3.87 | -16.4% |
 
 Discovery now checks the existing operation's pipeline before rebuilding
 endpoint CRSs to distinguish a null operation from a coincident datum
-change. The largest relative warm increase was 9.5%, or 0.35 ms, on the registered chain
-(MAD 0.19 / 0.30 ms). A separate comparison with `c827904` matched the
-ordered datum steps and datum operation names and codes on 314 candidates.
+change. All five warm medians were lower in this run. A separate comparison
+with main matched the ordering and shared metadata of 197 candidates and
+the coordinate bytes, pipelines and database fingerprints for 11,011
+input vertices on 11 routes, both with and without midpoint refinement.
 
 ## Cold imports
 
@@ -66,21 +67,21 @@ them, and private memory sums clean and dirty private pages. Each cell is
 
 | Import | Workers | ms | RSS | PSS | Private |
 |---|---:|---:|---:|---:|---:|
-| package | 1 | 419.2 / 439.4 | 39.9 / 39.8 | 31.9 / 31.8 | 28.1 / 28.0 |
-| package | 2 | 398.5 / 350.6 | 79.5 / 79.6 | 52.6 / 52.8 | 38.6 / 38.9 |
-| package | 4 | 418.8 / 461.8 | 159.7 / 159.5 | 93.0 / 92.9 | 76.7 / 76.7 |
-| geodesy | 1 | 1495.0 / 584.8 | 95.8 / 59.8 | 87.6 / 51.7 | 83.6 / 47.8 |
-| geodesy | 2 | 1545.5 / 635.3 | 191.1 / 119.5 | 151.3 / 87.5 | 124.7 / 68.7 |
-| geodesy | 4 | 1949.8 / 790.5 | 383.3 / 239.3 | 276.4 / 156.9 | 246.5 / 135.5 |
-| geometry | 1 | 1491.8 / 684.4 | 100.4 / 68.3 | 92.2 / 60.2 | 88.3 / 56.3 |
-| geometry | 2 | 1726.2 / 737.6 | 200.6 / 136.8 | 158.3 / 104.3 | 129.2 / 85.2 |
-| geometry | 4 | 2407.8 / 1091.4 | 401.7 / 273.6 | 287.7 / 190.6 | 255.7 / 169.0 |
-| read_esri_batch | 1 | 1416.3 / 622.7 | 100.3 / 68.4 | 92.2 / 60.2 | 88.3 / 56.3 |
-| read_esri_batch | 2 | 1772.0 / 706.7 | 200.6 / 136.7 | 158.6 / 104.5 | 129.3 / 85.5 |
-| read_esri_batch | 4 | 2135.9 / 913.5 | 401.8 / 273.3 | 287.9 / 190.5 | 255.9 / 169.0 |
+| package | 1 | 355.9 / 336.8 | 39.9 / 39.9 | 31.8 / 31.8 | 27.8 / 27.9 |
+| package | 2 | 368.2 / 382.2 | 79.9 / 79.8 | 52.8 / 52.9 | 38.9 / 39.0 |
+| package | 4 | 537.9 / 491.2 | 159.5 / 159.5 | 92.8 / 92.7 | 76.7 / 76.6 |
+| geodesy | 1 | 1608.5 / 617.0 | 95.8 / 59.8 | 87.5 / 51.7 | 83.5 / 47.8 |
+| geodesy | 2 | 1918.1 / 679.3 | 191.5 / 119.7 | 151.2 / 87.5 | 123.9 / 68.4 |
+| geodesy | 4 | 2035.8 / 934.8 | 383.3 / 239.4 | 276.2 / 157.0 | 246.5 / 135.5 |
+| geometry | 1 | 1480.4 / 704.1 | 100.4 / 68.5 | 92.1 / 60.2 | 88.1 / 56.3 |
+| geometry | 2 | 1882.8 / 817.7 | 200.6 / 136.9 | 158.2 / 104.4 | 129.1 / 85.1 |
+| geometry | 4 | 3122.5 / 1425.3 | 401.7 / 274.1 | 287.8 / 190.9 | 255.8 / 169.3 |
+| read_esri_batch | 1 | 1833.0 / 1010.2 | 100.5 / 68.5 | 92.2 / 60.2 | 88.2 / 56.3 |
+| read_esri_batch | 2 | 1905.3 / 993.0 | 200.8 / 137.1 | 158.3 / 104.4 | 128.9 / 85.0 |
+| read_esri_batch | 4 | 2530.3 / 1119.9 | 401.8 / 274.0 | 288.0 / 190.9 | 255.9 / 169.5 |
 
 Deferring pandas and Shapely reduced the single-worker reader import by
-56% and four-worker private memory by 87 MiB. Array-only workloads do not
+45% and four-worker private memory by 86 MiB. Array-only workloads do not
 need the geometry backend. Its first use is included in cold parsing below.
 
 ## Geometry workloads
@@ -90,20 +91,20 @@ The timings compare default processing, not raw reads against normalized ones.
 
 | Workload | Parse | Transform | Peak RSS |
 |---|---:|---:|---:|
-| 100,000 point features | 205.36 / 164.52 | 7.37 / 7.90 | 140.14 / 93.30 |
-| 2M multipoint vertices | 437.89 / 396.50 | 131.99 / 131.72 | 213.42 / 194.22 |
-| 100k geographic line | 24.26 / 23.13 | 7.76 / 7.77 | 122.71 / 87.80 |
-| 100k ED50 line, EPSG:1613 | 20.78 / 23.96 | 28.27 / 29.14 | 124.75 / 89.56 |
-| 1M Web Mercator line | 332.62 / 262.78 | 88.73 / 73.41 | 296.01 / 268.95 |
-| 1,999,998 projected vertices | 580.16 / 495.46 | 136.90 / 145.84 | 487.83 / 469.72 |
-| 2M polygon vertices, 100k features | 621.33 / 621.20 | 103.21 / 101.36 | 254.78 / 216.30 |
-| 5,000 shells with holes | 39.91 / 38.69 | 2.51 / 2.34 | 114.50 / 82.38 |
-| 1,600 holes in one shell | 4.05 / 3.46 | 0.43 / 0.40 | 105.49 / 74.52 |
-| Caps, annuli, crossings and empty features | 106.58 / 101.65 | 24.82 / 25.57 | 106.27 / 79.27 |
-| Overlapping and degenerate rings, lenient | 6.96 / 7.15 | 0.13 / 0.15 | 105.17 / 74.82 |
+| 100,000 point features | 221.86 / 222.79 | 11.38 / 9.61 | 140.21 / 93.16 |
+| 2M multipoint vertices | 587.91 / 509.30 | 190.66 / 164.75 | 213.73 / 194.38 |
+| 100k geographic line | 36.58 / 39.45 | 10.46 / 13.00 | 122.61 / 87.76 |
+| 100k ED50 line, EPSG:1613 | 37.16 / 29.14 | 51.71 / 49.77 | 125.09 / 89.53 |
+| 1M Web Mercator line | 375.10 / 333.34 | 85.39 / 94.83 | 296.05 / 269.08 |
+| 1,999,998 projected vertices | 646.91 / 526.26 | 134.78 / 125.44 | 487.11 / 469.89 |
+| 2M polygon vertices, 100k features | 713.92 / 646.42 | 95.65 / 113.83 | 254.79 / 217.74 |
+| 5,000 shells with holes | 47.66 / 47.19 | 2.81 / 3.76 | 114.27 / 82.29 |
+| 1,600 holes in one shell | 4.48 / 3.59 | 0.49 / 0.44 | 105.06 / 74.73 |
+| Caps, annuli, crossings and empty features | 102.97 / 109.56 | 25.95 / 25.86 | 106.36 / 79.51 |
+| Overlapping and degenerate rings, lenient | 8.74 / 8.55 | 0.16 / 0.22 | 105.00 / 74.75 |
 
 Straight source subdivision alone, from two endpoints to 1,999,998 vertices,
-took 20.60 / 21.41 ms warm (MAD 1.54 / 0.86 ms), 21.82 / 22.93 ms cold.
+took 26.78 / 31.17 ms warm (MAD 2.57 / 4.97 ms), 26.73 / 35.01 ms cold.
 
 ## Public `EsriBatch.transform` refinement
 
@@ -116,9 +117,9 @@ and outside the timed samples. This is not RSS. The first two results retain
 
 | Constraint | Warm ms | MAD ms | Peak traced MiB | Peak RSS MiB |
 |---|---:|---:|---:|---:|
-| `max_source_step=1` | 131.84 / 125.90 | 4.63 / 1.87 | 107.36 / 107.36 | 202.03 / 202.03 |
-| `max_target_step=1e-5` | 415.23 / 431.53 | 10.20 / 1.32 | 129.54 / 129.54 | 248.85 / 249.04 |
-| `max_target_step=1` | 66.84 / 71.23 | 1.92 / 4.17 | 30.78 / 30.78 | 125.46 / 125.55 |
+| `max_source_step=1` | 132.92 / 130.17 | 6.35 / 4.20 | 107.36 / 107.36 | 202.18 / 202.16 |
+| `max_target_step=1e-5` | 427.53 / 425.36 | 13.48 / 2.29 | 129.54 / 129.54 | 248.86 / 249.29 |
+| `max_target_step=1` | 78.14 / 70.79 | 8.13 / 3.05 | 30.78 / 30.78 | 125.75 / 125.72 |
 
 The winding check retains the endpoint-only fast path for short Web
 Mercator edges. Peak traced memory was unchanged to two decimal places.
@@ -129,14 +130,15 @@ part indices and provenance still scale with the data. Cap output with
 ### Investigating differences above 10%
 
 - Cold parsing pays for the deferred Shapely import on the first use of
-  GEOS: shells 48 / 75 ms, holes 6 / 31 ms, seams 100 / 169 ms and
-  malformed rings 7 / 35 ms. Warm times exclude this one-time cost.
-- A follow-up with resident interpreters on one CPU, one warm-up and nine
-  alternating rounds did not reproduce the warm ED50 parsing or malformed
-  transformation slowdowns (22.33 / 21.69 ms and 0.161 / 0.160 ms).
-  The million- and two-million-vertex lines were slower to parse cold
-  but faster warm in both runs.
-- Transforming the two endpoints in the densification workload, before
-  subdivision, took 0.081 / 0.090 ms in the follow-up (+10.3%). Profiling
-  showed seven additional calls per transform, including policy and
-  winding checks. This is fixed overhead, not the subdivision time.
+  GEOS: shells 53 / 80 ms, holes 5 / 34 ms, seams 105 / 183 ms and
+  malformed rings 10 / 48 ms. Warm times exclude this one-time cost.
+- Several warm transform medians were higher in the full run. To separate
+  process-to-process variability from steady-state costs, a follow-up kept
+  both interpreters resident on the same logical CPU, discarded one warm-up
+  and alternated order for nine rounds. The increases did not persist:
+  geographic line 7.51 / 7.21 ms, Web Mercator 66.05 / 60.12 ms, polygons
+  100.03 / 99.18 ms, shells 2.80 / 2.78 ms and malformed rings
+  0.157 / 0.162 ms. These checks do not rule out first-call overhead.
+- The same follow-up measured 0.119 / 0.115 ms for two-point parsing,
+  0.089 / 0.090 ms for transformation and 22.63 / 22.40 ms for subdivision.
+  The tables above retain the original five-round results.
