@@ -215,9 +215,9 @@ Transformation(late.payload, "EPSG:4326")
 
 An OSDU record that pins its datum shift names a CRS together with a
 transformation. {func}`~geodetic_engine.persistablereference.bound_persistable_reference`
-gives the early bound (`EBC`) payload for the pair. Both are named the way a
-lookup names them: `AUTH:CODE`, or the id of the record publishing it, with or
-without its partition or a version separator.
+gives the early bound (`EBC`) persistable reference of the pair. Both are
+named the way a lookup names them: `AUTH:CODE`, or the id of the record
+publishing it, with or without its partition or a version separator.
 
 ```python
 from geodetic_engine.persistablereference import (
@@ -227,20 +227,21 @@ from geodetic_engine.persistablereference import (
 
 # Published: the catalogue's bound record, found by the pair it binds.
 reference = bound_persistable_reference("EPSG:23031", "EPSG:1612")
-reference.catalog.identifier
-# 'reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612'
-reference.payload  # the string exactly as the catalogue publishes it
+reference
+# BoundPersistableReference(record='reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612', generated=False)
+reference.persistable_reference  # the string exactly as the record publishes it
+reference.record.name  # 'ED50 * EPSG-Nor N62 2001 / UTM zone 31N [23031,1612]'
 
 # The same pair, named by record ids.
 by_id = bound_persistable_reference(
     "opendes:reference-data--CoordinateReferenceSystem:Projected:EPSG::23031:",
     "opendes:reference-data--CoordinateTransformation:EPSG::1612:",
 )
-by_id.payload == reference.payload  # True
+by_id.persistable_reference == reference.persistable_reference  # True
 
 # Not published: generated from PROJ's definitions.
 generated = bound_persistable_reference("EPSG:23029", "EPSG:1612")
-generated.catalog  # None
+generated.record  # None
 generated.is_generated  # True
 
 # Refused: ETRS89 to WGS 84 (1) does not start from ED50.
@@ -252,7 +253,7 @@ bound_persistable_reference("EPSG:23031", "EPSG:1149")
 The catalogue's string always comes first, verbatim. The bound record is found
 by the CRS and the transformation it states it binds, not by its id, so a chain
 the build collapsed into one step is found too. When the catalogue publishes
-no bound record for the pair, the pair is checked and a payload generated:
+no bound record for the pair, the pair is checked and one generated:
 
 - The transformation has to start from the CRS's geodetic CRS, ignoring axis
   order. The error names both.
@@ -267,9 +268,9 @@ no bound record for the pair, the pair is checked and a payload generated:
 - A CRS that is already bound, or that is neither geographic nor projected, is
   refused.
 
-A generated payload states no `authCode` and no `ver`, and is read back before
-it is returned. It describes the same bound CRS but is not a catalogue's
-string, so `catalog` is `None`. Every refusal raises
+A generated one states no `authCode` and no `ver`, and is read back before it
+is returned. It describes the same bound CRS but is not a catalogue's string,
+so `record` is `None`. Every refusal raises
 {class}`~geodetic_engine.persistablereference.BindingError`, and an identifier
 that names nothing raises `ValueError`.
 
