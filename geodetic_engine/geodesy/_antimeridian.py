@@ -364,14 +364,14 @@ def _require_bounded_span(low: float, high: float, full: float) -> None:
 
 
 def _fold_to_sheets(
-    rows: FloatArray, turned: IndexArray, half: float
+    rows: FloatArray, turned: IndexArray | None, half: float
 ) -> tuple[FloatArray, IndexArray]:
-    """Fold already-unwrapped longitudes into ``[-half, half]`` + sheet turns."""
+    """Fold into sheets. Validated Esri paths need only the per-edge cut limit."""
     full = 2.0 * half
-    unwrapped = rows[:, 0] + full * turned
+    unwrapped = rows[:, 0] if turned is None else rows[:, 0] + full * turned
     if not bool(np.isfinite(unwrapped).all()):
         raise GeometryError("antimeridian cutting requires finite longitudes")
-    if len(unwrapped):
+    if turned is not None and len(unwrapped):
         _require_bounded_span(float(unwrapped.min()), float(unwrapped.max()), full)
     # Shift relative to the first sheet so large constant offsets never overflow intp.
     base_sheet = (

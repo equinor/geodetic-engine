@@ -674,6 +674,37 @@ def test_continuous_multiturn_transform(direction: int, longitudes: list[int]) -
     np.testing.assert_array_equal(batch.coordinates, original)
 
 
+def test_multiturn_projection_limits_each_edge_and_total_growth() -> None:
+    path = [[x, 5] for x in [0, 120, -120] * 66]
+    batch = read_esri_batch([{"paths": [path]}], crs=4326, edges="shortest")
+    tfm = Transformation(4326, 3857)
+    count = len(path) + 2 * 66
+    projected = batch.transform(tfm, max_vertices=count)
+    assert projected.vertex_count == count
+    assert projected.feature_offsets.tolist() == [0, 67]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_vertices=count - 1)
+
+
+@pytest.mark.parametrize("options", [{}, {"max_error": 1e-7}, {"max_target_step": 100}])
+def test_multiturn_edited_edge_and_operation_provenance(
+    options: dict[str, float],
+) -> None:
+    path = [[x, 5] for x in [0, 120, -120] * 3]
+    batch = read_esri_batch([{"paths": [path]}], crs=4326, edges="shortest")
+    batch.coordinates[-3, 0] = 290
+    result = batch.transform(Transformation(4326, 4326), **options)
+    lon = result.coordinates[:, 0]
+    assert np.all(np.diff(lon) > 0)
+    assert lon[-1] == 600
+    if "max_target_step" in options:
+        assert np.diff(lon).max() <= 100
+    else:
+        np.testing.assert_array_equal(result.coordinates, batch.coordinates)
+    folded = np.where(np.abs(lon) > 360, lon - np.rint(lon / 360) * 360, lon)
+    np.testing.assert_array_equal(result.provenance.to_numpy()[:, 0], folded)
+
+
 def test_multiturn_reprojection_preserves_range_checks_and_path_boundaries() -> None:
     path = [[-10, 70], [120, 70], [-120, 70], [10, 70]]
     raw = read_esri_batch([{"paths": [path]}], crs=4326, preserve=True)
@@ -783,6 +814,15 @@ def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
     np.testing.assert_array_equal(project(len(rows)), rows)
     with pytest.raises(GeometryError, match="max_vertices"):
         project(len(rows) - 1)
+
+
+def test_engineering_target_supports_step_but_not_midpoint_error() -> None:
+    tfm = Transformation(5800, 5800)
+    batch = read_esri_batch([{"paths": [[[0, 0], [8, 0]]]}], crs=5800)
+    result = batch.transform(tfm, max_target_step=2)
+    assert result.coordinates[:, 0].tolist() == [0, 2, 4, 6, 8]
+    with pytest.raises(GeometryError, match="max_error"):
+        batch.transform(tfm, max_error=1)
 
 
 def test_target_step_limits_and_geographic_metric() -> None:

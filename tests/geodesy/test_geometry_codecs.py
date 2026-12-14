@@ -23,6 +23,7 @@ from geodetic_engine.geodesy import (
     GeometryError,
     GeometryValidityWarning,
     Transformation,
+    _shapely,
     cut_antimeridian,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
@@ -587,6 +588,50 @@ def test_representative_ownership_does_not_require_a_larger_shell_area() -> None
     ].tolist() == [0, 2]
 
 
+def test_representative_bounds_follow_each_query_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    monkeypatch.setattr(_esri, "_MAX_RING_PAIRS", 2)
+    shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    rings = [
+        shell,
+        [[x + 20, y] for x, y in shell],
+        hole,
+        [[x + 20, y] for x, y in hole],
+    ]
+    batch = read_esri_batch([{"rings": rings}], containment="representative")
+    assert batch.offsets[1].tolist() == [0, 2, 4]
+    rings[-1] = [[x + 3, y] for x, y in hole]
+    with pytest.raises(GeometryError, match=r"ring 3 .*inside no clockwise"):
+        read_esri_batch([{"rings": rings}], containment="representative")
+
+
+@pytest.mark.parametrize("center,scale", [(0, 32), (180, 2)])
+def test_auto_edges_respect_representative_ownership(center: int, scale: int) -> None:
+    def point(x: int, y: int) -> list[int]:
+        return [(center + x * scale + 180) % 360 - 180, y]
+
+    shell = [
+        point(-5, 0),
+        point(-5, 10),
+        point(-1, 10),
+        point(-1, 6),
+        point(1, 6),
+        point(1, 10),
+        point(5, 10),
+        point(5, 0),
+        point(0, 0),
+    ]
+    hole = [point(-3, 2), point(3, 2), point(3, 8), point(-3, 8)]
+    data = [{"rings": [shell, hole]}]
+    assert read_esri_batch(data, crs=4326).offsets[1].tolist() == [0, 1, 2]
+    batch = read_esri_batch(data, crs=4326, containment="representative")
+    assert batch.offsets[1].tolist() == [0, 2]
+
+
 def test_ownership_by_representative_point_is_opt_in_and_rotation_invariant() -> None:
     shell = [
         [0, 0],
@@ -676,6 +721,29 @@ def test_shortest_edges_across_greenwich_transform_regardless_of_ring_start() ->
         reference = projected
 
 
+@pytest.mark.parametrize("start", [0, -360])
+def test_shortest_implicit_half_turn_keeps_the_polar_cap(start: int) -> None:
+    data = [{"rings": [[[start, 70], [-90, 70], [180, 70]]]}]
+    direct = read_esri_batch(data, crs=4326, edges="shortest")
+    raw = read_esri_batch(data, crs=4326, preserve=True, edges="shortest")
+    assert raw.coordinates[:, 0].tolist() == [0, -90, -180]
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    cap = page.normalize(edges="shortest")
+    assert cap.bounds == (-180, 70, 180, 90)
+    assert cap.to_shapely()[0].equals(direct.to_shapely()[0])
+
+
+def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> None:
+    batch = read_esri_batch([{"points": [[-180, 0], [0, 1], [180, 2]]}], crs=4326)
+    assert batch.bounds == (0, 0, -180, 2)
+    coverage = GeographicCoverage(4326)
+    for _ in range(8):
+        coverage.add(batch)
+    assert coverage.bounds() == (0, 0, 180, 2)
+    coverage.add(read_esri_batch([{"paths": [[[-100, 0], [180, 1]]]}], crs=4326))
+    assert coverage.bounds() == (-100, 0, 180, 2)
+
+
 def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
     points = [{"x": x, "y": 0} for x in [0, 100, 160, 210, 290]]
     for split in range(6):
@@ -747,7 +815,7 @@ def test_esri_parsing_uses_no_wkt_round_trips(monkeypatch: pytest.MonkeyPatch) -
     def forbid_wkt(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("shapely.from_wkt must not be called for Esri JSON")
 
-    monkeypatch.setattr(shapely, "from_wkt", forbid_wkt)
+    monkeypatch.setattr(_shapely, "from_wkt", forbid_wkt)
     cases: list[dict[str, Any]] = [
         {"x": 1.5, "y": 2.5},
         {"x": 1.5, "y": 2.5, "z": 3.5},
@@ -869,7 +937,7 @@ def test_esri_many_holes_share_prepared_shell(
             prepared.append(bool(np.all(shapely.is_prepared(outer))))
         return covers(outer, inner, **kwargs)
 
-    monkeypatch.setattr(shapely, "covers", check_covers)
+    monkeypatch.setattr(_shapely, "covers", check_covers)
     geom = read_esri_batch([{"rings": rings}], crs=3857).to_shapely()[0]
     assert prepared and all(prepared)
     polygon = geom.geoms[0] if multipart else geom
@@ -1088,6 +1156,9 @@ def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
     for crs in (None, "EPSG:23031", "EPSG:4807", ed50_grad_wkt):
         geom, _ = read_geometry({"rings": [outer, hole]}, crs=crs)
         assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+    paths = [[[0, 0], [200, 0], [0, 0], [-200, 0]]]
+    batch = read_esri_batch([{"paths": paths}], crs=ed50_grad_wkt, edges="shortest")
+    np.testing.assert_array_equal(batch.coordinates, paths[0])
 
 
 @pytest.mark.parametrize("west,shift", [(0, 0), (170, -360)])

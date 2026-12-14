@@ -2,6 +2,7 @@
 
 import math
 import sys
+from pathlib import Path
 
 import pytest
 from pyproj import CRS, Transformer
@@ -47,6 +48,14 @@ def test_datum_identity_spans_the_whole_registered_chain(
     assert [s.authority_code for s in candidate.datum_steps] == (
         ids[::-1] if source == 4326 else ids
     )
+
+
+def test_unreadable_optional_chain_metadata(tmp_path: Path) -> None:
+    from geodetic_engine._referencing.database import registered_chains
+
+    database = tmp_path / "proj.db"
+    database.write_bytes(b"not a SQLite database")
+    assert registered_chains(((str(database), 0, 0, 0, 0, 0),)) == {}
 
 
 def test_conflicting_id_cannot_be_satisfied_by_name() -> None:

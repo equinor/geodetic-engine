@@ -89,21 +89,10 @@ def _continuous_batches(
 ) -> Iterator[ArrayTransformationResult]:
     """Fold validated multi-turn coordinates only at the PROJ boundary."""
     source = transformation.source_crs
-    target = transformation.target_crs
     axes = _geographic_horizontal_axes(source)
     assert axes is not None
     col, axis, _, _ = axes
     full = math.tau / axis.unit_conversion_factor
-    target_axes = _geographic_horizontal_axes(target)
-    if target_axes is not None:
-        dest, target_axis, _, _ = target_axes
-        period = math.tau / target_axis.unit_conversion_factor
-        source_sign = -1 if axis.direction.lower() == "west" else 1
-        target_sign = -1 if target_axis.direction.lower() == "west" else 1
-        meridian = (
-            _prime_meridian_degrees(_horizontal_raw(source))
-            - _prime_meridian_degrees(_horizontal_raw(target))
-        ) / 360
 
     for start in range(0, len(rows), VERTEX_CHUNK):
         block = rows[start : start + VERTEX_CHUNK]
@@ -117,16 +106,34 @@ def _continuous_batches(
         def location(index: int, start: int = start) -> str:
             return locate(start + index)
 
-        result = next(vertex_batches(transformation, block, epoch, location))
-        if target_axes is not None:
-            # Lift the actual datum result to the corresponding target sheet.
-            # Interpolation and midpoint checks stay on the continuous path.
-            expected = (lon[selected] * source_sign / full + meridian) * target_sign
-            longitude = result.columns[dest]
-            longitude[selected] += (
-                np.rint(expected - longitude[selected] / period) * period
-            )
-        yield result
+        yield from vertex_batches(transformation, block, epoch, location)
+
+
+def longitude_lift(
+    transformation: Transformation,
+) -> Callable[[FloatArray, FloatArray, NDArray[np.bool_]], None]:
+    """Lift working coordinates to the source sheet without changing provenance."""
+    source, target = transformation.source_crs, transformation.target_crs
+    axes = _geographic_horizontal_axes(source)
+    target_axes = _geographic_horizontal_axes(target)
+    assert axes is not None and target_axes is not None
+    col, axis, _, _ = axes
+    dest, target_axis, _, _ = target_axes
+    full = math.tau / axis.unit_conversion_factor
+    period = math.tau / target_axis.unit_conversion_factor
+    source_sign = -1 if axis.direction.lower() == "west" else 1
+    target_sign = -1 if target_axis.direction.lower() == "west" else 1
+    meridian = (
+        _prime_meridian_degrees(_horizontal_raw(source))
+        - _prime_meridian_degrees(_horizontal_raw(target))
+    ) / 360
+
+    def lift(rows: FloatArray, moved: FloatArray, selected: NDArray[np.bool_]) -> None:
+        expected = (rows[selected, col] * source_sign / full + meridian) * target_sign
+        lon = moved[selected, dest]
+        moved[selected, dest] = lon + np.rint(expected - lon / period) * period
+
+    return lift
 
 
 def _blocks(
@@ -248,19 +255,34 @@ class Refinement:
         self, rows: FloatArray, parts: IndexArray, lon: int
     ) -> tuple[FloatArray, IndexArray]:
         """Bisect newly generated seam and pole edges, which have no source chord."""
-        active = np.flatnonzero(parts[1:] == parts[:-1])
-        for depth in range(self.max_refinements + 1):
-            delta = rows[active + 1, :2] - rows[active, :2]
+        # Only keep the endpoints of failing edges in the bisection buffer.
+        # The (usually much larger) accepted runs are copied just once.
+        edges = np.flatnonzero(
+            (parts[1:] == parts[:-1])
+            & self._long_steps(np.diff(rows[:, :2], axis=0), lon)
+        )
+        if not len(edges):
+            return rows, parts
+        self._reserve_refinement(0, len(edges))
+        left = np.arange(0, 2 * len(edges), 2, dtype=np.intp)
+        work = rows[np.column_stack((edges, edges + 1)).ravel()]
+        origins = np.repeat(edges, 2)
+        for depth in range(1, self.max_refinements + 1):
+            mid = 0.5 * work[left] + 0.5 * work[left + 1]
+            work = np.insert(work, left + 1, mid, axis=0)
+            origins = np.insert(origins, left + 1, origins[left])
+            left += np.arange(len(left))
+            active = np.column_stack((left, left + 1)).ravel()
+            delta = work[active + 1, :2] - work[active, :2]
             left = active[self._long_steps(delta, lon)]
             if not len(left):
                 break
             self._reserve_refinement(depth, len(left))
-            mid = 0.5 * rows[left] + 0.5 * rows[left + 1]
-            rows = np.insert(rows, left + 1, mid, axis=0)
-            parts = np.insert(parts, left + 1, parts[left])
-            left += np.arange(len(left))
-            active = np.column_stack((left, left + 1)).ravel()
-        return rows, parts
+        interior = (origins[1:-1] == origins[:-2]) & (origins[1:-1] == origins[2:])
+        at = origins[1:-1][interior]
+        return np.insert(rows, at + 1, work[1:-1][interior], axis=0), np.insert(
+            parts, at + 1, parts[at]
+        )
 
     def refine(
         self,
@@ -278,7 +300,22 @@ class Refinement:
         target = transformation.target_crs
         axes = _geographic_horizontal_axes(target)
         if axes is None and not target.crs.is_projected:
-            raise GeometryError("max_error requires a geographic or projected target")
+            if self.max_error is not None:
+                raise GeometryError(
+                    "max_error requires a geographic or projected target"
+                )
+            raw = _horizontal_raw(target)
+            if not (
+                raw.is_engineering
+                and raw.coordinate_system is not None
+                and raw.coordinate_system.name == "cartesian"
+            ):
+                raise GeometryError("max_target_step requires a horizontal target")
+        lift = (
+            longitude_lift(transformation)
+            if continuous is not None and axes is not None
+            else None
+        )
         chunk = VERTEX_CHUNK
         provenance: ArrayTransformationResult | None = None
 
@@ -357,7 +394,11 @@ class Refinement:
                 if not len(a):
                     yield points[:-1], moved[:-1], origins
                     continue
-                delta = moved[a + 1, :2] - moved[a, :2]
+                work = moved
+                if lift is not None and continuous is not None:
+                    work = moved[:, :2].copy()
+                    lift(points, work, continuous[np.r_[origins, origins[-1] + 1]])
+                delta = work[a + 1, :2] - work[a, :2]
                 if self.max_error is None:
                     # Wrapping can only shorten the chord. An edge passing
                     # all step limits needs neither a midpoint nor a seam probe.
@@ -371,13 +412,19 @@ class Refinement:
                     width = rows.shape[1] - has_m
                     self.follow_seam(points[:, :width], a, samples[:, :width])
                 mid = project(samples, origins[a])
-                error = mid[:, :2] - moved[a, :2] - 0.5 * delta
+                middle = mid[:, :2]
+                if lift is not None and continuous is not None:
+                    middle = middle.copy()
+                    lift(samples, middle, continuous[origins[a]])
+                error = middle - work[a, :2] - 0.5 * delta
                 if axes is not None and self.wrap_longitude:
                     half = math.pi / axes[1].unit_conversion_factor
                     # A long chord through Greenwich has its midpoint between
                     # its endpoints. Only wrap a confirmed crossing.
                     step = delta[:, col]
                     across = np.flatnonzero(np.abs(step) > half)
+                    if continuous is not None:
+                        across = across[~continuous[origins[a[across]]]]
                     if len(across):
                         across = across[
                             np.abs(error[across, col]) > 0.5 * np.abs(step[across])
@@ -385,7 +432,7 @@ class Refinement:
                         wrapped = (step[across] + half) % (2 * half) - half
                         step[across] = wrapped
                         error[across, col] = (
-                            mid[across, col] - moved[a[across], col] - 0.5 * wrapped
+                            middle[across, col] - work[a[across], col] - 0.5 * wrapped
                         )
                     residual = error[:, col]
                     outside = np.abs(residual) > half

@@ -162,6 +162,8 @@ type ByteOrder = Literal["little", "big"]
 type Decimals = int | Sequence[int | None] | None
 type ObjectArray = NDArray[np.object_]
 type FloatArray = NDArray[np.float64]
+# Python 3.15 dataclasses resolve dotted field annotations at class creation.
+type _OptionalGeometry = shapely.Geometry | None
 
 FORMATS: Final = (
     "wkt",
@@ -226,7 +228,7 @@ def read_geometry(
     preserve: Literal[False] = False,
     containment: Containment = "covers",
     edges: GeographicEdges = "auto",
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]: ...
+) -> tuple[_OptionalGeometry, CoordinateReferenceSystem | None]: ...
 
 
 @overload
@@ -242,6 +244,21 @@ def read_geometry(
     containment: Containment = "covers",
     edges: GeographicEdges = "auto",
 ) -> tuple[EsriBatch, CoordinateReferenceSystem | None]: ...
+
+
+@overload
+def read_geometry(
+    value: object,
+    *,
+    format: Format | None = None,
+    srid_authority: str = "EPSG",
+    axis_order: AxisOrder = "xy",
+    crs: object = None,
+    esri_rings: EsriRings = "strict",
+    preserve: bool,
+    containment: Containment = "covers",
+    edges: GeographicEdges = "auto",
+) -> tuple[shapely.Geometry | EsriBatch | None, CoordinateReferenceSystem | None]: ...
 
 
 def read_geometry(
@@ -700,7 +717,7 @@ class GeometryResult:
         axis_order: The axis order the encodings below are written in.
     """
 
-    geometry: shapely.Geometry | None
+    geometry: _OptionalGeometry
     source_crs: CoordinateReferenceSystem
     target_crs: CoordinateReferenceSystem
     _provenance: ArrayTransformationResult = field(repr=False)

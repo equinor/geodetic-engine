@@ -196,7 +196,7 @@ these independent limits for straight edges:
 | Option | What it limits |
 |---|---|
 | `max_source_step` | Horizontal length in source CRS units, before projection. Each edge is divided into equal intervals; 200,000 means feet for a CRS in feet. On the geometry methods use this **instead of** `densify`. |
-| `max_target_step` | Horizontal chord length in target CRS units, independently of curvature. |
+| `max_target_step` | Horizontal chord length in target CRS units, including Cartesian engineering grids. Unlike `max_error`, it does not require a geographic or projected target. |
 | `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
@@ -419,7 +419,8 @@ Choose how to interpret the coordinates at read time or when normalizing:
   interpretation explicit for a spherical consumer, transform to the same CRS
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
-  even on a raw read; exact half-turns keep their sign. The original
+  even on a raw read; exact half-turns keep their sign, including the
+  implicit closing edge of an open ring when normalized with `edges="shortest"`. The original
   coordinates must pass the geographic range checks first: for example,
   a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
   would exceed the CRS's one-turn longitude limit, the entire run can move
@@ -457,7 +458,8 @@ assert pages.slice(1, 2).vertex_count == 51
 arrays and shares writable coordinates and corresponding provenance columns;
 copy before modifying if isolation is required. A polar overlay can add
 closure vertices or remove duplicate positions. Provenance retains the
-original projected positions, not the overlay vertices. Slicing and
+original projected positions, before lifting longitudes onto a continuous
+path or adding overlay vertices. Slicing and
 concatenation track these positions by feature, so the provenance row count
 can differ from the output vertex count. `concatenate` checks kind, CRS,
 dimensions, preservation mode and transformation provenance, then allocates
@@ -481,9 +483,9 @@ Operations such as polygon containment checks, polar overlays and
 `EsriBatch.merge_bounds` merges **envelopes**, including any gaps they have
 already filled. To find the tightest envelope of all features, give
 {class}`~geodetic_engine.geodesy.geometry.GeographicCoverage` the actual pages.
-It snapshots longitude intervals per path or polygon part (per vertex for
-points), and latitude extrema. Memory scales with those intervals, not the
-number of vertices in each line. Use one geographic CRS throughout; angular
+It merges longitude intervals per path or polygon part (per vertex for
+points) into a disjoint union and tracks latitude extrema. Repeated coverage
+does not increase storage. Use one geographic CRS throughout; angular
 units and longitudes are relative to its own prime meridian. Equal largest
 gaps prefer the non-wrapping result, then the first gap in longitude order.
 Partition between features, not through an edge.
