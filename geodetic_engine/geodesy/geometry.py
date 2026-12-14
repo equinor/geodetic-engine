@@ -43,15 +43,15 @@ import json
 import math
 import os
 import re
+import sys
 import warnings
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Final, Literal, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 import numpy as np
-import pandas as pd
 import shapely
 import shapely.geometry
 from numpy.typing import NDArray
@@ -76,9 +76,12 @@ from geodetic_engine.geodesy._crs_tools import (
 from geodetic_engine.geodesy._esri import (
     _HELMERT_HEIGHT_LIMIT,
     ESRI_RINGS,
+    Containment,
     EsriBatch,
     EsriKind,
     EsriRings,
+    GeographicCoverage,
+    GeographicEdges,
     _geographic_axis_info,
     _offsets,
     _polyline_geometry,
@@ -104,6 +107,7 @@ from geodetic_engine.geodesy._rounding import axis_decimals, round_half_up
 from geodetic_engine.geodesy._segments import (
     SEGMENTS,
     VERTEX_CHUNK,
+    ErrorMetric,
     Refinement,
     Segments,
     densify_rows,
@@ -126,9 +130,12 @@ if TYPE_CHECKING:
 
 __all__ = [
     "FORMATS",
+    "Containment",
     "EsriBatch",
     "EsriKind",
     "EsriRings",
+    "GeographicCoverage",
+    "GeographicEdges",
     "GeometryError",
     "GeometryResult",
     "GeometryResults",
@@ -202,6 +209,7 @@ _RAGGED: Final = (1, 3, 5, 6)
 _PACKAGE: Final = os.path.join(os.path.dirname(os.path.dirname(__file__)), "")
 
 
+@overload
 def read_geometry(
     value: object,
     *,
@@ -210,7 +218,39 @@ def read_geometry(
     axis_order: AxisOrder = "xy",
     crs: object = None,
     esri_rings: EsriRings = "strict",
-) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]:
+    preserve: Literal[False] = False,
+    containment: Containment = "covers",
+    edges: GeographicEdges = "auto",
+) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None]: ...
+
+
+@overload
+def read_geometry(
+    value: object,
+    *,
+    format: Format | None = None,
+    srid_authority: str = "EPSG",
+    axis_order: AxisOrder = "xy",
+    crs: object = None,
+    esri_rings: EsriRings = "strict",
+    preserve: Literal[True],
+    containment: Containment = "covers",
+    edges: GeographicEdges = "auto",
+) -> tuple[EsriBatch, CoordinateReferenceSystem | None]: ...
+
+
+def read_geometry(
+    value: object,
+    *,
+    format: Format | None = None,
+    srid_authority: str = "EPSG",
+    axis_order: AxisOrder = "xy",
+    crs: object = None,
+    esri_rings: EsriRings = "strict",
+    preserve: bool = False,
+    containment: Containment = "covers",
+    edges: GeographicEdges = "auto",
+) -> tuple[shapely.Geometry | EsriBatch | None, CoordinateReferenceSystem | None]:
     """Read a geometry, and the CRS it states, from any encoding in :data:`FORMATS`.
 
     Args:
@@ -232,6 +272,10 @@ def read_geometry(
             ``"lenient"`` treats unenclosed counterclockwise rings as outer
             rings and drops degenerate rings/paths. Both modes skip empty
             rings and paths.
+        preserve: For Esri JSON in xy order, return a one-feature
+            :class:`EsriBatch` instead of letting Shapely close the rings.
+        containment: Esri polygon ownership as in :func:`read_esri_batch`.
+        edges: Esri geographic interpolation as in :func:`read_esri_batch`.
 
     Returns:
         The geometry, ``xy``, and the CRS it is in: the one it states (an
@@ -254,6 +298,22 @@ def read_geometry(
     """
     _require_choice("axis_order", axis_order, _AXIS_ORDERS)
     _require_choice("esri_rings", esri_rings, ESRI_RINGS)
+    if preserve is not False or containment != "covers" or edges != "auto":
+        if format not in (None, "esrijson") or axis_order != "xy":
+            raise ValueError("Esri topology options require Esri JSON in xy order")
+        if value is not None and not isinstance(
+            value, Mapping | str | bytes | bytearray
+        ):
+            raise TypeError("expected an Esri JSON geometry")
+        batch = read_esri_batch(
+            [value],
+            crs=crs,
+            rings=esri_rings,
+            preserve=preserve,
+            containment=containment,
+            edges=edges,
+        )
+        return (batch if preserve else batch.to_shapely()[0]), batch.crs
     given = None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
     geometry, stated, already_xy = _read(
         value,
@@ -787,6 +847,8 @@ class _Container:
             return array
         if self.kind == "geoseries" and geometries:
             return self.series_type(array, index=self.index, crs=crs, name=self.name)
+        import pandas as pd
+
         return pd.Series(array, index=self.index, name=self.name, dtype=object)
 
 
@@ -798,6 +860,11 @@ def _transform(
     coordinate_epoch: float | None,
     axis_order: AxisOrder,
     densify: float | None,
+    max_source_step: float | None,
+    max_target_step: float | None,
+    max_longitude_step: float | None,
+    max_latitude_step: float | None,
+    error_metric: ErrorMetric,
     max_error: float | None,
     max_vertices: int | None,
     max_refinements: int,
@@ -816,9 +883,19 @@ def _transform(
         max_vertices,
         max_refinements,
         wrap_longitude=antimeridian is not None,
+        max_source_step=max_source_step,
+        max_target_step=max_target_step,
+        max_longitude_step=max_longitude_step,
+        max_latitude_step=max_latitude_step,
+        error_metric=error_metric,
     )
-    if max_error is not None and segments != "straight":
-        raise ValueError("max_error requires segments='straight'")
+    budget.validate_target(transformation.target_crs)
+    if (budget.adaptive or max_source_step is not None) and segments != "straight":
+        raise ValueError("max_error and step limits require segments='straight'")
+    if max_source_step is not None:
+        if densify is not None:
+            raise ValueError("specify only one of max_source_step and densify")
+        densify = max_source_step
     if antimeridian is not None:
         _require_choice("antimeridian", antimeridian, ANTIMERIDIANS)
     if orient is not None:
@@ -856,7 +933,7 @@ def _transform(
             geometries[need_perm] = _permute(geometries[need_perm], source, True)
     projected: list[tuple[NDArray[np.intp], FloatArray, ArrayTransformationResult]] = []
     originals: dict[int, shapely.Geometry] = {}
-    if max_vertices is not None or max_error is not None:
+    if max_vertices is not None or budget.adaptive or max_source_step is not None:
         budget.reserve_input(int(shapely.get_num_coordinates(geometries).sum()))
     if antimeridian == "split" and target.crs.is_projected and source.is_geographic:
         info = _geographic_axis_info(source)
@@ -889,7 +966,7 @@ def _transform(
                 before,
                 budget,
             )
-    if densify is not None or max_error is not None:
+    if densify is not None or budget.adaptive:
         geometries = _densify(
             geometries,
             densify,
@@ -1112,7 +1189,8 @@ def _items(
             "transform_geometries takes a sequence, array or Series of "
             "geometries; transform one geometry with transform_geometry"
         )
-    if isinstance(values, pd.Series):
+    pd = sys.modules.get("pandas")
+    if pd is not None and isinstance(values, pd.Series):
         stated = None
         kind: Literal["series", "geoseries"] = "series"
         if type(values).__module__.split(".")[0] == "geopandas":
@@ -1143,6 +1221,8 @@ def _items(
 
 def _missing(value: object) -> bool:
     """Whether a Series holds no geometry here: None, NaN or ``pd.NA``."""
+    import pandas as pd
+
     if value is None or value is pd.NA:
         return True
     return isinstance(value, float) and math.isnan(value)
@@ -1733,7 +1813,7 @@ def _densify(
                 samples = rows[at]
                 budget.follow_seam(original_rows, origins[at], samples)
                 rows[at] = samples
-        if budget.max_error is None:
+        if not budget.adaptive:
             return rows, parts
 
         def locate(row: int, midpoint: bool) -> str:

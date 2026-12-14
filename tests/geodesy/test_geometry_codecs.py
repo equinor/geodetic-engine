@@ -29,6 +29,7 @@ from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.geometry import (
     FORMATS,
     EsriBatch,
+    GeographicCoverage,
     read_esri_batch,
     read_geometry,
     round_geometry,
@@ -490,6 +491,126 @@ def test_wkt_wkb_and_hex_are_lossless(
 _ESRI_SQUARE = [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]]  # CW: outer
 _ESRI_HOLE = [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]  # CCW: hole
 _ESRI_ISLAND = [[3, 3], [3, 3.5], [3.5, 3.5], [3.5, 3], [3, 3]]  # CW: island
+
+
+def test_raw_rings_can_be_normalized_after_reading() -> None:
+    rings = [_ESRI_HOLE[:-1], _ESRI_SQUARE[:-1]]
+    raw, crs = read_geometry({"rings": rings}, crs=4326, preserve=True)
+    assert raw.crs is crs and raw.vertex_count == 8
+    np.testing.assert_array_equal(raw.coordinates, np.vstack(rings))
+    with pytest.raises(GeometryError, match="normalization"):
+        raw.to_shapely()
+    normalized = raw.normalize()
+    assert normalized.offsets[1].tolist() == [0, 2]
+    assert normalized.to_shapely()[0].area == 96
+    assert raw.vertex_count == 8
+    polar = [
+        [[x, y] for x in order]
+        for y, order in ((70, [0, -90, -180, 90, 0]), (80, [0, 90, -180, -90, 0]))
+    ]
+    batch = read_esri_batch(
+        [None, {"rings": polar}, {"rings": []}], crs=4326, preserve=True
+    )
+    assert batch.feature_offsets.tolist() == [0, 0, 2, 2]
+    np.testing.assert_array_equal(batch.coordinates, np.vstack(polar))
+    assert batch.normalize().bounds == (-180, 70, 180, 80)
+    moved = batch.transform(Transformation(4326, 3413))
+    assert moved.vertex_count == 10 and moved.preserve
+    assert moved.offsets[0].tolist() == [0, 5, 10]
+
+
+def test_ownership_by_representative_point_is_opt_in_and_rotation_invariant() -> None:
+    shell = [
+        [0, 0],
+        [0, 10],
+        [4, 10],
+        [4, 6],
+        [6, 6],
+        [6, 10],
+        [10, 10],
+        [10, 0],
+        [0, 0],
+    ]
+    hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    for i in range(len(hole)):
+        data = {"rings": [shell, hole[i:] + hole[:i]]}
+        with pytest.raises(GeometryError, match="inside no clockwise"):
+            read_esri_batch([data])
+        batch = read_esri_batch([data], containment="representative")
+        assert batch.offsets[1].tolist() == [0, 2]
+        geom, _ = read_geometry(data, containment="representative")
+        assert len(geom.interiors) == 1
+    overlap = {"rings": [_ESRI_SQUARE, [[x + 1, y] for x, y in _ESRI_SQUARE]]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_esri_batch([overlap], containment="valid")
+    raw = read_esri_batch(
+        [{"rings": [[[0, 0], [1, 1], [2, 2]], [[0, 1], [1, 0], [1, 1], [0, 0]]]}],
+        preserve=True,
+    )
+    assert raw.vertex_count == 7
+    assert raw.normalize(rings="lenient").vertex_count == 0
+
+
+def test_explicit_geographic_edge_directions() -> None:
+    wide = [[-100, -20], [-100, 20], [100, 20], [100, -20], [-100, -20]]
+    hole = [[-10, -5], [10, -5], [10, 5], [-10, 5], [-10, -5]]
+    planar = read_esri_batch([{"rings": [wide, hole]}], crs=4326, edges="planar")
+    assert planar.bounds == (-100, -20, 100, 20)
+    dense = planar.transform(Transformation(4326, 4326), max_source_step=100)
+    assert dense.to_shapely()[0].equals(planar.to_shapely()[0])
+    assert [0, 20] in dense.coordinates.tolist()
+    paths = [[[175, 0], [-175, 0]], [[0, 0], [180, 0], [0, 0]], [[350, 1], [10, 1]]]
+    short = read_esri_batch([{"paths": paths}], crs=4326, edges="shortest")
+    assert short.coordinates[:, 0].tolist() == [175, 185, 0, 180, 0, 350, 370]
+    crossing = [
+        [[170, 0], [170, 20], [-170, 20], [-170, 0]],
+        [[175, 5], [-175, 5], [-175, 10], [175, 10]],
+    ]
+    wrapped = read_esri_batch([{"rings": crossing}], crs=4326, edges="shortest")
+    assert wrapped.bounds == (170, 0, -170, 20)
+    assert wrapped.to_shapely()[0].area == 350
+
+
+def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
+    points = [{"x": x, "y": 0} for x in [0, 100, 160, 210, 290]]
+    for split in range(6):
+        coverage = GeographicCoverage(crs=4326)
+        assert coverage.bounds() is None
+        for chunk in (points[split:], points[:split]):
+            batch = read_esri_batch(chunk, crs=4326)
+            coverage.add(batch)
+            batch.coordinates[:] = 0
+        assert coverage.bounds() == (100, 0, 0, 0)
+    coverage = GeographicCoverage(4326)
+    coverage.add(read_esri_batch([{"points": [[0, 0], [180, 1]]}], crs=4326))
+    assert coverage.bounds() == (0, 0, 180, 1)
+    coverage.add(read_esri_batch([{"paths": [[[-180, 0], [180, 2]]]}], crs=4326))
+    assert coverage.bounds() == (-180, 0, 180, 2)
+    paris = GeographicCoverage(4807)
+    paris.add(read_esri_batch([{"paths": [[[190, 40], [210, 50]]]}], crs=4807))
+    assert paris.bounds() == pytest.approx((190, 40, -190, 50))
+    with pytest.raises(GeometryError, match="CRS"):
+        paris.add(batch)
+
+
+def test_batch_slices_and_concatenation_preserve_offsets_and_provenance() -> None:
+    raw = {"rings": [_ESRI_SQUARE, _ESRI_HOLE]}
+    batch = read_esri_batch([raw, None, raw, raw], crs=4326).transform(
+        Transformation(4326, 3857)
+    )
+    subset = batch.slice(1, -1)
+    assert np.shares_memory(subset.coordinates, batch.coordinates)
+    assert subset.feature_offsets.tolist() == [0, 0, 1]
+    joined = EsriBatch.concatenate([batch.slice(stop=1), subset, batch.slice(3)])
+    for actual, expected in zip(joined.offsets, batch.offsets, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+        assert not actual.flags.writeable
+    np.testing.assert_array_equal(joined.coordinates, batch.coordinates)
+    np.testing.assert_array_equal(
+        joined.provenance.to_numpy(), batch.provenance.to_numpy()
+    )
+    with pytest.raises(GeometryError, match="provenance"):
+        EsriBatch.concatenate([batch, read_esri_batch([raw], crs=3857)])
 
 
 def test_esri_parsing_uses_no_wkt_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:

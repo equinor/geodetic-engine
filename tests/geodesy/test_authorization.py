@@ -13,8 +13,40 @@ from geodetic_engine.geodesy import (
     OperationNotAvailableError,
     OperationRequest,
     Transformation,
+    available_operations,
 )
 from geodetic_engine.geodesy.operation import fully_requested
+
+
+def test_projected_candidates_expose_datum_without_authorizing_it() -> None:
+    candidates = available_operations(
+        23031, 4326, extent=(450000, 6500000, 460000, 6510000)
+    )
+    (candidate,) = [
+        c
+        for c in candidates
+        if c.datum_operation and c.datum_operation.authority_code == "EPSG:1613"
+    ]
+    assert candidate.authority_code is None
+    assert candidate.datum_steps == (candidate.datum_operation,)
+    assert candidate.usable and candidate.available
+    assert candidate.accuracy == 1 and candidate.area_of_use is not None
+    assert available_operations(4326, 3857)[0].datum_operation is None
+    with pytest.raises(AmbiguousOperationError):
+        Transformation(23031, 4326)
+
+
+@pytest.mark.parametrize("source,target", [(4807, 4326), (27573, 4326), (4326, 27573)])
+def test_datum_identity_spans_the_whole_registered_chain(
+    source: int, target: int
+) -> None:
+    (candidate,) = available_operations(source, target, allow_ballpark=False)
+    assert candidate.datum_operation is not None
+    assert candidate.datum_operation.authority_code == "EPSG:8094"
+    ids = ["EPSG:1763", "EPSG:1193"]
+    assert [s.authority_code for s in candidate.datum_steps] == (
+        ids[::-1] if source == 4326 else ids
+    )
 
 
 def test_conflicting_id_cannot_be_satisfied_by_name() -> None:

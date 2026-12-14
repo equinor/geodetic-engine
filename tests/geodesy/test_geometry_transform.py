@@ -523,6 +523,114 @@ def test_default_adaptive_budget_limits_growth_across_features(
         transform.transform_geometries([crossing, crossing], max_error=1)
 
 
+def test_independent_source_step_on_straight_edges_and_measures() -> None:
+    tfm = Transformation(3857, 4326)
+    raw = {"paths": [[[0, 0], [10_000_000, 0]]]}
+    batch = read_esri_batch([raw], crs=3857)
+    options = {
+        "max_source_step": 200_000,
+        "max_target_step": 15,
+        "max_error": 0.01,
+        "error_metric": "geographic",
+    }
+    moved = batch.transform(tfm, **options)
+    assert moved.vertex_count == 51
+    assert len(tfm.transform_geometry(raw, **options).geometry.coords) == 51
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, **options, max_vertices=50)
+    measured = read_esri_batch(
+        [
+            None,
+            {
+                "paths": [
+                    [[0, 0, 0, 1], [0, 0, 0, 1], [10, 0, 2, 3]],
+                    [[1000, 0, 4, 5], [1001, 0, 6, 7]],
+                ],
+                "hasZ": True,
+                "hasM": True,
+            },
+        ],
+        crs=3857,
+    )
+    refined = measured.transform(tfm, max_source_step=5, max_error=0.01)
+    assert refined.offsets[0].tolist() == [0, 4, 6]
+    np.testing.assert_array_equal(
+        refined.coordinates[:, 2:], [[0, 1], [0, 1], [1, 2], [2, 3], [4, 5], [6, 7]]
+    )
+    assert len(refined.provenance.columns) == 3
+
+
+def test_target_step_limits_and_geographic_metric() -> None:
+    raw = {"paths": [[[0, 0], [8, 4]]]}
+    batch = read_esri_batch([raw], crs=4326)
+    identity = Transformation(4326, 4326)
+    for options in (
+        {"max_target_step": 3},
+        {"max_longitude_step": 2},
+        {"max_latitude_step": 1},
+    ):
+        assert batch.transform(identity, **options).vertex_count == 5
+        assert (
+            len(identity.transform_geometries([raw], **options).geometries[0].coords)
+            == 5
+        )
+        with pytest.raises(GeometryError, match="max_refinements"):
+            batch.transform(identity, **options, max_refinements=1)
+    with pytest.raises(GeometryError, match="geographic target"):
+        batch.transform(Transformation(4326, 3857), max_latitude_step=1)
+    with pytest.raises(ValueError, match="max_target_step"):
+        batch.transform(identity, max_target_step=float("nan"))
+    polar = read_esri_batch([{"paths": [[[-80000, -100000], [0, -100000]]]}], crs=3413)
+    tfm = Transformation(3413, 4326)
+    assert (
+        polar.transform(tfm, max_error=0.2, error_metric="geographic").vertex_count == 2
+    )
+    assert polar.transform(tfm, max_error=0.2).vertex_count > 2
+
+
+@pytest.mark.parametrize(
+    "source,target,operation",
+    [
+        (3857, 4326, None),
+        ("ESRI:102100", 4326, None),
+        ("ESRI:102113", 4326, None),
+        (32631, 4326, None),
+        (23031, 4230, None),
+        (23031, 4326, 1613),
+        (25832, 4258, None),
+        (3413, 4326, None),
+        (4720, 4720, None),
+        (4807, 4326, 8094),
+    ],
+)
+def test_refinement_keeps_original_vertices_within_one_mm(
+    source: object, target: int, operation: int | None
+) -> None:
+    edge = (
+        [[1, 50], [2, 51]]
+        if source in (4807, 4720)
+        else [[450000, 6500000], [460000, 6510000]]
+    )
+    if source == "ESRI:102113":
+        with pytest.raises(AmbiguousOperationError):
+            Transformation(source, target)
+        batch = read_esri_batch(
+            [{"paths": [edge], "spatialReference": {"wkid": 102113}}], preserve=True
+        )
+    else:
+        batch = read_esri_batch(
+            [{"paths": [edge]}], crs=CRS(source).to_wkt(), preserve=True
+        )
+    tfm = Transformation(batch.crs, target, operation=operation)
+    actual = batch.transform(tfm, max_source_step=1 if source in (4807, 4720) else 5000)
+    expected = tfm.transform_arrays(np.array(edge, dtype=float)).to_numpy()
+    _, _, distance = (
+        CRS(target).get_geod().inv(*expected.T, *actual.coordinates[[0, -1]].T)
+    )
+    assert np.max(distance) <= 0.001
+    assert actual.provenance.operation == tfm.operation
+
+
 def test_adaptive_limits_are_explicit_and_shared() -> None:
     transform = Transformation(3413, 4326)
     edge = "LINESTRING (-80000 -100000, 80000 -100000)"

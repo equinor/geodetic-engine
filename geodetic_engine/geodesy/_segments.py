@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 type FloatArray = NDArray[np.float64]
 type IndexArray = NDArray[np.intp]
 type Segments = Literal["straight", "geodesic"]
+type ErrorMetric = Literal["euclidean", "geographic"]
 
 SEGMENTS: Final = ("straight", "geodesic")
 VERTEX_CHUNK: Final = 1 << 14
@@ -101,15 +102,29 @@ class Refinement:
     used: int = 0
     wrap_longitude: bool = True
     follow_seam: Callable[[FloatArray, IndexArray, FloatArray], None] | None = None
+    max_source_step: float | None = None
+    max_target_step: float | None = None
+    max_longitude_step: float | None = None
+    max_latitude_step: float | None = None
+    error_metric: ErrorMetric = "euclidean"
 
     def __post_init__(self) -> None:
-        if self.max_error is not None and (
-            isinstance(self.max_error, bool)
-            or not isinstance(self.max_error, int | float)
-            or not math.isfinite(self.max_error)
-            or self.max_error <= 0
+        for name, value in (
+            ("max_error", self.max_error),
+            ("max_source_step", self.max_source_step),
+            ("max_target_step", self.max_target_step),
+            ("max_longitude_step", self.max_longitude_step),
+            ("max_latitude_step", self.max_latitude_step),
         ):
-            raise ValueError("max_error must be a finite positive number")
+            if value is not None and (
+                isinstance(value, bool)
+                or not isinstance(value, int | float)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(f"{name} must be a finite positive number")
+        if self.error_metric not in ("euclidean", "geographic"):
+            raise ValueError("error_metric must be 'euclidean' or 'geographic'")
         if self.max_vertices is not None and (
             type(self.max_vertices) is not int or self.max_vertices < 1
         ):
@@ -117,9 +132,31 @@ class Refinement:
         if type(self.max_refinements) is not int or self.max_refinements < 0:
             raise ValueError("max_refinements must be a non-negative integer")
 
+    @property
+    def adaptive(self) -> bool:
+        return any(
+            limit is not None
+            for limit in (
+                self.max_error,
+                self.max_target_step,
+                self.max_longitude_step,
+                self.max_latitude_step,
+            )
+        )
+
+    def validate_target(self, target: CoordinateReferenceSystem) -> None:
+        if (
+            self.error_metric == "geographic"
+            or self.max_longitude_step is not None
+            or self.max_latitude_step is not None
+        ) and _geographic_horizontal_axes(target) is None:
+            raise GeometryError("geographic refinement requires a geographic target")
+
     def reserve_input(self, count: int) -> None:
         """Set the default growth allowance once; explicit limits remain absolute."""
-        if self.max_error is not None and self.max_vertices is None:
+        if (
+            self.adaptive or self.max_source_step is not None
+        ) and self.max_vertices is None:
             self.max_vertices = count + _DEFAULT_EXTRA_VERTICES
         self.reserve(count)
 
@@ -139,10 +176,11 @@ class Refinement:
         epoch: float | None,
         locate: Callable[[int, bool], str],
         part_has_z: NDArray[np.bool_] | None = None,
+        *,
+        has_m: bool = False,
     ) -> tuple[FloatArray, IndexArray, FloatArray, ArrayTransformationResult]:
         """Bisect only failing source edges, retaining accepted endpoint transforms."""
         active = np.flatnonzero(parts[1:] == parts[:-1])
-        assert self.max_error is not None
         target = transformation.target_crs
         axes = _geographic_horizontal_axes(target)
         if axes is None and not target.crs.is_projected:
@@ -169,7 +207,7 @@ class Refinement:
                     flat = ~part_has_z[owners]
                     groups = ((np.flatnonzero(flat), 2), (np.flatnonzero(~flat), 3))
                 else:
-                    groups = ((slice(None), block.shape[1]),)
+                    groups = ((slice(None), block.shape[1] - has_m),)
                 for selection, width in groups:
                     values = block[selection, :width]
                     if not len(values):
@@ -198,8 +236,10 @@ class Refinement:
                     dest = xy[start : start + len(block)]
                     dest[selection, 0] = cols[0]
                     dest[selection, 1] = cols[1]
-                    if xy.shape[1] == 3:
+                    if xy.shape[1] - has_m == 3:
                         dest[selection, 2] = cols[2] if width == 3 else np.nan
+                    if has_m:
+                        dest[:, -1] = block[:, -1]
             return xy
 
         xy = project(rows)
@@ -216,7 +256,8 @@ class Refinement:
                 source = sources[start : start + chunk]
                 samples = 0.5 * rows[a] + 0.5 * rows[a + 1]
                 if self.follow_seam is not None:
-                    self.follow_seam(rows, a, samples)
+                    width = rows.shape[1] - has_m
+                    self.follow_seam(rows[:, :width], a, samples[:, :width])
                 mid = project(samples, source)
                 delta = xy[a + 1, :2] - xy[a, :2]
                 error = mid[:, :2] - xy[a, :2] - 0.5 * delta
@@ -232,6 +273,7 @@ class Refinement:
                             np.abs(error[across, col]) > 0.5 * np.abs(step[across])
                         ]
                         wrapped = (step[across] + half) % (2 * half) - half
+                        step[across] = wrapped
                         error[across, col] = (
                             mid[across, col] - xy[a[across], col] - 0.5 * wrapped
                         )
@@ -241,12 +283,30 @@ class Refinement:
                         residual[outside] = (residual[outside] + half) % (
                             2 * half
                         ) - half
-                failed = ~(np.hypot(error[:, 0], error[:, 1]) <= self.max_error)
+                failed = np.zeros(len(a), dtype=bool)
+                if self.max_error is not None:
+                    if self.error_metric == "geographic":
+                        assert axes is not None
+                        lon, _, lat, latitude = axes
+                        scale = np.cos(mid[:, lat] * latitude.unit_conversion_factor)
+                        distance = np.maximum(
+                            np.abs(error[:, lon] * scale), np.abs(error[:, lat])
+                        )
+                    else:
+                        distance = np.hypot(error[:, 0], error[:, 1])
+                    failed |= ~(distance <= self.max_error)
+                if self.max_target_step is not None:
+                    failed |= np.hypot(delta[:, 0], delta[:, 1]) > self.max_target_step
+                if axes is not None:
+                    if self.max_longitude_step is not None:
+                        failed |= np.abs(delta[:, axes[0]]) > self.max_longitude_step
+                    if self.max_latitude_step is not None:
+                        failed |= np.abs(delta[:, axes[2]]) > self.max_latitude_step
                 if not failed.any():
                     continue
                 if depth == self.max_refinements:
                     raise GeometryError(
-                        f"cannot meet max_error={self.max_error} within "
+                        "cannot meet target step or midpoint error limits within "
                         f"max_refinements={self.max_refinements}"
                     )
                 self.reserve(int(failed.sum()))

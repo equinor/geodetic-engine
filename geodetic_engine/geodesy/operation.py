@@ -547,7 +547,7 @@ class AreaOfUse:
 class OperationStep:
     """One substantive coordinate operation within a candidate.
 
-    A step is a datum transformation in its own right, not the axis-order
+    A step is a conversion or a datum transformation, not the axis-order
     bookkeeping PROJ inserts around them. A candidate has more than one
     whenever PROJ had to chain operations to span the pair, which a bound CRS
     on either side reliably causes: the bound CRS contributes its own datum
@@ -627,6 +627,12 @@ class OperationCandidate:
         steps: The substantive operations this candidate applies, in pipeline
             order, excluding the axis-order bookkeeping PROJ inserts around
             them. Always at least one.
+        datum_steps: Only the transformations, excluding projections and other
+            conversions, in application order.
+        datum_operation: Identity of the datum change when one operation names
+            all its steps, including a uniquely registered concatenation.
+            None for a pure conversion or an unidentified chain. Accuracy,
+            area, grids, epoch and usability describe the offered route.
         projjson: PROJJSON of the pipeline PROJ would build, empty where PROJ
             does not build the candidate here. Read it through
             :meth:`to_json_dict` or :meth:`to_wkt` rather than directly.
@@ -656,6 +662,14 @@ class OperationCandidate:
     declare, not in the ``xy`` order of this package's values, so what there
     is to export would take a longitude for a latitude once it could be run.
     """
+
+    datum_steps: tuple[OperationStep, ...] = field(default=(), compare=False)
+    datum_operation: OperationStep | None = field(default=None, compare=False)
+
+    @property
+    def available(self) -> bool:
+        """Whether PROJ built this route, even if it is a ballpark."""
+        return bool(self.projjson)
 
     @property
     def authority_code(self) -> str | None:
@@ -2053,6 +2067,14 @@ def _shift_tokens(step: str) -> tuple[str, ...]:
     return tuple(sorted(shifted))
 
 
+def is_datum_step(node: dict[str, Any]) -> bool:
+    """Whether a node changes reference frame rather than representation."""
+    return node.get("type") in (
+        "Transformation",
+        "PointMotionOperation",
+    ) and not _changes_nothing(node)
+
+
 def datum_operation_count(definition: dict[str, Any]) -> int:
     """How many datum transformations an operation tree applies.
 
@@ -2079,9 +2101,7 @@ def datum_operation_count(definition: dict[str, Any]) -> int:
     return sum(
         1
         for node in operation_nodes(definition)
-        if node is not definition
-        and node.get("type") in ("Transformation", "PointMotionOperation")
-        and not _changes_nothing(node)
+        if node is not definition and is_datum_step(node)
     )
 
 

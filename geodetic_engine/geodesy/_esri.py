@@ -58,7 +58,13 @@ from geodetic_engine.geodesy._extent import (
 )
 from geodetic_engine.geodesy._failures import failing_rows, relocated
 from geodetic_engine.geodesy._pipeline_opt import is_horizontal_bookkeeping, parse_steps
-from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement, vertex_batches
+from geodetic_engine.geodesy._segments import (
+    VERTEX_CHUNK,
+    ErrorMetric,
+    Refinement,
+    densify_rows,
+    vertex_batches,
+)
 from geodetic_engine.geodesy._wkb import (
     empty_wkb,
     linestring_wkb,
@@ -87,6 +93,8 @@ type ObjectArray = NDArray[np.object_]
 type OuterIndexes = list[tuple[int, shapely.STRtree | None]]
 type EsriKind = Literal["point", "multipoint", "polyline", "polygon"]
 type EsriRings = Literal["strict", "lenient"]
+type Containment = Literal["covers", "representative", "valid"]
+type GeographicEdges = Literal["auto", "planar", "shortest"]
 
 ESRI_RINGS: Final = ("strict", "lenient")
 ESRI_KINDS: Final = ("point", "multipoint", "polyline", "polygon")
@@ -759,6 +767,18 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
     return cast("FloatArray", np.add.reduceat(cross, starts))
 
 
+def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> None:
+    """Unwrap each run independently, keeping the sign of half-turn ties."""
+    if len(lon) < 2:
+        return
+    delta = np.diff(lon, prepend=lon[0])
+    delta[offsets[:-1]] = 0
+    turns = np.sign(delta) * np.maximum(0, np.ceil((np.abs(delta) - half) / (2 * half)))
+    np.cumsum(turns, out=turns)
+    turns -= np.repeat(turns[offsets[:-1]], np.diff(offsets))
+    lon -= turns * (2 * half)
+
+
 def _prepare_geographic_rings(
     xy: FloatArray,
     offsets: OffsetArray,
@@ -873,8 +893,14 @@ def _covering_pairs(
     outers: ObjectArray,
     indexes: OuterIndexes,
     queries: ObjectArray,
+    *,
+    representative: bool = False,
 ) -> Iterator[tuple[NDArray[np.intp], NDArray[np.intp]]]:
     """Yield bounded (hole, shell) matches, reusing shell edges across holes."""
+    if representative:
+        bounds = shapely.bounds(queries)
+        envelopes = shapely.bounds(outers)
+        queries = shapely.point_on_surface(queries)
     for base, tree in indexes:
         width = 1 if tree is None else len(tree)
         step = _MAX_RING_PAIRS // width
@@ -918,6 +944,12 @@ def _covering_pairs(
                         count=len(q),
                     )
                 q, o = q[mask], o[mask]
+            if representative and len(q):
+                inner, outer_bounds = bounds[q], envelopes[o]
+                keep = np.all(inner[:, :2] >= outer_bounds[:, :2], axis=1) & np.all(
+                    inner[:, 2:] <= outer_bounds[:, 2:], axis=1
+                )
+                q, o = q[keep], o[keep]
             if len(q):
                 yield q + start, o
 
@@ -1016,6 +1048,8 @@ def _pair_feature_rings(
     strict: bool,
     invert_winding: bool = False,
     full_coords: FloatArray | None = None,
+    containment: Containment = "covers",
+    shortest: bool = False,
 ) -> _PairedFeature:
     """Classify and pair one polygon feature's rings per component.
 
@@ -1041,6 +1075,7 @@ def _pair_feature_rings(
             polar_flags=zeros,
             strict=strict,
             area_sign=area_sign,
+            containment=containment,
         )
         if strict and first_bad is not None:
             raise GeometryError(
@@ -1065,7 +1100,16 @@ def _pair_feature_rings(
     half, pole = geographic
     full = 2.0 * half
     eps = 1e-9 * (full / 360.0)
-    geo_xy, polar_flags = _prepare_geographic_rings(xy, offsets, jump_flags, half=half)
+    if shortest:
+        geo_xy = xy.copy()
+        _shortest_longitudes(geo_xy[:, 0], offsets, half)
+        polar_flags = (
+            np.abs(geo_xy[offsets[1:] - 1, 0] - geo_xy[offsets[:-1], 0]) > half
+        )
+    else:
+        geo_xy, polar_flags = _prepare_geographic_rings(
+            xy, offsets, jump_flags, half=half
+        )
     planar_areas2 = _signed_areas2(xy, offsets) * area_sign
     geo_areas2 = _signed_areas2(geo_xy, offsets) * area_sign
     work_areas2 = planar_areas2.copy()
@@ -1084,8 +1128,10 @@ def _pair_feature_rings(
     jumping_nonpolar = jump_flags & ~polar_flags
     # A planar shell owning an ordinary hole is unambiguous, even when its
     # closing edge would wind round the southern (rather than northern) pole.
-    if np.any(polar_flags & (planar_areas2 < 0)) and np.any(
-        ~jump_flags & (planar_areas2 > 0)
+    if (
+        not shortest
+        and np.any(polar_flags & (planar_areas2 < 0))
+        and np.any(~jump_flags & (planar_areas2 > 0))
     ):
         # Include ordinary shells so a nested island claims its own holes.
         planar_groups, _, _, _ = _try_pair_rings(
@@ -1118,7 +1164,7 @@ def _pair_feature_rings(
     # A wide clockwise exterior can look like an eastward polar hole after
     # unwrapping. Use that interpretation only with a covering cap or world band.
     ambiguous = np.flatnonzero(polar_flags & (planar_areas2 < 0) & (work_areas2 > 0))
-    if len(ambiguous):
+    if not shortest and len(ambiguous):
         outer = np.flatnonzero(work_areas2 < 0)
         enclosed = _find_enclosed_by_tree(
             ambiguous.tolist(),
@@ -1135,6 +1181,13 @@ def _pair_feature_rings(
                     polar_flags[idx] = False
                     work_polys[idx] = planar
                     work_areas2[idx] = planar_areas2[idx]
+
+    if shortest:
+        work_polys[jumping_nonpolar] = geo_polys[jumping_nonpolar]
+        work_areas2[jumping_nonpolar] = geo_areas2[jumping_nonpolar]
+        for idx in np.flatnonzero(jumping_nonpolar).tolist():
+            ring_geo_xy[idx] = geo_xy[offsets[idx] : offsets[idx + 1]]
+        jumping_nonpolar = zeros
 
     # Step 1: Unwrap planar-CCW jumping rings unless enclosed by a planar-CW outer.
     step1_cands = np.flatnonzero(
@@ -1216,6 +1269,7 @@ def _pair_feature_rings(
         strict=strict,
         prebuilt=(work_polys, work_areas2),
         area_sign=area_sign,
+        containment=containment,
     )
     if strict and first_bad is not None:
         raise GeometryError(
@@ -1256,6 +1310,7 @@ def _try_pair_rings(
     strict: bool,
     prebuilt: tuple[ObjectArray, FloatArray] | None = None,
     area_sign: float = 1.0,
+    containment: Containment = "covers",
 ) -> tuple[list[tuple[int, list[int]]], int | None, int, dict[int, float]]:
     """Pair holes with outers, returning groups, error info, and matched hole shifts."""
     ring_count = len(work_offsets) - 1
@@ -1310,7 +1365,9 @@ def _try_pair_rings(
     ) -> None:
         shells = outer_polys if world is None else outer_polys[world]
         indexes = outer_indexes if world is None else _outer_indexes(shells)
-        for q, o in _covering_pairs(shells, indexes, query_geoms):
+        for q, o in _covering_pairs(
+            shells, indexes, query_geoms, representative=containment == "representative"
+        ):
             if world is not None:
                 o = world[o]
             h = hole_locals[q]
@@ -1329,11 +1386,12 @@ def _try_pair_rings(
             h, o, area = h[better], o[better], area[better]
             if not len(h):
                 continue
-            # Tree hits are grouped by input hole. Keep the first minimum
-            # on ties, including across blocks and longitude shifts.
+            # Tree traversal order is not a tie-breaker. Equal areas prefer
+            # the first input shell within a sheet.
             if len(shells) > 1 and np.any(h[1:] == h[:-1]):
                 np.minimum.at(best_area, h, area)
                 winners = np.flatnonzero(area == best_area[h])
+                winners = winners[np.lexsort((o[winners], h[winners]))]
                 owners = h[winners]
                 first = winners[np.r_[True, owners[1:] != owners[:-1]]]
                 h, o = h[first], o[first]
@@ -1895,6 +1953,8 @@ def _circular_bounds(
     half: float,
     south: float,
     north: float,
+    *,
+    prefer_nonwrapping: bool = False,
 ) -> tuple[float, float, float, float]:
     """Complement of the largest uncovered gap, keeping canonical endpoints exact."""
     period = 2 * half
@@ -1922,6 +1982,8 @@ def _circular_bounds(
     gaps = np.roll(starts, -1) - ends
     gaps[-1] += period
     i = int(gaps.argmax())
+    if prefer_nonwrapping and gaps[-1] >= gaps[i]:
+        i = len(gaps) - 1
     if gaps[i] <= eps:
         return -half, south, half, north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
@@ -2436,6 +2498,8 @@ class EsriBatch:
     An empty or ``None`` feature has an empty span in ``feature_offsets``.
     Compatible writable C-contiguous ``float64`` coordinates are used in place.
     Structural offsets are copied to read-only ``int64`` arrays.
+    With ``preserve=True`` the rings are ungrouped (one per part), may be
+    open or degenerate and are not implicitly repaired or cut on transform.
     """
 
     kind: EsriKind
@@ -2445,12 +2509,15 @@ class EsriBatch:
     has_m: bool = False
     crs: CoordinateReferenceSystem | None = None
     provenance: ArrayTransformationResult | None = None
+    preserve: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or self.kind not in ESRI_KINDS:
             raise GeometryError(f"kind must be one of {ESRI_KINDS}, not {self.kind!r}")
         if not isinstance(self.has_z, bool) or not isinstance(self.has_m, bool):
             raise GeometryError("has_z and has_m must be booleans")
+        if not isinstance(self.preserve, bool):
+            raise GeometryError("preserve must be a boolean")
         width = 2 + self.has_z + self.has_m
         coords = self.coordinates
         if (
@@ -2466,8 +2533,8 @@ class EsriBatch:
         minimum_spans = {
             "point": (0,),
             "multipoint": (0,),
-            "polyline": (2, 0),
-            "polygon": (4, 1, 0),
+            "polyline": (1 if self.preserve else 2, 0),
+            "polygon": (1 if self.preserve else 4, 1, 0),
         }[self.kind]
         levels = len(minimum_spans)
         if not isinstance(self.offsets, tuple) or len(self.offsets) != levels:
@@ -2501,7 +2568,7 @@ class EsriBatch:
                 raise GeometryError(
                     f"offsets[{level}] spans must have length at least {minimum}"
                 )
-            if self.kind == "polygon" and level == 0:
+            if self.kind == "polygon" and level == 0 and not self.preserve:
                 for start in range(0, len(offsets) - 1, VERTEX_CHUNK):
                     block = offsets[start : start + VERTEX_CHUNK + 1]
                     first, last = block[:-1], block[1:] - 1
@@ -2535,6 +2602,149 @@ class EsriBatch:
     def feature_offsets(self) -> NDArray[np.int64]:
         """Top-level offset array indexing into points, paths, or polygon parts."""
         return self.offsets[-1]
+
+    def normalize(
+        self,
+        *,
+        rings: EsriRings = "strict",
+        containment: Containment = "covers",
+        edges: GeographicEdges = "auto",
+    ) -> EsriBatch:
+        """Close and group raw rings or validate raw paths without re-reading JSON.
+
+        Normalize before projection if ownership is defined in the source CRS.
+        May share the input coordinate buffer when no changes are needed.
+        """
+        if not self.preserve:
+            raise GeometryError("normalize requires a batch read with preserve=True")
+        _validate_policies(rings, containment, edges)
+        info = _geographic_axis_info(self.crs)
+        if edges == "shortest" and info is None:
+            raise GeometryError("shortest edges require a geographic CRS")
+        if self.kind == "polygon":
+            offsets, parts, features = self.offsets
+            counts = np.diff(parts[features])
+            owners = np.repeat(np.arange(self.feature_count), counts)
+            local = np.arange(len(owners)) - parts[features[owners]]
+            polygons = _normalize_polygons(
+                self.coordinates,
+                offsets,
+                owners.tolist(),
+                local.tolist(),
+                counts,
+                has_z=self.has_z,
+                has_m=self.has_m,
+                crs=self.crs,
+                axis_info=None if edges == "planar" else info,
+                strict=rings == "strict",
+                containment=containment,
+                shortest=edges == "shortest",
+            )
+            return replace(
+                _validated(polygons, containment), provenance=self.provenance
+            )
+        if self.kind != "polyline":
+            return replace(self, preserve=False)
+        paths, features = self.offsets
+        keep = np.diff(paths) >= 2
+        coords = self.coordinates
+        if not keep.all():
+            if rings == "strict":
+                raise GeometryError("a line needs at least 2 positions")
+            coords, paths = _gather_slices(coords, paths[:-1][keep], paths[1:][keep])
+            features = _offsets(keep.astype(np.int64))[features]
+        if edges == "shortest" and info is not None:
+            coords = coords.copy()
+            _shortest_longitudes(coords[:, info[0]], paths, info[1])
+        return replace(
+            self, coordinates=coords, offsets=(paths, features), preserve=False
+        )
+
+    def slice(self, start: int | None = None, stop: int | None = None) -> EsriBatch:
+        """Select consecutive features, sharing coordinates and rebasing offsets."""
+        lo, hi, _ = slice(start, stop).indices(self.feature_count)
+        hi = max(lo, hi)
+        levels = []
+        for offsets in reversed(self.offsets):
+            levels.append(offsets[lo : hi + 1] - offsets[lo])
+            lo, hi = int(offsets[lo]), int(offsets[hi])
+        prov = self.provenance
+        if prov is not None:
+            if prov.count != self.vertex_count:
+                raise GeometryError("cannot slice provenance after a polar overlay")
+            prov = replace(prov, columns=tuple(c[lo:hi] for c in prov.columns))
+        return replace(
+            self,
+            coordinates=self.coordinates[lo:hi],
+            offsets=tuple(reversed(levels)),
+            provenance=prov,
+        )
+
+    @staticmethod
+    def concatenate(batches: Iterable[EsriBatch]) -> EsriBatch:
+        """Join compatible pages with one allocation per coordinate buffer."""
+        pages = list(batches)
+        if not pages:
+            raise GeometryError("concatenate requires at least one batch")
+        first = pages[0]
+        prov = first.provenance
+        for page in pages[1:]:
+            if (
+                page.kind != first.kind
+                or page.has_z != first.has_z
+                or page.has_m != first.has_m
+                or page.preserve != first.preserve
+                or (
+                    page.crs is not first.crs
+                    and (
+                        page.crs is None
+                        or first.crs is None
+                        or not same_crs(page.crs, first.crs)
+                    )
+                )
+            ):
+                raise GeometryError(
+                    "batches must share kind, dimensions, topology and CRS"
+                )
+            other = page.provenance
+            if (other is None) != (prov is None) or (
+                other is not None
+                and prov is not None
+                and other.metadata_json_dict() != prov.metadata_json_dict()
+            ):
+                raise GeometryError("batches must share transformation provenance")
+        if prov is not None:
+            prov = replace(
+                prov,
+                columns=tuple(
+                    np.concatenate(
+                        [
+                            p.provenance.columns[i]
+                            for p in pages
+                            if p.provenance is not None
+                        ]
+                    )
+                    for i in range(len(prov.columns))
+                ),
+            )
+        return replace(
+            first,
+            coordinates=np.concatenate([p.coordinates for p in pages]),
+            offsets=tuple(
+                _offsets(np.concatenate([np.diff(p.offsets[i]) for p in pages]))
+                for i in range(len(first.offsets))
+            ),
+            provenance=prov,
+        )
+
+    def _longitude_intervals(self, lons: FloatArray) -> tuple[FloatArray, FloatArray]:
+        if self.kind in ("point", "multipoint"):
+            return lons, lons
+        offsets = self.offsets[0]
+        if self.kind == "polygon" and not self.preserve:
+            offsets = offsets[self.offsets[1]]
+        starts = offsets[:-1]
+        return np.minimum.reduceat(lons, starts), np.maximum.reduceat(lons, starts)
 
     @property
     def bounds(self) -> tuple[float, float, float, float] | None:
@@ -2578,17 +2788,7 @@ class EsriBatch:
         # largest circular gap outside [min_lon, max_lon].
         if min_lon >= -half and max_lon <= half and (max_lon - min_lon) < half:
             return (min_0, min_1, max_0, max_1)
-        if self.kind in ("point", "multipoint"):
-            low = high = lons
-        else:
-            # Polygon shells are already unwrapped and clipped at ingestion.
-            # Reduce entire parts, including holes, without rebuilding topology.
-            offsets = self.offsets[0]
-            if self.kind == "polygon":
-                offsets = offsets[self.offsets[1]]
-            starts = offsets[:-1]
-            low = np.minimum.reduceat(lons, starts)
-            high = np.maximum.reduceat(lons, starts)
+        low, high = self._longitude_intervals(lons)
         west, south, east, north = _circular_bounds(low, high, half, min_lat, max_lat)
         return (
             (west, south, east, north) if lon_col == 0 else (south, west, north, east)
@@ -2964,6 +3164,11 @@ class EsriBatch:
         *,
         coordinate_epoch: float | None = None,
         max_error: float | None = None,
+        max_source_step: float | None = None,
+        max_target_step: float | None = None,
+        max_longitude_step: float | None = None,
+        max_latitude_step: float | None = None,
+        error_metric: ErrorMetric = "euclidean",
         max_vertices: int | None = None,
         max_refinements: int = 12,
     ) -> EsriBatch:
@@ -2983,15 +3188,30 @@ class EsriBatch:
         ``max_error`` adaptively bisects straight edges using the horizontal
         midpoint error in target CRS units. ``max_vertices`` applies across all
         features and defaults to the input count plus 1,000,000 when refining.
-        ``max_refinements`` limits bisections per edge. Measured paths and
-        polygons cannot be densified.
+        ``max_refinements`` limits bisections per edge. ``max_source_step``
+        uniformly subdivides each edge in source units before refinement.
+        ``max_target_step`` bounds horizontal distance in target units;
+        ``max_longitude_step`` and ``max_latitude_step`` bound individual
+        geographic target axes. ``error_metric="geographic"`` uses the larger
+        of absolute latitude and cosine-weighted longitude errors. Measures
+        are interpolated linearly, never passed to the CRS operation.
 
         Raises:
             GeometryError: If this batch states a CRS other than
                 ``transformation.source_crs``, or the target axis count does
                 not match the geometry width.
         """
-        budget = Refinement(max_error, max_vertices, max_refinements)
+        budget = Refinement(
+            max_error,
+            max_vertices,
+            max_refinements,
+            max_source_step=max_source_step,
+            max_target_step=max_target_step,
+            max_longitude_step=max_longitude_step,
+            max_latitude_step=max_latitude_step,
+            error_metric=error_metric,
+        )
+        budget.validate_target(transformation.target_crs)
         budget.reserve_input(self.vertex_count)
         if self.crs is not None and not same_crs(self.crs, transformation.source_crs):
             raise GeometryError(
@@ -3000,28 +3220,57 @@ class EsriBatch:
             )
         width = 3 if self.has_z else 2
         splits: list[tuple[int, int]] = []
-        source = self._projection_source(
-            transformation, coordinate_epoch, splits, budget
+        source = (
+            self
+            if self.preserve
+            else self._projection_source(
+                transformation, coordinate_epoch, splits, budget
+            )
         )
+        before_refinement = source
+        origins = None
 
         def locate(row: int, midpoint: bool = False) -> str:
+            if origins is not None:
+                row = int(origins[row])
             return self._source_location(
-                source, row, splits, transformation.source_crs, midpoint
+                before_refinement, row, splits, transformation.source_crs, midpoint
             )
 
-        if (
-            max_error is not None
-            and source.vertex_count
-            and self.kind in ("polyline", "polygon")
-        ):
-            if self.has_m:
-                raise GeometryError("geometries with M values cannot be densified")
+        lines = self.kind in ("polyline", "polygon") and source.vertex_count > 0
+        if lines and (budget.adaptive or max_source_step is not None):
             lengths = np.diff(source.offsets[0])
             ids = np.repeat(np.arange(len(lengths), dtype=np.intp), lengths)
-            refined, owners, moved, metadata = budget.refine(
-                source.coordinates, ids, transformation, coordinate_epoch, locate
-            )
-            prov = replace(metadata, columns=tuple(column.copy() for column in moved.T))
+            refined, owners = source.coordinates, ids
+            if max_source_step is not None:
+                refined, owners, origins = densify_rows(
+                    refined,
+                    ids,
+                    transformation.source_crs,
+                    max_source_step,
+                    "straight",
+                    budget,
+                )
+                if budget.follow_seam is not None and refined is not source.coordinates:
+                    at = np.flatnonzero(origins[1:] == origins[:-1]) + 1
+                    samples = refined[at, :width]
+                    budget.follow_seam(
+                        source.coordinates[:, :width], origins[at], samples
+                    )
+                    refined[at, :width] = samples
+            if budget.adaptive:
+                refined, owners, moved, metadata = budget.refine(
+                    refined,
+                    owners,
+                    transformation,
+                    coordinate_epoch,
+                    locate,
+                    has_m=self.has_m,
+                )
+                prov = replace(
+                    metadata,
+                    columns=tuple(column.copy() for column in moved[:, :width].T),
+                )
             if refined is not source.coordinates:
                 source = replace(
                     source,
@@ -3031,7 +3280,7 @@ class EsriBatch:
                         *source.offsets[1:],
                     ),
                 )
-        else:
+        if not (budget.adaptive and lines):
             moved, prov = source._project(transformation, coordinate_epoch, locate)
         result = replace(
             source,
@@ -3039,7 +3288,7 @@ class EsriBatch:
             crs=transformation.target_crs,
             provenance=prov,
         )
-        if source.vertex_count and self.kind in ("polyline", "polygon"):
+        if not self.preserve and lines:
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None:
                 result = _unwrap_geographic_parts(
@@ -3084,6 +3333,10 @@ class EsriBatch:
 
     def to_shapely(self) -> NDArray[np.object_]:
         """Materialize one Shapely geometry (or ``None`` for empty) per feature."""
+        if self.preserve and self.kind in ("polygon", "polyline"):
+            raise GeometryError(
+                "raw rings and paths require normalization before Shapely conversion"
+            )
         count = self.feature_count
         out: ObjectArray = np.empty(count, dtype=object)
         if count == 0:
@@ -3211,12 +3464,77 @@ class EsriBatch:
         return out
 
 
+class GeographicCoverage:
+    """Accumulate complete longitude intervals rather than page envelopes.
+
+    Intervals use the CRS's own prime meridian and angular units. In a tie
+    prefer the non-wrapping envelope, then the first gap in longitude order.
+    """
+
+    def __init__(self, crs: object) -> None:
+        self.crs = CoordinateReferenceSystem.from_user_input(crs)
+        info = _geographic_axis_info(self.crs)
+        if info is None:
+            raise GeometryError("GeographicCoverage requires a geographic CRS")
+        self._col, self._half, _ = info
+        self._low: list[FloatArray] = []
+        self._high: list[FloatArray] = []
+        self._south, self._north = math.inf, -math.inf
+
+    def add(self, batch: EsriBatch) -> None:
+        """Snapshot a page's intervals and latitude extrema, not its coordinates."""
+        if batch.crs is None or not same_crs(batch.crs, self.crs):
+            raise GeometryError("batch CRS must match the geographic coverage CRS")
+        if not batch.vertex_count:
+            return
+        if not np.isfinite(batch.coordinates[:, :2]).all():
+            raise GeometryError("coverage requires finite horizontal coordinates")
+        lat = batch.coordinates[:, 1 - self._col]
+        low, high = batch._longitude_intervals(batch.coordinates[:, self._col])
+        if low is high:
+            low = high = low.copy()
+        self._low.append(low)
+        self._high.append(high)
+        self._south = min(self._south, float(lat.min()))
+        self._north = max(self._north, float(lat.max()))
+
+    def bounds(self) -> tuple[float, float, float, float] | None:
+        """Return the tightest envelope so far, or None before any vertices."""
+        if not self._low:
+            return None
+        west, south, east, north = _circular_bounds(
+            np.concatenate(self._low),
+            np.concatenate(self._high),
+            self._half,
+            self._south,
+            self._north,
+            prefer_nonwrapping=True,
+        )
+        return (
+            (west, south, east, north) if self._col == 0 else (south, west, north, east)
+        )
+
+
+def _validate_policies(
+    rings: EsriRings, containment: Containment, edges: GeographicEdges
+) -> None:
+    if rings not in ESRI_RINGS:
+        raise ValueError(f"rings must be one of {ESRI_RINGS}, not {rings!r}")
+    if containment not in ("covers", "representative", "valid"):
+        raise ValueError("containment must be 'covers', 'representative' or 'valid'")
+    if edges not in ("auto", "planar", "shortest"):
+        raise ValueError("edges must be 'auto', 'planar' or 'shortest'")
+
+
 def read_esri_batch(
     geometries: Sequence[Mapping[str, Any] | str | bytes | bytearray | None],
     *,
     kind: EsriKind | None = None,
     crs: object = None,
     rings: EsriRings = "strict",
+    preserve: bool = False,
+    containment: Containment = "covers",
+    edges: GeographicEdges = "auto",
 ) -> EsriBatch:
     """Read a batch of homogeneous Esri JSON geometries into contiguous arrays.
 
@@ -3233,6 +3551,15 @@ def read_esri_batch(
             promotes unenclosed counterclockwise rings to outer rings and drops
             degenerate rings (fewer than 3 positions) and paths (fewer than 2
             positions). Both modes skip empty rings and paths.
+        preserve: Keep original nonempty paths and ungrouped rings, including
+            open and degenerate rings, without inferring ownership or cutting
+            seams. No implicit normalization on transformation.
+        containment: ``"covers"`` requires full shell coverage;
+            ``"representative"`` checks the bounding box and a point on the
+            hole's surface; ``"valid"`` additionally rejects invalid results.
+        edges: Geographic interpolation. ``"auto"`` retains the original
+            mixed polygon heuristics. ``"planar"`` keeps longitudes as given;
+            ``"shortest"`` unwraps each edge, preserving half-turn direction.
 
     Returns:
         An :class:`EsriBatch` holding contiguous ``float64`` coordinates and
@@ -3245,8 +3572,11 @@ def read_esri_batch(
     """
     if kind is not None and kind not in ESRI_KINDS:
         raise ValueError(f"kind must be one of {ESRI_KINDS} or None, not {kind!r}")
-    if rings not in ESRI_RINGS:
-        raise ValueError(f"rings must be one of {ESRI_RINGS}, not {rings!r}")
+    _validate_policies(rings, containment, edges)
+    if not isinstance(preserve, bool):
+        raise ValueError("preserve must be a boolean")
+    if preserve and containment != "covers":
+        raise ValueError("preserve leaves rings ungrouped; cannot apply containment")
     given_crs = None if crs is None else CoordinateReferenceSystem.from_user_input(crs)
     strict = rings == "strict"
 
@@ -3349,6 +3679,7 @@ def read_esri_batch(
             has_z=final_z,
             has_m=final_m,
             crs=resolved_crs,
+            preserve=preserve,
         )
     if final_kind == "multipoint":
         return _batch_multipoints(
@@ -3357,25 +3688,45 @@ def read_esri_batch(
             has_z=final_z,
             has_m=final_m,
             crs=resolved_crs,
+            preserve=preserve,
         )
-    if final_kind == "polyline":
-        return _batch_polylines(
+    axis_info = _geographic_axis_info(resolved_crs)
+    if edges == "shortest" and axis_info is None:
+        raise GeometryError("shortest edges require a geographic CRS")
+    if final_kind == "polyline" or preserve:
+        return _batch_paths(
             decoded,
             width=width,
             has_z=final_z,
             has_m=final_m,
             crs=resolved_crs,
             strict=strict,
+            preserve=preserve,
+            kind=final_kind,
+            shortest=axis_info if edges == "shortest" else None,
         )
-    return _batch_polygons(
+    polygons = _batch_polygons(
         decoded,
         width=width,
         has_z=final_z,
         has_m=final_m,
         crs=resolved_crs,
-        axis_info=_geographic_axis_info(resolved_crs),
+        axis_info=None if edges == "planar" else axis_info,
         strict=strict,
+        containment=containment,
+        shortest=edges == "shortest",
     )
+    return _validated(polygons, containment)
+
+
+def _validated(polygons: EsriBatch, containment: Containment) -> EsriBatch:
+    if containment == "valid":
+        shapes = polygons.to_shapely()
+        bad = np.flatnonzero(~shapely.is_missing(shapes) & ~shapely.is_valid(shapes))
+        if len(bad):
+            reason = shapely.is_valid_reason(shapes[bad[0]])
+            raise GeometryError(f"geometry {bad[0]}: invalid polygon: {reason}")
+    return polygons
 
 
 def _esri_kind_of(data: Mapping[str, Any]) -> EsriKind | None:
@@ -3397,6 +3748,7 @@ def _batch_points(
     has_z: bool,
     has_m: bool,
     crs: CoordinateReferenceSystem | None,
+    preserve: bool,
 ) -> EsriBatch:
     rows: list[tuple[float, ...]] = []
     f_offsets = np.empty(len(items) + 1, dtype=np.int64)
@@ -3423,7 +3775,9 @@ def _batch_points(
         if rows
         else np.empty((0, width), dtype=np.float64)
     )
-    return EsriBatch("point", coords, (f_offsets,), has_z, has_m, crs)
+    return EsriBatch(
+        "point", coords, (f_offsets,), has_z, has_m, crs, preserve=preserve
+    )
 
 
 def _batch_multipoints(
@@ -3433,6 +3787,7 @@ def _batch_multipoints(
     has_z: bool,
     has_m: bool,
     crs: CoordinateReferenceSystem | None,
+    preserve: bool,
 ) -> EsriBatch:
     flat: list[Any] = []
     f_offsets = np.empty(len(items) + 1, dtype=np.int64)
@@ -3446,10 +3801,12 @@ def _batch_multipoints(
             flat.extend(pts)
         f_offsets[index + 1] = len(flat)
     coords = _coords_2d(flat, width) if flat else np.empty((0, width), dtype=np.float64)
-    return EsriBatch("multipoint", coords, (f_offsets,), has_z, has_m, crs)
+    return EsriBatch(
+        "multipoint", coords, (f_offsets,), has_z, has_m, crs, preserve=preserve
+    )
 
 
-def _batch_polylines(
+def _batch_paths(
     items: Sequence[Mapping[str, Any] | None],
     *,
     width: int,
@@ -3457,6 +3814,9 @@ def _batch_polylines(
     has_m: bool,
     crs: CoordinateReferenceSystem | None,
     strict: bool,
+    preserve: bool,
+    kind: Literal["polyline", "polygon"],
+    shortest: tuple[int, float, float] | None,
 ) -> EsriBatch:
     flat: list[Any] = []
     path_lengths: list[int] = []
@@ -3465,12 +3825,12 @@ def _batch_polylines(
     for index, item in enumerate(items):
         if item is not None:
             try:
-                raw_paths = _array(item["paths"])
+                raw_paths = _array(item[_PART_KEYS[kind]])
                 for path in raw_paths:
                     pts = _array(path)
                     if len(pts) == 0:
                         continue
-                    if len(pts) < 2:
+                    if len(pts) < 2 and not preserve:
                         if not strict:
                             continue
                         raise GeometryError(
@@ -3486,7 +3846,15 @@ def _batch_polylines(
     p_offsets[0] = 0
     if path_lengths:
         np.cumsum(np.asarray(path_lengths, dtype=np.int64), out=p_offsets[1:])
-    return EsriBatch("polyline", coords, (p_offsets, f_offsets), has_z, has_m, crs)
+    if shortest is not None:
+        col, half, _ = shortest
+        _shortest_longitudes(coords[:, col], p_offsets, half)
+    levels = (
+        (p_offsets, f_offsets)
+        if kind == "polyline"
+        else (p_offsets, np.arange(len(p_offsets), dtype=np.int64), f_offsets)
+    )
+    return EsriBatch(kind, coords, levels, has_z, has_m, crs, preserve=preserve)
 
 
 def _batch_polygons(
@@ -3498,6 +3866,8 @@ def _batch_polygons(
     crs: CoordinateReferenceSystem | None,
     axis_info: tuple[int, float, float] | None,
     strict: bool,
+    containment: Containment,
+    shortest: bool,
 ) -> EsriBatch:
     n_items = len(items)
     flat_pts: list[Any] = []
@@ -3558,9 +3928,40 @@ def _batch_polygons(
             pos += r_len
         raise
 
-    orig_offsets = np.empty(len(ring_lengths) + 1, dtype=np.int64)
-    orig_offsets[0] = 0
-    np.cumsum(np.asarray(ring_lengths, dtype=np.int64), out=orig_offsets[1:])
+    del flat_pts
+    return _normalize_polygons(
+        orig_coords,
+        _offsets(ring_lengths),
+        ring_feat_idx,
+        ring_orig_idx,
+        feat_ring_counts,
+        has_z=has_z,
+        has_m=has_m,
+        crs=crs,
+        axis_info=axis_info,
+        strict=strict,
+        containment=containment,
+        shortest=shortest,
+    )
+
+
+def _normalize_polygons(
+    orig_coords: FloatArray,
+    orig_offsets: OffsetArray,
+    ring_feat_idx: list[int],
+    ring_orig_idx: list[int],
+    feat_ring_counts: OffsetArray,
+    *,
+    has_z: bool,
+    has_m: bool,
+    crs: CoordinateReferenceSystem | None,
+    axis_info: tuple[int, float, float] | None,
+    strict: bool,
+    containment: Containment,
+    shortest: bool,
+) -> EsriBatch:
+    n_items = len(feat_ring_counts)
+    width = orig_coords.shape[1]
 
     orig_coords, orig_offsets, kept_mask = _close_and_filter_batch_rings(
         orig_coords, orig_offsets, ring_feat_idx, ring_orig_idx, strict=strict
@@ -3669,6 +4070,8 @@ def _batch_polygons(
                 strict=strict,
                 invert_winding=swap_lonlat,
                 full_coords=sub_coords_work if has_z and not has_m else None,
+                containment=containment,
+                shortest=shortest,
             )
             if paired.normalized:
                 assert geographic is not None
@@ -3926,7 +4329,7 @@ def _coords_2d_slow(items: list[Any], width: int) -> FloatArray:
 def _array(value: object) -> list[Any]:
     if not isinstance(value, list | tuple):
         raise GeometryError(f"expected a JSON array, not {value!r}")
-    return list(value)
+    return value if isinstance(value, list) else list(value)
 
 
 def _number(value: object) -> float:

@@ -25,6 +25,7 @@ for name in sorted(sys.modules):
 @pytest.mark.parametrize(
     ("package", "forbidden"),
     [
+        ("geodetic_engine.geodesy.geometry", ["pandas"]),
         ("geodetic_engine.geojson", ["geodetic_engine.welltrajectory", "shapely"]),
         ("geodetic_engine.persistablereference", ["geodetic_engine.geodesy"]),
         (
