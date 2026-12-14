@@ -243,6 +243,7 @@ by_id.persistable_reference == reference.persistable_reference  # True
 generated = bound_persistable_reference("EPSG:23029", "EPSG:1612")
 generated.record  # None
 generated.is_generated  # True
+print(generated.pretty(wkt=True))  # laid out for reading, published or generated
 
 # Refused: ETRS89 to WGS 84 (1) does not start from ED50.
 bound_persistable_reference("EPSG:23031", "EPSG:1149")
