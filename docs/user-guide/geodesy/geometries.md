@@ -321,9 +321,10 @@ Esri JSON geometries are built directly from NumPy `float64` arrays and pair
 polygon holes with the smallest enclosing shell. Repeated containment checks
 reuse prepared shell edges. Each `shapely.STRtree` query considers at most
 65,536 shell-hole pairs, even when all bounding boxes overlap. For geographic
-CRSs, rings unwrap across
-the antimeridian, close pole-winding rings through the pole, and match holes
-across whole turns in the CRS's angular units. A wide clockwise ring that
+CRSs, rings unwrap across the antimeridian, close pole-winding rings through
+the pole, and match holes across whole turns in the CRS's angular units.
+In shortest mode, a periodic index filters by latitude and longitude bounds
+before shifting rings for ownership or validity checks. A wide clockwise ring that
 would otherwise be an unowned polar hole stays planar. A contained ordinary
 hole also establishes planar ownership in either hemisphere. Standalone wide
 planar shells can gain collinear vertices so that a later `cut_antimeridian`
@@ -427,8 +428,9 @@ provenance. Lenient path filtering removes the corresponding provenance
 rows. Raw lines and polygons must be normalized before `to_shapely()`.
 
 `normalize()` uses the edge policy selected at read time unless you pass
-an explicit override. An override interprets the current coordinates; it
-does not restore the original JSON.
+an explicit override. This includes rechecking edited point and multipoint
+coordinates in shortest mode. An override interprets the current coordinates;
+it does not restore the original JSON.
 
 - `edges="auto"` retains the mixed geographic polygon heuristics above.
   `edges="planar"` treats longitudes literally, including continuous values

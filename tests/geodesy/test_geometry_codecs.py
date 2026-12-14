@@ -781,6 +781,33 @@ def test_validity_rejects_shared_edges_but_allows_point_contacts(west: int) -> N
     assert valid.to_shapely()[0].is_valid
 
 
+@pytest.mark.parametrize("containment", ["covers", "valid"])
+def test_periodic_checks_skip_unrelated_sheets(
+    containment: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    xs = [0, 120, -120] * 32 + [0]
+    wide = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    local = [[0, 20], [0, 30], [10, 30], [10, 20]]
+    holes = [
+        [[x, 22], [x + 0.1, 22], [x + 0.1, 24], [x, 24]]
+        for x in np.linspace(1, 9, 32).tolist()
+    ]
+
+    def unexpected_shift(geometries: np.ndarray, shift: float) -> None:
+        pytest.fail(f"shifted {len(geometries)} disjoint geometries by {shift}")
+
+    monkeypatch.setattr(_esri, "_shift_x", unexpected_shift)
+    if containment == "valid":
+        holes = []
+    item = {"rings": [wide, local, *holes]}
+    result = read_esri_batch(
+        [item], crs=4326, edges="shortest", containment=containment
+    )
+    assert result.offsets[1].tolist() == [0, 1, 2 + len(holes)]
+
+
 def test_validity_checks_periodic_overlap_without_rewriting_coordinates() -> None:
     shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
     shifted = [[x + 360, y] for x, y in shell]
@@ -816,6 +843,18 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))
     world.add(read_esri_batch([{"x": 0, "y": -5}, {"x": 10, "y": 35}], crs=4326))
     assert world.bounds() == (-180, -5, 180, 35)
+
+
+@pytest.mark.parametrize("item", [{"x": 1, "y": 2}, {"points": [[1, 2], [3, 4]]}])
+def test_raw_points_retain_the_shortest_policy_after_edits(
+    item: dict[str, Any],
+) -> None:
+    raw = read_esri_batch([item], crs=4326, preserve=True, edges="shortest")
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    page.coordinates[-1, 0] = 400
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        page.normalize()
+    assert page.normalize(edges="planar").coordinates[-1, 0] == 400
 
 
 def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:

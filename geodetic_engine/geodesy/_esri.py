@@ -20,7 +20,7 @@ import math
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
-from itertools import chain, pairwise
+from itertools import batched, chain, pairwise
 from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
@@ -937,6 +937,65 @@ def _outer_indexes(outers: ObjectArray) -> OuterIndexes:
     ]
 
 
+def _periodic_pairs(
+    fixed: FloatArray, moving: FloatArray, full: float, *, containment: bool
+) -> Iterator[tuple[int, int, int, int]]:
+    """Yield moving/fixed indexes and the feasible range of whole-turn shifts."""
+    eps = 1e-9 * full / 360
+
+    def windows(bounds: FloatArray) -> tuple[FloatArray, FloatArray]:
+        center = (bounds[:, 0] + bounds[:, 2]) * 0.5 % full
+        radius = np.minimum(bounds[:, 2] - bounds[:, 0], full) * 0.5 + eps
+        return center, radius
+
+    # Index one period of bounding boxes, not a copy of every ring per turn.
+    # The nearest of three images suffices to find every candidate pair.
+    centers, radius = windows(fixed)
+    boxes = shapely.box(centers - radius, fixed[:, 1], centers + radius, fixed[:, 3])
+    moving_centers, reach = windows(moving)
+    for base in range(0, len(boxes), _MAX_RING_PAIRS):
+        tree = shapely.STRtree(boxes[base : base + _MAX_RING_PAIRS])
+        step = _MAX_RING_PAIRS // len(tree)
+        for start in range(0, len(moving), step):
+            block = slice(start, start + step)
+            for image in (0, 1, -1):
+                center = moving_centers[block] + image * full
+                queries = shapely.box(
+                    center - reach[block],
+                    moving[block, 1],
+                    center + reach[block],
+                    moving[block, 3],
+                )
+                q, o = tree.query(queries)
+                if not len(q):
+                    continue
+                q += start
+                o += base
+                keep = np.rint((centers[o] - moving_centers[q]) / full) == image
+                if containment:
+                    keep &= (fixed[o, 1] <= moving[q, 1]) & (
+                        fixed[o, 3] >= moving[q, 3]
+                    )
+                else:
+                    keep &= q < o  # Each distinct pair only once.
+                q, o = q[keep], o[keep]
+                west, east = (0, 2) if containment else (2, 0)
+                lo = np.ceil((fixed[o, 0] - moving[q, west] - eps) / full).astype(
+                    np.intp
+                )
+                hi = np.floor((fixed[o, 2] - moving[q, east] + eps) / full).astype(
+                    np.intp
+                )
+                keep = (lo <= hi) & ((lo < 0) | (hi > 0))
+                yield from zip(
+                    q[keep].tolist(),
+                    o[keep].tolist(),
+                    lo[keep].tolist(),
+                    hi[keep].tolist(),
+                    strict=True,
+                )
+
+
 def _covering_pairs(
     outers: ObjectArray,
     indexes: OuterIndexes,
@@ -1478,24 +1537,39 @@ def _try_pair_rings(
         hole_overhang = (hole_bounds[:, 0] < -half) | (hole_bounds[:, 2] > half)
         shift_mask = (~hole_polar) & (any_outer_overhang | hole_overhang)
         shift_locals = np.flatnonzero(shift_mask)
-        if len(shift_locals):
+        if shortest and len(shift_locals):
+            pairs = _periodic_pairs(
+                outer_bounds, hole_bounds[shift_locals], full, containment=True
+            )
+            shifts = (
+                (turn, int(shift_locals[q]))
+                for q, o, lo, hi in pairs
+                if o != best_outer[shift_locals[q]]
+                and outer_area[o] <= best_area[shift_locals[q]]
+                for turn in range(lo, hi + 1)
+                if turn
+            )
+            for block in batched(shifts, _MAX_RING_PAIRS, strict=False):
+                by_turn: dict[int, set[int]] = {}
+                for turn, hole in block:
+                    by_turn.setdefault(turn, set()).add(hole)
+                for turn in sorted(by_turn, key=lambda k: (abs(k), -k)):
+                    ids = np.asarray(sorted(by_turn[turn]), dtype=np.intp)
+                    shift = turn * full
+                    _record_hits(
+                        _shift_x(hole_polys[ids], shift), ids, shift_value=shift
+                    )
+        elif len(shift_locals):
             west, east = outer_bounds[:, 0].min(), outer_bounds[:, 2].max()
             lo, hi = hole_bounds[shift_locals, 0], hole_bounds[shift_locals, 2]
-            # Only shortest-mode inputs have validated, generated turns.
-            turns = (
-                math.floor((max(east - hi.min(), lo.max() - west) + eps) / full)
-                if shortest
-                else 1
-            )
-            for turn in range(1, turns + 1):
-                for shift in (turn * full, -turn * full):
-                    ids = shift_locals[
-                        (lo + shift >= west - eps) & (hi + shift <= east + eps)
-                    ]
-                    if len(ids):
-                        _record_hits(
-                            _shift_x(hole_polys[ids], shift), ids, shift_value=shift
-                        )
+            for shift in (full, -full):
+                ids = shift_locals[
+                    (lo + shift >= west - eps) & (hi + shift <= east + eps)
+                ]
+                if len(ids):
+                    _record_hits(
+                        _shift_x(hole_polys[ids], shift), ids, shift_value=shift
+                    )
 
         world_span_outers = np.flatnonzero(
             polar_flags[outer_idx]
@@ -4077,6 +4151,7 @@ def read_esri_batch(
             has_m=final_m,
             crs=resolved_crs,
             preserve=preserve,
+            edges=edges if preserve else "auto",
         )
         if edges == "shortest":
             assert resolved_crs is not None
@@ -4141,18 +4216,18 @@ def _periodic_overlap(shape: shapely.Geometry, col: int, full: float) -> bool:
         return False
     flat = shapely.force_2d(shape)
     parts = shapely.get_parts(_swap_xy_geom(flat) if col else flat)
-    tree = shapely.STRtree(parts)
-    for turn in range(1, math.floor(width / full) + 1):
-        shifted = _shift_x(parts, turn * full)
-        for i, part in enumerate(shifted):
-            hits = tree.query(part)
-            others = hits[hits != i]
-            if not len(others):
+    bounds = shapely.bounds(parts)
+    sizes = shapely.get_num_coordinates(parts)
+    for q, o, lo, hi in _periodic_pairs(bounds, bounds, full, containment=False):
+        if sizes[q] > sizes[o]:
+            q, o, lo, hi = o, q, -hi, -lo
+        for turn in range(lo, hi + 1):
+            if not turn:
                 continue
-            candidates = parts[others]
-            if shapely.relate_pattern(part, candidates, "T********").any() or (
-                shapely.relate_pattern(part, candidates, "****1****").any()
-            ):
+            shifted = _shift_x(parts[q : q + 1], turn * full)[0]
+            relation = shapely.relate(shifted, parts[o])
+            # DE-9IM: intersecting interiors or a common boundary segment.
+            if relation[0] != "F" or relation[4] == "1":
                 return True
     return False
 
@@ -4177,6 +4252,7 @@ def _batch_points(
     has_m: bool,
     crs: CoordinateReferenceSystem | None,
     preserve: bool,
+    edges: GeographicEdges,
 ) -> EsriBatch:
     coords = np.empty((len(items), width), dtype=np.float64)
     count = 0
@@ -4200,7 +4276,14 @@ def _batch_points(
     if count < len(items):
         coords.resize((count, width))
     return EsriBatch(
-        "point", coords, (f_offsets,), has_z, has_m, crs, preserve=preserve
+        "point",
+        coords,
+        (f_offsets,),
+        has_z,
+        has_m,
+        crs,
+        preserve=preserve,
+        _edges=edges,
     )
 
 
@@ -4212,6 +4295,7 @@ def _batch_multipoints(
     has_m: bool,
     crs: CoordinateReferenceSystem | None,
     preserve: bool,
+    edges: GeographicEdges,
 ) -> EsriBatch:
     flat: list[Any] = []
     f_offsets = np.empty(len(items) + 1, dtype=np.int64)
@@ -4226,7 +4310,14 @@ def _batch_multipoints(
         f_offsets[index + 1] = len(flat)
     coords = _coords_2d(flat, width) if flat else np.empty((0, width), dtype=np.float64)
     return EsriBatch(
-        "multipoint", coords, (f_offsets,), has_z, has_m, crs, preserve=preserve
+        "multipoint",
+        coords,
+        (f_offsets,),
+        has_z,
+        has_m,
+        crs,
+        preserve=preserve,
+        _edges=edges,
     )
 
 
