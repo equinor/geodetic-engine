@@ -81,7 +81,7 @@ def test_a_binding_refuses_an_unrelated_or_reversed_source(
         "type": "LBC",
         "wkt": CRS.from_epsg(base_code).to_wkt("WKT1_ESRI"),
     }
-    with pytest.raises(MalformedReferenceError, match="source CRS does not match"):
+    with pytest.raises(MalformedReferenceError, match="cannot bind"):
         if packaged:
             parse_persistable_reference(
                 json.dumps(

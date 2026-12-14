@@ -1027,6 +1027,24 @@ class TestOsduIds:
         run(epsg_projected(), epsg_transformation())
         assert inspect_database(output_db)["identifiers_by_scheme"] == {"OSDU": 2}
 
+    def test_a_bound_record_has_the_pair_it_binds_recorded(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """As the record states them, so its reference can be found by the pair."""
+        report = run(*identified_catalogue())
+        assert rows(
+            output_db,
+            "SELECT identifier, base_crs_auth_name, base_crs_code, "
+            "transformation_auth_name, transformation_code "
+            "FROM geodetic_engine_osdu_bound_crs",
+        ) == [(BOUND_ID, AUTHORITY, "4100", AUTHORITY, "9100")]
+        assert report.identifiers["bound_crs_pairs"] == 1
+        assert report.as_dict()["counts"]["bound_crs_pairs_recorded"] == 1
+        assert report.validation["bound_crs_pairs_checked"] == 1
+        assert inspect_database(output_db)["bound_crs_pairs_by_scheme"] == {"OSDU": 1}
+        again = run(*identified_catalogue(), append=True)
+        assert again.identifiers["bound_crs_pairs_written"] == 0
+
     def test_ids_resolve_through_geodesy(self, run: Build, output_db: Path) -> None:
         """The point of recording them: an OSDU id works where a code does."""
         from geodetic_engine.geodesy import (

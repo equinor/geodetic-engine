@@ -16,6 +16,10 @@ An id that names nothing in the database is reported, with the reason, rather
 than recorded against a guess. An id the catalogue publishes for two different
 objects is reported and recorded for neither.
 
+A bound CRS record also has the CRS and the transformation it binds recorded
+against its id, as its ``SourceCRS`` and ``Transformation`` state them, so the
+catalogue's bound record can be found by the pair a caller names.
+
 This runs after every object has been written, because the identifier table,
 like PROJ's ``alias_name``, refuses a row for an object that does not exist.
 """
@@ -152,14 +156,20 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
     written, aliased = context.writer.write_identifiers(
         rows, aliases=context.config.osdu_id_aliases
     )
+    # Once the ids exist: a pair is recorded against the bound record's id.
+    pairs, incomplete = _bound_pairs(context, source)
+    warnings.extend(incomplete)
+    pairs_written, _ = context.writer.write_bound_crs_pairs(pairs)
     logger.info(
         "%s ids: %d recorded (%d written by this build, %d aliases), %d naming "
-        "nothing in this database",
+        "nothing in this database, %d bound CRS pairs (%d written)",
         SCHEME,
         len(rows),
         written,
         aliased,
         len(unmapped),
+        len(pairs),
+        pairs_written,
     )
     for item in unmapped:
         logger.debug(
@@ -171,9 +181,57 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         "written": written,
         "aliases_written": aliased,
         "marked_inactive": len(retired),
+        "bound_crs_pairs": len(pairs),
+        "bound_crs_pairs_written": pairs_written,
         "unmapped": unmapped,
         "warnings": warnings,
     }
+
+
+def _bound_pairs(
+    context: OsduBuildContext, source: str
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """The CRS and transformation each recorded bound CRS record binds.
+
+    Read from the record's ``SourceCRS`` and ``Transformation``, exactly as the
+    build read them to assemble the bound CRS, so that the catalogue's bound
+    record can be found by the pair a caller names. A record that states
+    either one without a code is reported rather than recorded under a guess.
+
+    Returns:
+        The rows, and a warning for each bound record that states no pair.
+    """
+    rows: list[dict[str, Any]] = []
+    warnings: list[dict[str, str]] = []
+    for identifier, record in context.recorded_identifiers.items():
+        if record.type != BOUND_CRS:
+            continue
+        base = tr.authority_code(record.data.get("SourceCRS"))
+        operation = tr.authority_code(record.data.get("Transformation"))
+        if None in (*base, *operation):
+            warnings.append(
+                {
+                    "identifier": identifier,
+                    "warning": (
+                        "the bound CRS record does not state both its SourceCRS "
+                        "and its Transformation by authority code, so it cannot "
+                        "be found by the pair"
+                    ),
+                }
+            )
+            continue
+        rows.append(
+            {
+                "scheme": SCHEME,
+                "identifier": identifier,
+                "base_crs_auth_name": base[0],
+                "base_crs_code": base[1],
+                "transformation_auth_name": operation[0],
+                "transformation_code": operation[1],
+                "source": source,
+            }
+        )
+    return rows, warnings
 
 
 def _retired(

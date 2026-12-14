@@ -3,6 +3,33 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- `bound_persistable_reference(crs, transformation)` gives the early bound
+  persistable reference of a CRS bound to a transformation, both named by
+  `AUTH:CODE` or OSDU record id. It returns the catalogue's bound record
+  verbatim when the OSDU catalogue publishes one for the pair. Otherwise it
+  generates an `EBC`, but only for a pair that can be bound: the
+  transformation must start from the CRS's geodetic CRS, one stated from the
+  hub to the CRS is refused, and a concatenated transformation is collapsed
+  into one step or refused. `BindingError` names both geodetic CRSs (#78).
+- `bound_persistable_reference_from_catalog(crs, transformation)` finds the
+  catalogue's bound record by the CRS and transformation it binds, rather than
+  by its own id or code (#78).
+- A database built by `geodetic-osdudb` records the CRS and transformation
+  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Rebuild a
+  database to look bound records up by their pair; an older one raises
+  `CatalogDatabaseError` (#78).
+
+### Changed
+
+- `to_persistable_reference()` refuses a bound CRS whose transformation does
+  not start from its base CRS's geodetic CRS, with a `BindingError` naming
+  both, instead of writing a payload that cannot be read back. Reading such a
+  payload names both geodetic CRSs as well (#78).
+
 ## 0.5.1 - 2026-12-14
 
 ### Added

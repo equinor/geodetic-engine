@@ -10,6 +10,7 @@ from pyproj.crs import BoundCRS, CoordinateOperation
 
 from geodetic_engine.persistablereference import (
     AuthorityCode,
+    BindingError,
     CrsReference,
     Kind,
     MalformedReferenceError,
@@ -201,6 +202,17 @@ def test_a_bound_projected_crs_is_written_through_its_geographic_parts() -> None
     written = parse_persistable_reference(to_persistable_reference(bound))
     assert written.kind is Kind.EARLY_BOUND_CRS
     assert written.to_crs().is_bound
+
+
+def test_a_bound_crs_on_another_datum_than_its_transformation_is_refused() -> None:
+    """ED50 / UTM zone 31N bound by ETRS89 to WGS 84 (1) would not read back."""
+    operation = CoordinateOperation.from_authority("EPSG", 1149)
+    hub = CRS.from_json_dict(operation.to_json_dict()["target_crs"])
+    bound = CRS(BoundCRS(CRS.from_epsg(23031), hub, operation).to_json_dict())
+    with pytest.raises(
+        BindingError, match=r"EPSG:1149 transforms from ETRS89, and .* is on ED50"
+    ):
+        to_persistable_reference(bound)
 
 
 @pytest.mark.parametrize("code", ["4441", "15596", "1035"])
