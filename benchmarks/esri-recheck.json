@@ -5,8 +5,8 @@
   "cpu": "13th Gen Intel(R) Core(TM) i9-13950HX",
   "logical_cpus": 32,
   "revisions": {
-    "baseline": "6ebeb9cc345efede1226570da080a4443f51a8db",
-    "candidate": "fe543e4085e6e5f44a5f3ba8056f8ae434947af3"
+    "baseline": "c827904803effbe3f1c8a0a581180d1c05c9ab47",
+    "candidate": "2e35fab4db54184d9f473e8aaf3d9fba450cfa18"
   },
   "imports": {},
   "workloads": {
@@ -16,51 +16,51 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.16706034299568273,
-          "mad": 0.002847891009878367
+          "median": 0.14168237301055342,
+          "mad": 0.001193642005091533
         },
         "transform_warm_s": {
-          "median": 0.15907584500382654,
-          "mad": 0.0009433370141778141
+          "median": 0.13183927698992193,
+          "mad": 0.004626890004146844
         },
         "live_bytes": {
-          "median": 64015151,
+          "median": 64015159,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 136575781,
+          "median": 112575597,
           "mad": 0
         },
         "peak_kib": {
-          "median": 232112,
-          "mad": 248
+          "median": 206880,
+          "mad": 196
         },
-        "transform_vertices_s": 6286310,
-        "transform_features_s": 6
+        "transform_vertices_s": 7584993,
+        "transform_features_s": 8
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.16429377099848352,
-          "mad": 0.0012463119928725064
+          "median": 0.12935806100722402,
+          "mad": 0.0026282870094291866
         },
         "transform_warm_s": {
-          "median": 0.15433061399380676,
-          "mad": 0.002528376004192978
+          "median": 0.1258983290172182,
+          "mad": 0.0018707180279307067
         },
         "live_bytes": {
-          "median": 64015143,
+          "median": 64015159,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 112575573,
+          "median": 112575597,
           "mad": 0
         },
         "peak_kib": {
-          "median": 205988,
-          "mad": 180
+          "median": 206880,
+          "mad": 40
         },
-        "transform_vertices_s": 6479596,
-        "transform_features_s": 6
+        "transform_vertices_s": 7942917,
+        "transform_features_s": 8
       }
     },
     "target_step": {
@@ -69,50 +69,50 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.6403306330030318,
-          "mad": 0.005029296007705852
+          "median": 0.36020816999371164,
+          "mad": 0.02288170700194314
         },
         "transform_warm_s": {
-          "median": 0.6129776210000273,
-          "mad": 0.0022951660212129354
+          "median": 0.4152279459813144,
+          "mad": 0.010200688004260883
         },
         "live_bytes": {
-          "median": 64002015,
+          "median": 64015767,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 202331882,
+          "median": 135828401,
           "mad": 0
         },
         "peak_kib": {
-          "median": 304016,
-          "mad": 124
+          "median": 254824,
+          "mad": 192
         },
-        "transform_vertices_s": 1631381,
+        "transform_vertices_s": 2408316,
         "transform_features_s": 2
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.4735463719989639,
-          "mad": 0.003354863991262391
+          "median": 0.36216767301084474,
+          "mad": 0.013080384029308334
         },
         "transform_warm_s": {
-          "median": 0.5254670990107115,
-          "mad": 0.0025146719999611378
+          "median": 0.43152699500205927,
+          "mad": 0.001321278017712757
         },
         "live_bytes": {
-          "median": 64015751,
+          "median": 64015767,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 135828161,
+          "median": 135828545,
           "mad": 0
         },
         "peak_kib": {
-          "median": 254756,
-          "mad": 240
+          "median": 255012,
+          "mad": 24
         },
-        "transform_vertices_s": 1903069,
+        "transform_vertices_s": 2317352,
         "transform_features_s": 2
       }
     },
@@ -122,51 +122,51 @@
       "features": 1,
       "baseline": {
         "transform_cold_s": {
-          "median": 0.18018362700240687,
-          "mad": 0.0023799859918653965
+          "median": 0.0676174710097257,
+          "mad": 0.0014694609853904694
         },
         "transform_warm_s": {
-          "median": 0.176455779990647,
-          "mad": 0.0017460250237490982
+          "median": 0.06683965297997929,
+          "mad": 0.0019228409801144153
         },
         "live_bytes": {
-          "median": 32015194,
+          "median": 32008306,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 40279666,
+          "median": 32273178,
           "mad": 0
         },
         "peak_kib": {
-          "median": 132180,
-          "mad": 352
+          "median": 128472,
+          "mad": 132
         },
-        "transform_vertices_s": 5667142,
-        "transform_features_s": 6
+        "transform_vertices_s": 14961179,
+        "transform_features_s": 15
       },
       "candidate": {
         "transform_cold_s": {
-          "median": 0.09026158301276155,
-          "mad": 0.00047728497884236276
+          "median": 0.069367541000247,
+          "mad": 0.0019015979778487235
         },
         "transform_warm_s": {
-          "median": 0.08825464200344868,
-          "mad": 0.0008215179841499776
+          "median": 0.07122545700985938,
+          "mad": 0.004170749976765364
         },
         "live_bytes": {
-          "median": 32008290,
+          "median": 32008306,
           "mad": 0
         },
         "peak_bytes": {
-          "median": 32272674,
+          "median": 32273178,
           "mad": 0
         },
         "peak_kib": {
-          "median": 128060,
-          "mad": 4
+          "median": 128560,
+          "mad": 204
         },
-        "transform_vertices_s": 11330849,
-        "transform_features_s": 11
+        "transform_vertices_s": 14039924,
+        "transform_features_s": 14
       }
     }
   },
