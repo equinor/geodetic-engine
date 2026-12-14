@@ -151,6 +151,23 @@ def test_an_unpublished_pair_is_generated_and_transforms_as_the_pair_does(
     )
 
 
+def test_either_kind_is_laid_out_for_reading(official: Path) -> None:
+    published = bound_persistable_reference(
+        "EPSG:23031", "EPSG:1612", database=official
+    )
+    assert published.record is not None
+    assert published.pretty(wkt=True) == published.record.pretty(wkt=True)
+    generated = bound_persistable_reference(
+        "EPSG:23029", "EPSG:1612", database=official
+    )
+    laid_out = generated.pretty(indent=4)
+    assert json.loads(laid_out) == json.loads(generated.persistable_reference)
+    assert laid_out.splitlines()[1].startswith('    "type": "EBC"')
+    assert '      PROJCS["ED_1950_UTM_Zone_29N",' in (
+        generated.pretty(wkt=True).splitlines()
+    )
+
+
 def test_a_transformation_from_another_datum_is_refused_naming_both(
     official: Path,
 ) -> None:

@@ -55,6 +55,7 @@ from geodetic_engine.persistablereference.stored import (
     Entity,
     _object_code,
     bound_persistable_reference_from_catalog,
+    pretty_persistable_reference,
 )
 
 __all__ = ["BoundPersistableReference", "bound_persistable_reference"]
@@ -80,6 +81,22 @@ class BoundPersistableReference:
     def is_generated(self) -> bool:
         """Whether it was generated rather than read from a catalogue record."""
         return self.record is None
+
+    def pretty(self, *, indent: int = 2, wkt: bool = False) -> str:
+        """The persistable reference laid out for reading, published or generated.
+
+        Args:
+            indent: Spaces per level of nesting.
+            wkt: Also lay each embedded ESRI WKT out over indented lines. The
+                result is then for reading only and is not JSON.
+
+        Returns:
+            See
+            :func:`~geodetic_engine.persistablereference.pretty_persistable_reference`.
+        """
+        return pretty_persistable_reference(
+            self.persistable_reference, indent=indent, wkt=wkt
+        )
 
     def parse(self) -> CrsReference:
         """Read the persistable reference, to build the bound CRS it states.
