@@ -106,14 +106,18 @@ def test_the_catalogues_string_is_returned_byte_for_byte(
     official: Path, crs: str, transformation: str
 ) -> None:
     reference = bound_persistable_reference(crs, transformation, database=official)
-    assert hashlib.sha256(reference.payload.encode()).hexdigest() == BOUND_SHA256
-    assert reference.catalog is not None
-    assert reference.catalog.identifier == BOUND_ID
+    stated = reference.persistable_reference
+    assert hashlib.sha256(stated.encode()).hexdigest() == BOUND_SHA256
+    assert reference.record is not None
+    assert reference.record.identifier == BOUND_ID
     assert not reference.is_generated
+    assert repr(reference) == (
+        f"BoundPersistableReference(record={BOUND_ID!r}, generated=False)"
+    )
     found = bound_persistable_reference_from_catalog(
         crs, transformation, database=official
     )
-    assert found == reference.catalog
+    assert found == reference.record
 
 
 def test_a_published_chain_is_found_by_the_pair_it_binds(official: Path) -> None:
@@ -124,7 +128,7 @@ def test_a_published_chain_is_found_by_the_pair_it_binds(official: Path) -> None
     assert found is not None
     assert found.identifier == f"{CRS_ENTITY}:BoundProjected:EPSG::23032_EPSG::8047"
     published = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=official)
-    assert "compoundCT" in json.loads(published.payload)
+    assert "compoundCT" in json.loads(published.persistable_reference)
 
 
 def test_an_unpublished_pair_is_generated_and_transforms_as_the_pair_does(
@@ -133,14 +137,15 @@ def test_an_unpublished_pair_is_generated_and_transforms_as_the_pair_does(
     reference = bound_persistable_reference(
         "EPSG:23029", "EPSG:1612", database=official
     )
-    assert reference.catalog is None
-    stated = json.loads(reference.payload)
+    assert reference.record is None
+    assert repr(reference) == "BoundPersistableReference(record=None, generated=True)"
+    stated = json.loads(reference.persistable_reference)
     assert stated["type"] == Kind.EARLY_BOUND_CRS.value
     assert "authCode" not in stated
     assert "ver" not in stated
     points = ((800000.0, 7000000.0), (850000.0, 7100000.0))
     expected = Transformation("EPSG:23029", "EPSG:4326", operation="EPSG:1612")
-    actual = Transformation(reference.payload, "EPSG:4326")
+    actual = Transformation(reference.persistable_reference, "EPSG:4326")
     assert actual.transform(points).coordinates == pytest.approx(
         expected.transform(points).coordinates, abs=1e-12
     )
@@ -165,7 +170,7 @@ def test_a_chain_is_collapsed_into_the_one_step_a_bound_crs_carries(
 ) -> None:
     reference = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=stock)
     assert reference.is_generated
-    stated = json.loads(reference.payload)
+    stated = json.loads(reference.persistable_reference)
     assert "compoundCT" not in stated
     assert stated["singleCT"]["name"].endswith("(collapsed to a single step)")
     assert reference.parse().to_crs().is_bound

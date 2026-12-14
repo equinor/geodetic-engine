@@ -2,31 +2,31 @@
 
 An OSDU record that pins its datum shift names a CRS together with the
 transformation that ties it to WGS 84: an early bound CRS, ``EBC``.
-:func:`bound_persistable_reference` gives the payload for such a pair:
+:func:`bound_persistable_reference` gives its persistable reference:
 
-* the catalogue's own string, verbatim, when the OSDU catalogue a proj.db was
-  built from publishes a bound record for the pair;
+* the string of the catalogue's own record, verbatim, when the OSDU catalogue
+  a proj.db was built from publishes a bound record for the pair;
 * otherwise one generated from PROJ's definitions, but only for a pair that can
   be bound: the transformation has to start from the CRS's geodetic CRS, and a
   chain has to collapse into the one step a bound CRS carries.
 
-A generated payload states no ``authCode`` and no ``ver``, as
+A generated one states no ``authCode`` and no ``ver``, as
 :func:`~geodetic_engine.persistablereference.to_persistable_reference` writes
-one, and is read back before it is returned, so a payload that does not read
-back is never handed out.
+it, and is read back before it is returned, so one that does not read back is
+never handed out.
 
 Example:
     >>> from geodetic_engine.persistablereference import bound_persistable_reference
     >>> reference = bound_persistable_reference("EPSG:23031", "EPSG:1612")  # doctest: +SKIP
-    >>> reference.catalog.identifier  # doctest: +SKIP
+    >>> reference.record.identifier  # doctest: +SKIP
     'reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612'
-    >>> bound_persistable_reference("EPSG:23029", "EPSG:1612").catalog is None  # doctest: +SKIP
+    >>> bound_persistable_reference("EPSG:23029", "EPSG:1612").record is None  # doctest: +SKIP
     True
 """  # noqa: E501
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 
 from pyproj import CRS
@@ -62,27 +62,27 @@ __all__ = ["BoundPersistableReference", "bound_persistable_reference"]
 _TRANSFORMATION_TYPES = frozenset({"Transformation", "ConcatenatedOperation"})
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class BoundPersistableReference:
     """The persistableReference of a CRS bound to a transformation.
 
     Attributes:
-        payload: The ``EBC`` payload: the catalogue's string verbatim, or one
-            generated from PROJ's definitions.
-        catalog: The catalogue's bound record the payload is the reference of,
-            or None when the payload was generated.
+        persistable_reference: The ``EBC`` string to write into OSDU data: the
+            catalogue's verbatim, or one generated from PROJ's definitions.
+        record: The OSDU catalogue record the persistable reference was read
+            from, or None when it was generated.
     """
 
-    payload: str = field(repr=False)
-    catalog: CatalogPersistableReference | None
+    persistable_reference: str
+    record: CatalogPersistableReference | None
 
     @property
     def is_generated(self) -> bool:
-        """Whether the payload was generated rather than read from a catalogue."""
-        return self.catalog is None
+        """Whether it was generated rather than read from a catalogue record."""
+        return self.record is None
 
     def parse(self) -> CrsReference:
-        """Read the payload, to build the bound CRS it states.
+        """Read the persistable reference, to build the bound CRS it states.
 
         Returns:
             The reference, as
@@ -90,15 +90,23 @@ class BoundPersistableReference:
             reads it.
 
         Raises:
-            UnsupportedReferenceError: If the payload states something other
-                than a CRS.
+            UnsupportedReferenceError: If it states something other than a CRS.
         """
-        reference = parse_persistable_reference(self.payload)
+        reference = parse_persistable_reference(self.persistable_reference)
         if not isinstance(reference, CrsReference):
             raise UnsupportedReferenceError(
-                f"the payload states a {reference.kind.name.lower()}, not a CRS"
+                f"the persistable reference states a "
+                f"{reference.kind.name.lower()}, not a CRS"
             )
         return reference
+
+    def __repr__(self) -> str:
+        # The string itself is a couple of kilobytes; where it came from is
+        # what tells two of these apart.
+        record = None if self.record is None else self.record.identifier
+        return (
+            f"{type(self).__name__}(record={record!r}, generated={self.is_generated})"
+        )
 
 
 def bound_persistable_reference(
@@ -132,7 +140,8 @@ def bound_persistable_reference(
             from the database PROJ reads.
 
     Returns:
-        The payload, with the catalogue record it came from when it did.
+        The persistable reference, with the catalogue record it was read
+        from when it was.
 
     Raises:
         BindingError: If the pair cannot be bound: the CRS is already bound or
@@ -159,7 +168,9 @@ def bound_persistable_reference(
         crs, transformation, database=database
     )
     if found is not None:
-        return BoundPersistableReference(found.payload, found)
+        return BoundPersistableReference(
+            persistable_reference=found.payload, record=found
+        )
     base = _crs(crs, database)
     operation = _operation(transformation, database)
     if (mismatch := binding_mismatch(base, operation)) is not None:
@@ -172,19 +183,20 @@ def bound_persistable_reference(
         raise BindingError(
             f"PROJ will not bind {operation_label(operation)} to {base.name}: {error}"
         ) from error
-    payload = to_persistable_reference(bound)
-    generated = BoundPersistableReference(payload, None)
+    generated = BoundPersistableReference(
+        persistable_reference=to_persistable_reference(bound), record=None
+    )
     try:
         read = generated.parse().to_crs()
     except UnembeddableOperationError as error:
         raise BindingError(
-            f"the payload binding {operation_label(operation)} to {base.name} "
-            f"does not read back: {error}"
+            f"the persistable reference binding {operation_label(operation)} to "
+            f"{base.name} does not read back: {error}"
         ) from error
     if not read.is_bound:
         raise BindingError(
-            f"the payload binding {operation_label(operation)} to {base.name} "
-            "reads back as a CRS that is not bound"
+            f"the persistable reference binding {operation_label(operation)} to "
+            f"{base.name} reads back as a CRS that is not bound"
         )
     return generated
 
