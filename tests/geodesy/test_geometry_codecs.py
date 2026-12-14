@@ -777,6 +777,35 @@ def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:
         read_geometry({"rings": [ring_m], "hasM": True}, crs=4326, edges="shortest")
 
 
+@pytest.mark.parametrize("kind", ["paths", "rings"])
+@pytest.mark.parametrize("column", [0, 1])
+def test_normalization_rejects_nonfinite_edits(kind: str, column: int) -> None:
+    raw = read_esri_batch([{kind: [_ESRI_SQUARE]}], crs=4326, preserve=True)
+    raw.coordinates[1, column] = np.nan
+    for edges in ("auto", "planar", "shortest"):
+        with pytest.raises(GeometryError, match="finite"):
+            raw.normalize(edges=edges)
+
+
+@pytest.mark.parametrize("item", [{"x": 400, "y": 0}, {"points": [[1, 0], [400, 0]]}])
+def test_shortest_point_readers_validate_longitude(item: dict[str, Any]) -> None:
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_geometry(item, crs=4326, edges="shortest")
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_coverage_keeps_endpoints_next_to_the_antimeridian(sign: int) -> None:
+    near = float(np.nextafter(180.0, 0.0))
+    coverage = GeographicCoverage(4326)
+    for x in [170 * sign, -near * sign]:
+        coverage.add(read_esri_batch([{"x": x, "y": 0}], crs=4326))
+    assert coverage.bounds() == (
+        (170, 0, -near, 0) if sign == 1 else (near, 0, -170, 0)
+    )
+
+
 def test_grad_coverage_prefers_a_nonwrapping_half_turn_across_pages() -> None:
     for points in ([[-200, 0, 200]], [[200], [0, -200]], [[-200, 0], [200]]):
         coverage = GeographicCoverage(4807)

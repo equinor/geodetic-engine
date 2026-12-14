@@ -204,8 +204,10 @@ Source subdivision happens first. With step limits alone, the engine skips
 midpoint tests for acceptable chords when the source rules out a hidden
 longitude turn. For geographic targets, nearby endpoints can be the ends of
 a long path across the Pacific. If the projection or source span leaves
-that ambiguous, a midpoint probe distinguishes the two arcs. `max_error`
-always requests a midpoint test.
+that ambiguous, a midpoint probe distinguishes the two arcs. For geographic
+sources the engine compares signed longitude changes in matching units,
+so a datum shift near a half-turn cannot silently reverse the edge.
+`max_error` always requests a midpoint test.
 
 Segments failing a target limit are bisected in the **source** CRS.
 Seam and pole edges created by cutting have
@@ -217,8 +219,10 @@ across all features. `densify` alone still has no default limit.
 An explicit `max_vertices` caps the total, including points, ring closures
 and vertices inserted at projection seams. For a target polar overlay the
 engine counts the actual replacement rings, including any extra subdivision
-of closure edges. Repeated input vertices removed by the overlay are not
-counted again. The input must also fit the budget.
+of closure edges. It checks the total before expanding those edges and
+rechecks the actual coordinates after rounding to `float64`. Repeated input
+vertices removed by the overlay are not counted again. The input must also
+fit the budget.
 `max_refinements` allows 12 bisections per edge by default.
 Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
@@ -423,8 +427,8 @@ Choose how to interpret the coordinates at read time or when normalizing:
   `edges="shortest"` explicitly unwraps each path or ring independently,
   even on a raw read; exact half-turns keep their sign, including the
   implicit closing edge of an open ring when normalized with `edges="shortest"`.
-  The original
-  coordinates must pass the geographic range checks first: for example,
+  This policy checks the original coordinates, including points and
+  multipoints, against the geographic range first: for example,
   a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
   would exceed the CRS's one-turn longitude limit, the entire run can move
   by a whole turn. For example, 350° to 10° becomes −10° to 10° rather
@@ -495,6 +499,7 @@ points) into a disjoint union and tracks latitude extrema. Repeated coverage
 does not increase storage. Use one geographic CRS throughout; angular
 units and longitudes are relative to its own prime meridian. Equal largest
 gaps prefer the non-wrapping result, then the first gap in longitude order.
+Only an endpoint exactly on the antimeridian can use either sign.
 Partition between features, not through an edge.
 
 ```{code-cell} python

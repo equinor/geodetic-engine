@@ -136,18 +136,14 @@ def longitude_lift(
     return lift
 
 
-def _longitude_span_limit(
-    transformation: Transformation, max_abs_lat: float
+def _projected_span_limit(
+    source: CoordinateReferenceSystem, max_abs_lat: float
 ) -> tuple[int | None, float] | None:
     """Source span below which an edge cannot hide a half-turn of longitude.
 
     Returns ``(column, limit)`` for a 1D axis check, ``(None, limit)`` for a
     2D Euclidean chord check, or ``None`` without a global scale lower bound.
     """
-    source = transformation.source_crs
-    axes = _geographic_horizontal_axes(source)
-    if axes is not None:
-        return axes[0], math.pi / axes[1].unit_conversion_factor
     raw = _horizontal_raw(source)
     projection = raw.coordinate_operation
     ellipsoid = raw.ellipsoid
@@ -312,13 +308,12 @@ class Refinement:
             failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
         return failed
 
-    def _reserve_refinement(self, depth: int, count: int) -> None:
-        if depth == self.max_refinements:
+    def _check_depth(self, depth: int) -> None:
+        if depth >= self.max_refinements:
             raise GeometryError(
                 "cannot meet target step or midpoint error limits within "
                 f"max_refinements={self.max_refinements}"
             )
-        self.reserve(count)
 
     def refine_closure(
         self, rows: FloatArray, parts: IndexArray, lon: int
@@ -332,45 +327,66 @@ class Refinement:
             return rows, parts
         span = delta[edges]
         del delta
-        ratio = np.ones(len(edges), dtype=np.float64)
-        if self.max_target_step is not None:
-            ratio = np.maximum(
-                ratio, np.hypot(span[:, 0], span[:, 1]) / self.max_target_step
-            )
-        if self.max_longitude_step is not None:
-            ratio = np.maximum(ratio, np.abs(span[:, lon]) / self.max_longitude_step)
-        if self.max_latitude_step is not None:
-            ratio = np.maximum(ratio, np.abs(span[:, 1 - lon]) / self.max_latitude_step)
-        if not np.isfinite(ratio).all():
-            raise GeometryError(
-                "cannot meet target step or midpoint error limits within "
-                f"max_refinements={self.max_refinements}"
-            )
-        depth = np.maximum(1, np.ceil(np.log2(ratio)).astype(np.intp))
-        # Match iterative bisection on exact power-of-two float boundaries.
-        less = (depth > 1) & ~self._long_steps(
-            span / np.ldexp(1.0, depth - 1)[:, None], lon
+        # Count each level with Python integers before expanding any edges.
+        # Summing per-edge powers of two in intp can wrap past max_vertices.
+        depth = np.zeros(len(edges), dtype=np.intp)
+        active = np.arange(len(edges))
+        total = level = 0
+        while len(active):
+            self._check_depth(level)
+            total += len(active) << level
+            self.check(self.used + total)
+            if len(rows) + total > np.iinfo(np.intp).max // (
+                rows.shape[1] * rows.itemsize
+            ):
+                raise GeometryError(
+                    "refinement would exceed the addressable vertex count"
+                )
+            level += 1
+            depth[active] = level
+            span *= 0.5
+            failed = self._long_steps(span, lon)
+            active, span = active[failed], span[failed]
+
+        # Work on the failing edges only. Keep their original endpoints
+        # exact and test the emitted floats, not just the ideal step size.
+        pieces = 1 << depth
+        owners = np.repeat(np.arange(len(edges)), pieces + 1)
+        starts = np.cumsum(pieces + 1) - (pieces + 1)
+        fraction = (np.arange(len(owners)) - starts[owners]) / pieces[owners]
+        at = edges[owners]
+        work = rows[at] + fraction[:, None] * (rows[at + 1] - rows[at])
+        work[starts + pieces] = rows[edges + 1]
+        within = owners[1:] == owners[:-1]
+        left = np.flatnonzero(
+            within & self._long_steps(np.diff(work[:, :2], axis=0), lon)
         )
-        depth[less] -= 1
-        more = self._long_steps(span / np.ldexp(1.0, depth)[:, None], lon)
-        depth[more] += 1
-        max_depth = int(depth.max())
-        if max_depth > self.max_refinements:
-            raise GeometryError(
-                "cannot meet target step or midpoint error limits within "
-                f"max_refinements={self.max_refinements}"
-            )
-        if max_depth >= 62:
-            raise GeometryError("refinement would exceed the addressable vertex count")
-        extra = (1 << depth) - 1
-        total = int(extra.sum())
+        levels = depth[owners[left]]
+        while len(left):
+            # Only rounding at a dyadic boundary normally needs another split.
+            self._check_depth(int(levels.max()))
+            total += len(left)
+            self.check(self.used + total)
+            mid = 0.5 * work[left] + 0.5 * work[left + 1]
+            if any(
+                np.all(mid[:, :2] == work[end, :2], axis=1).any()
+                for end in (left, left + 1)
+            ):
+                raise GeometryError("closure step is smaller than coordinate precision")
+            work = np.insert(work, left + 1, mid, axis=0)
+            owners = np.insert(owners, left + 1, owners[left])
+            left += np.arange(len(left))
+            children = np.column_stack((left, left + 1)).ravel()
+            failed = self._long_steps(work[children + 1, :2] - work[children, :2], lon)
+            left = children[failed]
+            levels = np.repeat(levels + 1, 2)[failed]
         self.reserve(total)
-        at = np.repeat(edges, extra)
-        starts = np.cumsum(extra) - extra
-        step = np.arange(1, total + 1, dtype=np.float64) - np.repeat(starts, extra)
-        fraction = step / np.repeat(extra + 1, extra)
-        mid = rows[at] + fraction[:, None] * (rows[at + 1] - rows[at])
-        return np.insert(rows, at + 1, mid, axis=0), np.insert(parts, at + 1, parts[at])
+        within = owners[1:] == owners[:-1]
+        interior = within[1:] & within[:-1]
+        at = edges[owners[1:-1][interior]]
+        return np.insert(rows, at + 1, work[1:-1][interior], axis=0), np.insert(
+            parts, at + 1, parts[at]
+        )
 
     def refine(
         self,
@@ -471,29 +487,32 @@ class Refinement:
         assert provenance is not None
         col = axes[0] if axes is not None else 0
         half = math.pi / axes[1].unit_conversion_factor if axes is not None else None
-        check_winding = (
-            half is not None and self.wrap_longitude and self.has_step_limits
-        )
+        probe = axes is not None and self.wrap_longitude and self.has_step_limits
         span: tuple[int | None, float] | None = None
-        if check_winding and axes is not None:
-            lat_col, lat_axis = axes[2], axes[3]
-            max_abs_lat = (
-                float(np.max(np.abs(xy[:, lat_col]))) * lat_axis.unit_conversion_factor
-                if len(xy)
-                else 0.0
-            )
-            span = _longitude_span_limit(transformation, max_abs_lat)
-        if not check_winding:
-            probe = False
-        elif span is None:
-            probe = True
-        elif span[0] is not None:
-            probe = float(np.ptp(rows[:, span[0]])) >= span[1]
-        else:
-            probe = (
-                math.hypot(float(np.ptp(rows[:, 0])), float(np.ptp(rows[:, 1])))
-                >= span[1]
-            )
+        geographic = None
+        if probe and axes is not None:
+            source_crs = transformation.source_crs
+            source_axes = _geographic_horizontal_axes(source_crs)
+            if source_axes is not None:
+                src_col, src_axis, _, _ = source_axes
+                scale = src_axis.unit_conversion_factor / axes[1].unit_conversion_factor
+                if src_axis.direction.lower() != axes[1].direction.lower():
+                    scale = -scale
+                geographic = (src_col, scale)
+            else:
+                lat = xy[:, axes[2]]
+                max_abs_lat = (
+                    max(abs(lat.min()), abs(lat.max())) * axes[3].unit_conversion_factor
+                )
+                span = _projected_span_limit(source_crs, max_abs_lat)
+                if span is not None:
+                    axis, limit = span
+                    extent = (
+                        np.ptp(rows[:, axis])
+                        if axis is not None
+                        else math.hypot(np.ptp(rows[:, 0]), np.ptp(rows[:, 1]))
+                    )
+                    probe = bool(extent >= limit)
 
         def blocks(
             points: FloatArray,
@@ -515,9 +534,20 @@ class Refinement:
                         work = moved[:, :2].copy()
                         lift(points, work, selected)
                 delta = work[a + 1, :2] - work[a, :2]
-                if self.max_error is None and not (probe and span is None):
+                # A datum shift can move a just-under-half-turn edge past
+                # the seam. Compare signed displacements, not source length.
+                expected = None
+                if geographic is not None:
+                    src_col, factor = geographic
+                    x = points[:, src_col]
+                    expected = (x[a + 1] - x[a]) * factor
+                if self.max_error is None and (
+                    not probe or span is not None or expected is not None
+                ):
                     needed = self._long_steps(delta, col)
-                    if probe and span is not None:
+                    if expected is not None and half is not None:
+                        needed |= np.abs(expected - delta[:, col]) > half
+                    elif probe and span is not None:
                         axis_col, limit = span
                         if axis_col is not None:
                             x = points[:, axis_col]
@@ -534,6 +564,8 @@ class Refinement:
                         yield points[:-1], moved[:-1], origins
                         continue
                     a, delta = a[needed], delta[needed]
+                    if expected is not None:
+                        expected = expected[needed]
                 samples = 0.5 * points[a] + 0.5 * points[a + 1]
                 if self.follow_seam is not None:
                     width = rows.shape[1] - has_m
@@ -573,7 +605,10 @@ class Refinement:
                     # Close endpoints can hide the long way round. A midpoint
                     # on the opposite hemisphere disambiguates the two arcs.
                     failed |= np.abs(error[:, col]) > half / 2
-                    if span is not None and span[0] is not None:
+                    if expected is not None:
+                        # Subdivide if even the seam-corrected chord lost a turn.
+                        failed |= np.abs(expected - delta[:, col]) > half
+                    elif span is not None and span[0] is not None:
                         # Even the midpoint aliases the endpoints after two turns.
                         x = points[:, span[0]]
                         failed |= (np.abs(x[a + 1] - x[a]) >= 2 * span[1]) & (
@@ -593,7 +628,8 @@ class Refinement:
                 if not failed.any():
                     yield points[:-1], moved[:-1], origins
                     continue
-                self._reserve_refinement(depth, int(failed.sum()))
+                self._check_depth(depth)
+                self.reserve(int(failed.sum()))
                 left = a[failed]
                 right = left + 1
                 points = np.insert(points, right, samples[failed], axis=0)

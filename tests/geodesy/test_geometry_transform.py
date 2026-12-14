@@ -24,7 +24,7 @@ from geodetic_engine.geodesy import (
     TransformationFailedError,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
-from geodetic_engine.geodesy._segments import VERTEX_CHUNK
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement
 from geodetic_engine.geodesy.geometry import (
     EsriBatch,
     GeometryResult,
@@ -147,6 +147,28 @@ def test_geographic_steps_keep_planar_direction_across_datum_change(
     lon = actual.coordinates[:, 0]
     assert np.all(np.diff(lon) > 0) and np.diff(lon).max() <= 50
     assert lon[-1] - lon[0] == pytest.approx((end - start) / 0.9, abs=0.01)
+
+
+@pytest.mark.parametrize(
+    "start,end", [(-2, 197.9999), (197.9999, -2), (1, -399), (-399, 1)]
+)
+@pytest.mark.parametrize(
+    "limit", [{"max_longitude_step": 180}, {"max_latitude_step": 1}]
+)
+def test_datum_shift_near_half_turn_preserves_signed_winding(
+    start: float, end: float, limit: dict[str, float]
+) -> None:
+    data = {"paths": [[[start, 50], [end, 50]]]}
+    batch = read_esri_batch([data], crs=4807, edges="planar")
+    tfm = Transformation(4807, 4326, operation=8094)
+    reference = batch.transform(tfm, max_source_step=50)
+    result = batch.transform(tfm, **limit)
+    np.testing.assert_allclose(
+        result.coordinates[[0, -1]], reference.coordinates[[0, -1]]
+    )
+    assert np.all(np.diff(result.coordinates[:, 0]) * (end - start) > 0)
+    single = tfm.transform_geometry(data, antimeridian="unwrap", **limit).geometry
+    np.testing.assert_allclose(_flat(single), result.coordinates)
 
 
 def test_refinement_crosses_work_blocks_but_never_path_boundaries(
@@ -917,6 +939,45 @@ def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
     np.testing.assert_array_equal(project(len(rows)), rows)
     with pytest.raises(GeometryError, match="max_vertices"):
         project(len(rows) - 1)
+
+
+def test_polar_closure_checks_total_before_expanding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t = 100_000
+    polygon = {"rings": [[[-t, -t], [-t, t], [t, t], [t, -t], [-t, -t]]]}
+    tfm = Transformation(3413, 4326)
+    limit = (90 - tfm.transform_geometry(polygon).geometry.bounds[1]) / 2**60
+    repeat = np.repeat
+
+    def bounded(values: Any, repeats: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.max(repeats, initial=0) > 100:
+            pytest.fail("attempted to expand a closure beyond the vertex budget")
+        return repeat(values, repeats, *args, **kwargs)
+
+    monkeypatch.setattr(np, "repeat", bounded)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        tfm.transform_geometries(
+            [polygon] * 5, max_latitude_step=limit, max_refinements=60, max_vertices=100
+        )
+
+
+def test_polar_closure_checks_rounded_coordinates() -> None:
+    # Fix the endpoint rather than relying on the last bit of a PROJ result.
+    rows = np.array([[180.0, 88.69455383515991], [180.0, 90.0]])
+    limit = float(90 - rows[0, 1]) / 2
+
+    def close(depth: int, vertices: int) -> np.ndarray:
+        budget = Refinement(None, vertices, depth, max_latitude_step=limit)
+        budget.reserve_input(len(rows))
+        return budget.refine_closure(rows, np.zeros(len(rows), dtype=np.intp), 0)[0]
+
+    with pytest.raises(GeometryError, match="max_refinements"):
+        close(1, 4)
+    result = close(2, 4)
+    assert np.max(np.abs(np.diff(result[:, 1]))) <= limit
+    with pytest.raises(GeometryError, match="max_vertices"):
+        close(2, len(result) - 1)
 
 
 def test_engineering_target_supports_step_but_not_midpoint_error() -> None:

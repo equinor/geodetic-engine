@@ -367,8 +367,11 @@ def read_geometry(
             f"the geometry states {label(stated)}, not crs, {label(given)}"
         )
     known = stated if stated is not None else given
-    if edges == "shortest" and _geographic_axis_info(known) is None:
-        raise GeometryError("shortest edges require a geographic CRS")
+    if edges == "shortest":
+        if known is None or _geographic_axis_info(known) is None:
+            raise GeometryError("shortest edges require a geographic CRS")
+        if geometry is not None:
+            _require_in_range(known, tuple(shapely.get_coordinates(geometry).T))
     if axis_order == "crs" and geometry is not None and not already_xy:
         geometry = _permute(_objects([geometry]), _require_crs(known), True)[0]
     return geometry, known

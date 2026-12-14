@@ -773,8 +773,6 @@ def _shortest_longitudes(lon: FloatArray, offsets: OffsetArray, half: float) -> 
     """Unwrap each run independently, keeping the sign of half-turn ties."""
     if len(lon) < 2:
         return
-    if not np.isfinite(lon).all():
-        raise GeometryError("shortest edges require finite longitudes")
     delta = np.diff(lon, prepend=lon[0])
     delta[offsets[:-1]] = 0
     # Converting angular units (notably grads) can round a half-turn down.
@@ -2043,9 +2041,9 @@ def _circular_bounds(
         tie = 16 * math.ulp(period)
         if gaps[i] - gaps[-1] <= tie:
             i = len(gaps) - 1
-        elif ends[0] <= -half + tie and gaps[i] - gaps[0] <= tie:
+        elif ends[0] == -half and gaps[i] - gaps[0] <= tie:
             return float(starts[1]), south, half, north
-        elif starts[-1] >= half - tie and gaps[i] - gaps[-2] <= tie:
+        elif starts[-1] == half and gaps[i] - gaps[-2] <= tie:
             return -half, south, float(ends[-2]), north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
     if west == half and east == -half:
@@ -2727,7 +2725,11 @@ class EsriBatch:
         if not self.preserve:
             raise GeometryError("normalize requires a batch read with preserve=True")
         _validate_policies(rings, containment, edges)
+        # The caller may have edited the writable coordinates since ingestion.
         info = _geographic_axis_info(self.crs)
+        if not np.isfinite(self.coordinates[:, :2]).all():
+            axes = "longitudes and latitudes" if info else "XY coordinates"
+            raise GeometryError(f"normalization requires finite {axes}")
         if edges == "shortest" and info is None:
             raise GeometryError("shortest edges require a geographic CRS")
         continuous = edges == "shortest" or self._extended is not None
@@ -4009,8 +4011,9 @@ def read_esri_batch(
     axis_info = _geographic_axis_info(resolved_crs)
     if edges == "shortest" and axis_info is None:
         raise GeometryError("shortest edges require a geographic CRS")
-    if final_kind == "point":
-        return _batch_points(
+    if final_kind == "point" or final_kind == "multipoint":
+        reader = _batch_points if final_kind == "point" else _batch_multipoints
+        points = reader(
             decoded,
             width=width,
             has_z=final_z,
@@ -4018,15 +4021,10 @@ def read_esri_batch(
             crs=resolved_crs,
             preserve=preserve,
         )
-    if final_kind == "multipoint":
-        return _batch_multipoints(
-            decoded,
-            width=width,
-            has_z=final_z,
-            has_m=final_m,
-            crs=resolved_crs,
-            preserve=preserve,
-        )
+        if edges == "shortest":
+            assert resolved_crs is not None
+            points._check_source_range(resolved_crs)
+        return points
     if final_kind == "polyline" or preserve:
         return _batch_paths(
             decoded,
