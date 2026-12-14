@@ -200,13 +200,18 @@ these independent limits for straight edges:
 | `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
-Source subdivision happens first. Segments failing a target limit are
-bisected in the **source** CRS. Seam and pole edges created by cutting have
+Source subdivision happens first. With step limits alone, the engine tests
+the projected endpoints before transforming a midpoint. An acceptable chord
+needs no midpoint for refinement. Seam detection can still require a probe
+to distinguish a crossing from a wide planar edge. `max_error` explicitly
+requests a midpoint test.
+
+Segments failing a target limit are bisected in the **source** CRS.
+Seam and pole edges created by cutting have
 no source segment. They are subdivided in the target CRS to meet the step
 limits, under the same vertex and refinement budgets. Parts are independent
 and repeated positions are retained. The step limits and `max_error` default
-to no refinement. When
-any is set, the default vertex limit is the input count plus one million
+to no refinement. When any is set, the default vertex limit is the input count plus one million
 across all features. `densify` alone still has no default limit.
 An explicit `max_vertices` caps the total, including
 points, ring closures and vertices inserted at projection seams.
@@ -336,9 +341,13 @@ and polar caps for geographic CRSs. Polyline bounds cover straight segments:
 175° to −175° passes through Greenwich; use 175° to 185° for the short path.
 `batch.transform(tfm)` reports failed coordinates by feature, part, ring and
 vertex as applicable. It transforms large inputs and checks seam midpoints in
-blocks of at most 16,384 positions. This bounds temporary projection buffers,
-not total memory: the output coordinates and independent provenance columns
-still scale with the vertex count. When projecting from a geographic CRS to
+blocks of at most 16,384 positions. Adaptive refinement splits growing
+blocks of edges and writes completed runs in order. This bounds the work
+per projection and avoids rebuilding the entire page at each bisection.
+Source rows, part indices, projected endpoints, output buffers and separate
+provenance columns still scale with vertex count. Use `max_vertices` to cap
+growth and page the input between features to limit total memory.
+When projecting from a geographic CRS to
 a projection such as Web Mercator, unwrapped paths and polygons crossing
 the seam are split before adaptive refinement
 and projection. Paths retain their direction, with Z and M interpolated at
@@ -407,7 +416,9 @@ Choose how to interpret the coordinates at read time or when normalizing:
   interpretation explicit for a spherical consumer, transform to the same CRS
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
-  even on a raw read; exact half-turns keep their sign. If unwrapping
+  even on a raw read; exact half-turns keep their sign. The original
+  coordinates must pass the geographic range checks first: for example,
+  a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
   would exceed the CRS's one-turn longitude limit, the entire run can move
   by a whole turn. For example, 350° to 10° becomes −10° to 10° rather
   than 350° to 370°. Use planar for intentional whole-turn edges.
@@ -436,8 +447,11 @@ assert pages.slice(1, 2).vertex_count == 51
 
 `slice(start, stop)` uses Python feature indices. It rebases the small offset
 arrays and shares writable coordinates and corresponding provenance columns;
-copy before modifying if isolation is required. Slicing rejects provenance
-whose length changed in a polar overlay. `concatenate` checks kind, CRS,
+copy before modifying if isolation is required. A polar overlay can add
+closure vertices or remove duplicate positions. Provenance retains the
+original projected positions, not the overlay vertices. Slicing and
+concatenation track these positions by feature, so the provenance row count
+can differ from the output vertex count. `concatenate` checks kind, CRS,
 dimensions, preservation mode and transformation provenance, then allocates
 new arrays. Input JSON, projection and refinement require new storage. For
 preallocated input use the `EsriBatch` constructor. Output sizes can change
@@ -450,6 +464,9 @@ and handling empty features. GeoArrow nested list buffers use the opposite
 order (feature offsets first); use large lists for `int64` offsets and supply
 validity separately if needed. The batch does not distinguish `None` from
 empty. Neither Arrow nor pandas is needed to process these arrays.
+Importing the reader and projecting raw arrays does not load Shapely.
+Operations such as polygon containment checks, polar overlays and
+`to_shapely()` load it on first use.
 
 ### Streaming geographic coverage
 

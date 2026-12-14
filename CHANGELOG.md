@@ -19,7 +19,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- Importing geodesy and geometry no longer loads pandas (#79).
+- Importing geodesy and geometry no longer loads pandas or Shapely.
+  Array-only Esri pipelines defer geometry construction. Step-only refinement
+  skips unnecessary midpoint transformations and processes growing edges in
+  blocks (#79).
 
 ## 0.5.1 - 2026-12-14
 
