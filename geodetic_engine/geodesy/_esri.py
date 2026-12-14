@@ -3522,14 +3522,14 @@ class EsriBatch:
             _extended=None,
             _closing=None,
         )
-        if lines and (not self.preserve or continuous is not None):
+        if lines and not self.preserve:
             info = _geographic_axis_info(transformation.target_crs)
             if info is not None and continuous is not None:
                 lift = longitude_lift(transformation)
                 for start in range(0, len(moved), VERTEX_CHUNK):
                     block = slice(start, start + VERTEX_CHUNK)
                     lift(source.coordinates[block], moved[block], continuous[block])
-            if info is not None and not self.preserve:
+            if info is not None:
                 result = _unwrap_geographic_parts(
                     result,
                     source.coordinates[:, :width],
@@ -3588,6 +3588,25 @@ class EsriBatch:
             start = stop
         assert prov is not None
         return moved, prov
+
+    def _split_extended(self) -> EsriBatch:
+        """Shapely cannot retain proof that out-of-range turns were generated."""
+        if self._extended is None:
+            return self
+        info = _geographic_axis_info(self.crs)
+        assert info is not None
+        _, half, _ = info
+        outside = np.abs(self._extended) > 2 * half
+        affected = np.flatnonzero(
+            np.logical_or.reduceat(outside, self._part_starts()[:-1])
+        )
+        if self.kind == "polyline":
+            split = self._cut_paths(
+                affected, info, 0, half, None, [], Refinement(None, None, 0)
+            )
+        else:
+            split = self._cut_parts(affected, info)
+        return replace(split, _extended=None)
 
     def to_shapely(self) -> NDArray[np.object_]:
         """Materialize one Shapely geometry (or ``None`` for empty) per feature."""
@@ -3735,6 +3754,11 @@ class GeographicCoverage:
         if info is None:
             raise GeometryError("GeographicCoverage requires a geographic CRS")
         self._col, self._half, _ = info
+        # CRS angular conversion factors can put 200 grads a few ulps to
+        # either side of the antimeridian.
+        nearest = round(self._half)
+        if abs(nearest - self._half) <= 16 * math.ulp(self._half):
+            self._half = float(nearest)
         self._low = self._high = np.empty(0)
         self._south, self._north = math.inf, -math.inf
 

@@ -35,6 +35,13 @@ CASES = (
     "densify",
 )
 REPEATS = 5
+DISCOVERY = {
+    "23031-4326-extent": (23031, 4326, (450000, 6500000, 460000, 6510000)),
+    "4230-4326": (4230, 4326, None),
+    "4267-4326": (4267, 4326, None),
+    "4326-3857": (4326, 3857, None),
+    "27573-4326": (27573, 4326, None),
+}
 REFINEMENT = {
     "source_step": {"max_source_step": 1.0},
     "target_step": {"max_target_step": 1e-5},
@@ -136,7 +143,7 @@ def run_case(case):
     import pyproj
 
     import geodetic_engine
-    from geodetic_engine.geodesy import Transformation
+    from geodetic_engine.geodesy import Transformation, available_operations
     from geodetic_engine.geodesy._segments import densify_rows
     from geodetic_engine.geodesy.geometry import EsriBatch, read_esri_batch
 
@@ -159,6 +166,16 @@ def run_case(case):
         metrics[f"{name}_warm_s"] = statistics.median(samples)
         return result
 
+    if case == "discovery":
+        for name, (source, target, extent) in DISCOVERY.items():
+            candidates = measure(
+                name,
+                lambda s=source, t=target, e=extent: available_operations(
+                    s, t, extent=e
+                ),
+            )
+            metrics[f"{name}_candidates"] = len(candidates)
+        return metrics
     if case in REFINEMENT:
         import tracemalloc
 
@@ -262,6 +279,16 @@ def compare(baseline, refinement=False):
                 samples[label].append(call(roots[label]))
         return {label: summary(values) for label, values in samples.items()}
 
+    def run(root, case):
+        return json.loads(
+            subprocess.check_output(
+                [sys.executable, str(Path(__file__).resolve()), "--case", case],
+                cwd=root,
+            )
+        )
+
+    if not refinement:
+        report["discovery"] = alternating(lambda root: run(root, "discovery"))
     for statement in () if refinement else IMPORTS:
         for count in (1, 2, 4):
             report["imports"][f"{statement} / {count}"] = alternating(
@@ -272,11 +299,7 @@ def compare(baseline, refinement=False):
         workload_report = {}
 
         def sample(root, case=case, row=workload_report):
-            output = subprocess.check_output(
-                [sys.executable, str(Path(__file__).resolve()), "--case", case],
-                cwd=root,
-            )
-            data = json.loads(output)
+            data = run(root, case)
             for key in ("versions", "databases"):
                 assert report.setdefault(key, data[key]) == data[key]
             for key in ("vertices", "output_vertices", "features"):

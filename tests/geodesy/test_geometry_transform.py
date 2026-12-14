@@ -30,6 +30,7 @@ from geodetic_engine.geodesy.geometry import (
     GeometryResult,
     GeometryResults,
     read_esri_batch,
+    read_geometry,
 )
 
 POLYGON = (
@@ -77,6 +78,38 @@ def test_step_only_skips_accepted_midpoints(
     else:
         identity.transform_geometry(data, max_longitude_step=2)
     assert sorted(calls) == [0, 1, 3, 5]
+
+
+@pytest.mark.parametrize("limit", ["max_longitude_step", "max_target_step"])
+def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
+    source = "+proj=merc +lon_0=180 +datum=WGS84 +units=m +type=crs"
+    tfm = Transformation(source, 4326)
+    west, east = -19_000_000, 19_000_000
+    polygon = {"rings": [[[west, 0], [west, 1_000_000], [east, 1_000_000], [east, 0]]]}
+    batch = read_esri_batch([polygon], crs=source)
+    expected = batch.transform(tfm, max_source_step=10_000_000, **{limit: 30})
+    actual = batch.transform(tfm, **{limit: 30})
+    assert actual.bounds[0] > actual.bounds[2]
+    np.testing.assert_allclose(actual.coordinates, expected.coordinates)
+    assert np.max(np.abs(np.diff(actual.coordinates[:, 0]))) <= 30
+    single = tfm.transform_geometry(polygon, **{limit: 30}).geometry
+    assert single.area == pytest.approx(expected.to_shapely()[0].area)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_vertices=batch.vertex_count, **{limit: 30})
+
+
+@pytest.mark.parametrize("start,end", [(10, 350), (180, 360), (-360, 360)])
+def test_geographic_steps_keep_planar_direction_across_datum_change(
+    start: int, end: int
+) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[start, 50], [end, 50]]]}], crs=4326, edges="planar"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    actual = batch.transform(tfm, max_longitude_step=50)
+    lon = actual.coordinates[:, 0]
+    assert np.all(np.diff(lon) > 0) and np.diff(lon).max() <= 50
+    assert lon[-1] - lon[0] == pytest.approx((end - start) / 0.9, abs=0.01)
 
 
 def test_refinement_crosses_work_blocks_but_never_path_boundaries(
@@ -672,6 +705,39 @@ def test_continuous_multiturn_transform(direction: int, longitudes: list[int]) -
     expected = mercator.transform_arrays(np.asarray(path)[:, :2]).to_numpy()
     np.testing.assert_allclose(projected.coordinates[keep, :2], expected, atol=1e-7)
     np.testing.assert_array_equal(batch.coordinates, original)
+
+
+@pytest.mark.parametrize("end", [-10, 10])
+def test_raw_multiturn_refines_the_uncut_target_chord(end: int) -> None:
+    path = [[x, 50] for x in [-10, 120, -120, end]]
+    raw = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    moved = raw.transform(tfm)
+    np.testing.assert_array_equal(moved.coordinates, moved.provenance.to_numpy())
+    with pytest.raises(GeometryError, match="max_refinements"):
+        raw.transform(tfm, max_longitude_step=50)
+    normalized = raw.normalize().transform(tfm, max_longitude_step=50)
+    assert np.all(np.diff(normalized.coordinates[:, 0]) > 0)
+
+
+@pytest.mark.parametrize("kind", ["paths", "rings"])
+def test_single_multiturn_read_can_be_transformed_without_relaxing_range_checks(
+    kind: str,
+) -> None:
+    xs = [-10, 120, -120, 10]
+    path = [[x, 10] for x in xs]
+    if kind == "rings":
+        path.extend([x, 0] for x in reversed(xs))
+    item = {kind: [path]}
+    shape, crs = read_geometry(item, crs=4326, edges="shortest")
+    tfm = Transformation(crs, 3857)
+    actual = tfm.transform_geometry(shape).geometry
+    expected = read_esri_batch([item], crs=4326, edges="shortest").transform(tfm)
+    assert actual.equals(expected.to_shapely()[0])
+    with pytest.raises(CoordinateOutOfRangeError):
+        tfm.transform_geometry(shapely.LineString([(0, 0), (370, 5)]))
 
 
 def test_multiturn_projection_limits_each_edge_and_total_growth() -> None:

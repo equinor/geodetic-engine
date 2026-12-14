@@ -1774,24 +1774,36 @@ def fully_requested(
     return [_shift_tokens(s) for s in actual] == [_shift_tokens(s) for s in expected]
 
 
-def _changes_nothing(definition: dict[str, Any]) -> bool:
+def _changes_nothing(
+    definition: dict[str, Any], operation: CoordinateOperation | None = None
+) -> bool:
     """Whether a transformation goes from a datum to itself and computes nothing.
 
     PROJ inserts one, such as "Null geographic offset from ED50 to ED50", where
     the CRS converted from and the base of a bound CRS state one datum in two
     axis orders. It changes neither datum nor coordinate, so it needs no request.
     """
+    try:
+        if operation is None:
+            operation = CoordinateOperation.from_json_dict(definition)
+        pipeline = operation.to_proj4()
+    except (CRSError, ProjError):
+        return False
+    # These steps cannot cancel in optimize_steps. Most candidates therefore
+    # need neither a pipeline parse nor two CRS reconstructions.
+    if pipeline and _DATUM_SHIFTS.intersection(pipeline.split()):
+        return False
+    raw = _pipeline_opt.parse_steps(pipeline)
+    if raw is None or _pipeline_opt.optimize_steps(raw):
+        return False
     source = _node_datums(definition, "source_crs")
     target = _node_datums(definition, "target_crs")
-    if len(source) != 1 or len(target) != 1 or not source[0].equals(target[0]):
-        return False
-    try:
-        raw = _pipeline_opt.parse_steps(
-            CoordinateOperation.from_json_dict(definition).to_proj4()
-        )
-    except CRSError:
-        return False
-    return raw is not None and not _pipeline_opt.optimize_steps(raw)
+    return len(source) == len(target) == 1 and source[0].equals(target[0])
+
+
+_DATUM_SHIFTS = frozenset(
+    {"+proj=helmert", "+proj=hgridshift", "+proj=vgridshift", "+proj=longlat"}
+)
 
 
 _CRS_PARAM_PREFIXES = (
@@ -2067,12 +2079,14 @@ def _shift_tokens(step: str) -> tuple[str, ...]:
     return tuple(sorted(shifted))
 
 
-def is_datum_step(node: dict[str, Any]) -> bool:
+def is_datum_step(
+    node: dict[str, Any], operation: CoordinateOperation | None = None
+) -> bool:
     """Whether a node changes reference frame rather than representation."""
     return node.get("type") in (
         "Transformation",
         "PointMotionOperation",
-    ) and not _changes_nothing(node)
+    ) and not _changes_nothing(node, operation)
 
 
 def datum_operation_count(definition: dict[str, Any]) -> int:

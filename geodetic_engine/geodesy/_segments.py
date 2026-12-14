@@ -36,6 +36,7 @@ from geodetic_engine.geodesy._extent import (
 from geodetic_engine.geodesy._failures import first_failure, relocated
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
+from geodetic_engine.geodesy.operation import OperationRoute
 
 if TYPE_CHECKING:
     from geodetic_engine.geodesy.result import ArrayTransformationResult
@@ -134,6 +135,33 @@ def longitude_lift(
         moved[selected, dest] = lon + np.rint(expected - lon / period) * period
 
     return lift
+
+
+def _longitude_span_limit(transformation: Transformation) -> tuple[int, float] | None:
+    """Source spans below which an edge cannot hide a half-turn of longitude."""
+    source = transformation.source_crs
+    axes = _geographic_horizontal_axes(source)
+    if axes is not None:
+        return axes[0], math.pi / axes[1].unit_conversion_factor
+    raw = _horizontal_raw(source)
+    projection = raw.coordinate_operation
+    if (
+        transformation.operation.route == OperationRoute.PROJ_DEFAULT
+        and projection is not None
+        and projection.method_code == "1024"
+        and raw.ellipsoid is not None
+    ):
+        # Web Mercator easting is linear in longitude.
+        for col, index in enumerate(source.value_axis_order[:2]):
+            axis = source.axes[index]
+            if axis.direction.lower() in ("east", "west"):
+                return (
+                    col,
+                    math.pi
+                    * raw.ellipsoid.semi_major_metre
+                    / axis.unit_conversion_factor,
+                )
+    return None
 
 
 def _blocks(
@@ -313,7 +341,7 @@ class Refinement:
                 raise GeometryError("max_target_step requires a horizontal target")
         lift = (
             longitude_lift(transformation)
-            if continuous is not None and axes is not None
+            if continuous is not None and axes is not None and self.wrap_longitude
             else None
         )
         chunk = VERTEX_CHUNK
@@ -380,6 +408,12 @@ class Refinement:
             return xy
 
         col = axes[0] if axes is not None else 0
+        half = math.pi / axes[1].unit_conversion_factor if axes is not None else None
+        check_winding = (
+            half is not None and self.wrap_longitude and self.has_step_limits
+        )
+        span = _longitude_span_limit(transformation) if check_winding else None
+        probe = check_winding and (span is None or np.ptp(rows[:, span[0]]) >= span[1])
 
         def blocks(
             points: FloatArray,
@@ -399,10 +433,11 @@ class Refinement:
                     work = moved[:, :2].copy()
                     lift(points, work, continuous[np.r_[origins, origins[-1] + 1]])
                 delta = work[a + 1, :2] - work[a, :2]
-                if self.max_error is None:
-                    # Wrapping can only shorten the chord. An edge passing
-                    # all step limits needs neither a midpoint nor a seam probe.
+                if self.max_error is None and not (probe and span is None):
                     needed = self._long_steps(delta, col)
+                    if probe and span is not None:
+                        x = points[:, span[0]]
+                        needed |= np.abs(x[a + 1] - x[a]) >= span[1]
                     if not needed.any():
                         yield points[:-1], moved[:-1], origins
                         continue
@@ -417,8 +452,7 @@ class Refinement:
                     middle = middle.copy()
                     lift(samples, middle, continuous[origins[a]])
                 error = middle - work[a, :2] - 0.5 * delta
-                if axes is not None and self.wrap_longitude:
-                    half = math.pi / axes[1].unit_conversion_factor
+                if half is not None and self.wrap_longitude:
                     # A long chord through Greenwich has its midpoint between
                     # its endpoints. Only wrap a confirmed crossing.
                     step = delta[:, col]
@@ -441,6 +475,16 @@ class Refinement:
                             2 * half
                         ) - half
                 failed = self._long_steps(delta, col)
+                if probe and half is not None:
+                    # Close endpoints can hide the long way round. A midpoint
+                    # on the opposite hemisphere disambiguates the two arcs.
+                    failed |= np.abs(error[:, col]) > half / 2
+                    if span is not None:
+                        # Even the midpoint aliases the endpoints after two turns.
+                        x = points[:, span[0]]
+                        failed |= (np.abs(x[a + 1] - x[a]) >= 2 * span[1]) & (
+                            np.abs(delta[:, col]) < half
+                        )
                 if self.max_error is not None:
                     if self.error_metric == "geographic":
                         assert axes is not None

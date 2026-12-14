@@ -298,6 +298,8 @@ def read_geometry(
             :class:`EsriBatch` instead of letting Shapely close the rings.
         containment: Esri polygon ownership as in :func:`read_esri_batch`.
         edges: Esri geographic interpolation as in :func:`read_esri_batch`.
+            Split multi-turn parts that would exceed the longitude range
+            before returning a Shapely geometry.
 
     Returns:
         The geometry, ``xy``, and the CRS it is in: the one it states (an
@@ -344,7 +346,7 @@ def read_geometry(
             if preserve:
                 return batch, batch.crs
             if batch.vertex_count:
-                return batch.to_shapely()[0], batch.crs
+                return batch._split_extended().to_shapely()[0], batch.crs
             kind = _WKB_POLYGON if batch.kind == "polygon" else _WKB_LINE_STRING
             return _empty_geometry(
                 kind, has_z=batch.has_z, has_m=batch.has_m

@@ -97,6 +97,11 @@ from geodetic_engine.geodesy.geometry import read_esri_batch
 raw = read_esri_batch([{"paths": [[[0,0],[4,0]]]}], crs=3857, preserve=True)
 assert raw.transform(Transformation(3857,4326), max_source_step=1).vertex_count == 5
 assert "shapely" not in sys.modules and "pandas" not in sys.modules
+from typing import get_type_hints
+from geodetic_engine.geodesy import Coordinates
+frame = get_type_hints(Coordinates.to_dataframe)["return"]
+import pandas
+assert frame is pandas.DataFrame
 assert raw.normalize().to_shapely()[0].length == 4
 """
     subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)

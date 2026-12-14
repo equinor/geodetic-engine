@@ -744,6 +744,14 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     assert coverage.bounds() == (-100, 0, 180, 2)
 
 
+def test_grad_coverage_prefers_a_nonwrapping_half_turn_across_pages() -> None:
+    for points in ([[-200, 0, 200]], [[200], [0, -200]], [[-200, 0], [200]]):
+        coverage = GeographicCoverage(4807)
+        for page in points:
+            coverage.add(read_esri_batch([{"x": x, "y": 50} for x in page], crs=4807))
+        assert coverage.bounds() == (0, 50, 200, 50)
+
+
 def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
     points = [{"x": x, "y": 0} for x in [0, 100, 160, 210, 290]]
     for split in range(6):
@@ -1159,6 +1167,9 @@ def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
     paths = [[[0, 0], [200, 0], [0, 0], [-200, 0]]]
     batch = read_esri_batch([{"paths": paths}], crs=ed50_grad_wkt, edges="shortest")
     np.testing.assert_array_equal(batch.coordinates, paths[0])
+    coverage = GeographicCoverage(ed50_grad_wkt)
+    coverage.add(read_esri_batch([{"points": paths[0][:2]}], crs=ed50_grad_wkt))
+    assert coverage.bounds() == (0, 0, 200, 0)
 
 
 @pytest.mark.parametrize("west,shift", [(0, 0), (170, -360)])

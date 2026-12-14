@@ -200,11 +200,12 @@ these independent limits for straight edges:
 | `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
 | `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
 
-Source subdivision happens first. With step limits alone, the engine tests
-the projected endpoints before transforming a midpoint. An acceptable chord
-needs no midpoint for refinement. Seam detection can still require a probe
-to distinguish a crossing from a wide planar edge. `max_error` explicitly
-requests a midpoint test.
+Source subdivision happens first. With step limits alone, the engine skips
+midpoint tests for acceptable chords when the source rules out a hidden
+longitude turn. For geographic targets, nearby endpoints can be the ends of
+a long path across the Pacific. If the projection or source span leaves
+that ambiguous, a midpoint probe distinguishes the two arcs. `max_error`
+always requests a midpoint test.
 
 Segments failing a target limit are bisected in the **source** CRS.
 Seam and pole edges created by cutting have
@@ -400,8 +401,9 @@ assert len(polygon.exterior.coords) == 5
 ```
 
 Raw transformation maps the supplied vertices without splitting projection
-seams, closing caps or unwrapping the target. Refinement tests the actual
-uncut chord. If a jump from 179° to −179° cannot meet a requested step or
+seams, closing caps or unwrapping the target. This also applies when
+`edges="shortest"` has unwrapped the source over multiple turns. Refinement
+tests the actual uncut chord. If a jump from 179° to −179° cannot meet a requested step or
 error limit, the transformation raises `GeometryError` rather than measuring
 it as a 2° step. Raw bounds cover supplied runs only.
 
@@ -420,7 +422,8 @@ Choose how to interpret the coordinates at read time or when normalizing:
   with `max_source_step=100`: the two 100° edges meet at Greenwich.
   `edges="shortest"` explicitly unwraps each path or ring independently,
   even on a raw read; exact half-turns keep their sign, including the
-  implicit closing edge of an open ring when normalized with `edges="shortest"`. The original
+  implicit closing edge of an open ring when normalized with `edges="shortest"`.
+  The original
   coordinates must pass the geographic range checks first: for example,
   a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
   would exceed the CRS's one-turn longitude limit, the entire run can move
@@ -428,8 +431,12 @@ Choose how to interpret the coordinates at read time or when normalizing:
   than 350° to 370°. A longer path such as −10°, 120°, −120°, 10° spans
   380° and cannot fit on one sheet. `EsriBatch.transform` interpolates
   along the continuous path and folds generated longitudes only for
-  projection. Geographic results retain the winding; a discontinuous
-  projection such as Web Mercator splits normalized paths at its seam.
+  projection. Normalized geographic batches retain the winding; a
+  discontinuous projection such as Web Mercator splits normalized paths at
+  its seam. A Shapely geometry cannot distinguish generated turns from
+  invalid input, so `read_geometry` splits parts exceeding one turn of
+  longitude from the prime meridian before returning them. Use
+  `read_esri_batch` to keep such a path continuous.
   Use planar for intentional whole-turn edges.
 - `containment="covers"` checks the entire hole, including its boundary.
   `"representative"` instead checks its bounding box and one point on its

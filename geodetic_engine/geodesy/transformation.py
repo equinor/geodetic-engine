@@ -833,7 +833,8 @@ class Transformation:
                 of latitude error and cosine-weighted longitude error.
             max_vertices: Total vertex limit across the call, including points,
                 closed rings and inserted vertices. Defaults to the input count
-                plus 1,000,000 with ``max_error`` and no limit otherwise.
+                plus 1,000,000 with ``max_error`` or step limits, and no
+                limit otherwise.
             max_refinements: Maximum adaptive bisections per edge. Failure to
                 meet either budget raises ``GeometryError``.
             segments: What a segment is in the source CRS: ``"straight"``, as
@@ -1796,8 +1797,8 @@ def _candidate(
     steps = tuple(_operation_step(op, node) for op, node in substantive)
     datum = [
         (step, node)
-        for step, (_, node) in zip(steps, substantive, strict=True)
-        if is_datum_step(node)
+        for step, (op, node) in zip(steps, substantive, strict=True)
+        if is_datum_step(node, op)
     ]
     # The whole candidate's own id, which a registered concatenated operation
     # such as EPSG:8047 carries even though it applies two Helmerts. Absent

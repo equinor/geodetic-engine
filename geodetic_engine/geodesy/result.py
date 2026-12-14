@@ -22,6 +22,8 @@ from geodetic_engine.geodesy.operation import AppliedOperation, GridUsage
 
 if TYPE_CHECKING:
     import pandas as pd
+else:
+    from geodetic_engine.geodesy import _pandas as pd
 
 type FloatArray = NDArray[np.float64]
 
@@ -223,8 +225,6 @@ class Coordinates(tuple[tuple[float, ...], ...]):
                 )
                 suffix += 1
             columns.append(extra)
-        import pandas as pd
-
         return pd.DataFrame(self, columns=columns)
 
     def _empty_width(self, declared: int) -> int:
