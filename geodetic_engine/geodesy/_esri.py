@@ -3060,11 +3060,12 @@ class EsriBatch:
         if edges == "shortest":
             assert self.crs is not None
             self._check_source_range(self.crs)
-        unedited_extended = (
-            self._extended is not None
-            and info is not None
-            and np.array_equal(self.coordinates[:, info[0]], self._extended)
-        )
+        unedited_extended = False
+        if self._extended is not None and info is not None:
+            lon = self.coordinates[:, info[0]]
+            unedited_extended = bool(
+                np.all((np.abs(lon) <= 2 * info[1]) | (lon == self._extended))
+            )
         if self.kind == "polygon":
             offsets, parts, features = self.offsets
             counts = np.diff(parts[features])

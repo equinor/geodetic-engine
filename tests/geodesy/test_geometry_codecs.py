@@ -1247,12 +1247,38 @@ def test_planar_normalize_override_preserves_edited_multiturn_longitudes() -> No
     with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
         planar.transform(Transformation(4326, 3857))
 
-    # An unedited multi-turn batch keeps saved-turn bookkeeping across planar override.
+    # An unedited multi-turn batch keeps saved-turn bookkeeping across planar override,
+    # including when concatenated with a local raw page whose _extended is NaN-padded.
     clean = read_esri_batch(
         [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
     )
     moved = clean.normalize(edges="planar").transform(Transformation(4326, 3413))
     assert moved.vertex_count == 4
+
+    local_poly = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 1], [1, 1], [1, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    xs = [-10, 120, -120, 10]
+    multi_ring = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    multi_poly = read_esri_batch(
+        [{"rings": [multi_ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    joined_poly = EsriBatch.concatenate([local_poly, multi_poly])
+    projected_poly = joined_poly.normalize(edges="planar").transform(
+        Transformation(4326, 3857)
+    )
+    assert projected_poly.feature_count == 2
+
+    edited_local = EsriBatch.concatenate([local_poly, multi_poly])
+    edited_local.coordinates[2, 0] = 400.0
+    edited_local.coordinates[3, 0] = 400.0
+    planar_edited = edited_local.normalize(edges="planar")
+    assert planar_edited.coordinates[2, 0] == 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        planar_edited.transform(Transformation(4326, 3857))
 
 
 def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:
