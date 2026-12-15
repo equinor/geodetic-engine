@@ -466,7 +466,8 @@ The report accounts for every record:
   neither, and so is one whose bound records, all of them active or all
   inactive, bind more than one pair; one object published under one id both
   active and inactive is not ambiguous, and is recorded from its active
-  record;
+  record, whose definition is the one the build writes, wherever the
+  catalogue lists the inactive one;
 - where the catalogue and `proj.db` disagree about an object, usually an EPSG
   rename, it is reported and the id still names the object.
 

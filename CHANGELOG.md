@@ -50,6 +50,11 @@ All notable changes to this project are documented here. The format follows
   file as it was, so an answer cached for the file before the change was
   returned. A result's `database_fingerprints` and those of
   `database.info()` are of the contents, such a change included (#78).
+- Where a catalogue publishes one object both active and inactive,
+  `geodetic-osdudb` writes the active record's definition even when the
+  inactive one is listed first. A bound CRS written from the inactive record
+  left the active record's id and pair unrecorded, and lookups by pair were
+  refused (#78).
 
 ## 0.5.2 - 2026-12-15
 

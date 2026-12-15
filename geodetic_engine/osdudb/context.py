@@ -99,16 +99,24 @@ class OsduBuildContext:
 
         Records belonging to an authority that is not configured are another
         authority's business, and inactive records are only considered when the
-        configuration asks for them.
+        configuration asks for them. Active records come first, each group in
+        catalogue order: the first record of an object is the one written, and
+        an active record speaks for the object over an inactive one, as it
+        does for the id that names it.
         """
         allowed = {name.casefold() for name in self.config.authorities}
+        inactive: list[Record] = []
         for record in self.catalog.records(*types):
             if record.auth_name.casefold() not in allowed:
                 continue
-            if tr.is_deprecated(record.data) and not self.config.include_deprecated:
-                logger.debug("skipping inactive %s", record.described)
+            if tr.is_deprecated(record.data):
+                if not self.config.include_deprecated:
+                    logger.debug("skipping inactive %s", record.described)
+                else:
+                    inactive.append(record)
                 continue
             yield record
+        yield from inactive
 
     def known_keys(self, table: str) -> set[tuple[str, str]]:
         """Return the keys already present in the database or staged for it."""

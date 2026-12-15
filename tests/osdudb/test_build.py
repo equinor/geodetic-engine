@@ -497,6 +497,21 @@ class TestUsageAndProvenance:
         report = run(geographic(InactiveIndicator=True), include_deprecated=False)
         assert "geodetic_crs" not in report.rows_by_table
 
+    def test_an_active_record_is_written_over_an_inactive_one_listed_first(
+        self, run: Build, output_db: Path
+    ) -> None:
+        run(
+            geographic(InactiveIndicator=True, Name="Example 2020 (retired)"),
+            geographic(),
+        )
+        assert rows(
+            output_db,
+            "SELECT name, deprecated FROM geodetic_crs "
+            "WHERE auth_name = ? AND code = ?",
+            AUTHORITY,
+            "4100",
+        ) == [("Example 2020", 0)]
+
     def test_the_report_records_where_the_definitions_came_from(
         self, run: Build, catalog_path: Path, base_proj_db: Path
     ) -> None:
@@ -1624,26 +1639,32 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9100", database=output_db
             )
 
+    @pytest.mark.parametrize(
+        "inactive_first", [False, True], ids=["active-first", "inactive-first"]
+    )
     def test_an_inactive_record_binding_another_pair_leaves_its_id_alone(
-        self, run: Build, output_db: Path
+        self, run: Build, output_db: Path, inactive_first: bool
     ) -> None:
         """The active record speaks for the id, its pair and its reference."""
         geographic_entry, helmert_entry, bound_entry, *others = referenced_catalogue()
+        inactive = referenced(
+            with_id(
+                bound(
+                    Transformation=authority_code(AUTHORITY, 9101),
+                    InactiveIndicator=True,
+                ),
+                BOUND_ID,
+            ),
+            OTHER_REFERENCE,
+        )
+        duplicates = (
+            (inactive, bound_entry) if inactive_first else (bound_entry, inactive)
+        )
         run(
             geographic_entry,
             helmert_entry,
-            bound_entry,
             second_transformation(),
-            referenced(
-                with_id(
-                    bound(
-                        Transformation=authority_code(AUTHORITY, 9101),
-                        InactiveIndicator=True,
-                    ),
-                    BOUND_ID,
-                ),
-                OTHER_REFERENCE,
-            ),
+            *duplicates,
             *others,
         )
         found = bound_persistable_reference_from_catalog(
@@ -1651,6 +1672,13 @@ class TestOsduIds:
         )
         assert found is not None
         assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+        ((stored,),) = rows(
+            output_db,
+            "SELECT text_definition FROM geodetic_crs "
+            "WHERE auth_name = ? AND code = '4100001'",
+            AUTHORITY,
+        )
+        assert "Example 2020 to WGS 84 (1)" in stored
 
     def test_bound_crs_an_ambiguous_id_left_are_no_records_once_it_is_recorded(
         self, run: Build, output_db: Path
