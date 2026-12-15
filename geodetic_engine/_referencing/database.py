@@ -811,25 +811,26 @@ def unpaired_bound_records(scheme: str, found: DatabaseFile) -> tuple[str, ...]:
 def unidentified_bound_records(
     scheme: str, found: DatabaseFile
 ) -> tuple[tuple[str, str], ...]:
-    """The bound CRSs a catalogue build wrote without recording an id for them.
+    """The bound CRSs a catalogue build wrote that no id of a scheme names.
 
     A pair is recorded against the id of the record stating it, so a bound
-    record whose id could not be recorded, because it states none or shares
-    one with another record, has its bound CRS in the database and its pair
-    nowhere. No id names it, so :func:`unpaired_bound_records` does not see it.
+    CRS with no id has its pair recorded nowhere, and
+    :func:`unpaired_bound_records` does not see it. That is one whose record
+    states no id or shares one with another record, and every one in a
+    database built before ids were recorded.
 
-    Told from the build history: the report of a build that records ids lists
-    every record it recorded none for. Only those are looked for, so a bound
-    CRS of another source, such as an organisation's register, is not taken
-    for one, however many of them the database holds without an id.
+    Told from the build history, which lists what each build wrote. Only what
+    a catalogue build wrote is looked for, so a bound CRS of another source,
+    such as an organisation's register, is not taken for one, however many of
+    them the database holds without an id.
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
         found: The proj.db to read, as :func:`required_database_file` gives it.
 
     Returns:
-        Each such bound CRS as ``"AUTH:CODE"`` with why the build recorded no
-        id for it, sorted; empty when the database has no build history.
+        Each such bound CRS as ``"AUTH:CODE"`` with why no id names it,
+        sorted; empty when the database has no build history.
 
     Raises:
         sqlite3.Error: If the database cannot be read.
@@ -875,7 +876,8 @@ def bound_records(
     """The bound CRS records binding one pair, with their references.
 
     Matched on the codes the bound records state for their CRS and their
-    transformation, the authorities without case. A record is returned whether
+    transformation, the authorities without case, as Unicode folds case: not
+    as SQLite's ``NOCASE``, which folds ASCII alone. A record is returned whether
     or not a reference is recorded for it, so a pair the catalogue publishes
     without a usable reference is told apart from one it does not publish.
 
@@ -995,85 +997,109 @@ def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> tuple[str, ...]
 def _unidentified_bound_records(
     found: DatabaseFile, scheme: str
 ) -> tuple[tuple[str, str], ...]:
-    """The bound CRSs of one database file that a build recorded no id for.
+    """The bound CRSs of one database file a catalogue build wrote with no id.
 
     A failed read is raised, not cached and not answered with none.
     """
     with closing(_read_only(found)) as connection:
-        unmapped = _unmapped_records(connection, scheme)
+        written, reasons = _catalogue_bound_crs(connection, scheme)
+        if not written:
+            return ()
         table = _identifier_table(connection)
-        unidentified = [
-            (f"{auth_name}:{code}", reason)
-            for (auth_name, code, name), reason in unmapped.items()
-            if _is_unidentified_bound_crs(
-                connection, table, scheme, auth_name, code, name
+        unnamed: set[tuple[str, str, str]] = set()
+        for crs in _BOUND_TABLES:
+            named = (
+                ""
+                if table is None
+                else f" AND NOT EXISTS (SELECT 1 FROM {table} i WHERE i.scheme = ? "
+                f"AND i.table_name = '{crs}' AND i.auth_name = o.auth_name "
+                "AND i.code = o.code)"
             )
-        ]
-    return tuple(sorted(unidentified))
+            rows = connection.execute(
+                f"SELECT o.auth_name, o.code FROM {crs} o "
+                f"WHERE ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'{named}",
+                () if table is None else (scheme,),
+            ).fetchall()
+            unnamed.update((crs, str(auth_name), str(code)) for auth_name, code in rows)
+    fallback = (
+        "the database was built before OSDU ids were recorded"
+        if table is None
+        else "no OSDU id is recorded for it"
+    )
+    return tuple(
+        sorted(
+            (f"{auth_name}:{code}", reasons.get((auth_name, code), fallback))
+            for _, auth_name, code in unnamed & written
+        )
+    )
 
 
-def _unmapped_records(
+def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> dict[tuple[str, str, str], str]:
-    """Why each build of a scheme recorded no id for a record, by object and name.
+) -> tuple[set[tuple[str, str, str]], dict[tuple[str, str], str]]:
+    """What the catalogue builds of a database wrote, and why ids went unrecorded.
 
-    Later reports win, being the later word on a record.
+    Returns:
+        Each object a catalogue build wrote to a table a bound CRS is stored
+        in, as its table, authority and code, the code as proj.db stores it;
+        and the latest reason a build gave for recording no id of the scheme
+        for one, by authority and code.
     """
-    unmapped: dict[tuple[str, str, str], str] = {}
+    written: set[tuple[str, str, str]] = set()
+    reasons: dict[tuple[str, str], str] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
-        return unmapped
+        return written, reasons
     reports = connection.execute(
         f"SELECT report FROM {_BUILD_HISTORY_TABLE} ORDER BY sequence"
     ).fetchall()
-    for (report,) in reports:
+    for (text,) in reports:
         try:
-            stated = json.loads(report).get("identifiers") or {}
-            entries = stated.get("unmapped") if stated.get("scheme") == scheme else None
-        except (ValueError, AttributeError):
+            report = json.loads(text)
+        except ValueError:
             continue
-        for entry in entries if isinstance(entries, list) else ():
-            if not isinstance(entry, dict):
-                continue
-            auth_name, code, name = (
-                str(entry.get(part) or "") for part in ("auth_name", "code", "name")
+        if not isinstance(report, dict) or not _catalogue_build(report):
+            continue
+        for entry in _entries(report.get("imported")):
+            table, auth_name, code = (
+                str(entry.get(part) or "") for part in ("table", "auth_name", "code")
             )
-            if auth_name and code and name:
-                unmapped[(auth_name, code, name)] = str(
+            if table in _BOUND_TABLES and auth_name and code:
+                written.add((table, auth_name, stored_code(code)))
+        identifiers = report.get("identifiers")
+        if not isinstance(identifiers, dict) or identifiers.get("scheme") != scheme:
+            continue
+        for entry in _entries(identifiers.get("unmapped")):
+            auth_name, code = (
+                str(entry.get(part) or "") for part in ("auth_name", "code")
+            )
+            if auth_name and code:
+                reasons[(auth_name, stored_code(code))] = str(
                     entry.get("reason") or "its id is not recorded"
                 )
-    return unmapped
+    return written, reasons
 
 
-def _is_unidentified_bound_crs(
-    connection: sqlite3.Connection,
-    identifiers: str | None,
-    scheme: str,
-    auth_name: str,
-    code: str,
-    name: str,
-) -> bool:
-    """Whether a bound CRS is there under a name with no id of a scheme naming it.
+def _catalogue_build(report: Mapping[str, object]) -> bool:
+    """Whether a build report is of a catalogue build, not of a register's.
 
-    The name is matched too, so that the bound CRS is the one the record was
-    written as, not another object that happens to have its code.
+    Only a catalogue build records ids. One from before it did is told by its
+    source: a register is read over the GeoRepository API, at a URL, and a
+    catalogue from a manifest file.
     """
-    for table in _BOUND_TABLES:
-        unnamed = (
-            ""
-            if identifiers is None
-            else f" AND NOT EXISTS (SELECT 1 FROM {identifiers} i WHERE i.scheme = ? "
-            f"AND i.table_name = '{table}' AND i.auth_name = o.auth_name "
-            "AND i.code = o.code)"
-        )
-        row = connection.execute(
-            f"SELECT 1 FROM {table} o WHERE o.auth_name = ? AND o.code = ? "
-            f"AND o.name = ? AND ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'"
-            f"{unnamed}",
-            (auth_name, code, name, *(() if identifiers is None else (scheme,))),
-        ).fetchone()
-        if row is not None:
-            return True
-    return False
+    if "identifiers" in report or "persistable_references" in report:
+        return True
+    return (
+        not str(report.get("source") or "").lower().startswith(("http://", "https://"))
+    )
+
+
+def _entries(value: object) -> list[Mapping[str, object]]:
+    """The entries of a report's list, those that are objects."""
+    return (
+        [entry for entry in value if isinstance(entry, dict)]
+        if isinstance(value, list)
+        else []
+    )
 
 
 @lru_cache(maxsize=1024)
@@ -1129,29 +1155,24 @@ def _bound_records(
             else ""
         )
         rows = connection.execute(
-            f"SELECT {_STORED_COLUMNS if referenced else _UNREFERENCED_COLUMNS} "
+            f"SELECT {_STORED_COLUMNS if referenced else _UNREFERENCED_COLUMNS}, "
+            "b.base_crs_auth_name, b.transformation_auth_name "
             f"FROM {_BOUND_CRS_TABLE} b JOIN {_IDENTIFIER_TABLE} i "
             f"ON i.scheme = b.scheme AND i.identifier = b.identifier {reference}"
-            "WHERE b.scheme = ? AND b.base_crs_auth_name = ? COLLATE NOCASE "
-            "AND b.base_crs_code = ? "
-            "AND b.transformation_auth_name = ? COLLATE NOCASE "
+            "WHERE b.scheme = ? AND b.base_crs_code = ? "
             "AND b.transformation_code = ? ORDER BY i.identifier",
-            (
-                scheme,
-                base_auth_name,
-                base_code,
-                transformation_auth_name,
-                transformation_code,
-            ),
+            (scheme, base_code, transformation_code),
         ).fetchall()
+    authorities = (base_auth_name.casefold(), transformation_auth_name.casefold())
     return tuple(
         BoundRecord(
             identifier=str(row[0]),
             deprecated=bool(row[4]),
             # The digest is never NULL in a reference row, so NULL is no row.
-            reference=None if row[10] is None else _stored_reference(row),
+            reference=None if row[10] is None else _stored_reference(row[:13]),
         )
         for row in rows
+        if (str(row[13]).casefold(), str(row[14]).casefold()) == authorities
     )
 
 

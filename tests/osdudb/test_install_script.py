@@ -269,6 +269,44 @@ def test_a_build_from_before_bound_crs_pairs_is_imported_again(
     assert "already holds the official OSDU catalogue" in rerun.stdout
 
 
+def test_a_catalogue_appended_by_hand_without_pairs_is_named_not_imported_again(
+    checkout: Path, stock: Path, tmp_path: Path
+) -> None:
+    """Importing the official catalogue again would not pair its bound records."""
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
+    built = checkout / "build/proj.db"
+    assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
+    with closing(sqlite3.connect(built)) as connection, connection:
+        columns = ", ".join(
+            row[1]
+            for row in connection.execute("PRAGMA table_info(geodetic_crs)")
+            if row[1] != "code"
+        )
+        connection.execute(
+            f"INSERT INTO geodetic_crs ({columns}, code) SELECT {columns}, 4100002 "
+            "FROM geodetic_crs WHERE auth_name = 'OSDU' AND code = 4100001"
+        )
+        connection.execute(
+            "INSERT INTO geodetic_engine_osdu_object_identifier VALUES ('OSDU', ?, "
+            "'geodetic_crs', 'OSDU', 4100002, 0, 'by-hand.json')",
+            (f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9102",),
+        )
+
+    named = "1 bound CRS record(s) of other catalogues (by-hand.json)"
+    checked = _run(checkout, stock, _offline_runner(tmp_path), "--check")
+    assert named in checked.stderr
+    again = _run(checkout, stock, _offline_runner(tmp_path))
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "already holds the official OSDU catalogue" in again.stdout
+    assert named in again.stderr
+
+
 def test_the_status_is_reported_with_proj_data_unset(
     checkout: Path, stock: Path, tmp_path: Path
 ) -> None:

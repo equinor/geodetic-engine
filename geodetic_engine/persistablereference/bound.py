@@ -36,8 +36,10 @@ from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.abridged import scale_in_parts_per_million
 from geodetic_engine._referencing.database import (
+    DatabaseFile,
     DatabaseIdentity,
     bound_definition,
+    database_file,
     database_identity,
     registered_authority,
 )
@@ -50,6 +52,7 @@ from geodetic_engine.persistablereference._binding import (
 from geodetic_engine.persistablereference.emit import to_persistable_reference
 from geodetic_engine.persistablereference.errors import (
     BindingError,
+    CatalogDatabaseError,
     UnsupportedReferenceError,
 )
 from geodetic_engine.persistablereference.reference import (
@@ -57,6 +60,7 @@ from geodetic_engine.persistablereference.reference import (
     parse_persistable_reference,
 )
 from geodetic_engine.persistablereference.stored import (
+    _SNAPSHOT_ATTEMPTS,
     CatalogPersistableReference,
     _bound_lookup,
     pretty_persistable_reference,
@@ -177,7 +181,8 @@ def bound_persistable_reference(
         CatalogDatabaseError: If the database cannot say whether the
             catalogue publishes a bound record for the pair, or has no early
             bound reference for the one it does, rather than generate where
-            the catalogue may publish one. See
+            the catalogue may publish one; also if it, or the database PROJ
+            reads definitions from, is replaced every time. See
             :func:`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`.
         AmbiguousCatalogReferenceError: If more than one active bound record
             binds the pair, with different references.
@@ -191,23 +196,44 @@ def bound_persistable_reference(
         >>> reference.is_generated, reference.parse().to_crs().is_bound  # doctest: +SKIP
         (True, True)
     """  # noqa: E501
-    # One lookup answers for both: the codes generated from are the ones the
-    # pair was looked up by, read from the same database.
-    found = _bound_lookup(crs, transformation, database)
-    if found.reference is not None:
-        return BoundPersistableReference(
-            persistable_reference=found.reference.payload, record=found.reference
+    # The pair is looked up in one database and generated from the one PROJ
+    # reads, by default the same file. Either replaced in between, the answer
+    # would be the lookup of one and the definitions of another, so it is
+    # worked out again.
+    for _ in range(_SNAPSHOT_ATTEMPTS):
+        read = _read(database)
+        found = _bound_lookup(crs, transformation, database)
+        answer = (
+            BoundPersistableReference(found.reference.payload, found.reference)
+            if found.reference is not None
+            else BoundPersistableReference(
+                _generated(
+                    crs,
+                    transformation,
+                    _named(crs, found.base, database),
+                    _named(transformation, found.operation, database),
+                    read[0],
+                ),
+                None,
+            )
         )
-    return BoundPersistableReference(
-        persistable_reference=_generated(
-            crs,
-            transformation,
-            _named(crs, found.base, database),
-            _named(transformation, found.operation, database),
-            database_identity(),
-        ),
-        record=None,
+        if _read(database) == read:
+            return answer
+    where = "the active proj.db" if database is None else f"{database} or PROJ's"
+    raise CatalogDatabaseError(
+        f"{where} was replaced each of the {_SNAPSHOT_ATTEMPTS} times the pair was "
+        "looked up and bound, so the two cannot be told to agree. Ask again once "
+        "it is no longer being written"
     )
+
+
+def _read(database: Path | None) -> tuple[DatabaseIdentity, DatabaseFile | None]:
+    """The databases a call reads: PROJ's, and the one given if one is.
+
+    By default the pair is looked up in the first of PROJ's, which its
+    identity already covers.
+    """
+    return database_identity(), None if database is None else database_file(database)
 
 
 @lru_cache(maxsize=256)

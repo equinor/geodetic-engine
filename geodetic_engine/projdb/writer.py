@@ -40,6 +40,7 @@ from geodetic_engine.projdb.schema import (
     IDENTIFIER_DDL,
     IDENTIFIER_TABLE,
     LEGACY_IDENTIFIER_TABLE,
+    OBJECT_TABLE_NAME,
     PERSISTABLE_REFERENCE_COLUMNS,
     PERSISTABLE_REFERENCE_DDL,
     PERSISTABLE_REFERENCE_TABLE,
@@ -116,8 +117,10 @@ class ProjDbWriter:
         self._displaced_references: dict[tuple[str, str], str] = {}
         self._replaced_pairs: list[dict[str, str]] = []
         self._removed_pairs: list[str] = []
-        # Objects this build stated exactly as an earlier build wrote them.
+        # Objects this build stated exactly as an earlier build wrote them, and
+        # those it changed, as an identifier names an object.
         self._restated: set[tuple[str, str, str]] = set()
+        self._changed: set[tuple[str, str, str]] = set()
         # Ids given their first pair while an earlier build's reference is
         # recorded for them, with the binding, until this build records that
         # reference again: only then is it known to state the pair.
@@ -397,10 +400,11 @@ class ProjDbWriter:
         # An axis is part of its coordinate system and is reported with it.
         reported = table != "axis"
         if not changed:
-            self._restated.add((table, auth, code))
+            self._restated.add(_object_key(table, auth, code))
             if reported:
                 self._unchanged += 1
             return True
+        self._changed.add(_object_key(table, auth, code))
         self.connection.execute(
             f"UPDATE {table} SET {', '.join(f'{column}=?' for column in changed)} "
             "WHERE auth_name=? AND code=?",
@@ -810,14 +814,18 @@ class ProjDbWriter:
         in another case, as a lookup matches it, or a code as proj.db stores
         one, which is how it is written, ``"001"`` as ``"1"``.
 
-        A reference found by a pair must have been recorded for that pair, so
-        the reference of an id follows its pair:
+        A reference found by a pair must have been recorded for that pair and
+        for the bound CRS the id names, so the reference of an id follows both:
 
         * Recording a different pair for an id that already has one is refused
           unless ``overwrite_rows`` is configured, since a lookup by the
           earlier pair would otherwise silently stop finding the record. When
           it is replaced, the persistableReference recorded for the id stated
           the earlier binding, so it is removed with it.
+        * Recording the same pair for an id whose bound CRS this build
+          assembled with another definition, such as another shift under the
+          transformation's code, removes the reference too: it stated the
+          earlier definition.
         * Recording the first pair for an id that already has a reference, as
           in a database built before pairs were recorded, leaves that
           reference alone only when it is known to state the pair. That is
@@ -862,6 +870,8 @@ class ProjDbWriter:
             ).fetchone()
             if existing is not None:
                 if _same_pair(_pair(existing), stated):
+                    if self._names_changed_object(scheme, identifier):
+                        self._displace_reference(scheme, identifier)
                     unchanged += 1
                     continue
                 previous = f"{existing[0]}:{existing[1]} to {existing[2]}:{existing[3]}"
@@ -904,31 +914,39 @@ class ProjDbWriter:
             self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
 
-    def binds_another_pair(
-        self, scheme: str, identifier: str, pair: Sequence[str | None]
+    def records_binding(
+        self,
+        scheme: str,
+        identifier: str,
+        target: tuple[str, str, str],
+        pair: Sequence[str | None],
     ) -> bool:
-        """Whether an id has a pair recorded that is not the one given.
+        """Whether an id names an object and has a pair, both as given.
 
         Args:
             scheme: The identifying scheme, for example ``"OSDU"``.
             identifier: The id of a bound CRS record.
+            target: The object's ``table_name``, in PROJ's ``object_view``
+                vocabulary, ``auth_name`` and ``code``.
             pair: The authority and code of a CRS, then those of a
                 transformation. With any of them missing it is no pair, and so
                 not the one recorded.
 
         Returns:
-            False when no pair is recorded for the id.
+            False when the id is not recorded, names another object, or has no
+            pair recorded or another one.
         """
-        if not self._table_exists(BOUND_CRS_TABLE):
+        named = self.recorded_identifier(scheme, identifier)
+        if named is None or _object_key(*named[:3]) != _object_key(*target):
+            return False
+        if None in pair or not self._table_exists(BOUND_CRS_TABLE):
             return False
         recorded = self.connection.execute(
             f"SELECT {', '.join(BOUND_CRS_COLUMNS[2:6])} FROM {BOUND_CRS_TABLE} "
             "WHERE scheme = ? AND identifier = ?",
             (scheme, identifier),
         ).fetchone()
-        if recorded is None:
-            return False
-        return None in pair or not _same_pair(_pair(recorded), _pair(pair))
+        return recorded is not None and _same_pair(_pair(recorded), _pair(pair))
 
     def remove_stale_bound_crs_pairs(self, scheme: str) -> int:
         """Remove the pairs of records that no longer name a bound CRS.
@@ -1011,7 +1029,12 @@ class ProjDbWriter:
         if self._reference_digest(scheme, identifier) is None:
             return False
         named = self.recorded_identifier(scheme, identifier)
-        return named is None or named[:3] not in self._restated
+        return named is None or _object_key(*named[:3]) not in self._restated
+
+    def _names_changed_object(self, scheme: str, identifier: str) -> bool:
+        """Whether this build changed the object an id names."""
+        named = self.recorded_identifier(scheme, identifier)
+        return named is not None and _object_key(*named[:3]) in self._changed
 
     def _displace_reference(self, scheme: str, identifier: str) -> None:
         """Remove the reference of an id whose binding changed, reporting it.
@@ -1238,6 +1261,16 @@ def _assert_known_table(table: str) -> None:
             f"{table!r} is not a table this builder writes; add it to "
             "TABLE_COLUMNS with its exact column list first"
         )
+
+
+def _object_key(table: str, auth: str, code: str) -> tuple[str, str, str]:
+    """An object as an identifier names it, whichever vocabulary it came in.
+
+    The builder's tables are mapped to PROJ's ``object_view`` names, and the
+    code is spelled as proj.db stores it, which is how an identifier gives it
+    back.
+    """
+    return OBJECT_TABLE_NAME.get(table, table), auth, stored_code(str(code))
 
 
 def _pair(values: Sequence[Any]) -> tuple[str, str, str, str]:

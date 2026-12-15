@@ -1183,6 +1183,13 @@ class TestOsduIds:
     ) -> None:
         """A register's bound CRSs have no OSDU id either, and publish nothing."""
         run(*referenced_catalogue())
+        register = {
+            "source": "https://georepository.example.test",
+            "authorities": [AUTHORITY],
+            "imported": [
+                {"table": "geodetic_crs", "auth_name": AUTHORITY, "code": "4100002"}
+            ],
+        }
         with closing(sqlite3.connect(output_db)) as connection, connection:
             columns = ", ".join(
                 row[1]
@@ -1192,6 +1199,10 @@ class TestOsduIds:
             connection.execute(
                 f"INSERT INTO geodetic_crs ({columns}, code) SELECT {columns}, "
                 "4100002 FROM geodetic_crs WHERE auth_name = 'OSDU' AND code = 4100001"
+            )
+            connection.execute(
+                "INSERT INTO geodetic_engine_build_history (report) VALUES (?)",
+                (json.dumps(register),),
             )
         found = bound_persistable_reference_from_catalog(
             "OSDU:4100", "OSDU:9100", database=output_db
@@ -1247,6 +1258,117 @@ class TestOsduIds:
         )
         assert found is not None
         assert found.payload == payload(BOUND_REFERENCE)
+
+    def test_a_bound_crs_this_build_did_not_assemble_gets_no_pair_it_cannot_check(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Built before pairs were recorded, what the bound CRS binds is not on record."""
+        run(*referenced_catalogue())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            connection.execute("DROP TABLE geodetic_engine_osdu_bound_crs")
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            referenced(
+                with_id(
+                    bound(Transformation=authority_code(AUTHORITY, 9999)), BOUND_ID
+                ),
+                BOUND_REFERENCE | {"name": "Example 2020 * restated"},
+            ),
+            append=True,
+            overwrite_rows=True,
+        )
+        assert BOUND_ID in {
+            item["identifier"] for item in report.identifiers["warnings"]
+        }
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+        with pytest.raises(CatalogDatabaseError, match="1 bound CRS record"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9999", database=output_db
+            )
+
+    def test_a_bound_record_this_build_did_not_assemble_keeps_its_id(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Moved to another bound CRS, its pair and reference would go with it."""
+        other_id = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9101"
+        second = helmert(
+            Code="9101",
+            Name="Example 2020 to WGS 84 (2)",
+            OGCWellKnownText2=CUSTOM_TRANSFORMATION_WKT.replace(
+                'ID["OSDU",9100]', 'ID["OSDU",9101]'
+            ),
+        )
+        run(
+            *referenced_catalogue(),
+            with_id(second, f"{CT_ENTITY}:OSDU::9101"),
+            with_id(
+                bound(
+                    Code="4100002",
+                    Name="Example 2020 * other",
+                    Transformation=authority_code(AUTHORITY, 9101),
+                ),
+                other_id,
+            ),
+        )
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        moved = bound(Code="4100002", Transformation=authority_code(AUTHORITY, 9101))
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            referenced(with_id(moved, BOUND_ID), BOUND_REFERENCE),
+            append=True,
+            overwrite_rows=True,
+            authorities=frozenset({"ANOTHER"}),
+        )
+        assert BOUND_ID in {
+            item["identifier"] for item in report.identifiers["warnings"]
+        }
+        assert (BOUND_ID, "geodetic_crs", AUTHORITY, "4100001", 0) in identifiers(
+            output_db
+        )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert found.identifier == BOUND_ID
+
+    @pytest.mark.parametrize("recorded", [False, True], ids=["off", "on"])
+    def test_a_bound_crs_assembled_with_another_shift_keeps_no_earlier_reference(
+        self, run: Build, output_db: Path, recorded: bool
+    ) -> None:
+        """Same pair, other parameters: the earlier reference stated the earlier."""
+        run(*referenced_catalogue())
+        geographic_entry, _, bound_entry, *others = referenced_catalogue()
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        report = run(
+            geographic_entry,
+            referenced(
+                with_id(helmert(OGCWellKnownText2=shifted), HELMERT_ID),
+                HELMERT_REFERENCE,
+            ),
+            bound_entry,
+            *others,
+            append=True,
+            overwrite_rows=True,
+            osdu_persistable_references=recorded,
+        )
+        assert report.overrides["bound_crs_pairs"] == []
+        removed = report.overrides["persistable_references_removed"]
+        if recorded:
+            # Recorded again by this build, so it states the bound CRS as it is.
+            assert BOUND_ID not in removed
+            assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+            return
+        assert BOUND_ID in removed
+        with pytest.raises(CatalogDatabaseError, match="no persistable reference"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
 
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
         self, run: Build, output_db: Path

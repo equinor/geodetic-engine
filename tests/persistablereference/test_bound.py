@@ -260,6 +260,41 @@ def test_a_database_built_before_pairs_were_recorded_says_to_rebuild(
         bound_persistable_reference("EPSG:23031", "EPSG:1612", database=outdated)
 
 
+def test_a_database_built_before_ids_were_recorded_says_to_rebuild(
+    official: Path, tmp_path: Path
+) -> None:
+    """Its bound CRSs are there, but nothing it records can tell what they bind."""
+    outdated = _altered(
+        official,
+        tmp_path,
+        f"DROP TABLE {BOUND_CRS_TABLE}",
+        f"DROP VIEW {PERSISTABLE_REFERENCE_TABLE}_view",
+        f"DROP TABLE {PERSISTABLE_REFERENCE_TABLE}",
+        f"DROP TABLE {IDENTIFIER_TABLE}",
+    )
+    with pytest.raises(
+        CatalogDatabaseError, match="built before OSDU ids were recorded"
+    ):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=outdated)
+
+
+def test_an_authority_is_matched_in_any_case_unicode_has(
+    official: Path, tmp_path: Path
+) -> None:
+    """SQLite's NOCASE folds ASCII alone, so it would miss this one."""
+    altered = _altered(
+        official,
+        tmp_path,
+        f"UPDATE {BOUND_CRS_TABLE} SET base_crs_auth_name = 'EPSGÉ' "
+        f"WHERE identifier = '{BOUND_ID}'",
+    )
+    found = bound_persistable_reference_from_catalog(
+        "epsgé:23031", "EPSG:1612", database=altered
+    )
+    assert found is not None
+    assert found.identifier == BOUND_ID
+
+
 def _altered(database: Path, directory: Path, *statements: str) -> Path:
     """A copy of a built database, changed by the statements given."""
     altered = directory / "proj.db"
@@ -378,6 +413,34 @@ def test_a_database_replaced_while_it_is_read_is_read_again(
     monkeypatch.setattr(stored_module, "unpaired_bound_records", then_replaced)
     with pytest.raises(CatalogDatabaseError, match="3 bound CRS record"):
         bound_persistable_reference("EPSG:23031", "EPSG:1612", database=current)
+
+
+def test_a_database_replaced_before_the_pair_is_bound_is_read_again(
+    official: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Else the lookup of one database is bound with the definitions of another."""
+    directory = tmp_path / "proj_data"
+    directory.mkdir()
+    current = directory / "proj.db"
+    shutil.copyfile(installed_proj_db(), current)
+    publishing = tmp_path / "publishing.db"
+    shutil.copyfile(official, publishing)
+    looked_up = bound_module._bound_lookup
+
+    def then_replaced(
+        crs: str, transformation: str, database: Path | None
+    ) -> stored_module._BoundLookup:
+        answer = looked_up(crs, transformation, database)
+        if publishing.exists():
+            os.replace(publishing, current)
+        return answer
+
+    monkeypatch.setattr(bound_module, "_bound_lookup", then_replaced)
+    reference = reading_proj_data(
+        directory, lambda: bound_persistable_reference("EPSG:23031", "EPSG:1612")
+    )
+    assert reference.record is not None
+    assert reference.record.identifier == BOUND_ID
 
 
 def test_a_database_replaced_on_every_read_is_not_answered_for(

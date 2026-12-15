@@ -289,16 +289,18 @@ generate as if nothing were published:
 
 - The database cannot be read, or is replaced every time it is read. One
   replaced while it is read is read again from the start, so the pair is never
-  looked up in a database other than the one checked. A `database=` that is
-  not a file raises `FileNotFoundError`.
+  looked up in a database other than the one checked, nor generated from
+  another than the one PROJ read before and after. A `database=` that is not
+  a file raises `FileNotFoundError`.
 - It lacks the pair of any bound record: one built before pairs were recorded,
   perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
 - It holds a bound CRS of the catalogue under no OSDU id, because its record
-  states none or shares one with another record. A pair is recorded against
-  the record's id, so this one's is recorded nowhere. Give the record an id of
-  its own and import the catalogue again. Only records a catalogue build read
-  count: a bound CRS of another source, such as an organisation's register,
-  has no OSDU id either and publishes nothing.
+  states none or shares one with another record, or the database was built
+  before ids were recorded. A pair is recorded against the record's id, so
+  this one's is recorded nowhere. Give the record an id of its own and import
+  the catalogue again. Only what a catalogue build wrote counts: a bound CRS
+  of another source, such as an organisation's register, has no OSDU id either
+  and publishes nothing.
 - An active bound record binds the pair, but no early bound reference is
   recorded for it: the record states none or an unusable one, the database was
   built with references off, or the reference it publishes is not early bound.

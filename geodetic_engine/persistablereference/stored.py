@@ -425,7 +425,8 @@ def bound_persistable_reference_from_catalog(
             appended to since (import the catalogue again with
             ``geodetic-osdudb``); when it holds a bound CRS of the catalogue
             under no OSDU id, because its record states none or shares one
-            with another record, so that its pair is recorded nowhere; and
+            with another record, or the database was built before ids were
+            recorded, so that its pair is recorded nowhere; and
             when an active bound record binds the pair but no early bound
             reference is recorded for it, because the record states none or
             an unusable one, references were not recorded, or the one it
@@ -527,9 +528,9 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
             f"was built from under no OSDU id ({named}"
             f"{'; ...' if len(unidentified) > 3 else ''}), so the CRS and "
             "transformation they bind are not recorded and whether one binds "
-            f"{crs} and {transformation} cannot be told. Give each of those "
-            "records an id of its own and import the catalogue again with "
-            "geodetic-osdudb"
+            f"{crs} and {transformation} cannot be told. Import the catalogue "
+            "again with geodetic-osdudb, once a record that states no id, or "
+            "shares one, has an id of its own"
         )
     # The active records speak for the pair; an inactive one is not preferred
     # to an active one for publishing a reference the active one does not.
