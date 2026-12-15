@@ -222,6 +222,17 @@ def test_cylindrical_hidden_turns_respect_lat_ts_and_oblate_spherical_radii() ->
     ).transform(Transformation(c9823, 4326), max_longitude_step=1.0)
     assert moved_9823.coordinates[-1, 0] == pytest.approx(360.0)
 
+    w9841 = (
+        w9842.replace("9842", "9841")
+        .replace('Equidistant Cylindrical"', 'Mercator (variant B)"')
+        .replace("80,", "70,")
+    )
+    c9841 = CRS.from_wkt(w9841)
+    moved_9841 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360, 0.0]]]}], crs=c9841
+    ).transform(Transformation(c9841, 4326), max_longitude_step=10.0)
+    assert moved_9841.coordinates[-1, 0] == pytest.approx(360.0)
+
     for iau_code, degrees in ((100003691, 355.0), (200043391, 360.0)):
         c_iau = CRS.from_authority("IAU_2015", iau_code)
         assert c_iau.ellipsoid is not None and c_iau.geodetic_crs is not None

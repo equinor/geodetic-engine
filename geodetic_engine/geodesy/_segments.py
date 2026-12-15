@@ -176,7 +176,7 @@ def _projected_span_limit(
         if code == "9804" and "8805" in params:
             scale = float(params["8805"].value)
         elif (
-            code in ("9805", "1028", "1029", "9823", "9834", "9835", "9842")
+            code in ("9805", "1028", "1029", "9823", "9834", "9835", "9841", "9842")
             and "8823" in params
         ):
             lat_ts = params["8823"]

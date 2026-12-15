@@ -750,29 +750,30 @@ def _materialize_paired_rings(
     return ring_arrays, ring_lengths, part_ring_counts
 
 
-def _scaled_deltas(
-    xy: FloatArray, ox: FloatArray | float, oy: FloatArray | float
-) -> tuple[FloatArray, FloatArray]:
-    """Translate and, if needed, scale by a power of two so dx*dy stays finite."""
+def _ring_scaled_deltas(
+    ring_xy: FloatArray, ox: float, oy: float
+) -> tuple[FloatArray, FloatArray, int]:
+    """Translate one ring and scale by an exact power of two if dx*dy could overflow."""
     with np.errstate(over="ignore"):
-        dx = xy[:, 0] - ox
-        dy = xy[:, 1] - oy
+        dx = ring_xy[:, 0] - ox
+        dy = ring_xy[:, 1] - oy
     if not len(dx):
-        return dx, dy
+        return dx, dy, 0
     peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
-    if peak > 1e150:
-        if not math.isfinite(peak):
-            raw_peak = float(np.max(np.abs(xy)))
-            _, exp = math.frexp(raw_peak)
-            factor = math.ldexp(1.0, 50 - exp)
-            dx = xy[:, 0] * factor - ox * factor
-            dy = xy[:, 1] * factor - oy * factor
-        else:
-            _, exp = math.frexp(peak)
-            factor = math.ldexp(1.0, 50 - exp)
-            dx = dx * factor
-            dy = dy * factor
-    return dx, dy
+    if peak <= 1e150:
+        return dx, dy, 0
+    if not math.isfinite(peak):
+        raw_peak = float(np.max(np.abs(ring_xy)))
+        _, exp = math.frexp(raw_peak)
+        shift = exp - 50
+        factor = math.ldexp(1.0, -shift)
+        dx = ring_xy[:, 0] * factor - ox * factor
+        dy = ring_xy[:, 1] * factor - oy * factor
+        return dx, dy, shift
+    _, exp = math.frexp(peak)
+    shift = exp - 50
+    factor = math.ldexp(1.0, -shift)
+    return dx * factor, dy * factor, shift
 
 
 def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatArray:
@@ -789,11 +790,20 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
     starts = offsets[:-1]
     ox = np.repeat(xy[starts, 0], lengths)
     oy = np.repeat(xy[starts, 1], lengths)
-    dx, dy = _scaled_deltas(xy, ox, oy)
-    cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
-    if ring_count > 1:
-        cross[offsets[1:-1] - 1] = 0.0
-    return cast("FloatArray", np.add.reduceat(cross, starts))
+    with np.errstate(over="ignore"):
+        dx = xy[:, 0] - ox
+        dy = xy[:, 1] - oy
+    peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
+    if peak <= 1e150:
+        cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
+        if ring_count > 1:
+            cross[offsets[1:-1] - 1] = 0.0
+        return cast("FloatArray", np.add.reduceat(cross, starts))
+    out = np.empty(ring_count, dtype=np.float64)
+    for r, (s, e) in enumerate(pairwise(offsets.tolist())):
+        rdx, rdy, _ = _ring_scaled_deltas(xy[s:e], float(xy[s, 0]), float(xy[s, 1]))
+        out[r] = float(np.sum(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1]))
+    return out
 
 
 def _fsum_area2(cross: FloatArray) -> float:
@@ -813,22 +823,59 @@ def _canonical_signed_areas2(
         return np.empty(0, dtype=np.float64)
     lengths = np.diff(offsets)
     starts = offsets[:-1]
-    ox = np.repeat(np.minimum.reduceat(xy[:, 0], starts), lengths)
-    oy = np.repeat(np.minimum.reduceat(xy[:, 1], starts), lengths)
-    dx, dy = _scaled_deltas(xy, ox, oy)
-    cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
-    return np.fromiter(
-        (_fsum_area2(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
-        dtype=np.float64,
-        count=ring_count,
-    )
+    min_x = np.minimum.reduceat(xy[:, 0], starts)
+    min_y = np.minimum.reduceat(xy[:, 1], starts)
+    ox = np.repeat(min_x, lengths)
+    oy = np.repeat(min_y, lengths)
+    with np.errstate(over="ignore"):
+        dx = xy[:, 0] - ox
+        dy = xy[:, 1] - oy
+    peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
+    if peak <= 1e150:
+        cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
+        return np.fromiter(
+            (_fsum_area2(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
+            dtype=np.float64,
+            count=ring_count,
+        )
+    out = np.empty(ring_count, dtype=np.float64)
+    huge: list[tuple[int, float, tuple[int, float]]] = []
+    for r, (s, e) in enumerate(pairwise(offsets.tolist())):
+        rdx, rdy, shift = _ring_scaled_deltas(xy[s:e], float(min_x[r]), float(min_y[r]))
+        m = _fsum_area2(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1])
+        if m == 0.0:
+            out[r] = 0.0
+            continue
+        sig, exp_m = math.frexp(abs(m))
+        total_exp = exp_m + 2 * shift
+        if total_exp <= 1020:
+            out[r] = math.ldexp(m, 2 * shift)
+        else:
+            huge.append((r, math.copysign(1.0, m), (total_exp, sig)))
+    if huge:
+        # Preserve exact relative ordering for > 2^1020 areas strictly above
+        # every non-overflowing area and below math.inf.
+        rank_of = {key: idx for idx, key in enumerate(sorted({k for _, _, k in huge}))}
+        base = math.ldexp(1.0, 1021)
+        step = math.ulp(base)
+        for r, sign, key in huge:
+            out[r] = sign * (base + rank_of[key] * step)
+    return out
 
 
 def _ring_area2_fsum(xy: FloatArray) -> float:
     if len(xy) < 4:
         return 0.0
-    dx, dy = _scaled_deltas(xy, float(xy[:, 0].min()), float(xy[:, 1].min()))
-    return abs(_fsum_area2(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
+    dx, dy, shift = _ring_scaled_deltas(
+        xy, float(xy[:, 0].min()), float(xy[:, 1].min())
+    )
+    m = abs(_fsum_area2(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
+    if m == 0.0 or shift == 0:
+        return m
+    _, exp_m = math.frexp(m)
+    return (
+        math.ldexp(m, 2 * shift) if exp_m + 2 * shift <= 1020 else math.ldexp(1.0, 1021)
+    )
 
 
 def _canonical_area2(geom: shapely.Geometry) -> float:

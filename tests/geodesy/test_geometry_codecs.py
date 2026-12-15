@@ -990,6 +990,23 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
             rings="strict",
         )
 
+    # Disjoint huge (1e200) and unit squares scale independently without underflow,
+    # and nested huge shells preserve exact area ranking.
+    big_200 = [[1e200, 0], [1e200, 1e200], [2e200, 1e200], [2e200, 0]]
+    unit_sq = [[0, 0], [0, 1], [1, 1], [1, 0]]
+    mixed_strict = read_esri_batch([{"rings": [big_200, unit_sq]}], rings="strict")
+    mixed_lenient = read_esri_batch([{"rings": [big_200, unit_sq]}], rings="lenient")
+    assert len(mixed_strict.to_shapely()[0].geoms) == 2
+    assert len(mixed_lenient.to_shapely()[0].geoms) == 2
+    outer_2e200 = [[0, 0], [0, 2e200], [2e200, 2e200], [2e200, 0]]
+    inner_1e200 = [[0, 0], [0, 1e200], [1e200, 1e200], [1e200, 0]]
+    hole_1e199 = [[1e199, 1e199], [2e199, 1e199], [2e199, 2e199], [1e199, 2e199]]
+    with np.errstate(over="ignore", invalid="ignore"):
+        nested_huge = read_esri_batch(
+            [{"rings": [outer_2e200, inner_1e200, hole_1e199]}], rings="strict"
+        )
+    assert np.diff(nested_huge.offsets[1]).tolist() == [1, 2]
+
     h = 1e155
     unit_shell = [[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]
     bowtie = [[0, 0], [h, h], [h, 0], [0, h], [0, 0]]
