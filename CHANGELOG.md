@@ -33,6 +33,27 @@ All notable changes to this project are documented here. The format follows
   recorded id binds when the build could not record it. An OSDU id whose
   bound records bind more than one pair is recorded for none of them, as one
   published for more than one object is (#78).
+
+### Changed
+
+- `to_persistable_reference()` refuses a bound CRS whose transformation does
+  not start from its base CRS's geodetic CRS, with a `BindingError` naming
+  both, instead of writing a payload that cannot be read back. Reading such a
+  payload names both geodetic CRSs as well (#78).
+
+### Fixed
+
+- A proj.db changed in place in SQLite's WAL mode is read afresh by the
+  catalogue lookups, by OSDU id as well as by pair, and a bound persistable
+  reference generated from the proj.db PROJ reads is generated again once it
+  changes so. A change committed to its write-ahead log leaves the database
+  file as it was, so an answer cached for the file before the change was
+  returned (#78).
+
+## 0.5.2 - 2026-12-15
+
+### Added
+
 - Esri readers can preserve open, ungrouped rings and defer normalization.
   Choose polygon containment and geographic edge semantics, slice and
   concatenate batches, and accumulate exact page coverage with
@@ -48,23 +69,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 
-- `to_persistable_reference()` refuses a bound CRS whose transformation does
-  not start from its base CRS's geodetic CRS, with a `BindingError` naming
-  both, instead of writing a payload that cannot be read back. Reading such a
-  payload names both geodetic CRSs as well (#78).
 - Importing geodesy and geometry no longer loads pandas or Shapely.
   Array-only Esri pipelines defer geometry construction. Step-only refinement
   skips unnecessary midpoint transformations and processes growing edges in
   blocks (#79).
-
-### Fixed
-
-- A proj.db changed in place in SQLite's WAL mode is read afresh by the
-  catalogue lookups, by OSDU id as well as by pair, and a bound persistable
-  reference generated from the proj.db PROJ reads is generated again once it
-  changes so. A change committed to its write-ahead log leaves the database
-  file as it was, so an answer cached for the file before the change was
-  returned (#78).
 
 ## 0.5.1 - 2026-12-14
 
