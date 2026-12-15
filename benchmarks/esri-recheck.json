@@ -1,0 +1,183 @@
+{
+  "repeats": 5,
+  "python": "3.13.18",
+  "platform": "Linux-6.18.58.1-microsoft-standard-WSL2-x86_64-with-glibc2.41",
+  "cpu": "13th Gen Intel(R) Core(TM) i9-13950HX",
+  "logical_cpus": 32,
+  "revisions": {
+    "baseline": "7bec7a0bc68963d3f104bda8d2cca0e0b5dd3ba6",
+    "candidate": "0d65a86970bb00973ec5d3a7d7ddffcdd7c41f33"
+  },
+  "imports": {},
+  "workloads": {
+    "source_step": {
+      "vertices": 1000000,
+      "output_vertices": 1999999,
+      "features": 1,
+      "baseline": {
+        "transform_cold_s": {
+          "median": 0.12546339799882844,
+          "mad": 0.0018547720101196319
+        },
+        "transform_warm_s": {
+          "median": 0.13291715100058354,
+          "mad": 0.006347315007587895
+        },
+        "live_bytes": {
+          "median": 64015159,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 112575597,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 207036,
+          "mad": 160
+        },
+        "transform_vertices_s": 7523484,
+        "transform_features_s": 8
+      },
+      "candidate": {
+        "transform_cold_s": {
+          "median": 0.13446956701227464,
+          "mad": 0.005163359019206837
+        },
+        "transform_warm_s": {
+          "median": 0.13016664001042955,
+          "mad": 0.004196400026557967
+        },
+        "live_bytes": {
+          "median": 64015159,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 112575597,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 207016,
+          "mad": 56
+        },
+        "transform_vertices_s": 7682460,
+        "transform_features_s": 8
+      }
+    },
+    "target_step": {
+      "vertices": 1000000,
+      "output_vertices": 1999999,
+      "features": 1,
+      "baseline": {
+        "transform_cold_s": {
+          "median": 0.41159741798765026,
+          "mad": 0.05356144200777635
+        },
+        "transform_warm_s": {
+          "median": 0.42753059198730625,
+          "mad": 0.013482443988323212
+        },
+        "live_bytes": {
+          "median": 64015767,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 135828577,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 254832,
+          "mad": 88
+        },
+        "transform_vertices_s": 2339014,
+        "transform_features_s": 2
+      },
+      "candidate": {
+        "transform_cold_s": {
+          "median": 0.4300648439966608,
+          "mad": 0.014195718977134675
+        },
+        "transform_warm_s": {
+          "median": 0.4253632389882114,
+          "mad": 0.0022924259828869253
+        },
+        "live_bytes": {
+          "median": 64015783,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 135828809,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 255268,
+          "mad": 196
+        },
+        "transform_vertices_s": 2350932,
+        "transform_features_s": 2
+      }
+    },
+    "accepted_step": {
+      "vertices": 1000000,
+      "output_vertices": 1000000,
+      "features": 1,
+      "baseline": {
+        "transform_cold_s": {
+          "median": 0.08351037901593372,
+          "mad": 0.006787526013795286
+        },
+        "transform_warm_s": {
+          "median": 0.07814083399716765,
+          "mad": 0.008129508991260082
+        },
+        "live_bytes": {
+          "median": 32008306,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 32273178,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 128772,
+          "mad": 76
+        },
+        "transform_vertices_s": 12797406,
+        "transform_features_s": 13
+      },
+      "candidate": {
+        "transform_cold_s": {
+          "median": 0.072703857003944,
+          "mad": 0.0038164470170158893
+        },
+        "transform_warm_s": {
+          "median": 0.07079149998025969,
+          "mad": 0.0030524829926434904
+        },
+        "live_bytes": {
+          "median": 32008306,
+          "mad": 0
+        },
+        "peak_bytes": {
+          "median": 32273178,
+          "mad": 0
+        },
+        "peak_kib": {
+          "median": 128740,
+          "mad": 104
+        },
+        "transform_vertices_s": 14125990,
+        "transform_features_s": 14
+      }
+    }
+  },
+  "versions": {
+    "numpy": "2.5.2",
+    "shapely": "2.2.0",
+    "pyproj": "3.8.0",
+    "PROJ": "9.9.0"
+  },
+  "databases": [
+    "3263873520d3ba459c0b4a5118b4086aed0c261d4c1a36c9fa51a1f32a0bc529",
+    "3d3d8b279d100544b5737cd08a732335170fff09ee91166b4137919d6d019198"
+  ]
+}
