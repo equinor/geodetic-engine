@@ -25,6 +25,7 @@ for name in sorted(sys.modules):
 @pytest.mark.parametrize(
     ("package", "forbidden"),
     [
+        ("geodetic_engine.geodesy.geometry", ["pandas", "shapely"]),
         ("geodetic_engine.geojson", ["geodetic_engine.welltrajectory", "shapely"]),
         ("geodetic_engine.persistablereference", ["geodetic_engine.geodesy"]),
         (
@@ -86,3 +87,21 @@ def test_geodesy_loads_shapely_only_for_geometries() -> None:
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "False"
+
+
+def test_raw_array_pipeline_does_not_import_geometry_or_dataframe_backends() -> None:
+    script = """
+import sys
+from geodetic_engine.geodesy import Transformation
+from geodetic_engine.geodesy.geometry import read_esri_batch
+raw = read_esri_batch([{"paths": [[[0,0],[4,0]]]}], crs=3857, preserve=True)
+assert raw.transform(Transformation(3857,4326), max_source_step=1).vertex_count == 5
+assert "shapely" not in sys.modules and "pandas" not in sys.modules
+from typing import get_type_hints
+from geodetic_engine.geodesy import Coordinates
+frame = get_type_hints(Coordinates.to_dataframe)["return"]
+import pandas
+assert frame is pandas.DataFrame
+assert raw.normalize().to_shapely()[0].length == 4
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)
