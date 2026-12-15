@@ -394,8 +394,10 @@ moved.coordinates.shape, moved.within_area_of_use
 ### Migrating from 0.5.1
 
 No changes are needed for existing calls. To delay interpretation, use
-`preserve=True` on `read_esri_batch` or `read_geometry` (Esri JSON in xy
-order). The latter returns a **one-feature batch** and its CRS, not a Shapely
+`preserve=True` on `read_esri_batch` or `read_geometry` for Esri JSON points,
+multipoints, polylines, or polygons in xy order (leave `preserve=False` for
+Esri envelopes, which the batch reader does not support). The latter returns a
+**one-feature batch** and its CRS, not a Shapely
 polygon: Shapely would close it. Raw batches retain nonempty rings and paths
 in input order, including repeated vertices, singleton paths, self-intersections
 and collinear rings. Empty features still have an offset entry. Esri's flat

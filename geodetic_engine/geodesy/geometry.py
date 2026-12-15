@@ -294,8 +294,11 @@ def read_geometry(
             ``"lenient"`` treats unenclosed counterclockwise rings as outer
             rings and drops degenerate rings/paths. Both modes skip empty
             rings and paths.
-        preserve: For Esri JSON in xy order, return a one-feature
-            :class:`EsriBatch` instead of letting Shapely close the rings.
+        preserve: For Esri JSON points, multipoints, polylines, or polygons in
+            xy order, return a one-feature :class:`EsriBatch` instead of
+            letting Shapely close the rings. Leave ``preserve=False`` for Esri
+            envelopes (``xmin``/``ymin``/``xmax``/``ymax``), which the batch
+            reader does not support.
         containment: Esri polygon ownership as in :func:`read_esri_batch`.
         edges: Esri geographic interpolation as in :func:`read_esri_batch`.
             Split multi-turn parts that would exceed the longitude range
@@ -372,6 +375,15 @@ def read_geometry(
             raise GeometryError("shortest edges require a geographic CRS")
         if geometry is not None:
             _require_in_range(known, tuple(shapely.get_coordinates(geometry).T))
+    if (
+        containment == "valid"
+        and geometry is not None
+        and isinstance(geometry, shapely.Polygon | shapely.MultiPolygon)
+        and not shapely.is_valid(geometry)
+    ):
+        raise GeometryError(
+            f"geometry 0: invalid polygon: {shapely.is_valid_reason(geometry)}"
+        )
     if axis_order == "crs" and geometry is not None and not already_xy:
         geometry = _permute(_objects([geometry]), _require_crs(known), True)[0]
     return geometry, known
@@ -1010,6 +1022,12 @@ def _transform(
                 before,
                 budget,
             )
+    if (
+        antimeridian is not None
+        and budget.max_vertices is not None
+        and _geographic_axis_info(target) is not None
+    ):
+        budget.set_replaceable(_polygon_duplicate_rows(geometries))
     if densify is not None or budget.adaptive:
         geometries = _densify(
             geometries,
@@ -1033,6 +1051,7 @@ def _transform(
         moved = _wrap(
             moved, geometries, transformation, coordinate_epoch, antimeridian, budget
         )
+    budget.set_replaceable(0)
     if budget.max_vertices is not None:
         budget.check(int(shapely.get_num_coordinates(moved).sum()))
     if orient is not None:
@@ -2035,6 +2054,38 @@ def _polygon_or_line_parts(geometry: shapely.Geometry) -> Iterator[shapely.Geome
         yield geometry
 
 
+def _polygon_rings(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
+    """The non-empty polygon rings of a geometry, in order."""
+    if geometry is None or shapely.is_empty(geometry):
+        return
+    if isinstance(geometry, shapely.Polygon):
+        yield geometry.exterior
+        yield from geometry.interiors
+    elif isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
+        for part in geometry.geoms:
+            yield from _polygon_rings(part)
+
+
+def _polygon_duplicate_rows(geometries: ObjectArray) -> int:
+    """Consecutive duplicate XY vertices on polygon rings (dropped by polar overlay)."""
+    kinds = shapely.get_type_id(geometries)
+    candidates = np.flatnonzero((kinds == 3) | (kinds == 6) | (kinds == 7))
+    if not len(candidates):
+        return 0
+    rings = [ring for geom in geometries[candidates] for ring in _polygon_rings(geom)]
+    if not rings:
+        return 0
+    coords, owners = shapely.get_coordinates(_objects(rings), return_index=True)
+    if len(coords) < 2:
+        return 0
+    same = (
+        (owners[1:] == owners[:-1])
+        & (coords[1:, 0] == coords[:-1, 0])
+        & (coords[1:, 1] == coords[:-1, 1])
+    )
+    return int(same.sum())
+
+
 def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
     """The lines and rings of a geometry, in order, but for empty ones."""
     if geometry is None or shapely.is_empty(geometry):
@@ -2109,6 +2160,7 @@ def _wrap(
     if not len(suspects):
         return moved
     out = moved.copy()
+    active_budget = budget if budget.max_vertices is not None else None
     out[suspects] = _wrapped(
         moved[suspects],
         geometries[suspects],
@@ -2117,9 +2169,12 @@ def _wrap(
         coordinate_epoch,
         mode,
         bounds,
+        active_budget,
     )
-    if budget.has_step_limits:
+    budget.set_replaceable(0)
+    if budget.max_vertices is not None:
         budget.reserve(int(shapely.get_num_coordinates(out).sum()) - budget.used)
+    if budget.has_step_limits:
 
         def refine_closure(
             members: NDArray[np.intp],
@@ -2141,6 +2196,7 @@ def _wrapped(
     coordinate_epoch: float | None,
     mode: Antimeridian,
     extent: tuple[int, float, float],
+    budget: Refinement | None = None,
 ) -> ObjectArray:
     """:func:`_wrap` for the geometries at ``indices`` needing antimeridian handling."""
     col, half, pole = extent
@@ -2200,6 +2256,7 @@ def _wrapped(
             half,
             pole,
             location=f"geometry {int(indices[index])}",
+            budget=budget,
         )
         assert result is not None
         out[index] = _swap_axes(_objects([result]))[0] if col else result

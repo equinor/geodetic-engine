@@ -156,16 +156,16 @@ def _projected_span_limit(
         return None
     code = projection.method_code
     params = {p.code: p for p in projection.params}
-    if code in ("1024", "9804", "9805", "1028", "1029"):
+    if code in ("1024", "9804", "9805", "1028", "1029", "9834", "9835"):
         # Cylindrical projections: easting is linear in longitude.
         scale = 1.0
         if code == "9804" and "8805" in params:
             scale = float(params["8805"].value)
-        elif code in ("9805", "1028", "1029") and "8823" in params:
+        elif code in ("9805", "1028", "1029", "9834", "9835") and "8823" in params:
             lat_ts = params["8823"]
             phi = float(lat_ts.value) * lat_ts.unit_conversion_factor
             scale = math.cos(phi)
-            if code != "1029":
+            if code not in ("1029", "9834"):
                 ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
                 scale /= math.hypot(scale, ratio * math.sin(phi))
         if not (math.isfinite(scale) and scale > 0):
@@ -238,6 +238,9 @@ class Refinement:
     max_vertices: int | None
     max_refinements: int
     used: int = 0
+    replaceable: int = 0
+    max_work: int | None = None
+    _explicit_limit: bool = False
     wrap_longitude: bool = True
     follow_seam: Callable[[FloatArray, IndexArray, FloatArray], None] | None = None
     max_source_step: float | None = None
@@ -247,6 +250,7 @@ class Refinement:
     error_metric: ErrorMetric = "euclidean"
 
     def __post_init__(self) -> None:
+        self._explicit_limit = self.max_vertices is not None
         for name, value in (
             ("max_error", self.max_error),
             ("max_source_step", self.max_source_step),
@@ -298,12 +302,31 @@ class Refinement:
             self.max_vertices = count + _DEFAULT_EXTRA_VERTICES
         self.reserve(count)
 
+    def set_replaceable(self, count: int) -> None:
+        """Record duplicate rows a pending target overlay can drop."""
+        self.replaceable = max(0, count)
+        if self.max_vertices is None or not self.replaceable:
+            self.max_work = None
+        else:
+            # Keep temporary work bounded separately from the output limit.
+            extra = (
+                min(self.replaceable, self.max_vertices)
+                if self._explicit_limit
+                else min(self.replaceable, _DEFAULT_EXTRA_VERTICES)
+            )
+            self.max_work = self.max_vertices + extra
+
     def check(self, count: int) -> None:
         if self.max_vertices is not None and count > self.max_vertices:
             raise GeometryError(f"geometry exceeds max_vertices={self.max_vertices}")
 
+    def check_work(self, count: int) -> None:
+        self.check(count - self.replaceable)
+        if self.max_work is not None and count > self.max_work:
+            raise GeometryError(f"geometry exceeds max_vertices={self.max_vertices}")
+
     def reserve(self, count: int) -> None:
-        self.check(self.used + count)
+        self.check_work(self.used + count)
         self.used += count
 
     def _long_steps(self, delta: FloatArray, lon: int) -> NDArray[np.bool_]:
@@ -316,19 +339,29 @@ class Refinement:
             failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
         return failed
 
-    def check_target_steps(
+    def failing_target_steps(
         self, rows: FloatArray, offsets: IndexArray, lon: int
-    ) -> None:
-        """Check final chords after longitude lifting and polar overlays."""
+    ) -> IndexArray:
+        """Indices of within-part chords exceeding the requested target step limits."""
+        chunks: list[IndexArray] = []
         for start in range(0, len(rows) - 1, VERTEX_CHUNK):
             block = rows[start : start + VERTEX_CHUNK + 1, :2]
             failed = self._long_steps(np.diff(block, axis=0), lon)
             if failed.any():
                 right = start + np.flatnonzero(failed) + 1
-                if np.any(offsets[np.searchsorted(offsets, right)] != right):
-                    raise GeometryError(
-                        "final geometry exceeds the requested target step limits"
-                    )
+                within = offsets[np.searchsorted(offsets, right)] != right
+                if within.any():
+                    chunks.append(right[within] - 1)
+        return np.concatenate(chunks) if chunks else np.empty(0, dtype=np.intp)
+
+    def check_target_steps(
+        self, rows: FloatArray, offsets: IndexArray, lon: int
+    ) -> None:
+        """Check final chords after longitude lifting and polar overlays."""
+        if len(self.failing_target_steps(rows, offsets, lon)):
+            raise GeometryError(
+                "final geometry exceeds the requested target step limits"
+            )
 
     def _check_depth(self, depth: int) -> None:
         if depth >= self.max_refinements:
@@ -377,7 +410,8 @@ class Refinement:
         starts = np.cumsum(pieces + 1) - (pieces + 1)
         fraction = (np.arange(len(owners)) - starts[owners]) / pieces[owners]
         at = edges[owners]
-        work = rows[at] + fraction[:, None] * (rows[at + 1] - rows[at])
+        work = interpolate(rows[at], rows[at + 1], fraction[:, None])
+        work[starts] = rows[edges]
         work[starts + pieces] = rows[edges + 1]
         within = owners[1:] == owners[:-1]
         left = np.flatnonzero(
@@ -714,7 +748,12 @@ class Refinement:
                     first = not len(out)
                     capacity = max(required, len(out) + len(out) // 8)
                     if self.max_vertices is not None:
-                        capacity = max(required, min(capacity, self.max_vertices))
+                        limit = (
+                            self.max_work
+                            if self.max_work is not None
+                            else self.max_vertices
+                        )
+                        capacity = max(required, min(capacity, limit))
                     out.resize((capacity, width))
                     projected.resize((capacity, width))
                     owners.resize(capacity)

@@ -771,6 +771,52 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
     return cast("FloatArray", np.add.reduceat(cross, starts))
 
 
+def _canonical_signed_areas2(
+    xy: FloatArray, offsets: NDArray[np.integer[Any]]
+) -> FloatArray:
+    """Rotation- and reversal-invariant twice-signed area for shell ranking."""
+    ring_count = len(offsets) - 1
+    if ring_count == 0:
+        return np.empty(0, dtype=np.float64)
+    lengths = np.diff(offsets)
+    starts = offsets[:-1]
+    ox = np.repeat(np.minimum.reduceat(xy[:, 0], starts), lengths)
+    oy = np.repeat(np.minimum.reduceat(xy[:, 1], starts), lengths)
+    dx = xy[:, 0] - ox
+    dy = xy[:, 1] - oy
+    cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
+    return np.fromiter(
+        (math.fsum(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
+        dtype=np.float64,
+        count=ring_count,
+    )
+
+
+def _ring_area2_fsum(xy: FloatArray) -> float:
+    if len(xy) < 4:
+        return 0.0
+    dx = xy[:, 0] - float(xy[:, 0].min())
+    dy = xy[:, 1] - float(xy[:, 1].min())
+    return abs(math.fsum(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
+
+
+def _canonical_area2(geom: shapely.Geometry) -> float:
+    """Rotation-invariant twice-unsigned area of a polygon or multipolygon."""
+    if shapely.is_empty(geom):
+        return 0.0
+    if isinstance(geom, shapely.Polygon):
+        total = _ring_area2_fsum(shapely.get_coordinates(geom.exterior))
+        if geom.interiors:
+            total -= math.fsum(
+                _ring_area2_fsum(shapely.get_coordinates(ring))
+                for ring in geom.interiors
+            )
+        return total
+    if isinstance(geom, shapely.MultiPolygon | shapely.GeometryCollection):
+        return math.fsum(_canonical_area2(part) for part in geom.geoms)
+    return 0.0
+
+
 def _shortest_turns(delta: FloatArray, half: float) -> FloatArray:
     """Whole-turn adjustments for shortest paths, keeping the sign of half-turn ties."""
     return cast(
@@ -1270,8 +1316,8 @@ def _pair_feature_rings(
         geo_xy, polar_flags = _prepare_geographic_rings(
             xy, offsets, jump_flags, half=half
         )
-    planar_areas2 = _signed_areas2(xy, offsets) * area_sign
-    geo_areas2 = _signed_areas2(geo_xy, offsets) * area_sign
+    planar_areas2 = _canonical_signed_areas2(xy, offsets) * area_sign
+    geo_areas2 = _canonical_signed_areas2(geo_xy, offsets) * area_sign
     work_areas2 = planar_areas2.copy()
     src = full_coords if full_coords is not None else xy
     geo_src = (
@@ -1316,8 +1362,8 @@ def _pair_feature_rings(
         ring = geo_src[offsets[idx] : offsets[idx + 1]]
         clipped = clip_polar_ring(ring, -half, half, pole, full=full)
         work_polys[idx] = clipped
-        sign = (2.0 if _polar_is_ccw(ring, pole) else -2.0) * area_sign
-        work_areas2[idx] = sign * float(shapely.area(clipped))
+        sign = (1.0 if _polar_is_ccw(ring, pole) else -1.0) * area_sign
+        work_areas2[idx] = sign * _canonical_area2(clipped)
 
     # A wide clockwise exterior can look like an eastward polar hole after
     # unwrapping. Use that interpretation only with a covering cap or world band.
@@ -1483,7 +1529,7 @@ def _try_pair_rings(
     if prebuilt is not None:
         prebuilt_polys, areas2 = prebuilt
     else:
-        areas2 = _signed_areas2(work_xy, work_offsets) * area_sign
+        areas2 = _canonical_signed_areas2(work_xy, work_offsets) * area_sign
 
     if strict and (areas2 == 0).any():
         bad = int(np.argmax(areas2 == 0))
@@ -2139,11 +2185,11 @@ def _geographic_axis_info(
 
 
 def _sorted_intervals(
-    low: FloatArray, high: FloatArray, half: float
+    low: FloatArray, high: FloatArray, half: float, *, exact: bool = False
 ) -> tuple[FloatArray, FloatArray]:
     """Sorted starts and running ends, split at the antimeridian."""
     period = 2 * half
-    eps = 1e-9 * (period / 360)
+    eps = 0.0 if exact else 1e-9 * (period / 360)
     span = high - low
     if np.any(span >= period - eps) or np.any(span[span < 0] % period == 0):
         return np.array([-half]), np.array([half])
@@ -2177,10 +2223,11 @@ def _circular_bounds(
     north: float,
     *,
     prefer_nonwrapping: bool = False,
+    exact: bool = False,
 ) -> tuple[float, float, float, float]:
     """Complement the largest gap; streaming coverage prefers non-wrapping ties."""
     period = 2 * half
-    eps = 1e-9 * (period / 360)
+    eps = 0.0 if exact else 1e-9 * (period / 360)
     gaps = np.roll(starts, -1) - ends
     gaps[-1] += period
     i = int(gaps.argmax())
@@ -2188,11 +2235,21 @@ def _circular_bounds(
         return -half, south, half, north
     if prefer_nonwrapping:
         tie = 16 * math.ulp(period)
-        if gaps[i] - gaps[-1] <= tie:
+        if gaps[-1] > eps and gaps[i] - gaps[-1] <= tie:
             i = len(gaps) - 1
-        elif ends[0] == -half and gaps[i] - gaps[0] <= tie:
+        elif (
+            len(starts) > 1
+            and ends[0] == -half
+            and gaps[0] > eps
+            and gaps[i] - gaps[0] <= tie
+        ):
             return float(starts[1]), south, half, north
-        elif starts[-1] == half and gaps[i] - gaps[-2] <= tie:
+        elif (
+            len(starts) > 1
+            and starts[-1] == half
+            and gaps[-2] > eps
+            and gaps[i] - gaps[-2] <= tie
+        ):
             return -half, south, float(ends[-2]), north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
     if west == half and east == -half:
@@ -3102,7 +3159,7 @@ class EsriBatch:
                 [
                     p._closing
                     if p._closing is not None
-                    else np.zeros((len(p.offsets[0]) - 1, 3))
+                    else np.full((len(p.offsets[0]) - 1, 3), np.nan)
                     for p in pages
                 ]
             )
@@ -3665,7 +3722,12 @@ class EsriBatch:
             )
 
         lines = self.kind in ("polyline", "polygon") and source.vertex_count > 0
+        target_info = _geographic_axis_info(transformation.target_crs)
         if lines and (budget.adaptive or max_source_step is not None):
+            if self.kind == "polygon" and not self.preserve and target_info is not None:
+                budget.set_replaceable(
+                    _duplicate_ring_rows(source.coordinates, source.offsets[0])
+                )
             lengths = np.diff(source.offsets[0])
             owners = np.repeat(np.arange(len(lengths), dtype=np.intp), lengths)
             refined = source.coordinates
@@ -3726,7 +3788,7 @@ class EsriBatch:
             _closing=None,
         )
         if lines and not self.preserve:
-            info = _geographic_axis_info(transformation.target_crs)
+            info = target_info
             check_rows = None
             lift_source = (
                 info is not None
@@ -3765,20 +3827,58 @@ class EsriBatch:
                     moved[check_rows, col] = prov.columns[col][check_rows]
                 else:
                     result = result._remember_turns(info)
+            caps: list[int] = []
+            shift: NDArray[np.intp] | None = None
             if info is not None and (check_rows is not None or not lift_source):
-                result = _unwrap_geographic_parts(
+                result, caps, shift = _unwrap_geographic_parts(
                     result,
                     source.coordinates[:, :width],
                     transformation,
                     coordinate_epoch,
                     info,
-                    budget,
                     check_rows,
                 )
+            if info is not None and budget.has_step_limits:
+                result, source, shift = _refine_shifted_steps(
+                    result,
+                    source,
+                    before_refinement,
+                    transformation,
+                    coordinate_epoch,
+                    info,
+                    budget,
+                    lambda row: self._source_location(
+                        before_refinement,
+                        row,
+                        splits,
+                        transformation.source_crs,
+                        True,
+                    ),
+                    winding,
+                    max_source_step,
+                    caps,
+                    shift,
+                )
+            if caps and info is not None:
+                budget.set_replaceable(0)
+                assert shift is not None
+                cut = result._cut_parts(
+                    np.asarray(caps, dtype=np.intp),
+                    info,
+                    shift,
+                    budget=budget,
+                )
+                result = replace(cut, _provenance_offsets=result._projected_offsets())
+                result = result._remember_turns(info)
+            elif info is not None and (
+                check_rows is not None or not lift_source or budget.has_step_limits
+            ):
+                result = result._remember_turns(info)
             if info is not None and budget.has_step_limits:
                 budget.check_target_steps(
                     result.coordinates, result.offsets[0], info[0]
                 )
+        budget.set_replaceable(0)
         budget.check(result.vertex_count)
         return result
 
@@ -4012,7 +4112,7 @@ class GeographicCoverage:
             if len(self._pending_high) == 1
             else np.concatenate(self._pending_high)
         )
-        starts, ends = _sorted_intervals(low, high, self._half)
+        starts, ends = _sorted_intervals(low, high, self._half, exact=True)
         gaps = starts[1:] > ends[:-1]
         self._low = starts[np.r_[True, gaps]]
         self._high = ends[np.r_[gaps, True]]
@@ -4058,6 +4158,7 @@ class GeographicCoverage:
             self._south,
             self._north,
             prefer_nonwrapping=True,
+            exact=True,
         )
         return (
             (west, south, east, north) if self._col == 0 else (south, west, north, east)
@@ -4486,9 +4587,11 @@ def _batch_paths(
             unw_delta = first - last
             unw_step = unw_delta - _shortest_turns(unw_delta, half) * (2 * half)
             flipped = orig_step * unw_step < 0
-            if flipped.any():
+            exact_zero = (orig_step == 0) & (unw_step != 0)
+            needed = flipped | exact_zero
+            if needed.any():
                 closing = np.column_stack(
-                    (np.where(flipped, orig_step, 0.0), first, last)
+                    (np.where(needed, orig_step, np.nan), first, last)
                 )
     levels = (
         (p_offsets, f_offsets)
@@ -4641,7 +4744,7 @@ def _normalize_polygons(
         unchanged = (lon[orig_offsets[:-1]] == first) & (
             lon[orig_offsets[1:] - 1] == last
         )
-        closing = np.where(unchanged, direction, 0.0)
+        closing = np.where(unchanged, direction, np.nan)
 
     orig_coords, orig_offsets, kept_mask = _close_and_filter_batch_rings(
         orig_coords, orig_offsets, ring_feat_idx, ring_orig_idx, strict=strict
@@ -4698,17 +4801,43 @@ def _normalize_polygons(
     if shortest and closing is not None and geographic is not None:
         half = geographic[0]
         original = closing[kept_mask]
-        active = original != 0
-        if active.any():
-            idx = orig_offsets[1:][active] - 1
+        active = ~np.isnan(original)
+        nonzero = active & (original != 0)
+        if nonzero.any():
+            idx = orig_offsets[1:][nonzero] - 1
             delta = xy[idx, 0] - xy[idx - 1, 0]
-            turns = np.rint((original[active] - delta) / (2 * half))
+            turns = np.rint((original[nonzero] - delta) / (2 * half))
             if turns.any():
                 xy = xy.copy()
                 xy[idx, 0] += turns * (2 * half)
             if locked is None:
                 locked = np.zeros(len(xy), dtype=bool)
             locked[idx] = True
+        exact_zero = active & (original == 0)
+        if exact_zero.any():
+            assert axis_info is not None
+            lon_col = axis_info[0]
+            full = 2 * half
+            copied = False
+            for r in np.flatnonzero(exact_zero).tolist():
+                s = int(orig_offsets[r])
+                e = int(orig_offsets[r + 1])
+                if e - s < 2:
+                    continue
+                first_x = float(xy[s, 0])
+                old_last = float(xy[e - 2, 0])
+                snapped = first_x + round((old_last - first_x) / full) * full
+                if old_last == snapped:
+                    continue
+                if not copied:
+                    xy = xy.copy()
+                    orig_coords = orig_coords.copy()
+                    copied = True
+                j = e - 2
+                while j > s and xy[j - 1, 0] == old_last:
+                    j -= 1
+                xy[j : e - 1, 0] = snapped
+                orig_coords[j : e - 1, lon_col] = snapped
     area_sign = -1.0 if swap_lonlat else 1.0
     planar_areas2 = _signed_areas2(xy, orig_offsets) * area_sign
     needs_pair_ring = planar_areas2 >= 0.0
@@ -4875,20 +5004,240 @@ def _close_and_filter_batch_rings(
     return out_coords, out_offsets, valid_mask
 
 
+def _duplicate_ring_rows(coords: FloatArray, offsets: OffsetArray) -> int:
+    """Consecutive duplicate XY rows within rings, dropped by polar overlays."""
+    if len(coords) < 2:
+        return 0
+    same = (coords[1:, 0] == coords[:-1, 0]) & (coords[1:, 1] == coords[:-1, 1])
+    same[offsets[1:-1] - 1] = False
+    return int(same.sum())
+
+
+def _edge_depth_and_origin(
+    edge: int,
+    part: int,
+    source: EsriBatch,
+    before_refinement: EsriBatch,
+    max_source_step: float | None,
+    max_refinements: int,
+    source_crs: CoordinateReferenceSystem,
+) -> tuple[int, int]:
+    """Recover the bisection depth and pre-refinement origin of one refined edge."""
+    ss, se = int(source.offsets[0][part]), int(source.offsets[0][part + 1])
+    bs, be = (
+        int(before_refinement.offsets[0][part]),
+        int(before_refinement.offsets[0][part + 1]),
+    )
+    lk = edge - ss
+    if se - ss == be - bs:
+        return 0, bs + lk
+    p0 = before_refinement.coordinates[bs:be]
+    s_coords = source.coordinates[ss:se]
+    prev_i = 0
+    a0 = p0[0]
+    b0 = p0[-1]
+    orig_row = bs
+    i = 0
+    for j in range(len(p0) - 1):
+        target = p0[j + 1]
+        i = prev_i + 1
+        while i < len(s_coords) - 1 and not np.array_equal(
+            s_coords[i], target, equal_nan=True
+        ):
+            i += 1
+        if prev_i <= lk < i:
+            a0, b0, orig_row = p0[j], target, bs + j
+            break
+        prev_i = i
+    if max_source_step is not None:
+        seg, _, _ = densify_rows(
+            np.vstack((a0, b0)),
+            np.zeros(2, dtype=np.intp),
+            source_crs,
+            max_source_step,
+            "straight",
+            has_m=source.has_m,
+        )
+        sub_s = s_coords[prev_i : i + 1]
+        sub_lk = lk - prev_i
+        sub_prev = 0
+        a_edge, b_edge = seg[0], seg[-1]
+        for j in range(len(seg) - 1):
+            target = seg[j + 1]
+            sub_i = sub_prev + 1
+            while sub_i < len(sub_s) - 1 and not np.array_equal(
+                sub_s[sub_i], target, equal_nan=True
+            ):
+                sub_i += 1
+            if sub_prev <= sub_lk < sub_i:
+                a_edge, b_edge = seg[j], target
+                break
+            sub_prev = sub_i
+    else:
+        a_edge, b_edge = a0, b0
+    src_a, src_b = s_coords[lk], s_coords[lk + 1]
+    lo, hi = a_edge.copy(), b_edge.copy()
+    depth = 0
+    while depth < max_refinements and not (
+        np.array_equal(lo, src_a, equal_nan=True)
+        and np.array_equal(hi, src_b, equal_nan=True)
+    ):
+        mid = 0.5 * lo + 0.5 * hi
+        axis = int(np.argmax(np.abs(hi[:2] - lo[:2])))
+        if (
+            (src_b[axis] <= mid[axis])
+            if hi[axis] >= lo[axis]
+            else (src_b[axis] >= mid[axis])
+        ):
+            hi = mid
+        else:
+            lo = mid
+        depth += 1
+    return depth, orig_row
+
+
+def _refine_shifted_steps(
+    result: EsriBatch,
+    source: EsriBatch,
+    before_refinement: EsriBatch,
+    transformation: Transformation,
+    epoch: float | None,
+    info: tuple[int, float, float],
+    budget: Refinement,
+    locate_origin: Callable[[int], str],
+    winding: NDArray[np.bool_] | None,
+    max_source_step: float | None,
+    caps: list[int],
+    shift: NDArray[np.intp] | None,
+) -> tuple[EsriBatch, EsriBatch, NDArray[np.intp] | None]:
+    """Bisect chords that only exceeded target step limits after sheet shifting."""
+    col, half, _ = info
+    edges = budget.failing_target_steps(result.coordinates, result.offsets[0], col)
+    if not len(edges):
+        return result, source, shift
+    if caps:
+        rings, parts, _ = result.offsets
+        keep = np.ones(len(edges), dtype=bool)
+        for part in caps:
+            lo, hi = int(rings[parts[part]]), int(rings[parts[part + 1]])
+            keep &= (edges < lo) | (edges >= hi)
+        edges = edges[keep]
+        if not len(edges):
+            return result, source, shift
+    assert result.provenance is not None
+    prov = result.provenance
+    spatial_width = 3 if result.has_z else 2
+    full = 2 * half
+    edge_parts = np.searchsorted(source.offsets[0][1:], edges, side="right")
+    depths = np.empty(len(edges), dtype=np.intp)
+    orig_rows = np.empty(len(edges), dtype=np.intp)
+    for idx, (edge, part) in enumerate(
+        zip(edges.tolist(), edge_parts.tolist(), strict=True)
+    ):
+        depths[idx], orig_rows[idx] = _edge_depth_and_origin(
+            edge,
+            part,
+            source,
+            before_refinement,
+            max_source_step,
+            budget.max_refinements,
+            transformation.source_crs,
+        )
+    edge_cont = None if winding is None else winding[edge_parts]
+    pairs = np.column_stack((edges, edges + 1)).ravel()
+    work_src = source.coordinates[pairs].copy()
+    work_dst = result.coordinates[pairs].copy()
+    work_prov = np.column_stack([c[pairs] for c in prov.columns])
+    owners = np.repeat(np.arange(len(edges), dtype=np.intp), 2)
+    left = np.arange(0, 2 * len(edges), 2, dtype=np.intp)
+    levels = depths
+    while len(left):
+        budget._check_depth(int(levels.max()))
+        budget.reserve(len(left))
+        mid_src = 0.5 * work_src[left] + 0.5 * work_src[left + 1]
+        if any(
+            np.all(mid_src[:, :2] == work_src[end, :2], axis=1).any()
+            for end in (left, left + 1)
+        ):
+            raise GeometryError(
+                "final geometry exceeds the requested target step limits"
+            )
+        mid_prov = np.empty((len(left), spatial_width), dtype=np.float64)
+        cursor = 0
+
+        def locate_mid(row: int, rows: NDArray[np.intp] = orig_rows) -> str:
+            return locate_origin(int(rows[row]))
+
+        for block in vertex_batches(
+            transformation,
+            mid_src[:, :spatial_width],
+            epoch,
+            locate_mid,
+            continuous=edge_cont,
+        ):
+            stop = cursor + block.count
+            for axis, column in enumerate(block.columns):
+                mid_prov[cursor:stop, axis] = column
+            cursor = stop
+        mid_dst = np.empty_like(mid_src)
+        mid_dst[:, :spatial_width] = mid_prov
+        if result.has_m:
+            mid_dst[:, -1] = mid_src[:, -1]
+        avg_lon = 0.5 * work_dst[left, col] + 0.5 * work_dst[left + 1, col]
+        mid_dst[:, col] += np.rint((avg_lon - mid_dst[:, col]) / full) * full
+        work_src = np.insert(work_src, left + 1, mid_src, axis=0)
+        work_dst = np.insert(work_dst, left + 1, mid_dst, axis=0)
+        work_prov = np.insert(work_prov, left + 1, mid_prov, axis=0)
+        owners = np.insert(owners, left + 1, owners[left])
+        left += np.arange(len(left))
+        children = np.column_stack((left, left + 1)).ravel()
+        failed = budget._long_steps(
+            work_dst[children + 1, :2] - work_dst[children, :2], col
+        )
+        left = children[failed]
+        levels = np.repeat(levels + 1, 2)[failed]
+        orig_rows = np.repeat(orig_rows, 2)[failed]
+        if edge_cont is not None:
+            edge_cont = np.repeat(edge_cont, 2)[failed]
+    within = owners[1:] == owners[:-1]
+    interior = within[1:] & within[:-1]
+    at = edges[owners[1:-1][interior]]
+    new_src = np.insert(source.coordinates, at + 1, work_src[1:-1][interior], axis=0)
+    new_dst = np.insert(result.coordinates, at + 1, work_dst[1:-1][interior], axis=0)
+    new_cols = tuple(
+        np.insert(column, at + 1, work_prov[1:-1][interior, axis])
+        for axis, column in enumerate(prov.columns)
+    )
+    part_ids = np.searchsorted(source.offsets[0][1:], at, side="right")
+    added = np.bincount(part_ids, minlength=len(source.offsets[0]) - 1)
+    new_first = source.offsets[0].copy()
+    new_first[1:] += np.cumsum(added)
+    new_offsets = (new_first, *source.offsets[1:])
+    if shift is not None:
+        shift = np.insert(shift, at + 1, shift[at])
+    source = replace(source, coordinates=new_src, offsets=new_offsets)
+    result = replace(
+        result,
+        coordinates=new_dst,
+        offsets=new_offsets,
+        provenance=replace(prov, columns=new_cols),
+    )
+    return result, source, shift
+
+
 def _unwrap_geographic_parts(
     batch: EsriBatch,
     rows: FloatArray,
     transformation: Transformation,
     epoch: float | None,
     info: tuple[int, float, float],
-    budget: Refinement,
     check_rows: NDArray[np.bool_] | None,
-) -> EsriBatch:
+) -> tuple[EsriBatch, list[int], NDArray[np.intp] | None]:
     """Resolve target crossings after inverse projection or near a displaced pole."""
     col, half, _ = info
     lon = batch.coordinates[:, col]
     if np.ptp(lon) <= half:
-        return batch if check_rows is None else batch._remember_turns(info)
+        return batch, [], None
     paths = batch.offsets[0]
     # Check only jumps within paths. A global layer may span the world
     # without a single crossing, so avoid expanding offsets to vertex IDs.
@@ -4902,21 +5251,21 @@ def _unwrap_geographic_parts(
         lambda at: middles(transformation, rows, at, epoch, longitude_column=col),
     )
     if not len(edges):
-        return batch if check_rows is None else batch._remember_turns(info)
+        return batch, [], None
     shift = edge_turns(lon, paths, edges)
     if batch.kind == "polyline":
         lon += shift * (2 * half)
-        return batch._remember_turns(info)
+        return batch, [], None
     rings, parts, _ = batch.offsets
     if len(rings) == len(parts) and not shift[rings[1:] - 1].any():
         lon += shift * (2 * half)
-        return batch._remember_turns(info)
-    caps = []
+        return batch, [], None
+    caps: list[int] = []
     for part in np.unique(np.searchsorted(rings[parts], edges, side="right") - 1):
         start, end = parts[part : part + 2]
         # A winding cap cannot be unwrapped by translating vertices alone.
         if shift[rings[start + 1 : end + 1] - 1].any():
-            caps.append(part)
+            caps.append(int(part))
             continue
         for ring in range(start, end):
             a, b = rings[ring : ring + 2]
@@ -4927,15 +5276,7 @@ def _unwrap_geographic_parts(
                 shell_center = center
             else:
                 path += round((shell_center - center) / (2 * half)) * (2 * half)
-    if caps:
-        cut = batch._cut_parts(
-            np.asarray(caps, dtype=np.intp),
-            info,
-            shift,
-            budget=budget,
-        )
-        batch = replace(cut, _provenance_offsets=batch._projected_offsets())
-    return batch._remember_turns(info)
+    return batch, caps, shift if caps else None
 
 
 def _compact_offsets(offsets: OffsetArray, kept: NDArray[np.intp]) -> OffsetArray:

@@ -748,6 +748,35 @@ def test_edited_raw_endpoints_invalidate_the_implicit_half_turn() -> None:
         raw.normalize(edges="shortest")
 
 
+def test_deferred_shortest_normalization_restores_exact_zero_closing_step() -> None:
+    shell = [[-0.1, 0], [-1, 0], [-1, 1], [359.9, 1]]
+    hole = [[-0.1, 0.5], [-0.5, 0.3], [-0.5, 0.7]]
+    item = {"rings": [shell, hole]}
+    direct = read_esri_batch([item], crs=4326, edges="shortest")
+    raw = read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+    normalized = raw.normalize()
+    np.testing.assert_array_equal(normalized.coordinates, direct.coordinates)
+    assert normalized.to_shapely()[0].equals(direct.to_shapely()[0])
+
+    # Concatenating with a page that has no saved closing step keeps inactive markers NaN.
+    plain = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 1], [1, 1], [1, 0]]]}],
+        crs=4326,
+        edges="shortest",
+        preserve=True,
+    )
+    combined = EsriBatch.concatenate([plain, raw]).normalize()
+    np.testing.assert_array_equal(combined.slice(1).coordinates, direct.coordinates)
+    assert combined.slice(0).coordinates[3, 0] == 1.0
+
+    # Editing an endpoint clears the saved exact zero closing step.
+    edited = read_esri_batch(
+        [{"rings": [shell]}], crs=4326, edges="shortest", preserve=True
+    )
+    edited.coordinates[3, 0] = -0.2
+    assert edited.normalize().coordinates[3, 0] == -0.2
+
+
 def test_shortest_half_turn_boundaries_and_distant_sheet_directions() -> None:
     just_over = float(np.nextafter(180.0, np.inf))
     line = read_esri_batch(
@@ -838,6 +867,18 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
     )
     assert np.diff(direct.offsets[1]).tolist() == [2, 1]
     assert np.diff(shifted.offsets[1]).tolist() == [2, 1]
+
+    tri = [[0.1, 0.1], [0.2, 1.1], [1.1, 0.3]]
+    inner = [[0.3, 0.3], [0.5, 0.3], [0.4, 0.5]]
+    for r0 in range(len(tri)):
+        for r1 in range(len(tri)):
+            s0 = tri[r0:] + tri[:r0]
+            s1 = tri[r1:] + tri[:r1]
+            batch = read_esri_batch([{"rings": [s0, s1, inner]}])
+            assert np.diff(batch.offsets[1]).tolist() == [2, 1]
+            geom, _ = read_geometry({"rings": [s0, s1, inner]})
+            assert len(geom.geoms[0].interiors) == 1
+            assert len(geom.geoms[1].interiors) == 0
 
 
 @pytest.mark.parametrize("start", [0, 2])
@@ -935,6 +976,60 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))
     world.add(read_esri_batch([{"x": 0, "y": -5}, {"x": 10, "y": 35}], crs=4326))
     assert world.bounds() == (-180, -5, 180, 35)
+
+
+def test_coverage_preserves_positive_gaps_while_legacy_bounds_keep_tolerance() -> None:
+    almost = read_esri_batch([{"paths": [[[-180, 0], [179.9999999995, 0]]]}], crs=4326)
+    coverage = GeographicCoverage(4326)
+    coverage.add(almost)
+    assert coverage.bounds() == (-180.0, 0.0, 179.9999999995, 0.0)
+    assert almost.bounds == (-180.0, 0.0, 180.0, 0.0)
+    assert EsriBatch.merge_bounds([(-180.0, 0.0, 179.9999999995, 0.0)], crs=4326) == (
+        -180.0,
+        0.0,
+        180.0,
+        0.0,
+    )
+
+    # Positive gaps smaller than the tie margin must not collapse to full world.
+    greenwich = GeographicCoverage(4326)
+    greenwich.add(
+        read_esri_batch(
+            [{"paths": [[[-180, 0], [-1e-13, 0]], [[1e-13, 0], [180, 0]]]}], crs=4326
+        )
+    )
+    assert greenwich.bounds() == (1e-13, 0.0, -1e-13, 0.0)
+
+    east_edge = GeographicCoverage(4326)
+    east_edge.add(
+        read_esri_batch([{"paths": [[[-180, 0], [180 - 5e-13, 0]]]}], crs=4326)
+    )
+    east_edge.add(read_esri_batch([{"x": 180, "y": 0}], crs=4326))
+    assert east_edge.bounds() == (-180.0, 0.0, 180 - 5e-13, 0.0)
+
+    west_edge = GeographicCoverage(4326)
+    west_edge.add(read_esri_batch([{"x": -180, "y": 0}], crs=4326))
+    west_edge.add(
+        read_esri_batch([{"paths": [[[-180 + 5e-13, 0], [180, 0]]]}], crs=4326)
+    )
+    assert west_edge.bounds() == (-180 + 5e-13, 0.0, 180.0, 0.0)
+
+
+def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
+    for envelope in (
+        {"xmin": 0, "ymin": 0, "xmax": 0, "ymax": 1},
+        {"xmin": 0, "ymin": 1, "xmax": 2, "ymax": 1},
+    ):
+        with pytest.raises(GeometryError, match="invalid polygon"):
+            read_geometry(envelope, containment="valid")
+        fallback, _ = read_geometry(envelope)
+        assert not fallback.is_valid
+    valid, _ = read_geometry(
+        {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}, containment="valid"
+    )
+    assert valid.is_valid
+    with pytest.raises(GeometryError):
+        read_geometry({"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}, preserve=True)
 
 
 @pytest.mark.parametrize("item", [{"x": 1, "y": 2}, {"points": [[1, 2], [3, 4]]}])

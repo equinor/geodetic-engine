@@ -117,7 +117,7 @@ def middles(
         epoch: The coordinate epoch they were transformed at.
         longitude_column: The target longitude axis in value order.
     """
-    middle = (rows[at] + rows[at + 1]) / 2
+    middle = 0.5 * rows[at] + 0.5 * rows[at + 1]
     lon = np.full(len(at), np.nan)
     flat = (
         np.isnan(middle[:, 2])
@@ -286,6 +286,7 @@ def cut(
     pole: float,
     *,
     location: str = "geometry",
+    budget: Refinement | None = None,
 ) -> shapely.Geometry | None:
     """``geometry`` cut at the antimeridian, or unwrapped there.
 
@@ -297,6 +298,7 @@ def cut(
         half: Half a turn of longitude, in its unit.
         pole: The latitude of the poles, in its unit.
         location: Original geometry label for a measured part that needs cutting.
+        budget: Optional vertex budget checked while splitting lines.
     """
     import shapely
     from shapely.geometry.base import BaseMultipartGeometry
@@ -315,7 +317,12 @@ def cut(
             return type(geometry)(_unwrapped(rows, turned, half))
         if outside:
             rows, turned = _fold_to_sheets(rows, turned, half)
-        pieces = [shapely.LineString(piece) for piece in _cut_line(rows, turned, half)]
+        pieces = [
+            shapely.LineString(piece)
+            for piece in _cut_line(
+                rows, turned, half, budget=budget, reserved=len(rows)
+            )
+        ]
         if not pieces:
             return shapely.LineString()
         return pieces[0] if len(pieces) == 1 else shapely.MultiLineString(pieces)
@@ -332,7 +339,15 @@ def cut(
         geometry, shapely.MultiPoint
     ):
         parts = [
-            cut(part, lines, mode, half, pole, location=f"{location}, part {i}")
+            cut(
+                part,
+                lines,
+                mode,
+                half,
+                pole,
+                location=f"{location}, part {i}",
+                budget=budget,
+            )
             for i, part in enumerate(geometry.geoms)
         ]
         if isinstance(geometry, shapely.MultiLineString | shapely.MultiPolygon):
@@ -387,6 +402,41 @@ def _fold_to_sheets(
     )
     folded = rows.copy()
     folded[:, 0] = unwrapped - full * sheet
+    seam = np.flatnonzero((folded[:, 0] == -half) | (folded[:, 0] == half))
+    if len(seam):
+        breaks = (
+            np.flatnonzero(
+                (np.diff(seam) != 1) | (unwrapped[seam[1:]] != unwrapped[seam[:-1]])
+            )
+            + 1
+        )
+        starts = np.r_[0, breaks]
+        ends = np.r_[breaks, len(seam)]
+        n = len(unwrapped)
+        for a, b in zip(starts.tolist(), ends.tolist(), strict=True):
+            s = int(seam[a])
+            e = int(seam[b - 1]) + 1
+            x_seam = float(unwrapped[s])
+            cur_sheet = int(sheet[s])
+            if folded[s, 0] == half:
+                low_sheet, high_sheet = cur_sheet, cur_sheet + 1
+            else:
+                low_sheet, high_sheet = cur_sheet - 1, cur_sheet
+            left_gt = bool(unwrapped[s - 1] > x_seam) if s > 0 else None
+            right_gt = bool(unwrapped[e] > x_seam) if e < n else None
+            if left_gt is None and right_gt is None:
+                continue
+            if left_gt is None:
+                assert right_gt is not None
+                go_high = right_gt
+            elif right_gt is None or left_gt == right_gt:
+                go_high = left_gt
+            else:
+                continue
+            target_sheet = high_sheet if go_high else low_sheet
+            if target_sheet != cur_sheet:
+                sheet[s:e] = target_sheet
+                folded[s:e, 0] = -half if go_high else half
     return folded, sheet
 
 
@@ -406,6 +456,19 @@ def _cut_line(
 ) -> list[FloatArray]:
     """The pieces of a line between the places it crosses the antimeridian."""
     full = 2.0 * half
+    if budget is not None and budget.max_vertices is not None and len(rows) > 1:
+        step_turns = np.abs(np.diff(turned))
+        worst = int(step_turns.max())
+        if worst > _MAX_SHEETS:
+            raise GeometryError(
+                f"segment crosses {worst} antimeridian turns, "
+                f"exceeding the limit of {_MAX_SHEETS}; check that "
+                "coordinates are geographic, not projected"
+            )
+        seam_count = int(np.sum(np.abs(rows[:, 0]) == half))
+        lower_bound = len(rows) + 2 * int(step_turns.sum()) - 3 * seam_count
+        if lower_bound > 0:
+            budget.check_work(budget.used + lower_bound - reserved)
     pieces: list[FloatArray] = []
     emitted = 0
     current = [rows[0]]
@@ -433,7 +496,7 @@ def _cut_line(
                 if len(current) > 1:
                     emitted += len(current)
                     if budget is not None:
-                        budget.check(budget.used + emitted - reserved)
+                        budget.check_work(budget.used + emitted - reserved)
                     pieces.append(np.array(current))
                 entry = exit_.copy()
                 entry[0] = -edge

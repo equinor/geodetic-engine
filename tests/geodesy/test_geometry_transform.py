@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import sys
+from itertools import pairwise
 from types import ModuleType
 from typing import Any
 
@@ -22,6 +24,7 @@ from geodetic_engine.geodesy import (
     MissingCoordinateEpochError,
     Transformation,
     TransformationFailedError,
+    cut_antimeridian,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
 from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement
@@ -136,22 +139,97 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
 
 
 @pytest.mark.parametrize("direction", [1, -1])
-@pytest.mark.parametrize("limits", [{"max_target_step": 250}, {"max_error": 0.01}])
+@pytest.mark.parametrize(
+    "crs,half_turns",
+    [
+        (3857, 460 / 180),
+        (6933, 2.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "limits",
+    [{"max_target_step": 250}, {"max_longitude_step": 250}, {"max_error": 0.01}],
+)
 def test_web_mercator_keeps_turns_hidden_by_a_long_chord(
-    direction: int, limits: dict[str, float]
+    direction: int, crs: int, half_turns: float, limits: dict[str, float]
 ) -> None:
-    x = float(6378137 * np.deg2rad(460)) * direction
-    batch = read_esri_batch([{"paths": [[[-x, 0], [x, 0]]]}], crs=3857)
-    tfm = Transformation(3857, 4326)
+    tfm = Transformation(crs, 4326)
+    ellipsoid = tfm.source_crs.crs.ellipsoid
+    assert ellipsoid is not None
+    scale = 1.0
+    if crs == 6933:
+        phi = math.radians(30.0)
+        ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
+        scale = math.cos(phi) / math.hypot(math.cos(phi), ratio * math.sin(phi))
+    x = math.pi * ellipsoid.semi_major_metre * scale * half_turns * direction
+    expected_span = direction * 360.0 * half_turns
+    batch = read_esri_batch([{"paths": [[[-x, 0], [x, 0]]]}], crs=crs)
     lon = batch.transform(tfm, **limits).coordinates[:, 0]
-    assert lon[-1] - lon[0] == pytest.approx(direction * 920)
+    assert lon[-1] - lon[0] == pytest.approx(expected_span)
     assert np.all(direction * np.diff(lon) > 0)
-    if "max_target_step" in limits:
-        assert np.all(np.abs(np.diff(lon)) <= limits["max_target_step"])
+    for key in ("max_target_step", "max_longitude_step"):
+        if key in limits:
+            assert np.all(np.abs(np.diff(lon)) <= limits[key])
     line = tfm.transform_geometry(
         batch.to_shapely()[0], antimeridian="unwrap", **limits
     )
     np.testing.assert_allclose(_flat(line.geometry)[:, 0], lon)
+
+
+def test_antimeridian_touch_turnback_keeps_repeated_vertices_on_same_part() -> None:
+    tfm = Transformation(4326, 3857)
+    for coords, expected_parts in (
+        ([[0, 0], [180, 0], [240, 0], [180, 0], [180, 0], [240, 0]], 2),
+        ([[240, 0], [180, 0], [180, 0], [240, 0]], 1),
+        ([[-240, 0], [-180, 0], [-180, 0], [-240, 0]], 1),
+    ):
+        moved = read_esri_batch([{"paths": [coords]}], crs=4326).transform(tfm)
+        offsets = moved.offsets[0]
+        assert len(offsets) - 1 == expected_parts
+        for start, stop in pairwise(offsets):
+            assert np.ptp(moved.coordinates[start:stop, 0]) > 0
+    line = cut_antimeridian(
+        shapely.LineString([(240, 0), (180, 0), (180, 0), (240, 0)])
+    )
+    assert isinstance(line, shapely.LineString)
+    assert len(line.coords) == 4
+
+
+def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
+    inv = Transformation(3857, 4326)
+    a = 6378137.0
+    xs = a * np.deg2rad([179.95, 180.05, 360.1, 360.2])
+    path = np.column_stack([xs, np.zeros_like(xs), [10, 20, 30, 40], [1, 2, 3, 4]])
+    batch = read_esri_batch(
+        [{"paths": [path.tolist()], "hasZ": True, "hasM": True}], crs=3857
+    )
+    result = batch.transform(inv, max_longitude_step=0.1)
+    assert np.max(np.abs(np.diff(result.coordinates[:, 0]))) <= 0.1
+    assert result.provenance is not None
+    assert result.provenance.count == result.vertex_count
+    assert result.coordinates[-2, 2] == 35.0
+    assert result.coordinates[-2, 3] == 3.5
+
+    exact = batch.transform(
+        inv, max_longitude_step=0.1, max_vertices=result.vertex_count
+    )
+    np.testing.assert_array_equal(exact.coordinates, result.coordinates)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(
+            inv, max_longitude_step=0.1, max_vertices=result.vertex_count - 1
+        )
+
+    # Shifted chord bisection still honours max_refinements.
+    dense_lons = [*np.linspace(179.95, 360.0, 3602), 360.2]
+    dense_xs = a * np.deg2rad(dense_lons)
+    dense = read_esri_batch(
+        [{"paths": [np.column_stack([dense_xs, np.zeros_like(dense_xs)]).tolist()]}],
+        crs=3857,
+    )
+    with pytest.raises(GeometryError, match="max_refinements=1"):
+        dense.transform(inv, max_longitude_step=0.1, max_refinements=1)
+    repaired = dense.transform(inv, max_longitude_step=0.1, max_refinements=2)
+    assert np.max(np.abs(np.diff(repaired.coordinates[:, 0]))) <= 0.1
 
 
 @pytest.mark.parametrize("deferred", [False, True])
@@ -1154,6 +1232,69 @@ def test_polar_budget_counts_actual_overlay_vertices(repeats: tuple[int, ...]) -
         )
 
 
+@pytest.mark.parametrize("repeats", [10, 50])
+def test_polar_refinement_with_repeated_vertices_fits_output_budget(
+    repeats: int,
+) -> None:
+    t = 100_000
+    polygon = {
+        "rings": [[[-t, -t]] * (repeats + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]
+    }
+    tfm = Transformation(3413, 4326)
+    batch = read_esri_batch([polygon], crs=3413)
+    expected = batch.transform(tfm, max_longitude_step=30)
+    limit = max(batch.vertex_count, expected.vertex_count)
+    result = batch.transform(tfm, max_longitude_step=30, max_vertices=limit)
+    np.testing.assert_array_equal(result.coordinates, expected.coordinates)
+    single = tfm.transform_geometry(polygon, max_longitude_step=30, max_vertices=limit)
+    assert single.geometry.equals(expected.to_shapely()[0])
+    if expected.vertex_count > batch.vertex_count:
+        with pytest.raises(GeometryError, match="max_vertices"):
+            batch.transform(
+                tfm, max_longitude_step=30, max_vertices=expected.vertex_count - 1
+            )
+        with pytest.raises(GeometryError, match="max_vertices"):
+            tfm.transform_geometry(
+                polygon, max_longitude_step=30, max_vertices=expected.vertex_count - 1
+            )
+
+    nonpolar = {
+        "rings": [
+            [[t, t]] * (repeats + 1) + [[t, 2 * t], [2 * t, 2 * t], [2 * t, t], [t, t]]
+        ]
+    }
+    np_batch = read_esri_batch([nonpolar], crs=3413)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        np_batch.transform(
+            tfm, max_longitude_step=1, max_vertices=np_batch.vertex_count
+        )
+
+
+def test_target_line_split_checks_budget_before_allocating_pieces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _antimeridian
+
+    inv = Transformation(3857, 4326)
+    a = 6378137.0
+    xs = a * np.deg2rad(np.where(np.arange(100) % 2 == 0, 179.0, 181.0))
+    line = shapely.LineString(np.column_stack([xs, np.zeros_like(xs)]))
+    cuts = 0
+    original_interpolate = _antimeridian.interpolate
+
+    def counting_interpolate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cuts
+        cuts += 1
+        return original_interpolate(*args, **kwargs)
+
+    monkeypatch.setattr(_antimeridian, "interpolate", counting_interpolate)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        inv.transform_geometry(
+            line, max_longitude_step=5, max_vertices=120, antimeridian="split"
+        )
+    assert cuts == 0
+
+
 @pytest.mark.parametrize("batch", [True, False])
 def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
     t = 1_000_000
@@ -1226,6 +1367,36 @@ def test_polar_closure_checks_rounded_coordinates() -> None:
     assert np.max(np.abs(np.diff(result[:, 1]))) <= limit
     with pytest.raises(GeometryError, match="max_vertices"):
         close(2, len(result) - 1)
+
+
+def test_closure_refinement_interpolates_extreme_z_without_overflow() -> None:
+    rows = np.array([[180.0, 88.0, -1e308], [180.0, 90.0, 1e308]])
+    budget = Refinement(None, 100, 12, max_latitude_step=0.5)
+    budget.reserve_input(len(rows))
+    refined, _ = budget.refine_closure(rows, np.zeros(len(rows), dtype=np.intp), 0)
+    assert np.isfinite(refined).all()
+    assert refined[len(refined) // 2, 2] == 0.0
+
+    # End-to-end target seam closure between finite -1e308 and +1e308 heights.
+    a = 6378137.0
+    west, east = a * math.radians(179.0), a * math.radians(181.0)
+    south = 0.0
+    north = a * math.log(math.tan(math.pi / 4 + math.radians(10.0) / 2))
+    ring = [
+        (west, south, -1e308),
+        (east, south, -1e308),
+        (east, north, 1e308),
+        (west, north, 1e308),
+        (west, south, -1e308),
+    ]
+    split = Transformation(3857, 4326).transform_geometry(
+        shapely.Polygon(ring), max_latitude_step=2.5, antimeridian="split"
+    )
+    coords = shapely.get_coordinates(split.geometry, include_z=True)
+    assert np.isfinite(coords).all()
+    seam = coords[np.isclose(np.abs(coords[:, 0]), 180.0)]
+    assert len(seam) >= 10
+    assert np.any(seam[:, 2] == 0.0)
 
 
 def test_engineering_target_supports_step_but_not_midpoint_error() -> None:
