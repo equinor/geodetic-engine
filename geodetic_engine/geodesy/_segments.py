@@ -34,7 +34,7 @@ from geodetic_engine.geodesy._extent import (
     _prime_meridian_degrees,
 )
 from geodetic_engine.geodesy._failures import first_failure, relocated
-from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
+from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import GeometryError, TransformationFailedError
 
 if TYPE_CHECKING:
@@ -350,6 +350,22 @@ class Refinement:
         if self.max_latitude_step is not None:
             failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
         return failed
+
+    def _exceeds_error(
+        self,
+        error: FloatArray,
+        mid: FloatArray,
+        axes: tuple[int, AxisSpec, int, AxisSpec] | None,
+    ) -> NDArray[np.bool_]:
+        assert self.max_error is not None
+        if self.error_metric == "geographic":
+            assert axes is not None
+            lon, _, lat, latitude = axes
+            scale = np.cos(mid[:, lat] * latitude.unit_conversion_factor)
+            distance = np.maximum(np.abs(error[:, lon] * scale), np.abs(error[:, lat]))
+        else:
+            distance = np.hypot(error[:, 0], error[:, 1])
+        return ~(distance <= self.max_error)
 
     def failing_target_steps(
         self, rows: FloatArray, offsets: IndexArray, lon: int
@@ -698,16 +714,7 @@ class Refinement:
                         # Subdivide if even the seam-corrected chord lost a turn.
                         failed |= np.abs(expected - delta[:, col]) > half
                 if self.max_error is not None:
-                    if self.error_metric == "geographic":
-                        assert axes is not None
-                        lon, _, lat, latitude = axes
-                        scale = np.cos(mid[:, lat] * latitude.unit_conversion_factor)
-                        distance = np.maximum(
-                            np.abs(error[:, lon] * scale), np.abs(error[:, lat])
-                        )
-                    else:
-                        distance = np.hypot(error[:, 0], error[:, 1])
-                    failed |= ~(distance <= self.max_error)
+                    failed |= self._exceeds_error(error, mid, axes)
                 if not failed.any():
                     yield points[:-1], moved[:-1], origins
                     continue

@@ -771,6 +771,14 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
     return cast("FloatArray", np.add.reduceat(cross, starts))
 
 
+def _fsum_area2(cross: FloatArray) -> float:
+    try:
+        return math.fsum(cross)
+    except OverflowError:
+        with np.errstate(over="ignore"):
+            return float(np.sum(cross))
+
+
 def _canonical_signed_areas2(
     xy: FloatArray, offsets: NDArray[np.integer[Any]]
 ) -> FloatArray:
@@ -786,7 +794,7 @@ def _canonical_signed_areas2(
     dy = xy[:, 1] - oy
     cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
     return np.fromiter(
-        (math.fsum(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
+        (_fsum_area2(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
         dtype=np.float64,
         count=ring_count,
     )
@@ -797,7 +805,7 @@ def _ring_area2_fsum(xy: FloatArray) -> float:
         return 0.0
     dx = xy[:, 0] - float(xy[:, 0].min())
     dy = xy[:, 1] - float(xy[:, 1].min())
-    return abs(math.fsum(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
+    return abs(_fsum_area2(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
 
 
 def _canonical_area2(geom: shapely.Geometry) -> float:
@@ -2189,13 +2197,18 @@ def _sorted_intervals(
 ) -> tuple[FloatArray, FloatArray]:
     """Sorted starts and running ends, split at the antimeridian."""
     period = 2 * half
-    span = high - low
+    with np.errstate(over="ignore"):
+        span = high - low
     if exact:
-        near = np.flatnonzero(span >= period - 4 * math.ulp(period))
-        full_turn = any(
-            math.fsum((float(high[idx]), -float(low[idx]), -period)) >= 0.0
-            for idx in near.tolist()
-        )
+        margin = 4 * math.ulp(period)
+        if np.any(span > period + margin):
+            full_turn = True
+        else:
+            near = np.flatnonzero(span >= period - margin)
+            full_turn = any(
+                math.fsum((float(high[idx]), -float(low[idx]), -period)) >= 0.0
+                for idx in near.tolist()
+            )
     else:
         eps = 1e-9 * (period / 360)
         full_turn = bool(np.any(span >= period - eps))
@@ -5171,6 +5184,11 @@ def _refine_shifted_steps(
         transformation.source_crs,
     )
     edge_cont = None if winding is None else winding[edge_parts]
+    axes = (
+        _geographic_horizontal_axes(transformation.target_crs)
+        if budget.max_error is not None
+        else None
+    )
     pairs = np.column_stack((edges, edges + 1)).ravel()
     work_src = source.coordinates[pairs].copy()
     work_dst = result.coordinates[pairs].copy()
@@ -5178,21 +5196,17 @@ def _refine_shifted_steps(
     owners = np.repeat(np.arange(len(edges), dtype=np.intp), 2)
     left = np.arange(0, 2 * len(edges), 2, dtype=np.intp)
     levels = depths
-    while len(left):
-        budget._check_depth(int(levels.max()))
-        budget.reserve(len(left))
-        mid_src = 0.5 * work_src[left] + 0.5 * work_src[left + 1]
-        if any(
-            np.all(mid_src[:, :2] == work_src[end, :2], axis=1).any()
-            for end in (left, left + 1)
-        ):
-            raise GeometryError(
-                "final geometry exceeds the requested target step limits"
-            )
-        mid_prov = np.empty((len(left), spatial_width), dtype=np.float64)
+
+    def project_midpoints(
+        at: NDArray[np.intp],
+        rows: NDArray[np.intp],
+        cont: NDArray[np.bool_] | None,
+    ) -> tuple[FloatArray, FloatArray, FloatArray]:
+        mid_src = 0.5 * work_src[at] + 0.5 * work_src[at + 1]
+        mid_prov = np.empty((len(at), spatial_width), dtype=np.float64)
         cursor = 0
 
-        def locate_mid(row: int, rows: NDArray[np.intp] = orig_rows) -> str:
+        def locate_mid(row: int) -> str:
             return locate_origin(int(rows[row]))
 
         for block in vertex_batches(
@@ -5200,7 +5214,7 @@ def _refine_shifted_steps(
             mid_src[:, :spatial_width],
             epoch,
             locate_mid,
-            continuous=edge_cont,
+            continuous=cont,
         ):
             stop = cursor + block.count
             for axis, column in enumerate(block.columns):
@@ -5210,22 +5224,50 @@ def _refine_shifted_steps(
         mid_dst[:, :spatial_width] = mid_prov
         if result.has_m:
             mid_dst[:, -1] = mid_src[:, -1]
-        avg_lon = 0.5 * work_dst[left, col] + 0.5 * work_dst[left + 1, col]
+        avg_lon = 0.5 * work_dst[at, col] + 0.5 * work_dst[at + 1, col]
         mid_dst[:, col] += np.rint((avg_lon - mid_dst[:, col]) / full) * full
+        return mid_src, mid_dst, mid_prov
+
+    cached_mid: tuple[FloatArray, FloatArray, FloatArray] | None = None
+    while len(left):
+        budget._check_depth(int(levels.max()))
+        budget.reserve(len(left))
+        if cached_mid is not None:
+            mid_src, mid_dst, mid_prov = cached_mid
+            cached_mid = None
+        else:
+            mid_src, mid_dst, mid_prov = project_midpoints(left, orig_rows, edge_cont)
+        if any(
+            np.all(mid_src[:, :2] == work_src[end, :2], axis=1).any()
+            for end in (left, left + 1)
+        ):
+            raise GeometryError(
+                "final geometry exceeds the requested target step limits"
+            )
         work_src = np.insert(work_src, left + 1, mid_src, axis=0)
         work_dst = np.insert(work_dst, left + 1, mid_dst, axis=0)
         work_prov = np.insert(work_prov, left + 1, mid_prov, axis=0)
         owners = np.insert(owners, left + 1, owners[left])
         left += np.arange(len(left))
         children = np.column_stack((left, left + 1)).ravel()
-        failed = budget._long_steps(
-            work_dst[children + 1, :2] - work_dst[children, :2], col
-        )
+        child_levels = np.repeat(levels + 1, 2)
+        child_rows = np.repeat(orig_rows, 2)
+        child_cont = None if edge_cont is None else np.repeat(edge_cont, 2)
+        delta = work_dst[children + 1, :2] - work_dst[children, :2]
+        failed = budget._long_steps(delta, col)
+        if budget.max_error is not None:
+            child_src, child_dst, child_prov = project_midpoints(
+                children, child_rows, child_cont
+            )
+            error = child_dst[:, :2] - work_dst[children, :2] - 0.5 * delta
+            failed |= budget._exceeds_error(error, child_dst, axes)
+            if failed.any():
+                cached_mid = (child_src[failed], child_dst[failed], child_prov[failed])
         left = children[failed]
-        levels = np.repeat(levels + 1, 2)[failed]
-        orig_rows = np.repeat(orig_rows, 2)[failed]
-        if edge_cont is not None:
-            edge_cont = np.repeat(edge_cont, 2)[failed]
+        levels = child_levels[failed]
+        orig_rows = child_rows[failed]
+        if child_cont is not None:
+            edge_cont = child_cont[failed]
     within = owners[1:] == owners[:-1]
     interior = within[1:] & within[:-1]
     at = edges[owners[1:-1][interior]]

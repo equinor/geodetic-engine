@@ -276,6 +276,87 @@ def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
     assert depths.tolist() == [0, 0]
     assert origins.tolist() == [0, 0]
 
+    # 0 -> 10 with max_source_step=4 differs by 1 ULP between strict and non-strict.
+    raw_010 = np.array([[0.0, 0.0], [10.0, 0.0]])
+    strict_010, _, _ = densify_rows(
+        raw_010,
+        np.zeros(2, dtype=np.intp),
+        inv.source_crs,
+        4.0,
+        "straight",
+        Refinement(None, None, 12, max_source_step=4.0),
+    )
+    depths_010, origins_010 = _edge_depths_and_origins(
+        np.array([0, 1, 2], dtype=np.intp),
+        np.zeros(3, dtype=np.intp),
+        read_esri_batch([{"paths": [strict_010.tolist()]}], crs=3857),
+        read_esri_batch([{"paths": [raw_010.tolist()]}], crs=3857),
+        4.0,
+        12,
+        inv.source_crs,
+    )
+    assert depths_010.tolist() == [0, 0, 0]
+    assert origins_010.tolist() == [0, 0, 0]
+
+    # Post-shift bisection must also re-check max_error on newly created children.
+    inflection = read_esri_batch(
+        [
+            {
+                "paths": [
+                    np.column_stack(
+                        [xs, [0.0, 0.0, -10_000_000.0, 10_000_000.0]]
+                    ).tolist()
+                ]
+            }
+        ],
+        crs=3857,
+    )
+    for metric in ("euclidean", "geographic"):
+        curved = inflection.transform(
+            inv, max_longitude_step=0.1, max_error=0.01, error_metric=metric
+        )
+        coords = curved.coordinates
+        assert np.max(np.abs(np.diff(coords[:, 0]))) <= 0.1
+        tail_start = int(np.flatnonzero(coords[:, 1] == coords[:, 1].min())[0])
+        sub_x, sub_y = coords[tail_start:, 0], coords[tail_start:, 1]
+        mx = a * np.deg2rad(sub_x)
+        my = a * np.log(np.tan(np.pi / 4 + np.deg2rad(sub_y) / 2))
+        mid = inv.transform_arrays(
+            np.column_stack([0.5 * (mx[:-1] + mx[1:]), 0.5 * (my[:-1] + my[1:])])
+        ).to_numpy()
+        mid_lon = mid[:, 0] + (
+            np.rint((0.5 * (sub_x[:-1] + sub_x[1:]) - mid[:, 0]) / 360.0) * 360.0
+        )
+        err_lon = mid_lon - 0.5 * (sub_x[:-1] + sub_x[1:])
+        err_lat = mid[:, 1] - 0.5 * (sub_y[:-1] + sub_y[1:])
+        err = (
+            np.maximum(np.abs(err_lon * np.cos(np.deg2rad(mid[:, 1]))), np.abs(err_lat))
+            if metric == "geographic"
+            else np.hypot(err_lon, err_lat)
+        )
+        assert float(err.max()) <= 0.01
+    with pytest.raises(GeometryError, match="max_vertices"):
+        inflection.transform(
+            inv,
+            max_longitude_step=0.1,
+            max_error=0.01,
+            max_vertices=curved.vertex_count - 1,
+        )
+    # Build a dense lead-in so only the shifted inflection chord needs > 3 refinements.
+    lead_xs = a * np.deg2rad(np.linspace(179.95, 360.1, 3604))
+    lead_pts = np.vstack(
+        (
+            np.column_stack([lead_xs[:-1], np.zeros(len(lead_xs) - 1)]),
+            [lead_xs[-1], -10_000_000.0],
+            [a * np.deg2rad(360.2), 10_000_000.0],
+        )
+    )
+    inflection_dense = read_esri_batch([{"paths": [lead_pts.tolist()]}], crs=3857)
+    with pytest.raises(GeometryError, match="max_refinements=3"):
+        inflection_dense.transform(
+            inv, max_longitude_step=0.1, max_error=0.01, max_refinements=3
+        )
+
 
 @pytest.mark.parametrize("deferred", [False, True])
 def test_shortest_datum_shift_keeps_the_hole_without_refinement(deferred: bool) -> None:

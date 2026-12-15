@@ -880,6 +880,12 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
             assert len(geom.geoms[0].interiors) == 1
             assert len(geom.geoms[1].interiors) == 0
 
+    # Extreme planar coordinates whose cross terms sum past float64 max do not crash fsum.
+    huge = 1e154
+    huge_shell = [[0, 0], [0, huge], [huge, huge], [huge, 0]]
+    huge_geom, _ = read_geometry({"rings": [huge_shell]})
+    assert huge_geom.is_valid
+
 
 @pytest.mark.parametrize("start", [0, 2])
 def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
@@ -1038,6 +1044,11 @@ def test_coverage_preserves_positive_gaps_while_legacy_bounds_keep_tolerance() -
         )
     )
     assert distinct_tiny.bounds() == (5e-13, 0.0, 0.0, 0.0)
+
+    # Extreme finite planar longitudes cover the full turn without overflowing fsum.
+    extreme = GeographicCoverage(4326)
+    extreme.add(read_esri_batch([{"paths": [[[-1e308, 0], [1e308, 0]]]}], crs=4326))
+    assert extreme.bounds() == (-180.0, 0.0, 180.0, 0.0)
 
 
 def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
