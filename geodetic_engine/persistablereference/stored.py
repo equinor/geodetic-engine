@@ -70,6 +70,7 @@ from geodetic_engine._referencing.database import (
     recorded_identifiers,
     recorded_object,
     required_database_file,
+    restated_bound_records,
     stored_code,
     stored_reference_rows,
     unidentified_bound_records,
@@ -428,7 +429,9 @@ def bound_persistable_reference_from_catalog(
             states none, shares one with a record binding another pair, or
             shares its code with another bound record, or the database was
             built before ids were recorded, so that its pair is recorded
-            nowhere; and
+            nowhere; for that pair alone, when a bound record restates a
+            recorded id binding it, but the build could not write the bound
+            CRS it states, so that the id keeps the pair recorded before; and
             when an active bound record binds the pair but no early bound
             reference is recorded for it, because the record states none or
             an unusable one, references were not recorded, or the one it
@@ -486,17 +489,23 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
             operation = _object_code(transformation, "operation", found)
             unpaired = unpaired_bound_records(SCHEME, found)
             unidentified = unidentified_bound_records(SCHEME, found)
+            asked = (
+                None
+                if unpaired or unidentified or base is None or operation is None
+                else {
+                    "base_auth_name": base[0],
+                    "base_code": base[1],
+                    "transformation_auth_name": operation[0],
+                    "transformation_code": operation[1],
+                }
+            )
+            restated = (
+                () if asked is None else restated_bound_records(SCHEME, found, **asked)
+            )
             records = (
                 ()
-                if unpaired or unidentified or base is None or operation is None
-                else bound_records(
-                    SCHEME,
-                    found,
-                    base_auth_name=base[0],
-                    base_code=base[1],
-                    transformation_auth_name=operation[0],
-                    transformation_code=operation[1],
-                )
+                if asked is None or restated
+                else bound_records(SCHEME, found, **asked)
             )
         except sqlite3.Error as error:
             if database_file(database) == found:
@@ -533,6 +542,18 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
             f"one binds {crs} and {transformation} cannot be told. Import the "
             "catalogue again with geodetic-osdudb, once each record has an id "
             "and a code of its own"
+        )
+    if restated:
+        named = "; ".join(
+            f"{identifier!r} ({code}): {why}" for code, identifier, why in restated[:3]
+        )
+        raise CatalogDatabaseError(
+            f"{where} was built from a catalogue whose bound record(s) bind "
+            f"{crs} and {transformation}, but the build that read them could not "
+            f"record that, so each id keeps the pair recorded before ({named}). "
+            "A generated reference is not substituted for the catalogue's. "
+            "Import the catalogue again with geodetic-osdudb --overwrite-rows to "
+            "write the bound CRS each record states"
         )
     # The active records speak for the pair; an inactive one is not preferred
     # to an active one for publishing a reference the active one does not.

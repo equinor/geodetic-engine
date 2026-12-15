@@ -33,6 +33,7 @@ from pyproj.database import get_authorities
 
 from geodetic_engine._search_path import DatabaseIdentity as DatabaseIdentity
 from geodetic_engine._search_path import database_identity as database_identity
+from geodetic_engine._search_path import write_ahead_log
 from geodetic_engine._sqlite import read_only
 
 logger = logging.getLogger(__name__)
@@ -162,7 +163,7 @@ def stored_code(code: str) -> str:
 def database_fingerprints(identity: DatabaseIdentity) -> tuple[tuple[str, str], ...]:
     """Return SHA-256 fingerprints of the databases in one resolution context."""
     found = []
-    for path, _, _, size, _, _ in identity:
+    for path, _, _, size, *_ in identity:
         if size:
             with Path(path).open("rb") as stream:
                 found.append((path, hashlib.file_digest(stream, "sha256").hexdigest()))
@@ -634,9 +635,9 @@ def database_file(database: Path | None = None) -> DatabaseFile | None:
         The file's identity, or None when there is no such file.
     """
     if database is None:
-        for entry, device, inode, size, modified, _ in database_identity():
+        for entry, device, inode, size, modified, *_ in database_identity():
             if Path(entry).is_file():
-                return (entry, device, inode, size, modified, *_write_ahead_log(entry))
+                return (entry, device, inode, size, modified, *write_ahead_log(entry))
         return None
     path = Path(database)
     try:
@@ -652,21 +653,8 @@ def database_file(database: Path | None = None) -> DatabaseFile | None:
         stat.st_ino,
         stat.st_size,
         stat.st_mtime_ns,
-        *_write_ahead_log(resolved),
+        *write_ahead_log(resolved),
     )
-
-
-def _write_ahead_log(database: str) -> tuple[int, int]:
-    """The size and modification time of a database's WAL file, zeros for none.
-
-    In SQLite's WAL mode a committed change is written to the log, not the
-    database file, until a checkpoint, so the file alone looks unchanged.
-    """
-    try:
-        stat = Path(f"{database}-wal").stat()
-    except OSError:
-        return (0, 0)
-    return (stat.st_size, stat.st_mtime_ns)
 
 
 def persistable_references_present(database: Path | None = None) -> bool:
@@ -879,7 +867,8 @@ def unidentified_bound_records(
     shares its code with another bound record whose bound CRS the database
     holds, and every one in a database built before ids were recorded. Each
     record counts on its own: an id another record of the code has does not
-    vouch for it.
+    vouch for it. A record restating a recorded id with another pair is not
+    one of them, since its pair is known: see :func:`restated_bound_records`.
 
     Told from the build history, which lists what each build wrote and the
     records whose id it did not record. Only what a catalogue build wrote is
@@ -898,7 +887,50 @@ def unidentified_bound_records(
     Raises:
         sqlite3.Error: If the database cannot be read.
     """
-    return _unidentified_bound_records(found, scheme)
+    return _bound_gaps(found, scheme).unidentified
+
+
+def restated_bound_records(
+    scheme: str,
+    found: DatabaseFile,
+    *,
+    base_auth_name: str,
+    base_code: str,
+    transformation_auth_name: str,
+    transformation_code: str,
+) -> tuple[tuple[str, str, str], ...]:
+    """Bound records stating a pair a build could not record for their id.
+
+    A bound record restating a recorded id with another pair, when the build
+    cannot write the bound CRS it states, leaves the id with the pair recorded
+    before, so a lookup by the pair the record now states would find nothing.
+    Such a record counts, as :func:`unidentified_bound_records` counts one,
+    until a later build changes what is recorded for its id, writes its bound
+    CRS again or moves an id off it.
+
+    Args:
+        scheme: The identifying scheme, for example ``"OSDU"``.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+        base_auth_name: The CRS's authority, in any case.
+        base_code: The CRS's code.
+        transformation_auth_name: The transformation's authority, in any case.
+        transformation_code: The transformation's code.
+
+    Returns:
+        Each record stating the pair, as the ``"AUTH:CODE"`` of its bound
+        CRS, its id, and why the pair is not recorded, sorted.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    pair = _compared_pair(
+        (base_auth_name, base_code, transformation_auth_name, transformation_code)
+    )
+    return tuple(
+        (code, identifier, why)
+        for stated, code, identifier, why in _bound_gaps(found, scheme).restated
+        if stated == pair
+    )
 
 
 def recorded_object(
@@ -977,7 +1009,7 @@ def forget_bound_lookups() -> None:
     """
     for kept in (
         _unpaired_bound_records,
-        _unidentified_bound_records,
+        _bound_gaps,
         _recorded_object,
         _bound_records,
     ):
@@ -1070,18 +1102,33 @@ def _unpaired_bound_records(found: DatabaseFile, scheme: str) -> tuple[str, ...]
     return tuple(str(identifier) for (identifier,) in rows)
 
 
+@dataclass(frozen=True, slots=True)
+class _BoundGaps:
+    """What the bound records of one database file leave a lookup by pair unsure of.
+
+    Attributes:
+        unidentified: Each bound CRS with a record whose pair is recorded
+            nowhere, as ``"AUTH:CODE"``, with why: every lookup is refused.
+        restated: Each record restating a recorded id with a pair not recorded
+            for it: the pair, authorities casefolded and codes as stored, the
+            ``"AUTH:CODE"`` of its bound CRS, its id, and why. A lookup by that
+            pair is refused.
+    """
+
+    unidentified: tuple[tuple[str, str], ...] = ()
+    restated: tuple[tuple[tuple[str, str, str, str], str, str, str], ...] = ()
+
+
 @lru_cache(maxsize=8)
-def _unidentified_bound_records(
-    found: DatabaseFile, scheme: str
-) -> tuple[tuple[str, str], ...]:
-    """The bound CRSs of one database file a catalogue build wrote with no id.
+def _bound_gaps(found: DatabaseFile, scheme: str) -> _BoundGaps:
+    """The bound records of one database file whose pair a build did not record.
 
     A failed read is raised, not cached and not answered with none.
     """
     with closing(_read_only(found)) as connection:
         claimed = _catalogue_bound_crs(connection, scheme)
         if not claimed:
-            return ()
+            return _BoundGaps()
         table = _identifier_table(connection)
         held: dict[tuple[str, str], bool] = {}
         for crs in _BOUND_TABLES:
@@ -1104,10 +1151,10 @@ def _unidentified_bound_records(
         stated = {
             identifier for key in held for identifier in claimed[key] if identifier
         }
-        recorded = (
-            set()
+        recordings = (
+            {}
             if table is None or not stated
-            else _recorded_among(connection, table, scheme, stated)
+            else _recordings(connection, table, scheme, stated)
         )
     fallback = (
         "the database was built before OSDU ids were recorded"
@@ -1115,22 +1162,33 @@ def _unidentified_bound_records(
         else "no OSDU id is recorded for it"
     )
     unidentified: list[tuple[str, str]] = []
+    restated: list[tuple[tuple[str, str, str, str], str, str, str]] = []
     for (auth_name, code), has_id in held.items():
         records = claimed[(auth_name, code)]
         # Each record counts on its own: an id naming the bound CRS vouches
         # for its own record, and a record recorded since under another code
         # is accounted for there.
         unaccounted = sorted(
-            (identifier, why)
-            for identifier, why in records.items()
-            if identifier not in recorded
+            (
+                (identifier, record)
+                for identifier, record in records.items()
+                if _unaccounted(identifier, record, recordings)
+            ),
+            key=lambda item: item[0],
         )
+        # Its pair known, a record restating its id refuses that pair alone.
+        restated.extend(
+            (record.pair, f"{auth_name}:{code}", identifier, record.why)
+            for identifier, record in unaccounted
+            if record.pair is not None
+        )
+        unaccounted = [item for item in unaccounted if item[1].pair is None]
         if unaccounted:
-            identifier, why = unaccounted[0]
-            if identifier:
-                reason = f"its record {identifier!r} has no id recorded: {why}"
+            identifier, record = unaccounted[0]
+            if not identifier:
+                reason = f"another record of it: {record.why}" if has_id else record.why
             else:
-                reason = f"another record of it: {why}" if has_id else why
+                reason = f"its record {identifier!r} has no id recorded: {record.why}"
         elif has_id or records:
             continue
         else:
@@ -1138,31 +1196,104 @@ def _unidentified_bound_records(
             # one before ids were recorded did.
             reason = fallback
         unidentified.append((f"{auth_name}:{code}", reason))
-    return tuple(sorted(unidentified))
+    return _BoundGaps(tuple(sorted(unidentified)), tuple(sorted(restated)))
 
 
-def _recorded_among(
+# How an id is recorded: the table, authority and code, as stored, of the
+# object it names, and the pair recorded for it, authorities casefolded and
+# codes as stored, None for none.
+type _Recording = tuple[str, str, str, tuple[str, str, str, str] | None]
+
+
+@dataclass(frozen=True, slots=True)
+class _Unrecorded:
+    """A catalogue bound record whose binding a build did not record.
+
+    Attributes:
+        why: Why, as a clause.
+        kept: How its id was recorded and kept as it was, for a record an
+            earlier build recorded the id of otherwise; None for one whose id
+            was not recorded.
+        pair: The pair such a record states, compared as a lookup compares
+            one; None for one whose id was not recorded.
+    """
+
+    why: str
+    kept: _Recording | None = None
+    pair: tuple[str, str, str, str] | None = None
+
+
+def _unaccounted(
+    identifier: str, record: _Unrecorded, recordings: Mapping[str, _Recording]
+) -> bool:
+    """Whether a record's binding is still not what is recorded for its id.
+
+    One whose id was not recorded is accounted for once it is, under whichever
+    code and pair: a later build recorded it, and said so last. One whose id
+    was kept as it was, once that recording changed, for the same reason. One
+    that states no id never is.
+    """
+    if not identifier:
+        return True
+    now = recordings.get(identifier)
+    return now is None if record.kept is None else now == record.kept
+
+
+def _recordings(
     connection: sqlite3.Connection, table: str, scheme: str, identifiers: set[str]
-) -> set[str]:
-    """Which of some ids of a scheme the identifier table records."""
-    found: set[str] = set()
+) -> dict[str, _Recording]:
+    """How some ids of a scheme are recorded, for those the database records."""
+    paired = _has_table(connection, _BOUND_CRS_TABLE)
+    pair = (
+        "b.base_crs_auth_name, b.base_crs_code, b.transformation_auth_name, "
+        "b.transformation_code"
+        if paired
+        else "NULL, NULL, NULL, NULL"
+    )
+    joined = (
+        f" LEFT JOIN {_BOUND_CRS_TABLE} b "
+        "ON b.scheme = i.scheme AND b.identifier = i.identifier"
+        if paired
+        else ""
+    )
+    found: dict[str, _Recording] = {}
     ordered = sorted(identifiers)
     for start in range(0, len(ordered), 500):
         chunk = ordered[start : start + 500]
-        found.update(
-            str(identifier)
-            for (identifier,) in connection.execute(
-                f"SELECT identifier FROM {table} WHERE scheme = ? "
-                f"AND identifier IN ({', '.join('?' * len(chunk))})",
-                (scheme, *chunk),
-            )
+        rows = connection.execute(
+            f"SELECT i.identifier, i.table_name, i.auth_name, i.code, {pair} "
+            f"FROM {table} i{joined} WHERE i.scheme = ? "
+            f"AND i.identifier IN ({', '.join('?' * len(chunk))})",
+            (scheme, *chunk),
         )
+        for identifier, table_name, auth_name, code, *stated in rows:
+            found[str(identifier)] = (
+                str(table_name),
+                str(auth_name),
+                stored_code(str(code)),
+                _compared_pair(stated),
+            )
     return found
+
+
+def _compared_pair(values: object) -> tuple[str, str, str, str] | None:
+    """A pair as one is compared: authorities casefolded, codes as stored."""
+    if not isinstance(values, (list, tuple)) or len(values) != 4:
+        return None
+    if any(value is None or value == "" for value in values):
+        return None
+    base_auth, base_code, operation_auth, operation_code = (str(v) for v in values)
+    return (
+        base_auth.casefold(),
+        stored_code(base_code),
+        operation_auth.casefold(),
+        stored_code(operation_code),
+    )
 
 
 def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> dict[tuple[str, str], dict[str, str]]:
+) -> dict[tuple[str, str], dict[str, _Unrecorded]]:
     """The bound CRSs a catalogue had the latest word on, and their records left out.
 
     The build history is read in order, and each object goes to the build that
@@ -1173,17 +1304,18 @@ def _catalogue_bound_crs(
     One a catalogue build moved an id off, to another object, is no longer any
     record's, unless that build wrote it again.
 
-    Each bound record whose id a catalogue build did not record is kept, by
-    its id, until a later build has the word on the object: one that writes
-    it, or moves an id off it. Whether its id is recorded since is for the
-    caller to tell.
+    Each bound record whose binding a catalogue build did not record is kept,
+    by its id, until a later build has the word on the object: one that writes
+    it, or moves an id off it. That is a record whose id was not recorded, and
+    one whose id an earlier build recorded otherwise, kept as it was, while
+    the record states a pair not recorded for it. Whether a later build
+    recorded either since is for the caller to tell.
 
     Returns:
-        By authority and code, the code as proj.db stores it: each bound
-        record of it whose id was not recorded, by that id, ``""`` for one
-        that states none, with why, as a clause.
+        By authority and code, the code as proj.db stores it: each such bound
+        record of it, by its id, ``""`` for one that states none.
     """
-    claimed: dict[tuple[str, str], dict[str, str]] = {}
+    claimed: dict[tuple[str, str], dict[str, _Unrecorded]] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
         return claimed
     reports = connection.execute(
@@ -1229,9 +1361,36 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if key in claimed or _bound_record(entry):
-                claimed.setdefault(key, {})[str(entry.get("identifier") or "")] = str(
-                    entry.get("reason") or "its id is not recorded"
+                claimed.setdefault(key, {})[str(entry.get("identifier") or "")] = (
+                    _Unrecorded(str(entry.get("reason") or "its id is not recorded"))
                 )
+        for entry in _entries(identifiers.get("warnings")):
+            kept = entry.get("recorded")
+            identifier = str(entry.get("identifier") or "")
+            auth_name = str(entry.get("auth_name") or "")
+            code = str(entry.get("code") or "")
+            pair = _compared_pair(entry.get("pair"))
+            if not (
+                isinstance(kept, dict)
+                and identifier
+                and auth_name
+                and code
+                and pair is not None
+                and _bound_record(entry)
+            ):
+                continue
+            claimed.setdefault((auth_name, stored_code(code)), {})[identifier] = (
+                _Unrecorded(
+                    str(entry.get("reason") or "its binding is not recorded"),
+                    (
+                        str(kept.get("table_name") or ""),
+                        str(kept.get("auth_name") or ""),
+                        stored_code(str(kept.get("code") or "")),
+                        _compared_pair(kept.get("pair")),
+                    ),
+                    pair,
+                )
+            )
     return claimed
 
 

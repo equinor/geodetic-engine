@@ -307,6 +307,11 @@ generate as if nothing were published:
   of another source, such as an organisation's register, has no OSDU id either
   and publishes nothing, and nor does one a catalogue build moved the record's
   id off, to the code it now states.
+- A bound record restates a recorded id binding the pair, but the build that
+  read it could not write the bound CRS it states, appending without
+  overwriting or not importing the record's authority, so the id keeps the
+  pair recorded before. Only that pair is refused, and the one recorded is
+  still found. Import the catalogue again with `--overwrite-rows`.
 - An active bound record binds the pair, but no early bound reference is
   recorded for it: the record states none or an unusable one, the database was
   built with references off, or the reference it publishes is not early bound.

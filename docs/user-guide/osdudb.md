@@ -708,6 +708,16 @@ it. So a bound CRS left under no id once its record's id is recorded under a
 code of its own, as one an id published for two objects leaves, is no
 record's and is not counted.
 
+The same holds for a bound record that restates a recorded id with another
+pair, when the build cannot write the bound CRS it states, as in the third row
+of the table above, except that its pair is known: the id keeps its earlier
+pair, which lookups still find, and asking for the bound record of the pair
+the record now states raises the same error rather than generating one. Its
+warning in `identifiers.warnings` states the record's `type`, `auth_name`,
+`code` and `pair`, and how its id stays `recorded`, and it counts until a
+later build changes what is recorded for the id, as importing it with
+`--overwrite-rows` does.
+
 Whose a bound CRS is, is read from the build history, the latest word winning:
 the build that last wrote it, or a catalogue build that later states a bound
 record of it without recording its id. So a bound CRS a register built with

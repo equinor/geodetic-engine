@@ -168,7 +168,7 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
             unassembled = _unassembled(
                 context, record, table, identifier, left_out, imported
             )
-            if context.writer.recorded_identifier(SCHEME, identifier):
+            if recorded := context.writer.recorded_identifier(SCHEME, identifier):
                 warnings.append(
                     {
                         "identifier": identifier,
@@ -181,6 +181,7 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
                             "to compare with"
                         ),
                     }
+                    | _unrecorded_binding(context, record, recorded, unassembled)
                 )
             else:
                 unmapped.append(
@@ -367,6 +368,43 @@ def _stated_pair(
         *tr.authority_code(record.data.get("SourceCRS")),
         *tr.authority_code(record.data.get("Transformation")),
     )
+
+
+def _unrecorded_binding(
+    context: OsduBuildContext,
+    record: Record,
+    recorded: tuple[str, str, str, bool],
+    reason: str,
+) -> dict[str, Any]:
+    """How a bound record whose id is kept as it was states a pair not recorded.
+
+    A lookup by the pair the record states would otherwise find nothing and
+    generate a reference, though the catalogue publishes one. So the record,
+    and the binding kept for its id, are stated in the report's warning, for
+    the build history to tell until a later build changes what is recorded for
+    the id. Nothing is stated when the record states no whole pair, or the one
+    recorded for the id: a lookup by it finds the record.
+    """
+    identifier = str(record.osdu_id)
+    pair = _stated_pair(record)
+    if None in pair or context.writer.records_binding(
+        SCHEME, identifier, recorded[:3], pair
+    ):
+        return {}
+    kept = context.writer.recorded_pair(SCHEME, identifier)
+    return {
+        "type": record.type,
+        "auth_name": record.auth_name,
+        "code": record.code,
+        "pair": list(pair),
+        "reason": reason,
+        "recorded": {
+            "table_name": recorded[0],
+            "auth_name": recorded[1],
+            "code": recorded[2],
+            "pair": None if kept is None else list(kept),
+        },
+    }
 
 
 def _binding(record: Record) -> tuple[str | None, ...] | None:

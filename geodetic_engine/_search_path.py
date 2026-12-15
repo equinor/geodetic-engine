@@ -24,7 +24,10 @@ from typing import Final
 from pyproj import datadir
 from pyproj.exceptions import DataDirError
 
-type DatabaseIdentity = tuple[tuple[str, int, int, int, int, int], ...]
+# Each proj.db on the search path as read at one moment: its resolved path,
+# device, inode, size, modification and change times, then the size and
+# modification time of its write-ahead log, zeros when it has none.
+type DatabaseIdentity = tuple[tuple[str, int, int, int, int, int, int, int], ...]
 
 _DATABASE_NAME: Final = "proj.db"
 
@@ -125,7 +128,7 @@ def _identity(search: str) -> DatabaseIdentity:
         try:
             stat = path.stat()
         except OSError:
-            entries.append((str(path), 0, 0, 0, 0, 0))
+            entries.append((str(path), 0, 0, 0, 0, 0, 0, 0))
         else:
             entries.append(
                 (
@@ -135,6 +138,21 @@ def _identity(search: str) -> DatabaseIdentity:
                     stat.st_size,
                     stat.st_mtime_ns,
                     stat.st_ctime_ns,
+                    *write_ahead_log(str(path)),
                 )
             )
     return tuple(entries)
+
+
+def write_ahead_log(database: str) -> tuple[int, int]:
+    """The size and modification time of a database's WAL file, zeros for none.
+
+    In SQLite's WAL mode a committed change is written to the log, not the
+    database file, until a checkpoint, so the file alone looks unchanged.
+    PROJ reads the log too, once a context opens the database afresh.
+    """
+    try:
+        stat = os.stat(f"{database}-wal")
+    except OSError:
+        return (0, 0)
+    return (stat.st_size, stat.st_mtime_ns)

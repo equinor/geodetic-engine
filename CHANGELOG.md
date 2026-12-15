@@ -29,9 +29,10 @@ All notable changes to this project are documented here. The format follows
   bound CRS of the catalogue with a bound record under no recorded OSDU id
   (including one built before ids were recorded), cannot be read, or has no
   early bound reference for the record binding the pair raises
-  `CatalogDatabaseError` instead. An OSDU id whose bound records bind more
-  than one pair is recorded for none of them, as one published for more than
-  one object is (#78).
+  `CatalogDatabaseError` instead, as does a pair a bound record restating a
+  recorded id binds when the build could not record it. An OSDU id whose
+  bound records bind more than one pair is recorded for none of them, as one
+  published for more than one object is (#78).
 - Esri readers can preserve open, ungrouped rings and defer normalization.
   Choose polygon containment and geographic edge semantics, slice and
   concatenate batches, and accumulate exact page coverage with
@@ -59,9 +60,11 @@ All notable changes to this project are documented here. The format follows
 ### Fixed
 
 - A proj.db changed in place in SQLite's WAL mode is read afresh by the
-  catalogue lookups, by OSDU id as well as by pair. A change committed to its
-  write-ahead log leaves the database file as it was, so an answer cached for
-  the file before the change was returned (#78).
+  catalogue lookups, by OSDU id as well as by pair, and a bound persistable
+  reference generated from the proj.db PROJ reads is generated again once it
+  changes so. A change committed to its write-ahead log leaves the database
+  file as it was, so an answer cached for the file before the change was
+  returned (#78).
 
 ## 0.5.1 - 2026-12-14
 

@@ -236,7 +236,8 @@ def _read(database: Path | None) -> tuple[DatabaseIdentity, DatabaseFile | None]
     """The databases a call reads: PROJ's, and the one given if one is.
 
     By default the pair is looked up in the first of PROJ's, which its
-    identity already covers.
+    identity already covers, write-ahead log included, as it does for the
+    definitions a reference is generated from.
     """
     return database_identity(), None if database is None else database_file(database)
 

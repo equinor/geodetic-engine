@@ -30,6 +30,7 @@ from geodetic_engine.osdudb.catalog import (
 from geodetic_engine.persistablereference import (
     CatalogDatabaseError,
     Kind,
+    bound_persistable_reference,
     bound_persistable_reference_from_catalog,
     persistable_reference_from_catalog,
 )
@@ -1709,6 +1710,76 @@ class TestOsduIds:
                 bound_persistable_reference_from_catalog(
                     "OSDU:4100", "OSDU:9100", database=output_db
                 )
+
+    def test_a_definition_changed_in_the_write_ahead_log_is_bound_afresh(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The database PROJ reads, changed in place in WAL mode."""
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        run(geographic_entry, helmert_entry)
+        with closing(sqlite3.connect(output_db)) as writer, proj_reading(output_db):
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            before = bound_persistable_reference("OSDU:4100", "OSDU:9100")
+            with writer:
+                writer.execute(
+                    "UPDATE helmert_transformation_table SET tx = 2.5 "
+                    "WHERE auth_name = ? AND code = '9100'",
+                    (AUTHORITY,),
+                )
+            after = bound_persistable_reference("OSDU:4100", "OSDU:9100")
+        assert before.is_generated
+        assert after.is_generated
+        assert before.persistable_reference != after.persistable_reference
+
+    @pytest.mark.parametrize(
+        "kept_by",
+        [{}, {"overwrite_rows": True, "authorities": frozenset({"ANOTHER"})}],
+        ids=["an append without overwriting", "an authority not imported"],
+    )
+    def test_a_recorded_id_restated_with_a_pair_not_recorded_counts_until_it_is(
+        self, run: Build, output_db: Path, kept_by: dict[str, Any]
+    ) -> None:
+        """Its id kept as it was, a lookup by the new pair would generate."""
+        run(*referenced_catalogue(), second_transformation())
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        restated = (
+            geographic_entry,
+            helmert_entry,
+            second_transformation(),
+            referenced(
+                with_id(
+                    bound(Transformation=authority_code(AUTHORITY, 9101)), BOUND_ID
+                ),
+                OTHER_REFERENCE,
+            ),
+            *others,
+        )
+        report = run(*restated, append=True, **kept_by)
+        with pytest.raises(CatalogDatabaseError, match="could not record that"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+        # The pair recorded for the id is still found.
+        kept = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert kept is not None
+        assert kept.identifier == BOUND_ID
+        (warning,) = [
+            item
+            for item in report.identifiers["warnings"]
+            if item["identifier"] == BOUND_ID and "recorded" in item
+        ]
+        assert warning["pair"] == ["OSDU", "4100", "OSDU", "9101"]
+        assert warning["recorded"]["pair"] == ["OSDU", "4100", "OSDU", "9100"]
+        # Written again as the record states it, which records its pair.
+        run(*restated, append=True, overwrite_rows=True)
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9101", database=output_db
+        )
+        assert found is not None
+        assert found.identifier == BOUND_ID
 
     def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
         self, run: Build, output_db: Path

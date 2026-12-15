@@ -964,6 +964,19 @@ class ProjDbWriter:
         ).fetchone()
         return recorded is not None and _same_pair(_pair(recorded), _pair(pair))
 
+    def recorded_pair(
+        self, scheme: str, identifier: str
+    ) -> tuple[str, str, str, str] | None:
+        """The pair recorded for a record id, codes as stored; None for none."""
+        if not self._table_exists(BOUND_CRS_TABLE):
+            return None
+        found = self.connection.execute(
+            f"SELECT {', '.join(BOUND_CRS_COLUMNS[2:6])} FROM {BOUND_CRS_TABLE} "
+            "WHERE scheme = ? AND identifier = ?",
+            (scheme, identifier),
+        ).fetchone()
+        return None if found is None else _pair(found)
+
     def remove_stale_bound_crs_pairs(self, scheme: str) -> int:
         """Remove the pairs of records that no longer name a bound CRS.
 
