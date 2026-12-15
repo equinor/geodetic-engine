@@ -1216,6 +1216,28 @@ def test_raw_points_retain_the_shortest_policy_after_edits(
     assert page.normalize(edges="planar").coordinates[-1, 0] == 400
 
 
+def test_planar_normalize_override_preserves_edited_multiturn_longitudes() -> None:
+    path = [[-10, 0], [120, 0], [-120, 0], [10, 0]]
+    raw = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw.coordinates[-1, 0] == 370.0
+    raw.coordinates[-1, 0] = 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        raw.normalize()
+    planar = raw.normalize(edges="planar")
+    assert planar.coordinates[-1, 0] == 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        planar.transform(Transformation(4326, 3857))
+
+    # An unedited multi-turn batch keeps saved-turn bookkeeping across planar override.
+    clean = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    moved = clean.normalize(edges="planar").transform(Transformation(4326, 3413))
+    assert moved.vertex_count == 4
+
+
 def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:
     with pytest.raises(GeometryError, match="geographic CRS"):
         read_esri_batch([{"x": 0, "y": 0}], crs=3857, edges="shortest")

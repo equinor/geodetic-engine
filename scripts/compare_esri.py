@@ -250,17 +250,29 @@ def summary(samples):
     return result
 
 
+def _cpu_name() -> str:
+    cpuinfo = Path("/proc/cpuinfo")
+    if cpuinfo.is_file():
+        name = next(
+            (
+                line.split(":", 1)[1].strip()
+                for line in cpuinfo.read_text().splitlines()
+                if line.startswith("model name")
+            ),
+            "",
+        )
+        if name:
+            return name
+    return platform.processor() or platform.machine()
+
+
 def compare(baseline, refinement=False):
     roots = {"baseline": baseline, "candidate": ROOT}
     report = {
         "repeats": REPEATS,
         "python": platform.python_version(),
         "platform": platform.platform(),
-        "cpu": next(
-            line.split(":")[1].strip()
-            for line in Path("/proc/cpuinfo").read_text().splitlines()
-            if line.startswith("model name")
-        ),
+        "cpu": _cpu_name(),
         "logical_cpus": os.cpu_count(),
         "revisions": {
             name: subprocess.check_output(

@@ -2183,7 +2183,7 @@ def _repair_shifted_lines(
     turned: NDArray[np.intp],
     bounds: NDArray[np.intp],
     has_z: NDArray[np.bool_],
-    owners: list[int],
+    owners: NDArray[np.intp],
     indices: NDArray[np.intp],
     before_refinement: ObjectArray,
     densify: float | None,
@@ -2244,9 +2244,7 @@ def _repair_shifted_lines(
     work_turn = turned[pairs].copy()
     owners_arr = np.repeat(np.arange(len(edges), dtype=np.intp), 2)
     edge_has_z = has_z[edge_parts]
-    edge_geom = np.asarray(
-        [int(indices[owners[p]]) for p in edge_parts.tolist()], dtype=np.intp
-    )
+    edge_geom = indices[owners[edge_parts]]
     left = np.arange(0, 2 * len(edges), 2, dtype=np.intp)
     levels = depths
 
@@ -2487,6 +2485,7 @@ def _wrapped(
     turned = turns(rows[:, 0], parts, crossing)
     bounds = np.searchsorted(parts, np.arange(len(lines) + 1))
     has_z = shapely.has_z(array)
+    owner_ids = np.asarray(owners, dtype=np.intp)
     if budget is not None and budget.has_step_limits:
         rows, turned, bounds = _repair_shifted_lines(
             rows,
@@ -2495,7 +2494,7 @@ def _wrapped(
             turned,
             bounds,
             has_z,
-            owners,
+            owner_ids,
             indices,
             before_refinement,
             densify,
@@ -2512,7 +2511,7 @@ def _wrapped(
         )
         for n in range(len(lines))
     ]
-    counts = np.bincount(np.array(owners), minlength=len(moved))
+    counts = np.bincount(owner_ids, minlength=len(moved))
     out = moved.copy()
     closure_seams: dict[int, tuple[float, ...]] = {}
     full = 2 * half

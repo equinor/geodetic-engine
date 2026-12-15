@@ -3010,10 +3010,14 @@ class EsriBatch:
             raise GeometryError(f"normalization requires finite {axes}")
         if edges == "shortest" and info is None:
             raise GeometryError("shortest edges require a geographic CRS")
-        continuous = edges == "shortest" or self._extended is not None
-        if continuous:
+        if edges == "shortest":
             assert self.crs is not None
             self._check_source_range(self.crs)
+        unedited_extended = (
+            self._extended is not None
+            and info is not None
+            and np.array_equal(self.coordinates[:, info[0]], self._extended)
+        )
         if self.kind == "polygon":
             offsets, parts, features = self.offsets
             counts = np.diff(parts[features])
@@ -3051,7 +3055,7 @@ class EsriBatch:
                 _validated(polygons, containment, edges),
                 provenance=self.provenance,
                 _extended=_extended_longitudes(polygons.coordinates, info)
-                if continuous
+                if edges == "shortest" or unedited_extended
                 else None,
             )
         if self.kind != "polyline":
@@ -3061,6 +3065,7 @@ class EsriBatch:
         coords = self.coordinates
         prov = self.provenance
         resolved = self._resolved
+        extended = self._extended
         if not keep.all():
             if rings == "strict":
                 raise GeometryError("a line needs at least 2 positions")
@@ -3069,6 +3074,8 @@ class EsriBatch:
                 prov = replace(prov, columns=tuple(c[kept_rows] for c in prov.columns))
             if resolved is not None:
                 resolved = resolved[kept_rows]
+            if extended is not None:
+                extended = extended[kept_rows]
             coords, paths = _gather_slices(coords, paths[:-1][keep], paths[1:][keep])
             features = _offsets(keep.astype(np.int64))[features]
         if edges == "shortest" and info is not None:
@@ -3086,7 +3093,9 @@ class EsriBatch:
             preserve=False,
             _edges="planar" if edges == "planar" else "auto",
             provenance=prov,
-            _extended=_extended_longitudes(coords, info) if continuous else None,
+            _extended=_extended_longitudes(coords, info)
+            if edges == "shortest" or unedited_extended
+            else extended,
             _resolved=None,
             _closing=None,
         )
