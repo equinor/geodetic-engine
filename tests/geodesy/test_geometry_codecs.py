@@ -1017,6 +1017,26 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
     assert pair_geom.is_valid and pair_geom.area == 1.0
     assert pair_batch.to_shapely()[0].area == 1.0
 
+    # Independent X/Y scaling preserves nonzero area on extreme aspect ratios
+    # and ultra-tiny rings without underflowing the smaller axis to zero.
+    thin_cw = [[0.0, 0.0], [0.0, 1e-200], [1e200, 1e-200], [1e200, 0.0], [0.0, 0.0]]
+    for mode in ("strict", "lenient"):
+        thin_batch = read_esri_batch([{"rings": [thin_cw]}], rings=mode)
+        assert thin_batch.vertex_count == 5
+    unit_ccw = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+    big_cw = [[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]]
+    tiny_cw = [[0.0, 0.0], [0.0, 1e-200], [1e-200, 1e-200], [1e-200, 0.0], [0.0, 0.0]]
+    from geodetic_engine.geodesy._esri import _canonical_signed_areas2
+
+    ranked_xy = np.array(big_cw + thin_cw + unit_ccw + tiny_cw, dtype=np.float64)
+    ranked_off = np.array([0, 5, 10, 15, 20], dtype=np.int64)
+    areas = _canonical_signed_areas2(ranked_xy, ranked_off)
+    assert areas[0] == -8.0
+    assert areas[1] == -2.0
+    assert areas[2] == 2.0
+    assert areas[3] < 0.0 and abs(areas[3]) < abs(areas[1])
+    assert read_esri_batch([{"rings": [tiny_cw]}], rings="strict").vertex_count == 5
+
 
 @pytest.mark.parametrize("start", [0, 2])
 def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
@@ -1102,12 +1122,29 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     assert coverage.bounds() == (0, 0, 180, 2)
     coverage.add(read_esri_batch([{"paths": [[[-100, 0], [180, 1]]]}], crs=4326))
     assert coverage.bounds() == (-100, 0, 180, 2)
-    # Canonicalized half-turn ties (359.9 -> -0.1 ± ulp) still prefer non-wrapping.
+    # Canonicalized half-turn ties (359.9 -> -0.1 ± ulp) still prefer non-wrapping,
+    # including when the two pages are coalesced separately.
     for pts in ([[179.9, 0], [359.9, 0]], [[0.1, 0], [180.1, 0]]):
         tie = GeographicCoverage(4326)
         tie.add(read_esri_batch([{"points": pts}], crs=4326))
         west, _, east, _ = tie.bounds()
         assert west < east
+    paged_tie = GeographicCoverage(4326)
+    paged_tie.add(read_esri_batch([{"x": 359.9, "y": 0}], crs=4326))
+    assert paged_tie.bounds() is not None
+    paged_tie.add(read_esri_batch([{"x": 179.9, "y": 0}], crs=4326))
+    west, _, east, _ = paged_tie.bounds()
+    assert west < east
+    # Canonical unequal gaps must pick the strictly tighter envelope, not widen it.
+    unequal = GeographicCoverage(4326)
+    unequal.add(
+        read_esri_batch([{"points": [[-90.0, 0], [90.00000000000003, 0]]}], crs=4326)
+    )
+    assert unequal.bounds() == (90.00000000000003, 0.0, -90.0, 0.0)
+    # Exact canonical half-turn tie still prefers the non-wrapping envelope.
+    exact_tie = GeographicCoverage(4326)
+    exact_tie.add(read_esri_batch([{"points": [[-90.0, 0], [90.0, 0]]}], crs=4326))
+    assert exact_tie.bounds() == (-90.0, 0.0, 90.0, 0.0)
     # Latitude extrema still update after full-world longitude coverage is reached.
     world = GeographicCoverage(4326)
     world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))

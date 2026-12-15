@@ -233,6 +233,28 @@ def test_cylindrical_hidden_turns_respect_lat_ts_and_oblate_spherical_radii() ->
     ).transform(Transformation(c9841, 4326), max_longitude_step=10.0)
     assert moved_9841.coordinates[-1, 0] == pytest.approx(360.0)
 
+    w9841_k0 = (
+        'PROJCRS["t9841k0",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+        'ELLIPSOID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],'
+        'CONVERSION["t",METHOD["Mercator (variant A)",ID["EPSG",9841]],'
+        'PARAMETER["Latitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],'
+        'PARAMETER["Longitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+        'PARAMETER["Scale factor at natural origin",0.5,'
+        'SCALEUNIT["unity",1],ID["EPSG",8805]],'
+        'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    c9841_k0 = CRS.from_wkt(w9841_k0)
+    x360_k0 = 2.0 * math.pi * ell.semi_major_metre * 0.5
+    moved_9841_k0 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360_k0, 0.0]]]}], crs=c9841_k0
+    ).transform(Transformation(c9841_k0, 4326), max_longitude_step=10.0)
+    assert moved_9841_k0.coordinates[-1, 0] == pytest.approx(360.0)
+
     for iau_code, degrees in ((100003691, 355.0), (200043391, 360.0)):
         c_iau = CRS.from_authority("IAU_2015", iau_code)
         assert c_iau.ellipsoid is not None and c_iau.geodetic_crs is not None
@@ -2115,6 +2137,43 @@ def test_none_and_empty_geometries_need_no_height_for_a_3d_target(
     assert result.wkt() == value
     assert result.transformation["target_crs"] == "EPSG:4979"
     assert to_3d.transform_geometries([value, None]).wkt() == [value, None]
+
+
+def test_polygon_duplicate_rows_counts_vectorized_and_nested_collections() -> None:
+    from geodetic_engine.geodesy.geometry import _polygon_duplicate_rows
+
+    p1 = shapely.from_wkt("POLYGON ((0 0, 0 0, 1 0, 1 1, 0 1, 0 0))")
+    p2 = shapely.from_wkt(
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 2, 2 2, 4 2, 4 4, 2 4, 2 2))"
+    )
+    p_m = shapely.from_wkt("POLYGON M ((0 0 1, 0 0 2, 1 0 3, 1 1 4, 0 1 5, 0 0 6))")
+    mp = shapely.MultiPolygon([p1, p2])
+    nested = shapely.GeometryCollection(
+        [
+            shapely.from_wkt("GEOMETRYCOLLECTION EMPTY"),
+            shapely.Point(0, 0),
+            shapely.GeometryCollection(
+                [
+                    mp,
+                    shapely.from_wkt("POLYGON EMPTY"),
+                    shapely.from_wkt("MULTIPOLYGON EMPTY"),
+                ]
+            ),
+        ]
+    )
+    empty_only = np.array(
+        [
+            None,
+            shapely.from_wkt("POLYGON EMPTY"),
+            shapely.from_wkt("MULTIPOLYGON EMPTY"),
+            shapely.from_wkt("GEOMETRYCOLLECTION EMPTY"),
+        ],
+        dtype=object,
+    )
+    assert _polygon_duplicate_rows(empty_only) == 0
+    mixed = np.array([None, p1, p_m, mp, nested], dtype=object)
+    # p1: 1, p_m: 1, mp: 1 + 2 = 3, nested: 1 + 2 = 3 -> 8 total.
+    assert _polygon_duplicate_rows(mixed) == 8
 
 
 def test_an_srid_must_be_the_source_crs(ed50_to_utm: Transformation) -> None:

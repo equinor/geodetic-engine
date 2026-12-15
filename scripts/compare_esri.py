@@ -266,8 +266,12 @@ def _cpu_name() -> str:
     return platform.processor() or platform.machine()
 
 
-def compare(baseline, refinement=False):
-    roots = {"baseline": baseline, "candidate": ROOT}
+def compare(baseline: Path | None, refinement: bool = False):
+    roots = (
+        {"candidate": ROOT}
+        if baseline is None
+        else {"baseline": baseline, "candidate": ROOT}
+    )
     report = {
         "repeats": REPEATS,
         "python": platform.python_version(),
@@ -341,11 +345,14 @@ if __name__ == "__main__":
         print(json.dumps(run_case(sys.argv[2])))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("baseline", type=Path)
+        parser.add_argument("baseline", nargs="?", type=Path)
         parser.add_argument(
             "--refinement",
             action="store_true",
-            help="Compare public step controls with a checkout supporting them",
+            help="Measure public step controls, with an optional baseline checkout",
         )
         args = parser.parse_args()
-        print(json.dumps(compare(args.baseline.resolve(), args.refinement), indent=2))
+        if not args.refinement and args.baseline is None:
+            parser.error("baseline is required unless --refinement is set")
+        baseline = None if args.baseline is None else args.baseline.resolve()
+        print(json.dumps(compare(baseline, args.refinement), indent=2))

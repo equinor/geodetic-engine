@@ -173,7 +173,7 @@ def _projected_span_limit(
         a, b = ellipsoid.semi_major_metre, ellipsoid.semi_minor_metre
         radius = b if code == "1026" else a
         scale = 1.0
-        if code == "9804" and "8805" in params:
+        if code in ("9804", "9841") and "8805" in params:
             scale = float(params["8805"].value)
         elif (
             code in ("9805", "1028", "1029", "9823", "9834", "9835", "9841", "9842")

@@ -750,30 +750,36 @@ def _materialize_paired_rings(
     return ring_arrays, ring_lengths, part_ring_counts
 
 
+def _scale_axis(values: FloatArray, origin: float) -> tuple[FloatArray, int]:
+    """Translate one coordinate axis and scale by an exact power of two if needed."""
+    with np.errstate(over="ignore"):
+        delta = values - origin
+    if not len(delta):
+        return delta, 0
+    peak = float(np.max(np.abs(delta)))
+    if peak == 0.0:
+        return delta, 0
+    if not math.isfinite(peak):
+        raw_peak = float(np.max(np.abs(values)))
+        _, exp = math.frexp(raw_peak)
+        shift = min(1020, exp)
+        factor = math.ldexp(1.0, -shift)
+        return values * factor - origin * factor, shift
+    if 1e-145 <= peak <= 1e145:
+        return delta, 0
+    _, exp = math.frexp(peak)
+    shift = max(-1020, min(1020, exp))
+    factor = math.ldexp(1.0, -shift)
+    return delta * factor, shift
+
+
 def _ring_scaled_deltas(
     ring_xy: FloatArray, ox: float, oy: float
 ) -> tuple[FloatArray, FloatArray, int]:
-    """Translate one ring and scale by an exact power of two if dx*dy could overflow."""
-    with np.errstate(over="ignore"):
-        dx = ring_xy[:, 0] - ox
-        dy = ring_xy[:, 1] - oy
-    if not len(dx):
-        return dx, dy, 0
-    peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
-    if peak <= 1e150:
-        return dx, dy, 0
-    if not math.isfinite(peak):
-        raw_peak = float(np.max(np.abs(ring_xy)))
-        _, exp = math.frexp(raw_peak)
-        shift = exp - 50
-        factor = math.ldexp(1.0, -shift)
-        dx = ring_xy[:, 0] * factor - ox * factor
-        dy = ring_xy[:, 1] * factor - oy * factor
-        return dx, dy, shift
-    _, exp = math.frexp(peak)
-    shift = exp - 50
-    factor = math.ldexp(1.0, -shift)
-    return dx * factor, dy * factor, shift
+    """Translate one ring and scale X and Y independently by exact powers of two."""
+    dx, shift_x = _scale_axis(ring_xy[:, 0], ox)
+    dy, shift_y = _scale_axis(ring_xy[:, 1], oy)
+    return dx, dy, shift_x + shift_y
 
 
 def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatArray:
@@ -794,15 +800,20 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
         dx = xy[:, 0] - ox
         dy = xy[:, 1] - oy
     peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
-    if peak <= 1e150:
+    if peak <= 1e145:
         cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
         if ring_count > 1:
             cross[offsets[1:-1] - 1] = 0.0
-        return cast("FloatArray", np.add.reduceat(cross, starts))
+        out = cast("FloatArray", np.add.reduceat(cross, starts))
+        for r in np.flatnonzero(np.abs(out) < 1e-290).tolist():
+            s, e = int(offsets[r]), int(offsets[r + 1])
+            rdx, rdy, _ = _ring_scaled_deltas(xy[s:e], float(xy[s, 0]), float(xy[s, 1]))
+            out[r] = _fsum_area2(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1])
+        return out
     out = np.empty(ring_count, dtype=np.float64)
     for r, (s, e) in enumerate(pairwise(offsets.tolist())):
         rdx, rdy, _ = _ring_scaled_deltas(xy[s:e], float(xy[s, 0]), float(xy[s, 1]))
-        out[r] = float(np.sum(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1]))
+        out[r] = _fsum_area2(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1])
     return out
 
 
@@ -831,27 +842,36 @@ def _canonical_signed_areas2(
         dx = xy[:, 0] - ox
         dy = xy[:, 1] - oy
     peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
-    if peak <= 1e150:
+    if peak <= 1e145:
         cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
-        return np.fromiter(
+        out = np.fromiter(
             (_fsum_area2(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
             dtype=np.float64,
             count=ring_count,
         )
-    out = np.empty(ring_count, dtype=np.float64)
+        recompute = np.flatnonzero(np.abs(out) < 1e-290).tolist()
+        if not recompute:
+            return out
+    else:
+        out = np.empty(ring_count, dtype=np.float64)
+        recompute = list(range(ring_count))
     huge: list[tuple[int, float, tuple[int, float]]] = []
-    for r, (s, e) in enumerate(pairwise(offsets.tolist())):
+    tiny: list[tuple[int, float, tuple[int, float]]] = []
+    for r in recompute:
+        s, e = int(offsets[r]), int(offsets[r + 1])
         rdx, rdy, shift = _ring_scaled_deltas(xy[s:e], float(min_x[r]), float(min_y[r]))
         m = _fsum_area2(rdx[:-1] * rdy[1:] - rdx[1:] * rdy[:-1])
         if m == 0.0:
             out[r] = 0.0
             continue
         sig, exp_m = math.frexp(abs(m))
-        total_exp = exp_m + 2 * shift
-        if total_exp <= 1020:
-            out[r] = math.ldexp(m, 2 * shift)
-        else:
+        total_exp = exp_m + shift
+        if total_exp > 1020:
             huge.append((r, math.copysign(1.0, m), (total_exp, sig)))
+        elif total_exp < -1020:
+            tiny.append((r, math.copysign(1.0, m), (total_exp, sig)))
+        else:
+            out[r] = math.ldexp(m, shift)
     if huge:
         # Preserve exact relative ordering for > 2^1020 areas strictly above
         # every non-overflowing area and below math.inf.
@@ -860,6 +880,13 @@ def _canonical_signed_areas2(
         step = math.ulp(base)
         for r, sign, key in huge:
             out[r] = sign * (base + rank_of[key] * step)
+    if tiny:
+        # Preserve exact relative ordering for < 2^-1021 areas strictly above
+        # zero and below every normal reconstructed area (>= 2^-1021).
+        rank_of = {key: idx for idx, key in enumerate(sorted({k for _, _, k in tiny}))}
+        sub_step = math.ldexp(1.0, -1074)
+        for r, sign, key in tiny:
+            out[r] = sign * ((rank_of[key] + 1) * sub_step)
     return out
 
 
@@ -873,9 +900,11 @@ def _ring_area2_fsum(xy: FloatArray) -> float:
     if m == 0.0 or shift == 0:
         return m
     _, exp_m = math.frexp(m)
-    return (
-        math.ldexp(m, 2 * shift) if exp_m + 2 * shift <= 1020 else math.ldexp(1.0, 1021)
-    )
+    if exp_m + shift > 1020:
+        return math.ldexp(1.0, 1021)
+    if exp_m + shift < -1020:
+        return math.ldexp(1.0, -1074)
+    return math.ldexp(m, shift)
 
 
 def _canonical_area2(geom: shapely.Geometry) -> float:
@@ -2265,64 +2294,143 @@ def _geographic_axis_info(
     return col, half_turn(lon), half_turn(lat) / 2
 
 
-def _sorted_intervals(
-    low: FloatArray, high: FloatArray, half: float, *, exact: bool = False
-) -> tuple[FloatArray, FloatArray]:
-    """Sorted starts and running ends, split at the antimeridian."""
-    period = 2 * half
+def _has_full_turn(
+    low: FloatArray, high: FloatArray, period: float, *, exact: bool
+) -> bool:
+    """Whether any interval spans a full period (or wraps an exact multiple)."""
     with np.errstate(over="ignore"):
         span = high - low
     if exact:
         margin = 4 * math.ulp(period)
         if np.any(span > period + margin):
-            full_turn = True
-        else:
-            near = np.flatnonzero(span >= period - margin)
-            full_turn = any(
-                math.fsum((float(high[idx]), -float(low[idx]), -period)) >= 0.0
-                for idx in near.tolist()
-            )
+            return True
+        near = np.flatnonzero(span >= period - margin)
+        if any(
+            math.fsum((float(high[idx]), -float(low[idx]), -period)) >= 0.0
+            for idx in near.tolist()
+        ):
+            return True
     else:
         eps = 1e-9 * (period / 360)
-        full_turn = bool(np.any(span >= period - eps))
-    neg_full = False
-    if not full_turn:
-        with np.errstate(invalid="ignore"):
-            neg = np.flatnonzero((span < 0) & (span % period == 0))
-        if len(neg):
-            neg_full = any(
-                math.fsum(
-                    (
-                        float(high[idx]),
-                        -float(low[idx]),
-                        period * round((float(low[idx]) - float(high[idx])) / period),
-                    )
+        if bool(np.any(span >= period - eps)):
+            return True
+    with np.errstate(invalid="ignore"):
+        neg = np.flatnonzero((span < 0) & (span % period == 0))
+    return bool(
+        len(neg)
+        and any(
+            math.fsum(
+                (
+                    float(high[idx]),
+                    -float(low[idx]),
+                    period * round((float(low[idx]) - float(high[idx])) / period),
                 )
-                == 0.0
-                for idx in neg.tolist()
             )
-    if full_turn or neg_full:
+            == 0.0
+            for idx in neg.tolist()
+        )
+    )
+
+
+def _canonicalize_longitudes(
+    values: FloatArray,
+    half: float,
+    period: float,
+    existing: FloatArray | None = None,
+) -> tuple[FloatArray, FloatArray]:
+    """Fold out-of-range longitudes into ``[-half, half)`` and track ULP noise."""
+    outside = np.abs(values) > half
+    if not outside.any():
+        noise = np.zeros(len(values)) if existing is None else existing
+        return values, noise
+    out = values.copy()
+    noise = np.zeros(len(values)) if existing is None else existing.copy()
+    raw = values[outside]
+    # Adding half first can round the first float beyond the seam onto it.
+    reduced = np.fmod(raw, period)
+    reduced[reduced >= half] -= period
+    reduced[reduced < -half] += period
+    out[outside] = reduced
+    noise[outside] = np.maximum(noise[outside], 0.5 * np.spacing(np.abs(raw)))
+    return out, noise
+
+
+def _sorted_intervals(
+    low: FloatArray, high: FloatArray, half: float, *, exact: bool = False
+) -> tuple[FloatArray, FloatArray]:
+    """Sorted starts and running ends, split at the antimeridian."""
+    period = 2 * half
+    if _has_full_turn(low, high, period, exact=exact):
         return np.array([-half]), np.array([half])
-
-    def canonical(values: FloatArray) -> FloatArray:
-        outside = np.abs(values) > half
-        if not outside.any():
-            return values
-        out = values.copy()
-        # Adding half first can round the first float beyond the seam onto it.
-        reduced = np.fmod(values[outside], period)
-        reduced[reduced >= half] -= period
-        reduced[reduced < -half] += period
-        out[outside] = reduced
-        return out
-
-    lo, hi = canonical(low), canonical(high)
+    lo, _ = _canonicalize_longitudes(low, half, period)
+    hi, _ = _canonicalize_longitudes(high, half, period)
     crossing = lo > hi
     if crossing.any():
         lo = np.concatenate((lo, np.full(crossing.sum(), -half)))
         hi = np.concatenate((np.where(crossing, half, hi), hi[crossing]))
     order = np.argsort(lo, kind="stable")
     return lo[order], np.maximum.accumulate(hi[order])
+
+
+def _merge_exact_intervals(
+    low: FloatArray,
+    high: FloatArray,
+    half: float,
+    *,
+    low_noise: FloatArray | None = None,
+    high_noise: FloatArray | None = None,
+) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
+    """Merge exact longitude intervals and retain per-endpoint wrapping noise."""
+    period = 2 * half
+    if _has_full_turn(low, high, period, exact=True):
+        return np.array([-half]), np.array([half]), np.zeros(1), np.zeros(1)
+    lo, lo_noise = _canonicalize_longitudes(low, half, period, low_noise)
+    hi, hi_noise = _canonicalize_longitudes(high, half, period, high_noise)
+    crossing = lo > hi
+    if crossing.any():
+        n_cross = int(crossing.sum())
+        zeros = np.zeros(n_cross)
+        lo = np.concatenate((lo, np.full(n_cross, -half)))
+        lo_noise = np.concatenate((lo_noise, zeros))
+        hi = np.concatenate((np.where(crossing, half, hi), hi[crossing]))
+        hi_noise = np.concatenate(
+            (np.where(crossing, 0.0, hi_noise), hi_noise[crossing])
+        )
+    has_noise = bool(lo_noise.any() or hi_noise.any())
+    order = np.lexsort((lo_noise, lo)) if has_noise else np.argsort(lo, kind="stable")
+    lo, hi = lo[order], hi[order]
+    lo_noise, hi_noise = lo_noise[order], hi_noise[order]
+    run_hi = np.maximum.accumulate(hi)
+    gaps = lo[1:] > run_hi[:-1]
+    keep_start = np.r_[True, gaps]
+    keep_end = np.r_[gaps, True]
+    starts = lo[keep_start]
+    start_noise = lo_noise[keep_start]
+    ends = run_hi[keep_end]
+    if not hi_noise.any():
+        end_noise = np.zeros(len(ends))
+    else:
+        end_noise = np.empty(len(ends), dtype=np.float64)
+        for g, (gs, ge) in enumerate(
+            zip(np.flatnonzero(keep_start), np.flatnonzero(keep_end), strict=True)
+        ):
+            at_end = hi[gs : ge + 1] == ends[g]
+            end_noise[g] = float(hi_noise[gs : ge + 1][at_end].min())
+    return starts, ends, start_noise, end_noise
+
+
+def _gap_diff(
+    starts: FloatArray, ends: FloatArray, period: float, a: int, b: int
+) -> float:
+    """Exact difference ``gap(a) - gap(b)`` using ``math.fsum``."""
+    n = len(starts)
+    terms = [float(starts[(a + 1) % n]), -float(ends[a])]
+    if a == n - 1:
+        terms.append(period)
+    terms.extend((-float(starts[(b + 1) % n]), float(ends[b])))
+    if b == n - 1:
+        terms.append(-period)
+    return math.fsum(terms)
 
 
 def _circular_bounds(
@@ -2334,6 +2442,8 @@ def _circular_bounds(
     *,
     prefer_nonwrapping: bool = False,
     exact: bool = False,
+    start_noise: FloatArray | None = None,
+    end_noise: FloatArray | None = None,
 ) -> tuple[float, float, float, float]:
     """Complement the largest gap; streaming coverage prefers non-wrapping ties."""
     period = 2 * half
@@ -2343,23 +2453,40 @@ def _circular_bounds(
     i = int(gaps.argmax())
     if gaps[i] <= eps:
         return -half, south, half, north
+    if exact:
+        near = np.flatnonzero(gaps >= gaps[i] - 2 * math.ulp(float(gaps[i])))
+        if len(near) > 1:
+            i = int(near[0])
+            for cand in near[1:].tolist():
+                if _gap_diff(starts, ends, period, cand, i) > 0.0:
+                    i = cand
     if prefer_nonwrapping:
-        tie = min(16 * math.ulp(period), float(gaps[i]) * 1e-6)
-        if gaps[-1] > eps and gaps[i] - gaps[-1] <= tie:
-            i = len(gaps) - 1
-        elif (
-            len(starts) > 1
-            and ends[0] == -half
-            and gaps[0] > eps
-            and gaps[i] - gaps[0] <= tie
-        ):
+        n = len(starts)
+
+        def within_tie(cand: int) -> bool:
+            if gaps[cand] <= eps:
+                return False
+            diff = _gap_diff(starts, ends, period, i, cand)
+            if diff <= 0.0:
+                return True
+            if start_noise is None or end_noise is None:
+                return False
+            noise = (
+                float(end_noise[i])
+                + float(start_noise[(i + 1) % n])
+                + float(end_noise[cand])
+                + float(start_noise[(cand + 1) % n])
+            )
+            if noise == 0.0:
+                return False
+            limit = min(noise, 16 * math.ulp(period), float(gaps[i]) * 1e-6)
+            return diff <= limit
+
+        if within_tie(n - 1):
+            i = n - 1
+        elif n > 1 and ends[0] == -half and within_tie(0):
             return float(starts[1]), south, half, north
-        elif (
-            len(starts) > 1
-            and starts[-1] == half
-            and gaps[-2] > eps
-            and gaps[i] - gaps[-2] <= tie
-        ):
+        elif n > 1 and starts[-1] == half and within_tie(n - 2):
             return -half, south, float(ends[-2]), north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
     if west == half and east == -half:
@@ -2871,6 +2998,21 @@ class EsriBatch:
     Structural offsets are copied to read-only ``int64`` arrays.
     With ``preserve=True`` the rings are ungrouped (one per part), may be
     open or degenerate and are not implicitly repaired or cut on transform.
+
+    Attributes:
+        kind: Geometry kind (``"point"``, ``"multipoint"``, ``"polyline"`` or
+            ``"polygon"``).
+        coordinates: Contiguous ``float64`` array of shape ``(N, 2..4)`` in
+            ``xy[z][m]`` column order.
+        offsets: Bottom-up tuple of read-only ``int64`` offset arrays whose
+            final element is :attr:`feature_offsets`.
+        has_z: Whether ``coordinates`` carries a Z column.
+        has_m: Whether ``coordinates`` carries an M (measure) column.
+        crs: The CRS the coordinates are in, or ``None`` if unspecified.
+        provenance: Transformation provenance produced by :meth:`transform`,
+            or ``None`` before transformation.
+        preserve: Whether the batch retains raw, unnormalized Esri rings and
+            paths from ``preserve=True``.
     """
 
     kind: EsriKind
@@ -3044,6 +3186,28 @@ class EsriBatch:
         rows and their feature boundaries to retain the original provenance.
         ``edges`` defaults to the read-time policy. May share the input
         coordinate buffer when no changes are needed.
+
+        Args:
+            rings: ``"strict"`` raises
+                :class:`~geodetic_engine.geodesy.GeometryError` on unenclosed
+                counterclockwise rings or degenerate rings/paths; ``"lenient"``
+                promotes unenclosed counterclockwise rings to outer rings and
+                drops degenerate rings/paths.
+            containment: Polygon hole-ownership policy: ``"covers"`` requires
+                full shell coverage, ``"representative"`` checks the bounding
+                box and an interior point, and ``"valid"`` also rejects
+                invalid polygons.
+            edges: Geographic edge interpretation (``"auto"``, ``"planar"`` or
+                ``"shortest"``), or ``None`` to keep the read-time policy.
+
+        Returns:
+            A normalized :class:`EsriBatch` with ``preserve=False``.
+
+        Raises:
+            GeometryError: If the batch was not read with ``preserve=True``,
+                contains non-finite horizontal coordinates, fails ring/path
+                validation, or cannot preserve post-transform provenance.
+            ValueError: If ``rings``, ``containment`` or ``edges`` is invalid.
         """
         if not self.preserve:
             raise GeometryError("normalize requires a batch read with preserve=True")
@@ -3159,7 +3323,22 @@ class EsriBatch:
         return offsets
 
     def slice(self, start: int | None = None, stop: int | None = None) -> EsriBatch:
-        """Select consecutive features, sharing coordinates and rebasing offsets."""
+        """Select consecutive features, sharing coordinates and rebasing offsets.
+
+        Args:
+            start: Inclusive start feature index (supports negative indices),
+                or ``None`` for the beginning of the batch.
+            stop: Exclusive stop feature index (supports negative indices),
+                or ``None`` for the end of the batch.
+
+        Returns:
+            An :class:`EsriBatch` viewing the selected feature range, with
+            rebased offsets and sliced per-feature provenance when present.
+
+        Raises:
+            GeometryError: If provenance is attached but per-feature
+                provenance boundaries cannot be determined.
+        """
         lo, hi, _ = slice(start, stop).indices(self.feature_count)
         hi = max(lo, hi)
         spans = self._provenance_offsets
@@ -3195,7 +3374,21 @@ class EsriBatch:
 
     @staticmethod
     def concatenate(batches: Iterable[EsriBatch]) -> EsriBatch:
-        """Join compatible pages with one allocation per coordinate buffer."""
+        """Join compatible pages with one allocation per coordinate buffer.
+
+        Args:
+            batches: Non-empty iterable of :class:`EsriBatch` pages sharing
+                ``kind``, ``has_z``, ``has_m``, ``preserve``, ``crs``, edge
+                policy, and transformation provenance metadata.
+
+        Returns:
+            A single :class:`EsriBatch` containing all features in order.
+
+        Raises:
+            GeometryError: If ``batches`` is empty, pages disagree on kind,
+                dimensions, topology, CRS or edge policy, or their
+                transformation provenance metadata does not match.
+        """
         pages = list(batches)
         if not pages:
             raise GeometryError("concatenate requires at least one batch")
@@ -3808,10 +4001,34 @@ class EsriBatch:
         Only the positions sent to PROJ are folded into range. Supplied or
         subsequently edited coordinates still undergo the CRS range checks.
 
+        Args:
+            transformation: Resolved
+                :class:`~geodetic_engine.geodesy.Transformation` to apply.
+            coordinate_epoch: Coordinate epoch for time-dependent operations,
+                as for :meth:`~geodetic_engine.geodesy.Transformation.transform`.
+            max_error: Maximum horizontal midpoint error in target CRS units.
+            max_source_step: Maximum straight edge length in source CRS units.
+            max_target_step: Maximum horizontal chord length in target CRS units.
+            max_longitude_step: Maximum longitude change in target angular units.
+            max_latitude_step: Maximum latitude change in target angular units.
+            error_metric: ``"euclidean"`` or ``"geographic"`` for the larger of
+                latitude error and cosine-weighted longitude error.
+            max_vertices: Total output vertex limit across the batch; defaults
+                to the input count plus 1,000,000 when refining.
+            max_refinements: Maximum adaptive bisections per edge.
+
+        Returns:
+            A new :class:`EsriBatch` in ``transformation.target_crs`` carrying
+            the :class:`~geodetic_engine.geodesy.ArrayTransformationResult`
+            provenance.
+
         Raises:
             GeometryError: If this batch states a CRS other than
-                ``transformation.source_crs``, or the target axis count does
-                not match the geometry width.
+                ``transformation.source_crs``, the target axis count does not
+                match the geometry width, a seam split encounters M values, or
+                a vertex/refinement budget is exceeded.
+            ValueError: If a step, error, metric or budget parameter is invalid.
+            TransformationFailedError: If any position fails to transform.
         """
         budget = Refinement(
             max_error,
@@ -4080,7 +4297,16 @@ class EsriBatch:
         return self._cut_parts(affected, info, seam_name="the antimeridian")
 
     def to_shapely(self) -> NDArray[np.object_]:
-        """Materialize one Shapely geometry (or ``None`` for empty) per feature."""
+        """Materialize one Shapely geometry (or ``None`` for empty) per feature.
+
+        Returns:
+            1D object array of length :attr:`feature_count` containing one
+            Shapely geometry or ``None`` per feature.
+
+        Raises:
+            GeometryError: If ``preserve=True`` on a polyline or polygon batch
+                that has not been normalized with :meth:`normalize`.
+        """
         if self.preserve and self.kind in ("polygon", "polyline"):
             raise GeometryError(
                 "raw rings and paths require normalization before Shapely conversion"
@@ -4217,15 +4443,31 @@ class GeographicCoverage:
 
     Intervals use the CRS's own prime meridian and angular units. In a tie
     prefer the non-wrapping envelope, then the first gap in longitude order.
+
+    Attributes:
+        crs: The resolved geographic
+            :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem`.
     """
 
     def __init__(self, crs: object) -> None:
+        """Initialize an empty coverage accumulator for a geographic CRS.
+
+        Args:
+            crs: Any CRS input accepted by
+                :meth:`~geodetic_engine.geodesy.CoordinateReferenceSystem.from_user_input`;
+                must be geographic.
+
+        Raises:
+            GeometryError: If ``crs`` is not a geographic CRS.
+            UnresolvableCRSError: If ``crs`` cannot be resolved.
+        """
         self.crs = CoordinateReferenceSystem.from_user_input(crs)
         info = _geographic_axis_info(self.crs)
         if info is None:
             raise GeometryError("GeographicCoverage requires a geographic CRS")
         self._col, self._half, _ = info
         self._low = self._high = np.empty(0)
+        self._low_noise = self._high_noise = np.empty(0)
         self._pending_low: list[FloatArray] = []
         self._pending_high: list[FloatArray] = []
         self._pending = 0
@@ -4234,29 +4476,48 @@ class GeographicCoverage:
     def _coalesce(self) -> None:
         if not self._pending_low:
             return
-        if len(self._low):
-            self._pending_low.append(self._low)
-            self._pending_high.append(self._high)
-        low = (
+        pending_low = (
             self._pending_low[0]
             if len(self._pending_low) == 1
             else np.concatenate(self._pending_low)
         )
-        high = (
+        pending_high = (
             self._pending_high[0]
             if len(self._pending_high) == 1
             else np.concatenate(self._pending_high)
         )
-        starts, ends = _sorted_intervals(low, high, self._half, exact=True)
-        gaps = starts[1:] > ends[:-1]
-        self._low = starts[np.r_[True, gaps]]
-        self._high = ends[np.r_[gaps, True]]
+        if len(self._low):
+            low = np.concatenate((self._low, pending_low))
+            high = np.concatenate((self._high, pending_high))
+            zeros = np.zeros(len(pending_low))
+            low_noise: FloatArray | None = np.concatenate((self._low_noise, zeros))
+            high_noise: FloatArray | None = np.concatenate((self._high_noise, zeros))
+        else:
+            low, high = pending_low, pending_high
+            low_noise = high_noise = None
+        self._low, self._high, self._low_noise, self._high_noise = (
+            _merge_exact_intervals(
+                low,
+                high,
+                self._half,
+                low_noise=low_noise,
+                high_noise=high_noise,
+            )
+        )
         self._pending_low.clear()
         self._pending_high.clear()
         self._pending = 0
 
     def add(self, batch: EsriBatch) -> None:
-        """Snapshot a page's intervals and latitude extrema, not its coordinates."""
+        """Snapshot a page's intervals and latitude extrema, not its coordinates.
+
+        Args:
+            batch: An :class:`EsriBatch` whose CRS matches :attr:`crs`.
+
+        Raises:
+            GeometryError: If ``batch.crs`` is missing or differs from
+                :attr:`crs`, or if any horizontal coordinate is non-finite.
+        """
         if batch.crs is None or not same_crs(batch.crs, self.crs):
             raise GeometryError("batch CRS must match the geographic coverage CRS")
         if not batch.vertex_count:
@@ -4282,7 +4543,13 @@ class GeographicCoverage:
             self._coalesce()
 
     def bounds(self) -> tuple[float, float, float, float] | None:
-        """Return the tightest envelope so far, or None before any vertices."""
+        """Return the tightest envelope so far, or ``None`` before any vertices.
+
+        Returns:
+            ``(xmin, ymin, xmax, ymax)`` in ``xy`` axis order (with
+            ``xmin > xmax`` when the tightest span wraps the antimeridian), or
+            ``None`` if no non-empty page has been added.
+        """
         self._coalesce()
         if not len(self._low):
             return None
@@ -4294,6 +4561,8 @@ class GeographicCoverage:
             self._north,
             prefer_nonwrapping=True,
             exact=True,
+            start_noise=self._low_noise,
+            end_noise=self._high_noise,
         )
         return (
             (west, south, east, north) if self._col == 0 else (south, west, north, east)
@@ -4353,7 +4622,9 @@ def read_esri_batch(
     Raises:
         GeometryError: If geometries are malformed, curved, disagree on
             kind/dimensions, or state a CRS conflicting with ``crs``.
-        ValueError: If ``kind`` or ``rings`` is invalid.
+        ValueError: If ``kind``, ``rings``, ``preserve``, ``containment`` or
+            ``edges`` is invalid, or ``preserve=True`` is combined with a
+            non-default ``containment``.
     """
     if kind is not None and kind not in ESRI_KINDS:
         raise ValueError(f"kind must be one of {ESRI_KINDS} or None, not {kind!r}")

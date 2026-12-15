@@ -34,6 +34,8 @@ Each issue links to its full entry below.
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
 | [A datum ensemble is read slowly once its members have lost their ids](#a-datum-ensemble-is-read-slowly-once-its-members-have-lost-their-ids) | Builds a wellhead's projection on a geographic CRS that states them |
+| [PROJ flattens registered datum chains and drops endpoint IDs](#proj-flattens-registered-datum-chains-and-drops-endpoint-ids) | Recovers unique chains from `proj.db` and resolves endpoint IDs from the CRSs |
+| [pyproj does not expose a projection's compiled cylinder radius](#pyproj-does-not-expose-a-projections-compiled-cylinder-radius) | Computes PROJ's cylindrical half-turn width per EPSG method before refining |
 | [Build configuration](#build-configuration) | Builds PROJ and pyproj from source so the pinned database is used |
 
 **PROJ data**
@@ -648,6 +650,90 @@ Remove when
   `test_the_azimuthal_projection_names_no_ensemble_member_without_its_id` in
   `tests/welltrajectory/test_methods.py` covers what the workaround does.
   The first still takes 80 ms and the second under 1 ms.
+
+### PROJ flattens registered datum chains and drops endpoint IDs
+
+Symptom
+: Between projected CRSs whose datum change is a registered concatenated
+  operation (such as `EPSG:27573` to `EPSG:4326`, which uses `EPSG:8094`, or
+  `EPSG:3107` to `EPSG:9057`, which uses `EPSG:9687`), PROJ's candidate
+  pipeline lists the individual datum steps between the projection
+  conversions and omits the outer concatenation's authority code. With
+  `always_xy=True`, the candidate's PROJJSON also drops `id` from
+  `source_crs` and `target_crs` on steps adjacent to an unnamed
+  `Geographic/geocentric conversions` bridge.
+
+Cause
+: PROJ expands nested concatenated operations into a flat list of pipeline
+  steps when composing a route across projected CRSs, and normalising axis
+  order strips the `id` from rewritten CRS objects in the exported PROJJSON.
+
+What the package does
+: {func}`~geodetic_engine.geodesy.available_operations` populates
+  {attr}`~geodetic_engine.geodesy.OperationCandidate.datum_operation` by
+  matching the candidate's ordered datum step codes and geographic endpoints
+  against active rows in `proj.db`'s `concatenated_operation` and
+  `concatenated_operation_step` tables (matching both forward and inverse
+  directions, and returning `None` if more than one active concatenation
+  shares the same endpoints and steps). When a datum step is adjacent to an
+  unnamed `Geographic/geocentric conversions` bridge and its PROJJSON
+  endpoint lacks an `id`, the geographic endpoint authority code is taken
+  from the non-bound source or target CRS's `geodetic_crs.to_authority()`.
+
+Code
+: `registered_chains` in `geodetic_engine/_referencing/database.py`;
+  `_datum_operation`, `_geographic_endpoint_id` and `_is_geocentric_bridge`
+  in `geodetic_engine/geodesy/transformation.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: PROJ preserves the registered concatenated operation identity on datum
+  sub-chains inside projected-to-projected candidates and retains CRS `id`
+  entries under `always_xy=True`. Verify with
+  `test_datum_identity_spans_the_whole_registered_chain` and
+  `test_registered_chain_recognizes_geocentric_bridges` in
+  `tests/geodesy/test_authorization.py`. PROJ still flattens the chain.
+
+### pyproj does not expose a projection's compiled cylinder radius
+
+Symptom
+: When refining edges from a cylindrical projected CRS into a geographic CRS
+  (for example `EPSG:3857`, `EPSG:3785`, or projections using EPSG methods
+  `1026`, `9805`, `1028`, `1029`, `9823`, `9834`, `9835`, `9841` and `9842`),
+  a chord longer than half the cylinder's circumference can wrap across more
+  than 180° of longitude while its endpoints appear close on the sphere.
+  pyproj exposes the raw EPSG parameters and ellipsoid axes, but not the
+  effective easting-per-radian scale PROJ compiles into the pipeline.
+
+Cause
+: PROJ applies method-specific radius conventions during pipeline compilation:
+  method `1026` (`Mercator (Spherical)`) compiles with `+R_C` (using the
+  ellipsoid semi-minor axis `b`), method `9834` on an oblate ellipsoid
+  compiles with `+R_A` (a 3-term authalic radius series in `e²`), and
+  methods carrying standard parallel `8823` (`lat_ts`) scale easting by
+  `nu * cos(lat_ts)` (except `9834`, which multiplies `+R_A` by
+  `cos(lat_ts)`), and methods `9804` and `9841` with scale factor `8805`
+  scale easting by `k_0`. pyproj provides no API to query this compiled span.
+
+What the package does
+: `_projected_span_limit` computes the exact half-turn easting width PROJ
+  uses for each supported linear cylindrical EPSG method so refinement knows
+  when a projected chord can hide a half-turn in longitude and must be
+  subdivided before checking target steps.
+
+Code
+: `_projected_span_limit` in `geodetic_engine/geodesy/_segments.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: pyproj exposes a projection's horizontal periodicity / half-turn width
+  directly. Verify with
+  `test_cylindrical_hidden_turns_respect_lat_ts_and_oblate_spherical_radii`
+  in `tests/geodesy/test_geometry_transform.py`. No such API exists yet.
 
 ### Build configuration
 

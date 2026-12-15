@@ -105,3 +105,16 @@ assert frame is pandas.DataFrame
 assert raw.normalize().to_shapely()[0].length == 4
 """
     subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)
+
+
+def test_dunder_probes_on_lazy_proxies_do_not_import_backends() -> None:
+    script = """
+import sys
+from geodetic_engine.geodesy import _pandas, _shapely
+for proxy in (_shapely, _pandas):
+    assert not hasattr(proxy, "__path__")
+    assert not hasattr(proxy, "__wrapped__")
+assert "shapely" not in sys.modules
+assert "pandas" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], cwd=REPO_ROOT, check=True)

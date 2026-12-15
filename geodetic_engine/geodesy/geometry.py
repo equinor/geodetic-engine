@@ -138,6 +138,7 @@ else:
 __all__ = [
     "FORMATS",
     "Containment",
+    "ErrorMetric",
     "EsriBatch",
     "EsriKind",
     "EsriRings",
@@ -2064,36 +2065,28 @@ def _polygon_or_line_parts(geometry: shapely.Geometry) -> Iterator[shapely.Geome
         yield geometry
 
 
-def _polygon_rings(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
-    """The non-empty polygon rings of a geometry, in order."""
-    if geometry is None or shapely.is_empty(geometry):
-        return
-    if isinstance(geometry, shapely.Polygon):
-        yield geometry.exterior
-        yield from geometry.interiors
-    elif isinstance(geometry, shapely.geometry.base.BaseMultipartGeometry):
-        for part in geometry.geoms:
-            yield from _polygon_rings(part)
-
-
 def _polygon_duplicate_rows(geometries: ObjectArray) -> int:
     """Consecutive duplicate XY vertices on polygon rings (dropped by polar overlay)."""
     kinds = shapely.get_type_id(geometries)
-    candidates = np.flatnonzero((kinds == 3) | (kinds == 6) | (kinds == 7))
-    if not len(candidates):
-        return 0
-    rings = [ring for geom in geometries[candidates] for ring in _polygon_rings(geom)]
-    if not rings:
-        return 0
-    coords, owners = shapely.get_coordinates(_objects(rings), return_index=True)
-    if len(coords) < 2:
-        return 0
-    same = (
-        (owners[1:] == owners[:-1])
-        & (coords[1:, 0] == coords[:-1, 0])
-        & (coords[1:, 1] == coords[:-1, 1])
-    )
-    return int(same.sum())
+    total = 0
+    poly_mask = (kinds == 3) | (kinds == 6)
+    if poly_mask.any():
+        rings = shapely.get_rings(shapely.get_parts(geometries[poly_mask]))
+        if len(rings):
+            coords, owners = shapely.get_coordinates(rings, return_index=True)
+            if len(coords) >= 2:
+                same = (
+                    (owners[1:] == owners[:-1])
+                    & (coords[1:, 0] == coords[:-1, 0])
+                    & (coords[1:, 1] == coords[:-1, 1])
+                )
+                total += int(same.sum())
+    coll_mask = kinds == 7
+    if coll_mask.any():
+        parts = shapely.get_parts(geometries[coll_mask])
+        if len(parts):
+            total += _polygon_duplicate_rows(parts)
+    return total
 
 
 def _lines(geometry: shapely.Geometry | None) -> Iterator[shapely.Geometry]:
