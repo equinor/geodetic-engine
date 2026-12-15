@@ -22,7 +22,11 @@ from typing import Any
 
 from filelock import FileLock
 
-from geodetic_engine._referencing.database import names_bound_crs, stored_code
+from geodetic_engine._referencing.database import (
+    bound_crs_row,
+    names_bound_crs,
+    stored_code,
+)
 from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import (
     ForeignAuthorityCollision,
@@ -118,9 +122,10 @@ class ProjDbWriter:
         self._replaced_pairs: list[dict[str, str]] = []
         self._removed_pairs: list[str] = []
         # Objects this build stated exactly as an earlier build wrote them, and
-        # those it changed, as an identifier names an object.
+        # the bound CRSs it changed, before or after, as an identifier names
+        # an object.
         self._restated: set[tuple[str, str, str]] = set()
-        self._changed: set[tuple[str, str, str]] = set()
+        self._changed_bound_crs: set[tuple[str, str, str]] = set()
         # The record ids this build recorded a reference for, or found the
         # same reference recorded for.
         self._recorded_references: set[tuple[str, str]] = set()
@@ -407,7 +412,11 @@ class ProjDbWriter:
             if reported:
                 self._unchanged += 1
             return True
-        self._changed.add(_object_key(table, auth, code))
+        key = _object_key(table, auth, code)
+        if bound_crs_row(key[0], before.get("text_definition")) or bound_crs_row(
+            key[0], row.get("text_definition")
+        ):
+            self._changed_bound_crs.add(key)
         self.connection.execute(
             f"UPDATE {table} SET {', '.join(f'{column}=?' for column in changed)} "
             "WHERE auth_name=? AND code=?",
@@ -447,9 +456,9 @@ class ProjDbWriter:
 
         Only a build with ``overwrite_rows`` replaces anything. Usages and
         aliases are refreshed with the objects they annotate and not listed.
-        The references of bound records whose bound CRS this build changed are
-        removed first, by :meth:`displace_references_of_changed_bound_crs`, so
-        that they are listed.
+        The pairs and references of bound records whose bound CRS this build
+        changed are removed first, by :meth:`settle_changed_bound_crs`, so that
+        they are listed.
 
         Returns:
             ``objects``, each object whose definition changed, with the columns
@@ -463,7 +472,7 @@ class ProjDbWriter:
             CRS record whose pair was replaced, or removed because its id no
             longer names a bound CRS.
         """
-        self.displace_references_of_changed_bound_crs()
+        self.settle_changed_bound_crs()
         objects = {
             (item["table"], item["auth_name"], item["code"]): item
             for item in self._replaced
@@ -833,8 +842,8 @@ class ProjDbWriter:
           the earlier binding, so it is removed with it.
         * A bound CRS this build changes, such as one assembled with another
           shift under the transformation's code, has the reference of every id
-          naming it removed, whatever pairs are recorded: see
-          :meth:`displace_references_of_changed_bound_crs`.
+          naming it removed, whatever pairs are recorded, and the pair of one
+          it leaves binding nothing: see :meth:`settle_changed_bound_crs`.
         * Recording the first pair for an id that already has a reference, as
           in a database built before pairs were recorded, leaves that
           reference alone only when it is known to state the pair. That is
@@ -960,7 +969,9 @@ class ProjDbWriter:
 
         A record restated as an unbound CRS keeps its id, and its object is
         rebuilt without the BOUNDCRS, so nothing else removes its pair. Left
-        alone, a lookup by the pair would find a CRS that binds nothing.
+        alone, a lookup by the pair would find a CRS that binds nothing. Every
+        build removes those of a bound CRS it changed, by
+        :meth:`settle_changed_bound_crs`; this removes any of the scheme.
 
         The persistableReference recorded for such an id stated the earlier
         binding, so it is removed with the pair, and reported as removed or,
@@ -1000,13 +1011,17 @@ class ProjDbWriter:
                 f"their pair finds.{_OVERWRITE_HINT}"
             )
         for identifier in stale:
-            self.connection.execute(
-                f"DELETE FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
-                (scheme, identifier),
-            )
-            self._displace_reference(scheme, identifier)
-        self._removed_pairs.extend(stale)
+            self._remove_stale_pair(scheme, identifier)
         return len(stale)
+
+    def _remove_stale_pair(self, scheme: str, identifier: str) -> None:
+        """Remove the pair of an id naming no bound CRS, and its reference."""
+        self.connection.execute(
+            f"DELETE FROM {BOUND_CRS_TABLE} WHERE scheme = ? AND identifier = ?",
+            (scheme, identifier),
+        )
+        self._displace_reference(scheme, identifier)
+        self._removed_pairs.append(identifier)
 
     def _refuse_unsettled_bindings(self) -> None:
         """Refuse to publish a reference a lookup by pair could wrongly find."""
@@ -1038,43 +1053,56 @@ class ProjDbWriter:
         named = self.recorded_identifier(scheme, identifier)
         return named is None or _object_key(*named[:3]) not in self._restated
 
-    def displace_references_of_changed_bound_crs(self) -> int:
-        """Remove the references of bound records whose bound CRS this build changed.
+    def settle_changed_bound_crs(self) -> None:
+        """Remove what bound records state of a bound CRS this build changed.
 
-        A bound record's reference states the bound CRS it was recorded for.
-        Every id with a pair recorded that names an object this build changed
-        has its reference removed, unless this build recorded it again: ids
-        this build did not state, and ids of a bound CRS a register build
-        changed, included. Each is reported as removed. Run by
-        :meth:`overrides` and :meth:`commit`, so a report and the database
-        both have it; running it again changes nothing.
+        A bound record's pair and reference state the bound CRS they were
+        recorded for, so for each object this build changed that was, or is
+        now, a bound CRS, whatever source wrote it, a register included:
 
-        Returns:
-            How many references were removed.
+        * An id naming it has its pair and reference removed once it binds
+          nothing, as :meth:`remove_stale_bound_crs_pairs` removes them: a
+          lookup by the pair would otherwise find a CRS binding nothing.
+        * Every other id naming it has its reference removed, unless this
+          build recorded it again: ids this build did not state, and ids with
+          no pair recorded, as in a database built before pairs were,
+          included. A later build recording their first pair would otherwise
+          take that reference to state the bound CRS as it is now.
+
+        Each is reported as removed. Run by :meth:`overrides` and
+        :meth:`commit`, so a report and the database both have it, and before
+        validation; running it again changes nothing. Only a build with
+        ``overwrite_rows`` changes an object, so nothing is refused.
         """
-        if not self._changed or not all(
-            self._table_exists(table)
-            for table in (BOUND_CRS_TABLE, PERSISTABLE_REFERENCE_TABLE)
-        ):
-            return 0
-        removed = 0
-        for table_name, auth, code in sorted(self._changed):
-            named = self.connection.execute(
-                f"SELECT i.scheme, i.identifier FROM {IDENTIFIER_TABLE} i "
-                f"JOIN {BOUND_CRS_TABLE} b "
-                "ON b.scheme = i.scheme AND b.identifier = i.identifier "
+        if not self._changed_bound_crs:
+            return
+        for table_name, auth, code in sorted(self._changed_bound_crs):
+            if self._table_exists(BOUND_CRS_TABLE):
+                stale = self.connection.execute(
+                    f"SELECT b.scheme, b.identifier FROM {BOUND_CRS_TABLE} b "
+                    f"JOIN {IDENTIFIER_TABLE} i "
+                    "ON i.scheme = b.scheme AND i.identifier = b.identifier "
+                    "WHERE i.table_name = ? AND i.auth_name = ? AND i.code = ? "
+                    f"AND NOT ({names_bound_crs('i')}) "
+                    "ORDER BY b.scheme, b.identifier",
+                    (table_name, auth, code),
+                ).fetchall()
+                for scheme, identifier in stale:
+                    self._remove_stale_pair(str(scheme), str(identifier))
+            if not self._table_exists(PERSISTABLE_REFERENCE_TABLE):
+                continue
+            referenced = self.connection.execute(
+                f"SELECT p.scheme, p.identifier FROM {PERSISTABLE_REFERENCE_TABLE} p "
+                f"JOIN {IDENTIFIER_TABLE} i "
+                "ON i.scheme = p.scheme AND i.identifier = p.identifier "
                 "WHERE i.table_name = ? AND i.auth_name = ? AND i.code = ? "
-                "ORDER BY i.scheme, i.identifier",
+                "ORDER BY p.scheme, p.identifier",
                 (table_name, auth, code),
             ).fetchall()
-            for scheme, identifier in named:
+            for scheme, identifier in referenced:
                 key = (str(scheme), str(identifier))
-                if key in self._recorded_references:
-                    continue
-                if self._reference_digest(*key) is not None:
+                if key not in self._recorded_references:
                     self._displace_reference(*key)
-                    removed += 1
-        return removed
 
     def _displace_reference(self, scheme: str, identifier: str) -> None:
         """Remove the reference of an id whose binding changed, reporting it.
@@ -1233,7 +1261,7 @@ class ProjDbWriter:
             ProjDbBuildError: On Windows, if the published database cannot be
                 replaced, most often because another process has it open.
         """
-        self.displace_references_of_changed_bound_crs()
+        self.settle_changed_bound_crs()
         self._refuse_unsettled_bindings()
         self.connection.execute("COMMIT")
         assert self._staging is not None

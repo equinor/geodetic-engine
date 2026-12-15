@@ -21,6 +21,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
@@ -957,6 +958,20 @@ def names_bound_crs(alias: str) -> str:
     )
 
 
+def bound_crs_row(table: str, text_definition: object) -> bool:
+    """Whether a CRS row is a ``BOUNDCRS``, as :func:`names_bound_crs` tells one.
+
+    Args:
+        table: The row's table, in PROJ's ``object_view`` vocabulary.
+        text_definition: The row's text definition, None when it has none.
+    """
+    if table not in _BOUND_TABLES or text_definition is None:
+        return False
+    # As SQLite's ltrim and LIKE take it: spaces trimmed, ASCII case ignored.
+    prefix = str(text_definition).lstrip(" ")[: len(_BOUND_KEYWORD)]
+    return prefix.isascii() and prefix.upper() == _BOUND_KEYWORD
+
+
 def _identifier_table(connection: sqlite3.Connection) -> str | None:
     """The identifier table a database has: the current one, else the former."""
     return next(
@@ -1045,6 +1060,8 @@ def _catalogue_bound_crs(
     without its id being recorded. So a bound CRS a register wrote last is the
     register's, even where a catalogue once wrote that code, and one a register
     wrote is the catalogue's too once a catalogue states a bound record of it.
+    One a catalogue build moved an id off, to another object, is no longer any
+    record's, unless that build wrote it again.
 
     Returns:
         By authority and code, the code as proj.db stores it: the latest reason
@@ -1065,6 +1082,18 @@ def _catalogue_bound_crs(
         if not isinstance(report, dict):
             continue
         catalogue = _catalogue_build(report)
+        identifiers = report.get("identifiers")
+        if not (
+            catalogue
+            and isinstance(identifiers, dict)
+            and identifiers.get("scheme") == scheme
+        ):
+            identifiers = None
+        if identifiers is not None:
+            # Before what it wrote: an object it moved an id off and wrote
+            # again is the catalogue's still.
+            for key in _moved_off(report):
+                claimed.pop(key, None)
         for entry in _entries(report.get("imported")):
             table, auth_name, code = (
                 str(entry.get(part) or "") for part in ("table", "auth_name", "code")
@@ -1076,10 +1105,7 @@ def _catalogue_bound_crs(
                 claimed[key] = None
             else:
                 claimed.pop(key, None)
-        identifiers = report.get("identifiers")
-        if not catalogue or not isinstance(identifiers, dict):
-            continue
-        if identifiers.get("scheme") != scheme:
+        if identifiers is None:
             continue
         for entry in _entries(identifiers.get("unmapped")):
             auth_name = str(entry.get("auth_name") or "")
@@ -1090,6 +1116,43 @@ def _catalogue_bound_crs(
             if key in claimed or _bound_record(entry):
                 claimed[key] = str(entry.get("reason") or "its id is not recorded")
     return claimed
+
+
+def _moved_off(report: Mapping[str, object]) -> list[tuple[str, str]]:
+    """The bound CRSs a build moved an id off, to another object.
+
+    A build reports each id it moved as the object it named before and the one
+    it names now, as ``"<table> <auth>:<code>"``, or ``"nothing: <why>"`` for
+    one it removed; that object keeps the build's word on it. A change of only
+    the inactive flag moves nothing.
+
+    Returns:
+        By authority and code, the code as proj.db stores it.
+    """
+    overrides = report.get("overrides")
+    if not isinstance(overrides, dict):
+        return []
+    moved: list[tuple[str, str]] = []
+    for entry in _entries(overrides.get("identifiers")):
+        previous = _named_object(entry.get("previous"))
+        now = _named_object(entry.get("now"))
+        if previous is None or now is None or previous == now:
+            continue
+        if previous[0] in _BOUND_TABLES:
+            moved.append(previous[1:])
+    return moved
+
+
+_NAMED_OBJECT = re.compile(r"(\w+) ([^:]+):(.+?)(?: \(inactive\))?")
+
+
+def _named_object(text: object) -> tuple[str, str, str] | None:
+    """The table, authority and stored code of an object a report names."""
+    found = _NAMED_OBJECT.fullmatch(str(text or ""))
+    if found is None:
+        return None
+    table, auth_name, code = found.groups()
+    return table, auth_name, stored_code(code)
 
 
 def _bound_record(entry: Mapping[str, object]) -> bool:

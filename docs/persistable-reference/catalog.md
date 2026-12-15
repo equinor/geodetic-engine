@@ -301,7 +301,8 @@ generate as if nothing were published:
   this one's is recorded nowhere. Give the record an id of its own and import
   the catalogue again. Only what a catalogue build wrote counts: a bound CRS
   of another source, such as an organisation's register, has no OSDU id either
-  and publishes nothing.
+  and publishes nothing, and nor does one a catalogue build moved the record's
+  id off, to the code it now states.
 - An active bound record binds the pair, but no early bound reference is
   recorded for it: the record states none or an unusable one, the database was
   built with references off, or the reference it publishes is not early bound.

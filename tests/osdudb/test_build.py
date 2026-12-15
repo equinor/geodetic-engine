@@ -38,6 +38,8 @@ from geodetic_engine.projdb.errors import ProjDbBuildError
 from geodetic_engine.projdb.report import BuildReport, log_summary
 from geodetic_engine.projdb.settings import AuthorityPreference
 from geodetic_engine.projdb.validate import validate
+from geodetic_engine.projdb.writer import ProjDbWriter
+from tests.projdb.conftest import make_config as register_config
 
 from .conftest import (
     AUTHORITY,
@@ -1559,6 +1561,110 @@ class TestOsduIds:
         # Recorded again by this build, so it states the bound CRS as it is.
         assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
 
+    def test_a_register_restating_a_bound_crs_unbound_takes_its_pair_with_it(
+        self, run: Build, base_proj_db: Path, output_db: Path
+    ) -> None:
+        """Before validation, though a register records no pairs itself."""
+        run(*referenced_catalogue())
+        unbound = geodetic_crs_row(output_db, "4100") | {"code": "4100001"}
+        overrides = overwrite_as_register(base_proj_db, output_db, unbound)
+        assert overrides["bound_crs_pairs_removed"] == [BOUND_ID]
+        assert overrides["persistable_references_removed"] == [BOUND_ID]
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        assert BOUND_ID not in references(output_db)
+
+    @pytest.mark.parametrize("pairs", ["none for the id", "not yet recorded"])
+    def test_a_register_changing_a_bound_crs_takes_references_without_a_pair(
+        self, run: Build, base_proj_db: Path, output_db: Path, pairs: str
+    ) -> None:
+        """A catalogue recording the first pair would take one to state the change."""
+        run(*referenced_catalogue())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            connection.execute(
+                "DELETE FROM geodetic_engine_osdu_bound_crs"
+                if pairs == "none for the id"
+                else "DROP TABLE geodetic_engine_osdu_bound_crs"
+            )
+        shifted_crs = geodetic_crs_row(output_db, "4100001")
+        shifted_crs["text_definition"] = shifted_crs["text_definition"].replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        overrides = overwrite_as_register(base_proj_db, output_db, shifted_crs)
+        assert overrides["persistable_references_removed"] == [BOUND_ID]
+        assert BOUND_ID not in references(output_db)
+        # The catalogue now publishes that shift, its references left out.
+        geographic_entry, _, bound_entry, *others = referenced_catalogue()
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        run(
+            geographic_entry,
+            referenced(
+                with_id(helmert(OGCWellKnownText2=shifted), HELMERT_ID),
+                HELMERT_REFERENCE,
+            ),
+            bound_entry,
+            *others,
+            append=True,
+            overwrite_rows=True,
+            osdu_persistable_references=False,
+        )
+        with pytest.raises(CatalogDatabaseError, match="but no persistable reference"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_a_bound_crs_its_id_moved_off_is_no_records(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """A record now under another code leaves the earlier bound CRS to none."""
+        run(*referenced_catalogue())
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        moved = referenced(with_id(bound(Code="4100002"), BOUND_ID), BOUND_REFERENCE)
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            moved,
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        assert report.overrides["identifiers"] == [
+            {
+                "identifier": BOUND_ID,
+                "previous": "geodetic_crs OSDU:4100001",
+                "now": "geodetic_crs OSDU:4100002",
+            }
+        ]
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert (found.identifier, found.code) == (BOUND_ID, "4100002")
+
+    def test_a_bound_crs_its_id_moved_off_is_the_catalogues_once_written_again(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """By the build that moved the id, for a record stating none."""
+        run(*referenced_catalogue())
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        moved = referenced(with_id(bound(Code="4100002"), BOUND_ID), BOUND_REFERENCE)
+        run(
+            geographic_entry,
+            helmert_entry,
+            moved,
+            referenced(bound(), BOUND_REFERENCE),
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        with pytest.raises(
+            CatalogDatabaseError, match="OSDU:4100001: the record states no id"
+        ):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
         self, run: Build, output_db: Path
     ) -> None:
@@ -1753,6 +1859,45 @@ def record_build(connection: sqlite3.Connection, report: str) -> None:
     connection.execute(
         "INSERT INTO geodetic_engine_build_history (report) VALUES (?)", (report,)
     )
+
+
+def geodetic_crs_row(database: Path, code: str) -> dict[str, Any]:
+    """The geodetic CRS a database holds under an OSDU code, by column."""
+    with closing(sqlite3.connect(database)) as connection:
+        connection.row_factory = sqlite3.Row
+        return dict(
+            connection.execute(
+                "SELECT * FROM geodetic_crs WHERE auth_name = ? AND code = ?",
+                (AUTHORITY, code),
+            ).fetchone()
+        )
+
+
+def overwrite_as_register(
+    base_proj_db: Path, database: Path, crs: dict[str, Any]
+) -> dict[str, Any]:
+    """Write a geodetic CRS over an earlier one, as a register build does.
+
+    Appending with ``overwrite_rows``, validated and recorded as such a build
+    is, which records no ids, pairs or references.
+
+    Returns:
+        The build's overrides.
+    """
+    config = register_config(
+        base_proj_db,
+        database,
+        authorities=frozenset({AUTHORITY}),
+        append=True,
+        overwrite_rows=True,
+    )
+    with ProjDbWriter(config) as writer:
+        writer.insert("geodetic_crs", [crs])
+        overrides = writer.overrides()
+        writer.commit(validate=lambda built: validate(built, authorities=[AUTHORITY]))
+    with closing(sqlite3.connect(database)) as connection, connection:
+        record_build(connection, register_report(("geodetic_crs", crs["code"])))
+    return overrides
 
 
 def references(database: Path) -> dict[str, tuple[Any, ...]]:

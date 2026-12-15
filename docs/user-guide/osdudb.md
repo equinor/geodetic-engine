@@ -651,13 +651,16 @@ off:
 | An append that | Without `--overwrite-rows` | With `--overwrite-rows` |
 |---|---|---|
 | States a different pair for a recorded id | Refused | Pair replaced, reference removed |
-| Changes a bound CRS, such as one assembled with another shift under the transformation's code, whichever of the ids naming it it states | Not possible: the bound CRS is left as it was | Reference of every id naming it removed, unless the build records it again |
+| Changes a bound CRS, such as one assembled with another shift under the transformation's code, whichever of the ids naming it it states | Not possible: the bound CRS is left as it was | Reference of every id naming it removed, with a pair recorded or not, unless the build records it again |
 | Reads a bound record whose bound CRS in the database is not the one it assembles: it leaves the record out, does not import its authority, or finds another definition there that it does not overwrite | Pair and reference kept as they were, and reported unless the record states the same object and pair | Pair and reference kept as they were, and reported unless the record states the same object and pair |
 | Restates a bound record as an unbound CRS under the same id | Refused | Pair and reference removed |
 | Records the first pair for an id that already has a reference, in a database built before pairs were recorded | Accepted if the build records the same reference again, otherwise refused | Reference kept if the bound CRS is restated exactly as it was, otherwise removed |
 
-A register build that changes a bound CRS an OSDU id names removes that id's
-reference in the same way, as in the second row.
+A register build with `--overwrite-rows` that changes a bound CRS an OSDU id
+names does the same, as in the second and fifth rows, before it is validated:
+the reference of every id naming it is removed, and so is the pair of one it
+replaces with an unbound CRS. So a catalogue build that later records the
+first pair for such an id finds no reference stating the earlier bound CRS.
 
 A pair and a reference are recorded for a bound record only when the bound CRS
 under its id is the one the build assembles from that record: one it writes, or
@@ -698,7 +701,9 @@ Whose a bound CRS is, is read from the build history, the latest word winning:
 the build that last wrote it, or a catalogue build that later states a bound
 record of it without recording its id. So a bound CRS a register built with
 {doc}`projdb` wrote last is the register's, and is not counted, even where a
-catalogue once wrote that code.
+catalogue once wrote that code. One a catalogue build with `--overwrite-rows`
+moved an id off, to the code the record now states, is no record's and is not
+counted either, unless that build wrote it again.
 
 The same error is raised for a pair whose bound record has no early bound
 reference recorded, and for a database that cannot be read; see
