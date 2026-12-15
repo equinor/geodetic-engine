@@ -11,15 +11,19 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import pandas as pd
 from numpy.typing import NDArray
 
 from geodetic_engine.geodesy._extent import check_columns_within_area
 from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
 from geodetic_engine.geodesy.operation import AppliedOperation, GridUsage
+
+if TYPE_CHECKING:
+    import pandas as pd
+else:
+    from geodetic_engine.geodesy import _pandas as pd
 
 type FloatArray = NDArray[np.float64]
 

@@ -191,17 +191,55 @@ requested tolerance from being met.
 Combine it with `densify` to sample long edges before testing their midpoints.
 
 `transform_geometry`, `transform_geometries` and `EsriBatch.transform` share
-these adaptive options. With `max_error`, the default vertex limit is the
-input count plus one million across all features. Without `max_error` there
-is no default limit. An explicit `max_vertices` caps the total, including
-points, ring closures and vertices inserted at projection seams.
+these independent limits for straight edges:
+
+| Option | What it limits |
+|---|---|
+| `max_source_step` | Horizontal length in source CRS units, before projection. Each edge is divided into equal intervals; 200,000 means feet for a CRS in feet. On the geometry methods use this **instead of** `densify`. |
+| `max_target_step` | Horizontal chord length in target CRS units, including Cartesian engineering grids. Unlike `max_error`, it does not require a geographic or projected target. |
+| `max_longitude_step`, `max_latitude_step` | Each geographic target axis in its own angular units. |
+| `max_error` | Midpoint error, Euclidean by default. With `error_metric="geographic"`, the larger of absolute latitude error and absolute longitude error times the cosine of the transformed midpoint latitude. |
+
+Source subdivision happens first. `max_source_step` checks the resulting
+coordinates after following a curved projection seam. It bisects intervals
+that rounding or seam adjustment made too long, within `max_refinements`,
+and keeps the new samples on the same side of the seam. It raises
+`GeometryError` if no representable midpoint can meet the limit. The legacy
+`densify` option does not perform this additional check.
+With step limits alone, the engine skips
+midpoint tests for acceptable chords when the source rules out a hidden
+longitude turn. For geographic targets, nearby endpoints can be the ends of
+a long path across the Pacific. If the projection or source span leaves
+that ambiguous, a midpoint probe distinguishes the two arcs. For geographic
+sources and projections with easting linear in longitude, the engine
+compares signed longitude changes in matching units. This also applies
+with `max_error` alone: a straight Web Mercator line can make two complete
+turns while its endpoints and midpoint all map to the same longitude.
+`max_error` always requests a midpoint test.
+
+Segments failing a target limit are bisected in the **source** CRS.
+Seam and pole edges created by cutting have
+no source segment. They are subdivided in the target CRS to meet the step
+limits, under the same vertex and refinement budgets. Parts are independent
+and repeated positions are retained. The step limits and `max_error` default
+to no refinement. When any is set, the default vertex limit is the input count plus one million
+across all features. `densify` alone still has no default limit.
+An explicit `max_vertices` caps the total, including points, ring closures
+and vertices inserted at projection seams. For a target polar overlay the
+engine counts the actual replacement rings, including any extra subdivision
+of closure edges. It checks the total before expanding those edges and
+rechecks the actual coordinates after rounding to `float64`. Repeated input
+vertices removed by the overlay are not counted again. The input must also
+fit the budget.
 `max_refinements` allows 12 bisections per edge by default.
 Exceeding either limit raises `GeometryError` rather than
 returning a partial result. Adaptive refinement interpolates Z and preserves
 measures on points and multipoints, including those in collections. Point
 members are projected in blocks grouped by their Z and M dimensions. An
-invalid height on an XYZ line is not treated as an absent Z dimension. Measured
-lines and polygons cannot be densified. If a midpoint fails to transform, the
+invalid height on an XYZ line is not treated as an absent Z dimension.
+`EsriBatch` interpolates M as a weighted sum of the endpoint measures,
+including at projection seams. The Shapely geometry methods reject densifying
+measured lines and polygons. If a midpoint fails to transform, the
 error identifies the starting vertex of its original source segment. The
 final geometry reuses projected endpoints and accepted midpoints, including Z.
 
@@ -283,9 +321,10 @@ Esri JSON geometries are built directly from NumPy `float64` arrays and pair
 polygon holes with the smallest enclosing shell. Repeated containment checks
 reuse prepared shell edges. Each `shapely.STRtree` query considers at most
 65,536 shell-hole pairs, even when all bounding boxes overlap. For geographic
-CRSs, rings unwrap across
-the antimeridian, close pole-winding rings through the pole, and match holes
-across whole turns in the CRS's angular units. A wide clockwise ring that
+CRSs, rings unwrap across the antimeridian, close pole-winding rings through
+the pole, and match holes across whole turns in the CRS's angular units.
+In shortest mode, a periodic index filters by latitude and longitude bounds
+before shifting rings for ownership or validity checks. A wide clockwise ring that
 would otherwise be an unowned polar hole stays planar. A contained ordinary
 hole also establishes planar ownership in either hemisphere. Standalone wide
 planar shells can gain collinear vertices so that a later `cut_antimeridian`
@@ -297,7 +336,7 @@ occasionally hold unenclosed counterclockwise rings;
 pass `esri_rings="lenient"` to `read_geometry`, `transform_geometry`, or
 `transform_geometries` to treat unenclosed counterclockwise rings as outer
 rings and drop short paths, zero-area rings and holes coincident with their
-exterior instead of raising `GeometryError`. Both modes require coverage of
+exterior instead of raising `GeometryError`. By default both modes require coverage of
 the entire hole, including across longitude sheets, not just an interior point.
 Even a slight protrusion makes a ring unenclosed. Lenient mode does not
 repair overlaps, so the resulting multipolygon can still be invalid.
@@ -307,8 +346,8 @@ pipelines, {func}`~geodetic_engine.geodesy.geometry.read_esri_batch` reads a
 sequence of Esri JSON geometries directly into one contiguous `float64`
 coordinate array and `int64` ragged offsets ({class}`~geodetic_engine.geodesy.geometry.EsriBatch`).
 Direct construction validates coordinate width and every offset level and
-requires each polygon ring to end at its first XY position. The Esri JSON
-reader closes open rings before constructing a batch. Nonempty features set
+normally requires each polygon ring to end at its first XY position. The Esri JSON
+reader closes open rings unless given `preserve=True`. Nonempty features set
 the batch's Z/M dimensions. Empty features supply dimension flags only when
 the entire batch is empty.
 Compatible writable `float64` coordinates are reused; offsets are copied
@@ -320,9 +359,13 @@ and polar caps for geographic CRSs. Polyline bounds cover straight segments:
 175° to −175° passes through Greenwich; use 175° to 185° for the short path.
 `batch.transform(tfm)` reports failed coordinates by feature, part, ring and
 vertex as applicable. It transforms large inputs and checks seam midpoints in
-blocks of at most 16,384 positions. This bounds temporary projection buffers,
-not total memory: the output coordinates and independent provenance columns
-still scale with the vertex count. When projecting from a geographic CRS to
+blocks of at most 16,384 positions. Adaptive refinement splits growing
+blocks of edges and writes completed runs in order. This bounds the work
+per projection and avoids rebuilding the entire page at each bisection.
+Source rows, part indices, projected endpoints, output buffers and separate
+provenance columns still scale with vertex count. Use `max_vertices` to cap
+growth and page the input between features to limit total memory.
+When projecting from a geographic CRS to
 a projection such as Web Mercator, unwrapped paths and polygons crossing
 the seam are split before adaptive refinement
 and projection. Paths retain their direction, with Z and M interpolated at
@@ -346,6 +389,153 @@ batch = read_esri_batch(
 )
 moved = batch.transform(Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1613"))
 moved.coordinates.shape, moved.within_area_of_use
+```
+
+### Migrating from 0.5.1
+
+No changes are needed for existing calls. To delay interpretation, use
+`preserve=True` on `read_esri_batch` or `read_geometry` for Esri JSON points,
+multipoints, polylines, or polygons in xy order (leave `preserve=False` for
+Esri envelopes, which the batch reader does not support). The latter returns a
+**one-feature batch** and its CRS, not a Shapely
+polygon: Shapely would close it. Raw batches retain nonempty rings and paths
+in input order, including repeated vertices, singleton paths, self-intersections
+and collinear rings. Empty features still have an offset entry. Esri's flat
+`rings` list states no owners: each raw ring occupies one part. No shell,
+hole or pole is inferred. A polar annulus therefore remains two winding rings.
+Without `preserve=True`, the single reader keeps typed empty geometries
+distinct from `None`, including when selecting an edge or containment policy.
+
+```{code-cell} python
+from geodetic_engine.geodesy.geometry import EsriBatch, read_geometry
+
+square = {"rings": [[[0, 0], [0, 10], [10, 10], [10, 0]]]}
+raw, crs = read_geometry(square, crs=4326, preserve=True)
+assert raw.vertex_count == 4
+polygon = raw.normalize().to_shapely()[0]
+assert len(polygon.exterior.coords) == 5
+```
+
+Raw transformation maps the supplied vertices without splitting projection
+seams, closing caps or unwrapping the target. This also applies when
+`edges="shortest"` has unwrapped the source over multiple turns. Refinement
+tests the actual uncut chord. If a jump from 179° to −179° cannot meet a requested step or
+error limit, the transformation raises `GeometryError` rather than measuring
+it as a 2° step. Raw bounds cover supplied runs only.
+
+Call `normalize()` **before** transforming for conventional source-CRS
+ownership and seam handling. After transformation, polygon normalization
+rejects changes to vertex rows or feature boundaries that would misalign
+provenance. Lenient path filtering removes the corresponding provenance
+rows. Raw lines and polygons must be normalized before `to_shapely()`.
+
+`normalize()` uses the edge policy selected at read time unless you pass
+an explicit override. This includes rechecking edited point and multipoint
+coordinates in shortest mode. An override interprets the current coordinates;
+it does not restore the original JSON.
+
+- `edges="auto"` retains the mixed geographic polygon heuristics above.
+  `edges="planar"` treats longitudes literally, including continuous values
+  beyond 180°. A line from −100° to 100° goes through Greenwich. Normalized
+  batches retain the direction and number of turns across geographic datum
+  changes even without refinement. To make that
+  interpretation explicit for a spherical consumer, transform to the same CRS
+  with `max_source_step=100`: the two 100° edges meet at Greenwich.
+  `edges="shortest"` explicitly unwraps each path or ring independently,
+  even on a raw read; exact half-turns keep their sign, including the
+  implicit closing edge of an open ring. Exact full turns, such as 400 grads
+  or −0.1° to 359.9°, collapse to a zero longitude step. Editing either endpoint longitude
+  makes the current coordinates determine that closing direction.
+  This policy checks the original coordinates, including points and
+  multipoints, against the geographic range first: for example,
+  a supplied 400° longitude is rejected, not reduced to 40°. If unwrapping
+  would exceed the CRS's one-turn longitude limit, the entire run can move
+  by a whole turn. For example, 350° to 10° becomes −10° to 10° rather
+  than 350° to 370°. A longer path such as −10°, 120°, −120°, 10° spans
+  380° and cannot fit on one sheet. `EsriBatch.transform` interpolates
+  along the continuous path and folds generated longitudes only for
+  projection. Holes follow their exterior onto the same longitude sheet.
+  Normalized geographic batches retain the resolved edge direction across
+  datum changes, even when the target chord is just under half a turn.
+  Near a displaced pole, the engine checks the affected parts in the target
+  CRS and closes rings around the target pole when necessary. It checks
+  target step limits on the final coordinates. A
+  discontinuous projection such as Web Mercator splits normalized paths at
+  its seam. A Shapely geometry cannot distinguish generated turns from
+  invalid input, so `read_geometry` splits parts exceeding one turn of
+  longitude from the prime meridian before returning them. Use
+  `read_esri_batch` to keep such a path continuous.
+  Use planar for intentional whole-turn edges.
+- `containment="covers"` checks the entire hole, including its boundary.
+  `"representative"` instead checks its bounding box and one point on its
+  surface. It can accept a hole crossing a concave notch even when the
+  hole has greater area than the shell. Both choose the smallest qualifying
+  shell and can produce invalid geometry.
+  `"valid"` uses full coverage and also rejects invalid polygon results,
+  including overlapping parts. With `edges="shortest"` it checks across
+  whole turns without moving the returned coordinates. Distinct parts may
+  touch at isolated points but cannot share a boundary segment. It materializes
+  Shapely objects. Use
+  `rings="lenient"` on batches (or `esri_rings="lenient"` on the single
+  reader) to promote unowned holes. Raw reads defer ownership entirely.
+
+### Array-native processing and page boundaries
+
+```{code-cell} python
+line = read_esri_batch([{"paths": [[[0, 0], [10_000_000, 0]]]}], crs=3857)
+sampled = line.transform(
+    Transformation(3857, 4326), max_source_step=200_000, max_target_step=15,
+    max_error=0.01, error_metric="geographic", max_vertices=2_000_000,
+)
+assert sampled.coordinates.shape == (51, 2)
+pages = EsriBatch.concatenate([sampled, sampled])
+assert pages.slice(1, 2).vertex_count == 51
+```
+
+`slice(start, stop)` uses Python feature indices. It rebases the small offset
+arrays and shares writable coordinates and corresponding provenance columns;
+copy before modifying if isolation is required. A polar overlay can add
+closure vertices or remove duplicate positions. Provenance retains the
+original projected positions, before lifting longitudes onto a continuous
+path or adding overlay vertices. Slicing and
+concatenation track these positions by feature, so the provenance row count
+can differ from the output vertex count. `concatenate` checks kind, CRS,
+dimensions, preservation mode, retained edge policy and transformation provenance, then allocates
+new arrays. Input JSON, projection and refinement require new storage. For
+preallocated input use the `EsriBatch` constructor. Output sizes can change
+at seams or during refinement, so transformations allocate their own results
+rather than writing partial results to caller buffers.
+
+The bottom-up offsets index coordinates, then rings, then parts for polygons.
+They are compatible with Shapely's multipolygon ragged layout after grouping
+and handling empty features. GeoArrow nested list buffers use the opposite
+order (feature offsets first); use large lists for `int64` offsets and supply
+validity separately if needed. The batch does not distinguish `None` from
+empty. Neither Arrow nor pandas is needed to process these arrays.
+Importing the reader and projecting raw arrays does not load Shapely.
+Operations such as polygon containment checks, polar overlays and
+`to_shapely()` load it on first use.
+
+### Streaming geographic coverage
+
+`EsriBatch.merge_bounds` merges **envelopes**, including any gaps they have
+already filled. To find the tightest envelope of all features, give
+{class}`~geodetic_engine.geodesy.geometry.GeographicCoverage` the actual pages.
+It merges longitude intervals per path or polygon part (per vertex for
+points) into a disjoint union and tracks latitude extrema. Repeated coverage
+does not increase storage. Use one geographic CRS throughout; angular
+units and longitudes are relative to its own prime meridian. Equal largest
+gaps prefer the non-wrapping result, then the first gap in longitude order.
+Only an endpoint exactly on the antimeridian can use either sign.
+Partition between features, not through an edge.
+
+```{code-cell} python
+from geodetic_engine.geodesy.geometry import GeographicCoverage
+
+coverage = GeographicCoverage(crs=4326)
+for page in ([0, 100], [160, 210, 290]):
+    coverage.add(read_esri_batch([{"x": x, "y": 0} for x in page], crs=4326))
+assert coverage.bounds() == (100, 0, 0, 0)
 ```
 
 ## Without a CRS change

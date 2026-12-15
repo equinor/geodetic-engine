@@ -23,12 +23,14 @@ from geodetic_engine.geodesy import (
     GeometryError,
     GeometryValidityWarning,
     Transformation,
+    _shapely,
     cut_antimeridian,
 )
 from geodetic_engine.geodesy._wkb import replace_coordinates
 from geodetic_engine.geodesy.geometry import (
     FORMATS,
     EsriBatch,
+    GeographicCoverage,
     read_esri_batch,
     read_geometry,
     round_geometry,
@@ -492,13 +494,1055 @@ _ESRI_HOLE = [[2, 2], [4, 2], [4, 4], [2, 4], [2, 2]]  # CCW: hole
 _ESRI_ISLAND = [[3, 3], [3, 3.5], [3.5, 3.5], [3.5, 3], [3, 3]]  # CW: island
 
 
+def test_raw_rings_can_be_normalized_after_reading() -> None:
+    rings = [_ESRI_HOLE[:-1], _ESRI_SQUARE[:-1]]
+    raw, crs = read_geometry({"rings": rings}, crs=4326, preserve=True)
+    assert raw.crs is crs and raw.vertex_count == 8
+    np.testing.assert_array_equal(raw.coordinates, np.vstack(rings))
+    with pytest.raises(GeometryError, match="normalization"):
+        raw.to_shapely()
+    normalized = raw.normalize()
+    assert normalized.offsets[1].tolist() == [0, 2]
+    assert normalized.to_shapely()[0].area == 96
+    assert raw.vertex_count == 8
+    polar = [
+        [[x, y] for x in order]
+        for y, order in ((70, [0, -90, -180, 90, 0]), (80, [0, 90, -180, -90, 0]))
+    ]
+    batch = read_esri_batch(
+        [None, {"rings": polar}, {"rings": []}], crs=4326, preserve=True
+    )
+    assert batch.feature_offsets.tolist() == [0, 0, 2, 2]
+    np.testing.assert_array_equal(batch.coordinates, np.vstack(polar))
+    assert batch.normalize().bounds == (-180, 70, 180, 80)
+    moved = batch.transform(Transformation(4326, 3413))
+    assert moved.vertex_count == 10 and moved.preserve
+    assert moved.offsets[0].tolist() == [0, 5, 10]
+
+
+def test_normalization_cannot_mix_transformed_features_in_provenance() -> None:
+    raw = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 10], [10, 0]]]}, {"rings": [[[80, 50]]]}],
+        crs=4326,
+        preserve=True,
+    )
+    moved = raw.transform(Transformation(4326, 3857))
+    # Closing the triangle and dropping the singleton cancel in the total count.
+    with pytest.raises(GeometryError, match="normalize before"):
+        moved.normalize(rings="lenient")
+    with pytest.raises(GeometryError, match="normalize before"):
+        moved.slice(0, 1).normalize()
+    paths = read_esri_batch(
+        [{"paths": [[[80, 50]]]}, {"paths": [[[1, 2], [3, 4]]]}],
+        crs=4326,
+        preserve=True,
+    ).transform(Transformation(4326, 3857))
+    filtered = paths.normalize(rings="lenient").slice(1)
+    np.testing.assert_array_equal(filtered.provenance.to_numpy(), filtered.coordinates)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"x": None, "y": None},
+        {"points": [], "hasZ": True},
+        {"paths": [[]], "hasM": True},
+        {"rings": [], "hasZ": True, "hasM": True},
+    ],
+)
+def test_single_esri_options_preserve_typed_empty_geometries(
+    item: dict[str, Any],
+) -> None:
+    expected, _ = read_geometry(item)
+    actual, _ = read_geometry(
+        json.dumps(item), crs=4326, edges="planar", containment="valid"
+    )
+    assert actual is not None and actual.is_empty
+    assert actual.wkb == expected.wkb
+    assert read_geometry(None, edges="planar")[0] is None
+
+
+def test_single_empty_keeps_the_selected_edge_policy() -> None:
+    band = {"rings": [[[0, 0], [0, 1], [360, 1], [360, 0], [0, 0]]]}
+    shape, _ = read_geometry(band, crs=4326, edges="shortest", esri_rings="lenient")
+    assert shape is not None and shape.is_empty and shape.geom_type == "Polygon"
+
+
+def test_representative_ownership_does_not_require_a_larger_shell_area() -> None:
+    shell = [
+        [0, 0],
+        [0, 10],
+        [0.1, 10],
+        [0.1, 3.5],
+        [9.9, 3.5],
+        [9.9, 10],
+        [10, 10],
+        [10, 0],
+    ]
+    hole = [[0.25, 0.25], [9.75, 0.25], [9.75, 6.25], [0.25, 6.25]]
+    data = {"rings": [shell, hole]}
+    with pytest.raises(GeometryError, match="inside no clockwise"):
+        read_esri_batch([data])
+    assert read_esri_batch([data], containment="representative").offsets[
+        1
+    ].tolist() == [0, 2]
+
+
+def test_representative_bounds_follow_each_query_block(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    monkeypatch.setattr(_esri, "_MAX_RING_PAIRS", 2)
+    shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    rings = [
+        shell,
+        [[x + 20, y] for x, y in shell],
+        hole,
+        [[x + 20, y] for x, y in hole],
+    ]
+    batch = read_esri_batch([{"rings": rings}], containment="representative")
+    assert batch.offsets[1].tolist() == [0, 2, 4]
+    rings[-1] = [[x + 3, y] for x, y in hole]
+    with pytest.raises(GeometryError, match=r"ring 3 .*inside no clockwise"):
+        read_esri_batch([{"rings": rings}], containment="representative")
+
+
+@pytest.mark.parametrize("center,scale", [(0, 32), (180, 2)])
+def test_auto_edges_respect_representative_ownership(center: int, scale: int) -> None:
+    def point(x: int, y: int) -> list[int]:
+        return [(center + x * scale + 180) % 360 - 180, y]
+
+    shell = [
+        point(-5, 0),
+        point(-5, 10),
+        point(-1, 10),
+        point(-1, 6),
+        point(1, 6),
+        point(1, 10),
+        point(5, 10),
+        point(5, 0),
+        point(0, 0),
+    ]
+    hole = [point(-3, 2), point(3, 2), point(3, 8), point(-3, 8)]
+    data = [{"rings": [shell, hole]}]
+    assert read_esri_batch(data, crs=4326).offsets[1].tolist() == [0, 1, 2]
+    batch = read_esri_batch(data, crs=4326, containment="representative")
+    assert batch.offsets[1].tolist() == [0, 2]
+
+
+def test_ownership_by_representative_point_is_opt_in_and_rotation_invariant() -> None:
+    shell = [
+        [0, 0],
+        [0, 10],
+        [4, 10],
+        [4, 6],
+        [6, 6],
+        [6, 10],
+        [10, 10],
+        [10, 0],
+        [0, 0],
+    ]
+    hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    for i in range(len(hole)):
+        data = {"rings": [shell, hole[i:] + hole[:i]]}
+        with pytest.raises(GeometryError, match="inside no clockwise"):
+            read_esri_batch([data])
+        batch = read_esri_batch([data], containment="representative")
+        assert batch.offsets[1].tolist() == [0, 2]
+        geom, _ = read_geometry(data, containment="representative")
+        assert len(geom.interiors) == 1
+    overlap = {"rings": [_ESRI_SQUARE, [[x + 1, y] for x, y in _ESRI_SQUARE]]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_esri_batch([overlap], containment="valid")
+    raw = read_esri_batch(
+        [{"rings": [[[0, 0], [1, 1], [2, 2]], [[0, 1], [1, 0], [1, 1], [0, 0]]]}],
+        preserve=True,
+    )
+    assert raw.vertex_count == 7
+    assert raw.normalize(rings="lenient").vertex_count == 0
+
+
+def test_explicit_geographic_edge_directions() -> None:
+    wide = [[-100, -20], [-100, 20], [100, 20], [100, -20], [-100, -20]]
+    hole = [[-10, -5], [10, -5], [10, 5], [-10, 5], [-10, -5]]
+    planar = read_esri_batch([{"rings": [wide, hole]}], crs=4326, edges="planar")
+    assert planar.bounds == (-100, -20, 100, 20)
+    dense = planar.transform(Transformation(4326, 4326), max_source_step=100)
+    assert dense.to_shapely()[0].equals(planar.to_shapely()[0])
+    assert [0, 20] in dense.coordinates.tolist()
+    paths = [[[175, 0], [-175, 0]], [[0, 0], [180, 0], [0, 0]], [[350, 1], [10, 1]]]
+    short = read_esri_batch([{"paths": paths}], crs=4326, edges="shortest")
+    assert short.coordinates[:, 0].tolist() == [175, 185, 0, 180, 0, -10, 10]
+    crossing = [
+        [[170, 0], [170, 20], [-170, 20], [-170, 0]],
+        [[175, 5], [-175, 5], [-175, 10], [175, 10]],
+    ]
+    wrapped = read_esri_batch([{"rings": crossing}], crs=4326, edges="shortest")
+    assert wrapped.bounds == (170, 0, -170, 20)
+    assert wrapped.to_shapely()[0].area == 350
+
+
+@pytest.mark.parametrize("invalid", [400, -400, 720, 1_000_000])
+def test_shortest_edges_validate_the_original_longitudes(invalid: int) -> None:
+    ring = [[10, 0], [10, 5], [invalid, 5], [invalid, 0]]
+    for i in range(len(ring)):
+        item = {"rings": [ring[i:] + ring[:i]]}
+        with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+            read_esri_batch([item], crs=4326, edges="shortest")
+    paths = {"paths": [[[10, 0], [invalid, 0]]]}
+    with pytest.raises(CoordinateOutOfRangeError, match="point 1"):
+        read_geometry(paths, crs=4326, edges="shortest")
+    raw = read_esri_batch([paths], crs=4326, preserve=True)
+    with pytest.raises(CoordinateOutOfRangeError, match="point 1"):
+        raw.normalize(edges="shortest")
+    assert raw.coordinates[1, 0] == invalid
+
+
+def test_shortest_edges_across_greenwich_transform_regardless_of_ring_start() -> None:
+    tfm = Transformation(4326, 3857)
+    line = read_esri_batch(
+        [{"paths": [[[350, 0], [10, 0]]]}], crs=4326, edges="shortest"
+    )
+    expected = tfm.transform_arrays([[-10, 0], [10, 0]]).to_numpy()
+    np.testing.assert_allclose(line.transform(tfm).coordinates, expected)
+    ring = [[350, 0], [350, 5], [10, 5], [10, 0]]
+    hole = [[355, 1], [5, 1], [5, 4], [355, 4]]
+    reference = None
+    for i in range(len(ring)):
+        data = {"rings": [ring[i:] + ring[:i], hole]}
+        batch = read_esri_batch([data], crs=4326, edges="shortest")
+        assert batch.bounds == (-10, 0, 10, 5)
+        projected = batch.transform(tfm).to_shapely()[0]
+        assert len(projected.interiors) == 1
+        if reference is not None:
+            assert reference.equals(projected)
+        reference = projected
+
+
+@pytest.mark.parametrize("start", [0, -360])
+def test_shortest_implicit_half_turn_keeps_the_polar_cap(start: int) -> None:
+    data = [{"rings": [[[start, 70], [-90, 70], [180, 70]]]}]
+    direct = read_esri_batch(data, crs=4326, edges="shortest")
+    raw = read_esri_batch(data, crs=4326, preserve=True, edges="shortest")
+    assert raw.coordinates[:, 0].tolist() == [0, -90, -180]
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    cap = page.normalize(edges="shortest")
+    assert cap.bounds == (-180, 70, 180, 90)
+    assert cap.to_shapely()[0].equals(direct.to_shapely()[0])
+    assert page.normalize().bounds == cap.bounds
+    with pytest.raises(GeometryError, match="zero area"):
+        page.normalize(edges="planar")
+
+
+def test_edited_raw_endpoints_invalidate_the_implicit_half_turn() -> None:
+    raw = read_esri_batch(
+        [{"rings": [[[0, 70], [-90, 70], [180, 70]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    raw.coordinates[:, 0] = [180, 90, 0]
+    with pytest.raises(GeometryError, match="zero area"):
+        raw.normalize(edges="shortest")
+
+
+def test_deferred_shortest_normalization_restores_exact_zero_closing_step() -> None:
+    shell = [[-0.1, 0], [-1, 0], [-1, 1], [359.9, 1]]
+    hole = [[-0.1, 0.5], [-0.5, 0.3], [-0.5, 0.7]]
+    item = {"rings": [shell, hole]}
+    direct = read_esri_batch([item], crs=4326, edges="shortest")
+    raw = read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+    normalized = raw.normalize()
+    np.testing.assert_array_equal(normalized.coordinates, direct.coordinates)
+    assert normalized.to_shapely()[0].equals(direct.to_shapely()[0])
+
+    # Concatenating with a page that has no saved closing step keeps inactive markers NaN.
+    plain = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 1], [1, 1], [1, 0]]]}],
+        crs=4326,
+        edges="shortest",
+        preserve=True,
+    )
+    combined = EsriBatch.concatenate([plain, raw]).normalize()
+    np.testing.assert_array_equal(combined.slice(1).coordinates, direct.coordinates)
+    assert combined.slice(0).coordinates[3, 0] == 1.0
+
+    # Editing an endpoint clears the saved exact zero closing step.
+    edited = read_esri_batch(
+        [{"rings": [shell]}], crs=4326, edges="shortest", preserve=True
+    )
+    edited.coordinates[3, 0] = -0.2
+    assert edited.normalize().coordinates[3, 0] == -0.2
+
+
+def test_raw_geographic_transform_preserves_resolved_half_turn_markers() -> None:
+    raw = read_esri_batch(
+        [{"paths": [[[100, 0], [-255.9, 0], [-75.9, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    expected = raw.normalize()
+    moved = raw.transform(Transformation(4326, 4326))
+    np.testing.assert_array_equal(moved.normalize().coordinates, expected.coordinates)
+
+    # Genuine datum-wrapped jumps and edited >180 jumps must not be falsely locked.
+    crossing = read_esri_batch(
+        [{"paths": [[[179, 50], [-179, 50]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    datum_moved = crossing.transform(Transformation(4326, 4807, operation=8094))
+    datum_norm = datum_moved.normalize()
+    assert abs(datum_norm.coordinates[1, 0] - datum_norm.coordinates[0, 0]) < 10.0
+
+    edited = read_esri_batch(
+        [{"paths": [[[0, 0], [10, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    edited.coordinates[1, 0] = 300.0
+    assert (
+        edited.transform(Transformation(4326, 4326)).normalize().coordinates[1, 0]
+        == -60.0
+    )
+
+    # Two locked half-turns separated by one unlocked edge must not lock the middle edge.
+    tfm_paris = Transformation("EPSG:4275", "EPSG:4807", operation="EPSG:1763")
+    pts_two = [
+        [-0.12999999999999545, 45.0],
+        [179.87, 45.0],
+        [-62.849999999999994, 45.0],
+        [117.15, 45.0],
+    ]
+    raw_two = read_esri_batch(
+        [{"paths": [pts_two]}], crs=4275, preserve=True, edges="shortest"
+    )
+    norm_two = raw_two.transform(tfm_paris).normalize()
+    truth_two = raw_two.normalize().transform(tfm_paris)
+    np.testing.assert_allclose(
+        np.diff(norm_two.coordinates[:, 0]), np.diff(truth_two.coordinates[:, 0])
+    )
+
+
+def test_concatenate_caches_first_page_provenance_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy.result import ArrayTransformationResult
+
+    tfm = Transformation(4326, 3857)
+    pages = [
+        read_esri_batch([{"x": float(i), "y": 1.0}], crs=4326).transform(tfm)
+        for i in range(4)
+    ]
+    seen: list[int] = []
+    original = ArrayTransformationResult.metadata_json_dict
+
+    def spy(self: ArrayTransformationResult) -> dict[str, Any]:
+        seen.append(id(self))
+        return original(self)
+
+    monkeypatch.setattr(ArrayTransformationResult, "metadata_json_dict", spy)
+    joined = EsriBatch.concatenate(pages)
+    assert joined.feature_count == 4
+    assert seen.count(id(pages[0].provenance)) == 1
+    assert len(seen) == 4
+
+    seen.clear()
+    same = EsriBatch.concatenate([pages[0], pages[0], pages[0]])
+    assert same.feature_count == 3
+    assert seen == []
+
+
+def test_shortest_half_turn_boundaries_and_distant_sheet_directions() -> None:
+    just_over = float(np.nextafter(180.0, np.inf))
+    line = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [just_over, 0.0]]]}], crs=4326, edges="shortest"
+    )
+    assert line.coordinates[1, 0] < 0 and abs(line.coordinates[1, 0]) < 180
+    ring = [[0.0, 70.0], [-90.0, 70.0], [-just_over, 70.0]]
+    direct_ring = read_esri_batch([{"rings": [ring]}], crs=4326, edges="shortest")
+    raw_ring = read_esri_batch(
+        [{"rings": [ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw_ring.normalize().to_shapely()[0].equals(direct_ring.to_shapely()[0])
+
+    # An exact eastward half-turn shifted onto another sheet rounds past 180.
+    for xs in (
+        [0.0, 120.0, -120.0, 0.0, 120.0, -120.0, -179.9, 0.1],
+        [100.0, -255.9, -75.9],
+    ):
+        raw = read_esri_batch(
+            [{"paths": [[[x, 5.0] for x in xs]]}],
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        other = read_esri_batch(
+            [{"paths": [[[0.0, 0.0], [1.0, 0.0]]]}],
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        page = EsriBatch.concatenate([other, raw]).slice(1)
+        norm = page.normalize()
+        assert norm.coordinates[-1, 0] - norm.coordinates[-2, 0] > 0
+        page.coordinates[-1, 0] = xs[-1] + 0.1
+        edited = page.normalize()
+        assert edited.coordinates[-1, 0] - edited.coordinates[-2, 0] < 0
+
+    shifted_ring = [
+        [100.0, 0.0],
+        [100.0, 10.0],
+        [-255.9, 10.0],
+        [-75.9, 10.0],
+        [-75.9, 0.0],
+        [-170.0, 0.0],
+        [100.0, 0.0],
+    ]
+    direct_poly = read_esri_batch(
+        [{"rings": [shifted_ring]}], crs=4326, edges="shortest"
+    )
+    raw_poly = read_esri_batch(
+        [{"rings": [shifted_ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw_poly.normalize().to_shapely()[0].equals(direct_poly.to_shapely()[0])
+
+
+def test_representative_containment_keeps_wide_planar_island_in_notched_hole() -> None:
+    world = [[-180, -50], [-180, 50], [0, 50], [180, 50], [180, -50], [0, -50]]
+    hole = [
+        [-150, -30],
+        [0, -30],
+        [150, -30],
+        [150, 30],
+        [20, 30],
+        [20, 10],
+        [-20, 10],
+        [-20, 30],
+        [-150, 30],
+    ]
+    island = [[-100, -20], [-100, 20], [100, 20], [100, -20]]
+    batch = read_esri_batch(
+        [{"rings": [world, hole, island]}], crs=4326, containment="representative"
+    )
+    shape = batch.to_shapely()[0]
+    assert len(shape.geoms) == 2
+    assert len(shape.geoms[0].interiors) == 1
+    assert shape.geoms[1].bounds == (-100, -20, 100, 20)
+
+
+def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
+    shell = [[170, 0], [170, 10], [-170, 10], [-170, 0]]
+    rotated = shell[2:] + shell[:2]
+    hole = [[172, 2], [178, 2], [178, 8], [172, 8]]
+    direct = read_esri_batch(
+        [{"rings": [shell, shell, hole]}], crs=4326, edges="shortest"
+    )
+    shifted = read_esri_batch(
+        [{"rings": [rotated, shell, hole]}], crs=4326, edges="shortest"
+    )
+    assert np.diff(direct.offsets[1]).tolist() == [2, 1]
+    assert np.diff(shifted.offsets[1]).tolist() == [2, 1]
+
+    tri = [[0.1, 0.1], [0.2, 1.1], [1.1, 0.3]]
+    inner = [[0.3, 0.3], [0.5, 0.3], [0.4, 0.5]]
+    for r0 in range(len(tri)):
+        for r1 in range(len(tri)):
+            s0 = tri[r0:] + tri[:r0]
+            s1 = tri[r1:] + tri[:r1]
+            batch = read_esri_batch([{"rings": [s0, s1, inner]}])
+            assert np.diff(batch.offsets[1]).tolist() == [2, 1]
+            geom, _ = read_geometry({"rings": [s0, s1, inner]})
+            assert len(geom.geoms[0].interiors) == 1
+            assert len(geom.geoms[1].interiors) == 0
+
+    # Extreme finite planar rings scale by exact powers of two without inf/NaN or fsum errors.
+    huge_shell = [[0, 0], [0, 1.2e154], [1.2e154, 1.2e154], [1.2e154, 0]]
+    huge_hole = [
+        [1e153, 1e153],
+        [2e153, 1e153],
+        [2e153, 2e153],
+        [1e153, 2e153],
+    ]
+    with np.errstate(over="ignore", invalid="ignore"):
+        huge_batch = read_esri_batch(
+            [{"rings": [huge_shell, huge_hole]}], rings="strict"
+        )
+    assert len(huge_batch.to_shapely()[0].interiors) == 1
+
+    diag_ring = [[0, 0], [1e154, 1.5e154], [1.5e154, 1e154], [0, 0]]
+    small_shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    small_hole = [[1, 1], [2, 1], [2, 2], [1, 2]]
+    diag_batch = read_esri_batch(
+        [{"rings": [diag_ring, small_shell, small_hole]}], rings="strict"
+    )
+    assert diag_batch.vertex_count == 14
+    assert len(diag_batch.to_shapely()[0].geoms) == 2
+
+    with pytest.raises(GeometryError, match="counterclockwise"):
+        read_esri_batch(
+            [{"rings": [[[0, 0], [2e200, 1e200], [1e200, 2e200], [0, 0]]]}],
+            rings="strict",
+        )
+
+    # Disjoint huge (1e200) and unit squares scale independently without underflow,
+    # and nested huge shells preserve exact area ranking.
+    big_200 = [[1e200, 0], [1e200, 1e200], [2e200, 1e200], [2e200, 0]]
+    unit_sq = [[0, 0], [0, 1], [1, 1], [1, 0]]
+    mixed_strict = read_esri_batch([{"rings": [big_200, unit_sq]}], rings="strict")
+    mixed_lenient = read_esri_batch([{"rings": [big_200, unit_sq]}], rings="lenient")
+    assert len(mixed_strict.to_shapely()[0].geoms) == 2
+    assert len(mixed_lenient.to_shapely()[0].geoms) == 2
+    outer_2e200 = [[0, 0], [0, 2e200], [2e200, 2e200], [2e200, 0]]
+    inner_1e200 = [[0, 0], [0, 1e200], [1e200, 1e200], [1e200, 0]]
+    hole_1e199 = [[1e199, 1e199], [2e199, 1e199], [2e199, 2e199], [1e199, 2e199]]
+    with np.errstate(over="ignore", invalid="ignore"):
+        nested_huge = read_esri_batch(
+            [{"rings": [outer_2e200, inner_1e200, hole_1e199]}], rings="strict"
+        )
+    assert np.diff(nested_huge.offsets[1]).tolist() == [1, 2]
+
+    h = 1e155
+    unit_shell = [[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]
+    bowtie = [[0, 0], [h, h], [h, 0], [0, h], [0, 0]]
+    with pytest.raises(GeometryError, match="zero area"):
+        read_esri_batch([{"rings": [unit_shell, bowtie]}], rings="strict")
+    pair_geom, _ = read_geometry({"rings": [unit_shell, bowtie]}, esri_rings="lenient")
+    pair_batch = read_esri_batch([{"rings": [unit_shell, bowtie]}], rings="lenient")
+    assert pair_geom.is_valid and pair_geom.area == 1.0
+    assert pair_batch.to_shapely()[0].area == 1.0
+
+    # Independent X/Y scaling preserves nonzero area on extreme aspect ratios
+    # and ultra-tiny rings without underflowing the smaller axis to zero.
+    thin_cw = [[0.0, 0.0], [0.0, 1e-200], [1e200, 1e-200], [1e200, 0.0], [0.0, 0.0]]
+    for mode in ("strict", "lenient"):
+        thin_batch = read_esri_batch([{"rings": [thin_cw]}], rings=mode)
+        assert thin_batch.vertex_count == 5
+    unit_ccw = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]
+    big_cw = [[0.0, 0.0], [0.0, 2.0], [2.0, 2.0], [2.0, 0.0], [0.0, 0.0]]
+    tiny_cw = [[0.0, 0.0], [0.0, 1e-200], [1e-200, 1e-200], [1e-200, 0.0], [0.0, 0.0]]
+    from geodetic_engine.geodesy._esri import _canonical_signed_areas2
+
+    ranked_xy = np.array(big_cw + thin_cw + unit_ccw + tiny_cw, dtype=np.float64)
+    ranked_off = np.array([0, 5, 10, 15, 20], dtype=np.int64)
+    areas = _canonical_signed_areas2(ranked_xy, ranked_off)
+    assert areas[0] == -8.0
+    assert areas[1] == -2.0
+    assert areas[2] == 2.0
+    assert areas[3] < 0.0 and abs(areas[3]) < abs(areas[1])
+    assert read_esri_batch([{"rings": [tiny_cw]}], rings="strict").vertex_count == 5
+
+
+@pytest.mark.parametrize("start", [0, 2])
+def test_multiturn_shell_finds_hole_on_either_sheet(start: int) -> None:
+    shell = [
+        [-10, 10],
+        [120, 10],
+        [-120, 10],
+        [10, 10],
+        [-30, 9],
+        [-30, 0],
+        [-120, 0],
+        [120, 0],
+        [-10, 0],
+    ]
+    hole = [[354, 2], [356, 2], [356, 8], [354, 8]]
+    item = {"rings": [shell[start:] + shell[:start], hole]}
+    batch = read_esri_batch([item], crs=4326, edges="shortest")
+    polygon = batch.to_shapely()[0]
+    assert polygon.is_valid and len(polygon.interiors) == 1
+    assert polygon.area == 3408
+
+
+@pytest.mark.parametrize("west", [-5, 355])
+def test_validity_rejects_shared_edges_but_allows_point_contacts(west: int) -> None:
+    shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
+    other = [[west, 0], [west, 5], [west + 5, 5], [west + 5, 0]]
+    item = {"rings": [shell, other]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_esri_batch([item], crs=4326, edges="shortest", containment="valid")
+    item["rings"][1] = [[x, y + 5] for x, y in other]
+    valid = read_esri_batch([item], crs=4326, edges="shortest", containment="valid")
+    assert valid.to_shapely()[0].is_valid
+
+
+@pytest.mark.parametrize("containment", ["covers", "valid"])
+def test_periodic_checks_skip_unrelated_sheets(
+    containment: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from geodetic_engine.geodesy import _esri
+
+    xs = [0, 120, -120] * 32 + [0]
+    wide = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    local = [[0, 20], [0, 30], [10, 30], [10, 20]]
+    holes = [
+        [[x, 22], [x + 0.1, 22], [x + 0.1, 24], [x, 24]]
+        for x in np.linspace(1, 9, 32).tolist()
+    ]
+
+    def unexpected_shift(geometries: np.ndarray, shift: float) -> None:
+        pytest.fail(f"shifted {len(geometries)} disjoint geometries by {shift}")
+
+    monkeypatch.setattr(_esri, "_shift_x", unexpected_shift)
+    if containment == "valid":
+        holes = []
+    item = {"rings": [wide, local, *holes]}
+    result = read_esri_batch(
+        [item], crs=4326, edges="shortest", containment=containment
+    )
+    assert result.offsets[1].tolist() == [0, 1, 2 + len(holes)]
+
+
+def test_validity_checks_periodic_overlap_without_rewriting_coordinates() -> None:
+    shell = [[-10, 0], [-10, 5], [-5, 5], [-5, 0]]
+    shifted = [[x + 360, y] for x, y in shell]
+    item = {"rings": [shell, shifted]}
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        read_geometry(item, crs=4326, edges="shortest", containment="valid")
+    raw = read_esri_batch([item], crs=4326, preserve=True, edges="shortest")
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        raw.normalize(containment="valid")
+    raw.coordinates[4:, 1] += 10
+    result = raw.normalize(containment="valid")
+    assert result.coordinates[5, 0] == 350
+    assert len(result.to_shapely()[0].geoms) == 2
+
+
+def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> None:
+    batch = read_esri_batch([{"points": [[-180, 0], [0, 1], [180, 2]]}], crs=4326)
+    assert batch.bounds == (0, 0, -180, 2)
+    coverage = GeographicCoverage(4326)
+    for _ in range(8):
+        coverage.add(batch)
+    assert coverage.bounds() == (0, 0, 180, 2)
+    coverage.add(read_esri_batch([{"paths": [[[-100, 0], [180, 1]]]}], crs=4326))
+    assert coverage.bounds() == (-100, 0, 180, 2)
+    # Exact wrapped half-turn ties prefer non-wrapping, including across pages.
+    for pts in ([[179.75, 0], [359.75, 0]], [[0.25, 0], [180.25, 0]]):
+        tie = GeographicCoverage(4326)
+        tie.add(read_esri_batch([{"points": pts}], crs=4326))
+        west, _, east, _ = tie.bounds()
+        assert west < east
+    paged_tie = GeographicCoverage(4326)
+    paged_tie.add(read_esri_batch([{"x": 359.75, "y": 0}], crs=4326))
+    assert paged_tie.bounds() is not None
+    paged_tie.add(read_esri_batch([{"x": 179.75, "y": 0}], crs=4326))
+    west, _, east, _ = paged_tie.bounds()
+    assert west < east
+    # Strictly unequal gaps pick the tighter envelope, even with wrapped longitudes.
+    unequal = GeographicCoverage(4326)
+    unequal.add(
+        read_esri_batch([{"points": [[-90.0, 0], [90.00000000000003, 0]]}], crs=4326)
+    )
+    assert unequal.bounds() == (90.00000000000003, 0.0, -90.0, 0.0)
+    wrapped_unequal = GeographicCoverage(4326)
+    wrapped_unequal.add(
+        read_esri_batch(
+            [{"points": [[300.0, 0], [60.00000000000001, 0], [180.0, 0]]}], crs=4326
+        )
+    )
+    assert wrapped_unequal.bounds() == (60.00000000000001, 0.0, -60.0, 0.0)
+    # Exact canonical and wrapped 3-way ties prefer the non-wrapping envelope.
+    for pts, expected in (
+        ([[-90.0, 0], [90.0, 0]], (-90.0, 0.0, 90.0, 0.0)),
+        ([[300.0, 0], [60.0, 0], [180.0, 0]], (-60.0, 0.0, 180.0, 0.0)),
+    ):
+        exact_tie = GeographicCoverage(4326)
+        exact_tie.add(read_esri_batch([{"points": pts}], crs=4326))
+        assert exact_tie.bounds() == expected
+    # Latitude extrema still update after full-world longitude coverage is reached.
+    world = GeographicCoverage(4326)
+    world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))
+    world.add(read_esri_batch([{"x": 0, "y": -5}, {"x": 10, "y": 35}], crs=4326))
+    assert world.bounds() == (-180, -5, 180, 35)
+
+
+def test_coverage_preserves_positive_gaps_while_legacy_bounds_keep_tolerance() -> None:
+    almost = read_esri_batch([{"paths": [[[-180, 0], [179.9999999995, 0]]]}], crs=4326)
+    coverage = GeographicCoverage(4326)
+    coverage.add(almost)
+    assert coverage.bounds() == (-180.0, 0.0, 179.9999999995, 0.0)
+    assert almost.bounds == (-180.0, 0.0, 180.0, 0.0)
+    assert EsriBatch.merge_bounds([(-180.0, 0.0, 179.9999999995, 0.0)], crs=4326) == (
+        -180.0,
+        0.0,
+        180.0,
+        0.0,
+    )
+
+    # Positive gaps smaller than the tie margin must not collapse to full world.
+    greenwich = GeographicCoverage(4326)
+    greenwich.add(
+        read_esri_batch(
+            [{"paths": [[[-180, 0], [-1e-13, 0]], [[1e-13, 0], [180, 0]]]}], crs=4326
+        )
+    )
+    assert greenwich.bounds() == (1e-13, 0.0, -1e-13, 0.0)
+
+    east_edge = GeographicCoverage(4326)
+    east_edge.add(
+        read_esri_batch([{"paths": [[[-180, 0], [180 - 5e-13, 0]]]}], crs=4326)
+    )
+    east_edge.add(read_esri_batch([{"x": 180, "y": 0}], crs=4326))
+    assert east_edge.bounds() == (-180.0, 0.0, 180 - 5e-13, 0.0)
+
+    west_edge = GeographicCoverage(4326)
+    west_edge.add(read_esri_batch([{"x": -180, "y": 0}], crs=4326))
+    west_edge.add(
+        read_esri_batch([{"paths": [[[-180 + 5e-13, 0], [180, 0]]]}], crs=4326)
+    )
+    assert west_edge.bounds() == (-180 + 5e-13, 0.0, 180.0, 0.0)
+
+    # A 1-ULP gap at ±180 must not round up to a full turn.
+    near_east = float(np.nextafter(180.0, 0.0))
+    one_ulp_east = GeographicCoverage(4326)
+    one_ulp_east.add(
+        read_esri_batch([{"paths": [[[-180.0, 0], [near_east, 0]]]}], crs=4326)
+    )
+    assert one_ulp_east.bounds() == (-180.0, 0.0, near_east, 0.0)
+
+    near_west = float(np.nextafter(-180.0, 0.0))
+    one_ulp_west = GeographicCoverage(4326)
+    one_ulp_west.add(
+        read_esri_batch([{"paths": [[[near_west, 0], [180.0, 0]]]}], crs=4326)
+    )
+    assert one_ulp_west.bounds() == (near_west, 0.0, 180.0, 0.0)
+
+    # Distinct tiny gaps keep the larger gap rather than tie-breaking to the smaller one.
+    distinct_tiny = GeographicCoverage(4326)
+    distinct_tiny.add(
+        read_esri_batch(
+            [{"paths": [[[-180 + 1e-13, 0], [0, 0]], [[5e-13, 0], [180, 0]]]}],
+            crs=4326,
+        )
+    )
+    assert distinct_tiny.bounds() == (5e-13, 0.0, 0.0, 0.0)
+
+    # Extreme finite planar longitudes cover the full turn without overflowing fsum.
+    extreme = GeographicCoverage(4326)
+    extreme.add(read_esri_batch([{"paths": [[[-1e308, 0], [1e308, 0]]]}], crs=4326))
+    assert extreme.bounds() == (-180.0, 0.0, 180.0, 0.0)
+
+    # 1-ULP antimeridian-crossing extents in merge_bounds must not explode to full world.
+    assert EsriBatch.merge_bounds([(180.0, 0.0, near_west, 10.0)], crs=4326) == (
+        180.0,
+        0.0,
+        near_west,
+        10.0,
+    )
+    assert EsriBatch.merge_bounds([(near_east, 0.0, -180.0, 10.0)], crs=4326) == (
+        near_east,
+        0.0,
+        -180.0,
+        10.0,
+    )
+    assert EsriBatch.merge_bounds([(180.0, 0.0, -180.0, 10.0)], crs=4326) == (
+        -180.0,
+        0.0,
+        180.0,
+        10.0,
+    )
+
+
+def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
+    for envelope in (
+        {"xmin": 0, "ymin": 0, "xmax": 0, "ymax": 1},
+        {"xmin": 0, "ymin": 1, "xmax": 2, "ymax": 1},
+    ):
+        with pytest.raises(GeometryError, match="invalid polygon"):
+            read_geometry(envelope, containment="valid")
+        fallback, _ = read_geometry(envelope)
+        assert not fallback.is_valid
+    valid, _ = read_geometry(
+        {"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}, containment="valid"
+    )
+    assert valid.is_valid
+    with pytest.raises(GeometryError):
+        read_geometry({"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}, preserve=True)
+
+    for bad, kind_name in (("[1, 2]", "list"), ("null", "NoneType"), ([1, 2], "list")):
+        expected = f"esrijson is a JSON object, not {kind_name}"
+        with pytest.raises(TypeError, match=expected):
+            read_geometry(bad, format="esrijson")
+        for opts in (
+            {"preserve": True},
+            {"containment": "valid"},
+            {"edges": "planar"},
+        ):
+            with pytest.raises(TypeError, match=expected):
+                read_geometry(bad, format="esrijson", **opts)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "POINT (1 2)",
+        '{"type": "Point", "coordinates": [1, 2]}',
+        {"type": "Point", "coordinates": [1, 2]},
+        shapely.Point(1, 2),
+        shapely.Point(1, 2).wkb,
+    ],
+)
+def test_detected_non_esri_input_rejects_esri_options(value: object) -> None:
+    for opts in ({"preserve": True}, {"containment": "valid"}, {"edges": "planar"}):
+        with pytest.raises(ValueError, match="require Esri JSON"):
+            read_geometry(value, **opts)
+
+
+@pytest.mark.parametrize("item", [{"x": 1, "y": 2}, {"points": [[1, 2], [3, 4]]}])
+def test_raw_points_retain_the_shortest_policy_after_edits(
+    item: dict[str, Any],
+) -> None:
+    direct = read_esri_batch([item], crs=4326, edges="shortest")
+    raw = read_esri_batch([item], crs=4326, preserve=True, edges="shortest")
+    assert EsriBatch.concatenate([direct, raw.normalize()]).feature_count == 2
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    page.coordinates[-1, 0] = 400
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        page.normalize()
+    assert page.normalize(edges="planar").coordinates[-1, 0] == 400
+
+
+def test_planar_normalize_override_preserves_edited_multiturn_longitudes() -> None:
+    path = [[-10, 0], [120, 0], [-120, 0], [10, 0]]
+    raw = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    assert raw.coordinates[-1, 0] == 370.0
+    raw.coordinates[-1, 0] = 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        raw.normalize()
+    planar = raw.normalize(edges="planar")
+    assert planar.coordinates[-1, 0] == 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        planar.transform(Transformation(4326, 3857))
+
+    # An unedited multi-turn batch keeps saved-turn bookkeeping across planar override,
+    # including when concatenated with a local raw page whose _extended is NaN-padded.
+    clean = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    moved = clean.normalize(edges="planar").transform(Transformation(4326, 3413))
+    assert moved.vertex_count == 4
+
+    local_poly = read_esri_batch(
+        [{"rings": [[[0, 0], [0, 1], [1, 1], [1, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    xs = [-10, 120, -120, 10]
+    multi_ring = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    multi_poly = read_esri_batch(
+        [{"rings": [multi_ring]}], crs=4326, preserve=True, edges="shortest"
+    )
+    joined_poly = EsriBatch.concatenate([local_poly, multi_poly])
+    projected_poly = joined_poly.normalize(edges="planar").transform(
+        Transformation(4326, 3857)
+    )
+    assert projected_poly.feature_count == 2
+
+    edited_local = EsriBatch.concatenate([local_poly, multi_poly])
+    edited_local.coordinates[2, 0] = 400.0
+    edited_local.coordinates[3, 0] = 400.0
+    planar_edited = edited_local.normalize(edges="planar")
+    assert planar_edited.coordinates[2, 0] == 400.0
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        planar_edited.transform(Transformation(4326, 3857))
+
+
+def test_shortest_edges_require_geographic_crs_and_finite_longitudes() -> None:
+    with pytest.raises(GeometryError, match="geographic CRS"):
+        read_esri_batch([{"x": 0, "y": 0}], crs=3857, edges="shortest")
+    with pytest.raises(GeometryError, match="geographic CRS"):
+        read_geometry({"x": 0, "y": 0}, crs=3857, edges="shortest")
+    raw = EsriBatch(
+        "polyline",
+        np.array([[0.0, 0.0], [float("inf"), 0.0]]),
+        (np.array([0, 2]), np.array([0, 1])),
+        crs=CoordinateReferenceSystem.from_user_input(4326),
+        preserve=True,
+    )
+    with pytest.raises(GeometryError, match="finite longitudes"):
+        raw.normalize(edges="shortest")
+    xs = [-10, 120, -120, 10]
+    ring_m = [[x, 10, i] for i, x in enumerate(xs)] + [
+        [x, 0, i] for i, x in enumerate(reversed(xs))
+    ]
+    with pytest.raises(GeometryError, match="antimeridian"):
+        read_geometry({"rings": [ring_m], "hasM": True}, crs=4326, edges="shortest")
+
+
+@pytest.mark.parametrize("kind", ["paths", "rings"])
+@pytest.mark.parametrize("column", [0, 1])
+def test_normalization_rejects_nonfinite_edits(kind: str, column: int) -> None:
+    raw = read_esri_batch([{kind: [_ESRI_SQUARE]}], crs=4326, preserve=True)
+    raw.coordinates[1, column] = np.nan
+    for edges in ("auto", "planar", "shortest"):
+        with pytest.raises(GeometryError, match="finite"):
+            raw.normalize(edges=edges)
+
+
+@pytest.mark.parametrize("item", [{"x": 400, "y": 0}, {"points": [[1, 0], [400, 0]]}])
+def test_shortest_point_readers_validate_longitude(item: dict[str, Any]) -> None:
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_geometry(item, crs=4326, edges="shortest")
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_esri_batch([item], crs=4326, edges="shortest", preserve=True)
+
+
+@pytest.mark.parametrize(
+    "item",
+    [{"paths": [[[400, 0]]]}, {"rings": [[[400, 0], [401, 0]]]}],
+)
+def test_shortest_lenient_reader_validates_dropped_short_parts(
+    item: dict[str, Any],
+) -> None:
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        read_esri_batch([item], crs=4326, edges="shortest", rings="lenient")
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_coverage_preserves_first_float_beyond_the_seam(sign: int) -> None:
+    x = sign * float(np.nextafter(180.0, np.inf))
+    expected = x - sign * 360
+    coverage = GeographicCoverage(4326)
+    coverage.add(read_esri_batch([{"x": x, "y": 0}], crs=4326))
+    assert coverage.bounds() == (expected, 0, expected, 0)
+
+
+@pytest.mark.parametrize("sign", [-1, 1])
+def test_coverage_keeps_endpoints_next_to_the_antimeridian(sign: int) -> None:
+    near = float(np.nextafter(180.0, 0.0))
+    coverage = GeographicCoverage(4326)
+    for x in [170 * sign, -near * sign]:
+        coverage.add(read_esri_batch([{"x": x, "y": 0}], crs=4326))
+    assert coverage.bounds() == (
+        (170, 0, -near, 0) if sign == 1 else (near, 0, -170, 0)
+    )
+
+
+def test_grad_coverage_prefers_a_nonwrapping_half_turn_across_pages() -> None:
+    for points in ([[-200, 0, 200]], [[200], [0, -200]], [[-200, 0], [200]]):
+        coverage = GeographicCoverage(4807)
+        for page in points:
+            coverage.add(read_esri_batch([{"x": x, "y": 50} for x in page], crs=4807))
+        assert coverage.bounds() == (0, 50, 200, 50)
+
+
+@pytest.mark.parametrize("turn", [-400, 400])
+def test_grad_full_turn_collapses_in_shortest_mode(turn: int) -> None:
+    data = {"rings": [[[0, 0], [0, 1], [turn, 1], [turn, 0], [0, 0]]]}
+    with pytest.raises(GeometryError, match="zero area"):
+        read_esri_batch([data], crs=4807, edges="shortest")
+    raw = read_esri_batch([data], crs=4807, edges="shortest", preserve=True)
+    assert raw.normalize(rings="lenient").vertex_count == 0
+    shape, _ = read_geometry(data, crs=4807, edges="shortest", esri_rings="lenient")
+    assert shape.is_empty
+
+
+@pytest.mark.parametrize("crs,turn", [(4326, 360), (4807, 400)])
+def test_fractional_full_turn_collapse_is_rotation_invariant(
+    crs: int, turn: int
+) -> None:
+    west, east = -0.1, turn - 0.1
+    ring = [[west, 0], [west, 1], [east, 1], [east, 0]]
+    for i in range(len(ring)):
+        item = {"rings": [ring[i:] + ring[:i]]}
+        with pytest.raises(GeometryError, match="zero area"):
+            read_esri_batch([item], crs=crs, edges="shortest")
+        raw = read_esri_batch([item], crs=crs, edges="shortest", preserve=True)
+        assert raw.normalize(rings="lenient").vertex_count == 0
+        assert (
+            read_esri_batch(
+                [item], crs=crs, edges="shortest", rings="lenient"
+            ).vertex_count
+            == 0
+        )
+    # An actual small displacement is not a full turn.
+    near = float(np.nextafter(east, west))
+    data = {"paths": [[[west, 0], [near, 0]]]}
+    batch = read_esri_batch([data], crs=crs, edges="shortest")
+    assert batch.coordinates[0, 0] != batch.coordinates[1, 0]
+
+
+def test_coverage_is_partition_independent_and_snapshots_inputs() -> None:
+    points = [{"x": x, "y": 0} for x in [0, 100, 160, 210, 290]]
+    for split in range(6):
+        coverage = GeographicCoverage(crs=4326)
+        assert coverage.bounds() is None
+        for chunk in (points[split:], points[:split]):
+            batch = read_esri_batch(chunk, crs=4326)
+            coverage.add(batch)
+            batch.coordinates[:] = 0
+        assert coverage.bounds() == (100, 0, 0, 0)
+    coverage = GeographicCoverage(4326)
+    coverage.add(read_esri_batch([{"points": [[0, 0], [180, 1]]}], crs=4326))
+    assert coverage.bounds() == (0, 0, 180, 1)
+    coverage.add(read_esri_batch([{"paths": [[[-180, 0], [180, 2]]]}], crs=4326))
+    assert coverage.bounds() == (-180, 0, 180, 2)
+    paris = GeographicCoverage(4807)
+    paris.add(read_esri_batch([{"paths": [[[190, 40], [210, 50]]]}], crs=4807))
+    assert paris.bounds() == pytest.approx((190, 40, -190, 50))
+    with pytest.raises(GeometryError, match="CRS"):
+        paris.add(batch)
+
+
+def test_polar_overlay_slices_use_original_feature_provenance() -> None:
+    def cap(t: int, repeats: int) -> dict[str, Any]:
+        return {
+            "rings": [[[-t, -t]] * (repeats + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]
+        }
+
+    tfm = Transformation(3413, 4326)
+    raw = read_esri_batch([cap(100000, 0), None, cap(1000000, 6)], crs=3413)
+    # The first overlay gains three rows while the second loses three.
+    whole = raw.transform(tfm)
+    pages = [raw.slice(i, i + 1).transform(tfm) for i in range(3)]
+    for batch in (whole, EsriBatch.concatenate(pages)):
+        assert batch.vertex_count == batch.provenance.count
+        for i, page in enumerate(pages):
+            sliced = batch.slice(i).slice(stop=1)
+            np.testing.assert_array_equal(sliced.coordinates, page.coordinates)
+            np.testing.assert_array_equal(
+                sliced.provenance.to_numpy(), page.provenance.to_numpy()
+            )
+        again = batch.transform(Transformation(4326, 4326))
+        assert again.slice(0, 1).provenance.count == pages[0].vertex_count
+
+
+def test_batch_slices_and_concatenation_preserve_offsets_and_provenance() -> None:
+    raw = {"rings": [_ESRI_SQUARE, _ESRI_HOLE]}
+    batch = read_esri_batch([raw, None, raw, raw], crs=4326).transform(
+        Transformation(4326, 3857)
+    )
+    subset = batch.slice(1, -1)
+    assert np.shares_memory(subset.coordinates, batch.coordinates)
+    assert subset.feature_offsets.tolist() == [0, 0, 1]
+    joined = EsriBatch.concatenate([batch.slice(stop=1), subset, batch.slice(3)])
+    for actual, expected in zip(joined.offsets, batch.offsets, strict=True):
+        np.testing.assert_array_equal(actual, expected)
+        assert not actual.flags.writeable
+    np.testing.assert_array_equal(joined.coordinates, batch.coordinates)
+    np.testing.assert_array_equal(
+        joined.provenance.to_numpy(), batch.provenance.to_numpy()
+    )
+    with pytest.raises(GeometryError, match="provenance"):
+        EsriBatch.concatenate([batch, read_esri_batch([raw], crs=3857)])
+
+
 def test_esri_parsing_uses_no_wkt_round_trips(monkeypatch: pytest.MonkeyPatch) -> None:
     """Every Esri geometry type and dimension parses directly without WKT."""
 
     def forbid_wkt(*_args: object, **_kwargs: object) -> object:
         raise AssertionError("shapely.from_wkt must not be called for Esri JSON")
 
-    monkeypatch.setattr(shapely, "from_wkt", forbid_wkt)
+    monkeypatch.setattr(_shapely, "from_wkt", forbid_wkt)
     cases: list[dict[str, Any]] = [
         {"x": 1.5, "y": 2.5},
         {"x": 1.5, "y": 2.5, "z": 3.5},
@@ -620,7 +1664,7 @@ def test_esri_many_holes_share_prepared_shell(
             prepared.append(bool(np.all(shapely.is_prepared(outer))))
         return covers(outer, inner, **kwargs)
 
-    monkeypatch.setattr(shapely, "covers", check_covers)
+    monkeypatch.setattr(_shapely, "covers", check_covers)
     geom = read_esri_batch([{"rings": rings}], crs=3857).to_shapely()[0]
     assert prepared and all(prepared)
     polygon = geom.geoms[0] if multipart else geom
@@ -839,6 +1883,12 @@ def test_esri_projected_and_grad_rings_near_origin_are_not_wrapped() -> None:
     for crs in (None, "EPSG:23031", "EPSG:4807", ed50_grad_wkt):
         geom, _ = read_geometry({"rings": [outer, hole]}, crs=crs)
         assert geom.geom_type == "Polygon" and len(geom.interiors) == 1
+    paths = [[[0, 0], [200, 0], [0, 0], [-200, 0]]]
+    batch = read_esri_batch([{"paths": paths}], crs=ed50_grad_wkt, edges="shortest")
+    np.testing.assert_array_equal(batch.coordinates, paths[0])
+    coverage = GeographicCoverage(ed50_grad_wkt)
+    coverage.add(read_esri_batch([{"points": paths[0][:2]}], crs=ed50_grad_wkt))
+    assert coverage.bounds() == (0, 0, 200, 0)
 
 
 @pytest.mark.parametrize("west,shift", [(0, 0), (170, -360)])
