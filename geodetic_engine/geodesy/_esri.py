@@ -5545,7 +5545,7 @@ def _refine_shifted_steps(
         tuple[FloatArray, FloatArray, FloatArray, FloatArray, NDArray[np.intp]] | None
     ) = None
     while len(left):
-        budget._check_depth(int(levels.max()))
+        budget.check_depth(int(levels.max()))
         budget.reserve(len(left))
         if cached_mid is not None:
             mid_src, mid_dst, mid_raw, mid_prov, mid_turn = cached_mid
@@ -5582,14 +5582,14 @@ def _refine_shifted_steps(
                 rt_a = work_dst[c_idx, col] - full * work_turn[c_idx]
                 rt_b = work_dst[c_idx + 1, col] - full * work_turn[c_idx + 1]
                 delta[cap_same, col] = rt_b - rt_a
-        failed = budget._long_steps(delta, col)
+        failed = budget.long_steps(delta, col)
         if budget.max_error is not None:
             child_src, child_dst, child_raw, child_prov, child_turn = project_midpoints(
                 children, child_rows, child_cont
             )
             unw_delta = work_dst[children + 1, :2] - work_dst[children, :2]
             error = child_dst[:, :2] - work_dst[children, :2] - 0.5 * unw_delta
-            failed |= budget._exceeds_error(error, child_dst, axes)
+            failed |= budget.exceeds_error(error, child_dst, axes)
             if failed.any():
                 cached_mid = (
                     child_src[failed],

@@ -2379,6 +2379,13 @@ def test_densify_adds_vertices_in_source_units(ed50_to_utm: Transformation) -> N
         ed50_to_utm.transform_geometry("LINESTRING (2 60, 3 60)", densify=0)
 
 
+def test_densify_interpolates_heights_as_earlier_releases() -> None:
+    line = "LINESTRING Z (500000 6000000 0.1, 500600 6000000 0.3)"
+    moved = Transformation(32631, 32631).transform_geometry(line, densify=100)
+    heights = [z for _, _, z in moved.geometry.coords]
+    assert heights[1:-1] == [0.1 + k / 6 * (0.3 - 0.1) for k in range(1, 6)]
+
+
 def test_a_batch_comes_back_in_its_container(ed50_to_utm: Transformation) -> None:
     values = ["POINT (2 60)", None, "LINESTRING (2 60, 3 61)"]
     listed = ed50_to_utm.transform_geometries(values)

@@ -352,7 +352,7 @@ class Refinement:
         self.check_work(self.used + count)
         self.used += count
 
-    def _long_steps(self, delta: FloatArray, lon: int) -> NDArray[np.bool_]:
+    def long_steps(self, delta: FloatArray, lon: int) -> NDArray[np.bool_]:
         failed = np.zeros(len(delta), dtype=bool)
         if self.max_target_step is not None:
             failed |= np.hypot(delta[:, 0], delta[:, 1]) > self.max_target_step
@@ -362,7 +362,7 @@ class Refinement:
             failed |= np.abs(delta[:, 1 - lon]) > self.max_latitude_step
         return failed
 
-    def _exceeds_error(
+    def exceeds_error(
         self,
         error: FloatArray,
         mid: FloatArray,
@@ -385,7 +385,7 @@ class Refinement:
         chunks: list[IndexArray] = []
         for start in range(0, len(rows) - 1, VERTEX_CHUNK):
             block = rows[start : start + VERTEX_CHUNK + 1, :2]
-            failed = self._long_steps(np.diff(block, axis=0), lon)
+            failed = self.long_steps(np.diff(block, axis=0), lon)
             if failed.any():
                 right = start + np.flatnonzero(failed) + 1
                 within = offsets[np.searchsorted(offsets, right)] != right
@@ -402,7 +402,7 @@ class Refinement:
                 "final geometry exceeds the requested target step limits"
             )
 
-    def _check_depth(self, depth: int) -> None:
+    def check_depth(self, depth: int) -> None:
         if depth >= self.max_refinements:
             raise GeometryError(
                 "cannot meet step or midpoint error limits within "
@@ -421,7 +421,7 @@ class Refinement:
         if len(rows) < 2:
             return rows, parts
         delta = np.diff(rows[:, :2], axis=0)
-        mask = (parts[1:] == parts[:-1]) & self._long_steps(delta, lon)
+        mask = (parts[1:] == parts[:-1]) & self.long_steps(delta, lon)
         if allowed is not None:
             mask &= allowed
         edges = np.flatnonzero(mask)
@@ -435,7 +435,7 @@ class Refinement:
         active = np.arange(len(edges))
         total = level = 0
         while len(active):
-            self._check_depth(level)
+            self.check_depth(level)
             total += len(active) << level
             self.check(self.used + total)
             if len(rows) + total > np.iinfo(np.intp).max // (
@@ -447,7 +447,7 @@ class Refinement:
             level += 1
             depth[active] = level
             span *= 0.5
-            failed = self._long_steps(span, lon)
+            failed = self.long_steps(span, lon)
             active, span = active[failed], span[failed]
 
         # Work on the failing edges only. Keep their original endpoints
@@ -462,12 +462,12 @@ class Refinement:
         work[starts + pieces] = rows[edges + 1]
         within = owners[1:] == owners[:-1]
         left = np.flatnonzero(
-            within & self._long_steps(np.diff(work[:, :2], axis=0), lon)
+            within & self.long_steps(np.diff(work[:, :2], axis=0), lon)
         )
         levels = depth[owners[left]]
         while len(left):
             # Only rounding at a dyadic boundary normally needs another split.
-            self._check_depth(int(levels.max()))
+            self.check_depth(int(levels.max()))
             total += len(left)
             self.check(self.used + total)
             mid = 0.5 * work[left] + 0.5 * work[left + 1]
@@ -480,7 +480,7 @@ class Refinement:
             owners = np.insert(owners, left + 1, owners[left])
             left += np.arange(len(left))
             children = np.column_stack((left, left + 1)).ravel()
-            failed = self._long_steps(work[children + 1, :2] - work[children, :2], lon)
+            failed = self.long_steps(work[children + 1, :2] - work[children, :2], lon)
             left = children[failed]
             levels = np.repeat(levels + 1, 2)[failed]
         self.reserve(total)
@@ -679,7 +679,7 @@ class Refinement:
                 if self.max_error is None and (
                     not probe or span is not None or expected is not None
                 ):
-                    needed = self._long_steps(delta, col)
+                    needed = self.long_steps(delta, col)
                     if source_failed is not None:
                         needed |= source_failed
                     if expected is not None and half is not None:
@@ -750,7 +750,7 @@ class Refinement:
                         residual[outside] = (residual[outside] + half) % (
                             2 * half
                         ) - half
-                failed = self._long_steps(delta, col)
+                failed = self.long_steps(delta, col)
                 if source_failed is not None:
                     failed |= source_failed
                 if probe and half is not None:
@@ -765,11 +765,11 @@ class Refinement:
                             lost_turn &= ~suspect_edge
                         failed |= lost_turn
                 if self.max_error is not None:
-                    failed |= self._exceeds_error(error, mid, axes)
+                    failed |= self.exceeds_error(error, mid, axes)
                 if not failed.any():
                     yield points[:-1], moved[:-1], origins
                     continue
-                self._check_depth(depth)
+                self.check_depth(depth)
                 self.reserve(int(failed.sum()))
                 left = a[failed]
                 right = left + 1
@@ -848,8 +848,21 @@ class Refinement:
 def interpolate(
     start: FloatArray, end: FloatArray, fraction: FloatArray | float
 ) -> FloatArray:
-    """Blend finite ordinates without subtracting opposite-sign extremes."""
-    return np.where(start == end, start, (1.0 - fraction) * start + fraction * end)
+    """``start + fraction * (end - start)``, weighted where the difference overflows.
+
+    The direct form keeps interpolated ordinates bit-identical to earlier
+    releases. Opposite-sign extremes are blended without subtracting them.
+    """
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta = end - start
+        result = start + fraction * delta
+        lost = ~np.isfinite(delta)
+        if lost.any():
+            weighted = np.where(
+                start == end, start, (1.0 - fraction) * start + fraction * end
+            )
+            result = np.where(lost, weighted, result)
+    return result
 
 
 def recover_edge_depths(
@@ -994,7 +1007,7 @@ def _check_source_steps(
     left = np.concatenate(failures)
     depth = 0
     while len(left):
-        budget._check_depth(depth)
+        budget.check_depth(depth)
         a, b = rows[left], rows[left + 1]
         mid = 0.5 * a + 0.5 * b
         if budget.follow_seam is not None:

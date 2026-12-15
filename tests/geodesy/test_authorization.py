@@ -92,6 +92,12 @@ def test_registered_chain_recognizes_geocentric_bridges(
     assert candidate.datum_operation.authority_code == expected
 
 
+def test_a_datum_change_without_a_code_has_no_datum_identity() -> None:
+    (ballpark,) = [c for c in available_operations(3107, 9057) if c.ballpark]
+    assert [s.authority_code for s in ballpark.datum_steps] == [None]
+    assert ballpark.datum_operation is None
+
+
 def test_unreadable_optional_chain_metadata(tmp_path: Path) -> None:
     from geodetic_engine._referencing.database import registered_chains
 

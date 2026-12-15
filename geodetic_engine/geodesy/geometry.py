@@ -211,6 +211,7 @@ _ESRI_KEYS: Final = (
     "curveRings",
 )
 _AXIS_NAMES: Final = ("x", "y", "z", "m")
+_ESRI_OPTIONS: Final = "Esri topology options require Esri JSON in xy order"
 # The types Shapely reads into ragged arrays and builds back from them, whose
 # lines and rings are runs of coordinates: LineString, Polygon,
 # MultiLineString and MultiPolygon.
@@ -330,10 +331,12 @@ def read_geometry(
     _require_choice("esri_rings", esri_rings, ESRI_RINGS)
     if preserve is not False or containment != "covers" or edges != "auto":
         if format not in (None, "esrijson") or axis_order != "xy":
-            raise ValueError("Esri topology options require Esri JSON in xy order")
+            raise ValueError(_ESRI_OPTIONS)
         _validate_policies(esri_rings, containment, edges)
         if value is not None:
-            if isinstance(value, str | bytes | bytearray):
+            if format is None:
+                value = _detected_esri(value)
+            elif isinstance(value, str | bytes | bytearray):
                 value = _json(value)
             if not isinstance(value, Mapping):
                 raise TypeError(
@@ -2287,7 +2290,7 @@ def _repair_shifted_lines(
         None
     )
     while len(left):
-        budget._check_depth(int(levels.max()))
+        budget.check_depth(int(levels.max()))
         budget.reserve(len(left))
         if cached_mid is not None:
             mid_src, mid_dst, mid_raw, mid_turn = cached_mid
@@ -2327,14 +2330,14 @@ def _repair_shifted_lines(
                     work_dst[children + 1, 1] - work_dst[children, 1],
                 )
             )
-        failed = budget._long_steps(delta, 0)
+        failed = budget.long_steps(delta, 0)
         if budget.max_error is not None:
             c_src, c_dst, c_raw, c_turn = project_midpoints(
                 children, child_z, child_geom
             )
             unw_delta = work_dst[children + 1, :2] - work_dst[children, :2]
             error = c_dst[:, :2] - work_dst[children, :2] - 0.5 * unw_delta
-            failed |= budget._exceeds_error(error, c_dst, axes)
+            failed |= budget.exceeds_error(error, c_dst, axes)
             if failed.any():
                 cached_mid = (
                     c_src[failed],
@@ -2968,6 +2971,23 @@ def _json(value: str | bytes | bytearray) -> Any:
         return json.loads(value)
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
         raise GeometryError(f"not JSON: {error}") from error
+
+
+def _detected_esri(value: object) -> object:
+    """``value`` decoded as format detection reads it, if that finds Esri JSON.
+
+    Input detection reads as WKT, WKB, GeoJSON or a geometry object raises
+    :class:`ValueError`, as an explicit non-Esri ``format`` does.
+    """
+    if isinstance(value, str) and value.strip().startswith("{"):
+        value = _json(value)
+    elif isinstance(value, str | bytes | bytearray | memoryview) or isinstance(
+        getattr(value, "__geo_interface__", None), Mapping
+    ):
+        raise ValueError(_ESRI_OPTIONS)
+    if isinstance(value, Mapping) and "type" in value:
+        raise ValueError(_ESRI_OPTIONS)
+    return value
 
 
 def _objects(items: Sequence[Any]) -> ObjectArray:

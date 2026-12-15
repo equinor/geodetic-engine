@@ -55,7 +55,8 @@ For EPSG:27573 to EPSG:4326 the datum operation is EPSG:8094, not just
 its last step (EPSG:1193). When PROJ has flattened the chain, identification
 requires a unique sequence matching the endpoints and step IDs in the
 registry used for the candidate search.
-`datum_operation` is `None` for conversions alone or an unidentified chain.
+`datum_operation` is `None` for conversions alone or a datum change without
+an authority code, such as a ballpark offset or an unidentified chain.
 `datum_steps` still lists individual changes. Accuracy, area, grids, epoch
 requirements and usability describe the offered route. No candidate is
 automatically authorized: pass the chosen candidate as `operation=`.

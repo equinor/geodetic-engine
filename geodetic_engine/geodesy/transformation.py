@@ -1930,7 +1930,8 @@ def _datum_operation(
     if not datum:
         return None
     if len(datum) == 1:
-        return datum[0][1]
+        step = datum[0][1]
+        return step if step.authority_code is not None else None
     bridges = sum(_is_geocentric_bridge(step) for step in steps)
     if len(datum) + bridges == len(steps) and (identity := _identifier(definition)):
         name = str(definition["name"]).removesuffix(_VISUALIZATION_SUFFIX)

@@ -631,7 +631,8 @@ class OperationCandidate:
             conversions, in application order.
         datum_operation: Identity of the datum change when one operation names
             all its steps, including a uniquely registered concatenation.
-            None for a pure conversion or an unidentified chain. Accuracy,
+            None for a pure conversion or a datum change without an authority
+            code, such as a ballpark offset or an unidentified chain. Accuracy,
             area, grids, epoch and usability describe the offered route.
         projjson: PROJJSON of the pipeline PROJ would build, empty where PROJ
             does not build the candidate here. Read it through

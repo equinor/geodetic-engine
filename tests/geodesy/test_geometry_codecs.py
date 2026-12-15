@@ -1278,6 +1278,22 @@ def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
                 read_geometry(bad, format="esrijson", **opts)
 
 
+@pytest.mark.parametrize(
+    "value",
+    [
+        "POINT (1 2)",
+        '{"type": "Point", "coordinates": [1, 2]}',
+        {"type": "Point", "coordinates": [1, 2]},
+        shapely.Point(1, 2),
+        shapely.Point(1, 2).wkb,
+    ],
+)
+def test_detected_non_esri_input_rejects_esri_options(value: object) -> None:
+    for opts in ({"preserve": True}, {"containment": "valid"}, {"edges": "planar"}):
+        with pytest.raises(ValueError, match="require Esri JSON"):
+            read_geometry(value, **opts)
+
+
 @pytest.mark.parametrize("item", [{"x": 1, "y": 2}, {"points": [[1, 2], [3, 4]]}])
 def test_raw_points_retain_the_shortest_policy_after_edits(
     item: dict[str, Any],
