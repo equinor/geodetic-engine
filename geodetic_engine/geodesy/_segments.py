@@ -156,7 +156,19 @@ def _projected_span_limit(
         return None
     code = projection.method_code
     params = {p.code: p for p in projection.params}
-    if code in ("1024", "9804", "9805", "1028", "1029", "9834", "9835"):
+    if code in (
+        "1024",
+        "1026",
+        "9804",
+        "9805",
+        "1028",
+        "1029",
+        "9823",
+        "9834",
+        "9835",
+        "9841",
+        "9842",
+    ):
         # Cylindrical projections: easting is linear in longitude.
         scale = 1.0
         if code == "9804" and "8805" in params:

@@ -1014,6 +1014,31 @@ def test_coverage_preserves_positive_gaps_while_legacy_bounds_keep_tolerance() -
     )
     assert west_edge.bounds() == (-180 + 5e-13, 0.0, 180.0, 0.0)
 
+    # A 1-ULP gap at ±180 must not round up to a full turn.
+    near_east = float(np.nextafter(180.0, 0.0))
+    one_ulp_east = GeographicCoverage(4326)
+    one_ulp_east.add(
+        read_esri_batch([{"paths": [[[-180.0, 0], [near_east, 0]]]}], crs=4326)
+    )
+    assert one_ulp_east.bounds() == (-180.0, 0.0, near_east, 0.0)
+
+    near_west = float(np.nextafter(-180.0, 0.0))
+    one_ulp_west = GeographicCoverage(4326)
+    one_ulp_west.add(
+        read_esri_batch([{"paths": [[[near_west, 0], [180.0, 0]]]}], crs=4326)
+    )
+    assert one_ulp_west.bounds() == (near_west, 0.0, 180.0, 0.0)
+
+    # Distinct tiny gaps keep the larger gap rather than tie-breaking to the smaller one.
+    distinct_tiny = GeographicCoverage(4326)
+    distinct_tiny.add(
+        read_esri_batch(
+            [{"paths": [[[-180 + 1e-13, 0], [0, 0]], [[5e-13, 0], [180, 0]]]}],
+            crs=4326,
+        )
+    )
+    assert distinct_tiny.bounds() == (5e-13, 0.0, 0.0, 0.0)
+
 
 def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
     for envelope in (

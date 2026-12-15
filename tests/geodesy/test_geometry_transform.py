@@ -140,10 +140,13 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
 
 @pytest.mark.parametrize("direction", [1, -1])
 @pytest.mark.parametrize(
-    "crs,half_turns",
+    "crs,target,half_turns",
     [
-        (3857, 460 / 180),
-        (6933, 2.0),
+        (3857, 4326, 460 / 180),
+        (6933, 4326, 2.0),
+        (32662, 4326, 2.0),
+        (32663, 4326, 2.0),
+        (3785, 4055, 2.0),
     ],
 )
 @pytest.mark.parametrize(
@@ -151,9 +154,9 @@ def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
     [{"max_target_step": 250}, {"max_longitude_step": 250}, {"max_error": 0.01}],
 )
 def test_web_mercator_keeps_turns_hidden_by_a_long_chord(
-    direction: int, crs: int, half_turns: float, limits: dict[str, float]
+    direction: int, crs: int, target: int, half_turns: float, limits: dict[str, float]
 ) -> None:
-    tfm = Transformation(crs, 4326)
+    tfm = Transformation(crs, target)
     ellipsoid = tfm.source_crs.crs.ellipsoid
     assert ellipsoid is not None
     scale = 1.0
@@ -230,6 +233,48 @@ def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
         dense.transform(inv, max_longitude_step=0.1, max_refinements=1)
     repaired = dense.transform(inv, max_longitude_step=0.1, max_refinements=2)
     assert np.max(np.abs(np.diff(repaired.coordinates[:, 0]))) <= 0.1
+
+    # Strict max_source_step rounding splits must not be miscounted as refine depth.
+    x_start = a * np.deg2rad(360.1)
+    x_end = a * np.deg2rad(360.1 + 0.1 * 6)
+    step = (x_end - x_start) / 6
+    src_xs = np.r_[a * np.deg2rad(np.linspace(179.95, 360.1, 3604)), x_end]
+    src_batch = read_esri_batch(
+        [{"paths": [np.column_stack([src_xs, np.zeros_like(src_xs)]).tolist()]}],
+        crs=3857,
+    )
+    src_repaired = src_batch.transform(
+        inv, max_source_step=step, max_longitude_step=0.1, max_refinements=1
+    )
+    assert np.max(np.abs(np.diff(src_repaired.coordinates[:, 0]))) <= 0.1
+
+    # Also verify depth=0 when _check_source_steps splits a 0.2 deg piece to 0.1 deg.
+    from geodetic_engine.geodesy._esri import _edge_depths_and_origins
+    from geodetic_engine.geodesy._segments import densify_rows
+
+    x_end_18 = a * np.deg2rad(360.1 + 0.2 * 18)
+    step_18 = (x_end_18 - x_start) / 18
+    raw_seg = np.array([[x_start, 0.0], [x_end_18, 0.0]])
+    strict_seg, _, _ = densify_rows(
+        raw_seg,
+        np.zeros(2, dtype=np.intp),
+        inv.source_crs,
+        step_18,
+        "straight",
+        Refinement(None, None, 12, max_source_step=step_18),
+    )
+    assert len(strict_seg) == 20
+    depths, origins = _edge_depths_and_origins(
+        np.array([9, 10], dtype=np.intp),
+        np.zeros(2, dtype=np.intp),
+        read_esri_batch([{"paths": [strict_seg.tolist()]}], crs=3857),
+        read_esri_batch([{"paths": [raw_seg.tolist()]}], crs=3857),
+        step_18,
+        12,
+        inv.source_crs,
+    )
+    assert depths.tolist() == [0, 0]
+    assert origins.tolist() == [0, 0]
 
 
 @pytest.mark.parametrize("deferred", [False, True])
