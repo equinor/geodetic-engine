@@ -121,6 +121,9 @@ class ProjDbWriter:
         # those it changed, as an identifier names an object.
         self._restated: set[tuple[str, str, str]] = set()
         self._changed: set[tuple[str, str, str]] = set()
+        # The record ids this build recorded a reference for, or found the
+        # same reference recorded for.
+        self._recorded_references: set[tuple[str, str]] = set()
         # Ids given their first pair while an earlier build's reference is
         # recorded for them, with the binding, until this build records that
         # reference again: only then is it known to state the pair.
@@ -444,6 +447,9 @@ class ProjDbWriter:
 
         Only a build with ``overwrite_rows`` replaces anything. Usages and
         aliases are refreshed with the objects they annotate and not listed.
+        The references of bound records whose bound CRS this build changed are
+        removed first, by :meth:`displace_references_of_changed_bound_crs`, so
+        that they are listed.
 
         Returns:
             ``objects``, each object whose definition changed, with the columns
@@ -457,6 +463,7 @@ class ProjDbWriter:
             CRS record whose pair was replaced, or removed because its id no
             longer names a bound CRS.
         """
+        self.displace_references_of_changed_bound_crs()
         objects = {
             (item["table"], item["auth_name"], item["code"]): item
             for item in self._replaced
@@ -751,6 +758,7 @@ class ProjDbWriter:
                 if str(existing[0]) == str(row["sha256"]):
                     # The record stating this id's pair publishes this reference.
                     self._unsettled_bindings.pop((scheme, identifier), None)
+                    self._recorded_references.add((scheme, identifier))
                     unchanged += 1
                     continue
                 if not self._config.overwrite_rows:
@@ -798,6 +806,7 @@ class ProjDbWriter:
                     f"{identifier!r}, whose id this database does not record: "
                     f"{exc}"
                 ) from exc
+            self._recorded_references.add((scheme, identifier))
             written += 1
 
         if written:
@@ -822,10 +831,10 @@ class ProjDbWriter:
           earlier pair would otherwise silently stop finding the record. When
           it is replaced, the persistableReference recorded for the id stated
           the earlier binding, so it is removed with it.
-        * Recording the same pair for an id whose bound CRS this build
-          assembled with another definition, such as another shift under the
-          transformation's code, removes the reference too: it stated the
-          earlier definition.
+        * A bound CRS this build changes, such as one assembled with another
+          shift under the transformation's code, has the reference of every id
+          naming it removed, whatever pairs are recorded: see
+          :meth:`displace_references_of_changed_bound_crs`.
         * Recording the first pair for an id that already has a reference, as
           in a database built before pairs were recorded, leaves that
           reference alone only when it is known to state the pair. That is
@@ -870,8 +879,6 @@ class ProjDbWriter:
             ).fetchone()
             if existing is not None:
                 if _same_pair(_pair(existing), stated):
-                    if self._names_changed_object(scheme, identifier):
-                        self._displace_reference(scheme, identifier)
                     unchanged += 1
                     continue
                 previous = f"{existing[0]}:{existing[1]} to {existing[2]}:{existing[3]}"
@@ -1031,10 +1038,43 @@ class ProjDbWriter:
         named = self.recorded_identifier(scheme, identifier)
         return named is None or _object_key(*named[:3]) not in self._restated
 
-    def _names_changed_object(self, scheme: str, identifier: str) -> bool:
-        """Whether this build changed the object an id names."""
-        named = self.recorded_identifier(scheme, identifier)
-        return named is not None and _object_key(*named[:3]) in self._changed
+    def displace_references_of_changed_bound_crs(self) -> int:
+        """Remove the references of bound records whose bound CRS this build changed.
+
+        A bound record's reference states the bound CRS it was recorded for.
+        Every id with a pair recorded that names an object this build changed
+        has its reference removed, unless this build recorded it again: ids
+        this build did not state, and ids of a bound CRS a register build
+        changed, included. Each is reported as removed. Run by
+        :meth:`overrides` and :meth:`commit`, so a report and the database
+        both have it; running it again changes nothing.
+
+        Returns:
+            How many references were removed.
+        """
+        if not self._changed or not all(
+            self._table_exists(table)
+            for table in (BOUND_CRS_TABLE, PERSISTABLE_REFERENCE_TABLE)
+        ):
+            return 0
+        removed = 0
+        for table_name, auth, code in sorted(self._changed):
+            named = self.connection.execute(
+                f"SELECT i.scheme, i.identifier FROM {IDENTIFIER_TABLE} i "
+                f"JOIN {BOUND_CRS_TABLE} b "
+                "ON b.scheme = i.scheme AND b.identifier = i.identifier "
+                "WHERE i.table_name = ? AND i.auth_name = ? AND i.code = ? "
+                "ORDER BY i.scheme, i.identifier",
+                (table_name, auth, code),
+            ).fetchall()
+            for scheme, identifier in named:
+                key = (str(scheme), str(identifier))
+                if key in self._recorded_references:
+                    continue
+                if self._reference_digest(*key) is not None:
+                    self._displace_reference(*key)
+                    removed += 1
+        return removed
 
     def _displace_reference(self, scheme: str, identifier: str) -> None:
         """Remove the reference of an id whose binding changed, reporting it.
@@ -1193,6 +1233,7 @@ class ProjDbWriter:
             ProjDbBuildError: On Windows, if the published database cannot be
                 replaced, most often because another process has it open.
         """
+        self.displace_references_of_changed_bound_crs()
         self._refuse_unsettled_bindings()
         self.connection.execute("COMMIT")
         assert self._staging is not None

@@ -64,13 +64,11 @@ def collect_bound(context: OsduBuildContext) -> None:
             continue
 
         table = "projected_crs" if base.is_projected else "geodetic_crs"
+        # Whether it is written or left as it is, the record's pair and
+        # reference describe this definition, and nothing else.
+        context.bound_definitions[id(record)] = (table, definition)
         if not context.should_import(table, record.auth_name, record.code):
-            # Left as an earlier build wrote it: only the bound CRS this build
-            # would write is the one the record's pair and reference describe.
-            if _stored(context, table, record) == definition:
-                context.assembled_bound.add((table, record.auth_name, record.code))
             continue
-        context.assembled_bound.add((table, record.auth_name, record.code))
 
         row = {
             "auth_name": record.auth_name,
@@ -112,15 +110,6 @@ def collect_bound(context: OsduBuildContext) -> None:
         geodetic,
         projected,
     )
-
-
-def _stored(context: OsduBuildContext, table: str, record: Record) -> str | None:
-    """The text definition the database already holds for a record's object."""
-    found = context.writer.connection.execute(
-        f"SELECT text_definition FROM {table} WHERE auth_name = ? AND code = ?",
-        (record.auth_name, record.code),
-    ).fetchone()
-    return None if found is None or found[0] is None else str(found[0])
 
 
 def _definition(context: OsduBuildContext, record: Record) -> tuple[str, CRS]:

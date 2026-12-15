@@ -1183,24 +1183,7 @@ class TestOsduIds:
     ) -> None:
         """A register's bound CRSs have no OSDU id either, and publish nothing."""
         run(*referenced_catalogue())
-        # As a register build writes its report: the id sections there, empty.
-        register = BuildReport(
-            built_at="2026-12-15T00:00:00+00:00",
-            proj_version="9.9.0",
-            epsg_version="v13.102",
-            proj_data_version="1.25",
-            database_layout_version="1.7",
-            source="https://georepository.example.test",
-            source_version="1.0",
-            authorities=["Example"],
-            include_deprecated=True,
-            base_proj_db="proj.db",
-            output_db="proj.db",
-            imported=[
-                {"table": "geodetic_crs", "auth_name": AUTHORITY, "code": "4100002"}
-            ],
-        ).to_json()
-        assert '"identifiers": {}' in register
+        assert '"identifiers": {}' in register_report(("geodetic_crs", "4100002"))
         with closing(sqlite3.connect(output_db)) as connection, connection:
             columns = ", ".join(
                 row[1]
@@ -1211,10 +1194,7 @@ class TestOsduIds:
                 f"INSERT INTO geodetic_crs ({columns}, code) SELECT {columns}, "
                 "4100002 FROM geodetic_crs WHERE auth_name = 'OSDU' AND code = 4100001"
             )
-            connection.execute(
-                "INSERT INTO geodetic_engine_build_history (report) VALUES (?)",
-                (register,),
-            )
+            record_build(connection, register_report(("geodetic_crs", "4100002")))
         found = bound_persistable_reference_from_catalog(
             "OSDU:4100", "OSDU:9100", database=output_db
         )
@@ -1446,6 +1426,139 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9101", database=output_db
             )
 
+    def test_a_bound_crs_a_register_wrote_last_is_the_registers(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Even where a catalogue once wrote that code, without an id, unbound."""
+        run(*identified_catalogue()[:3], projected())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            (bound_definition,) = connection.execute(
+                "SELECT text_definition FROM geodetic_crs WHERE code = 4100001"
+            ).fetchone()
+            connection.execute(
+                "UPDATE projected_crs SET text_definition = ?, "
+                "geodetic_crs_auth_name = NULL, geodetic_crs_code = NULL, "
+                "conversion_auth_name = NULL, conversion_code = NULL, "
+                "coordinate_system_auth_name = NULL, coordinate_system_code = NULL "
+                "WHERE auth_name = 'OSDU' AND code = 32100",
+                (bound_definition,),
+            )
+            record_build(connection, register_report(("projected_crs", "32100")))
+        assert (
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "EPSG:1612", database=output_db
+            )
+            is None
+        )
+
+    def test_a_catalogue_bound_record_without_an_id_counts_over_a_register(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The catalogue publishes a bound record of it, so its pair is not known."""
+        run(*referenced_catalogue())
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            for table in (
+                "geodetic_engine_osdu_bound_crs",
+                "geodetic_engine_osdu_persistable_reference",
+                "geodetic_engine_osdu_object_identifier",
+            ):
+                connection.execute(
+                    f"DELETE FROM {table} WHERE identifier = ?", (BOUND_ID,)
+                )
+            connection.execute(
+                "DELETE FROM alias_name WHERE alt_name = ? AND source = 'OSDU_ID'",
+                (BOUND_ID,),
+            )
+            # The bound CRS as a register wrote it: no catalogue build did.
+            for sequence, text in connection.execute(
+                "SELECT sequence, report FROM geodetic_engine_build_history"
+            ).fetchall():
+                stated = json.loads(text)
+                stated["imported"] = [
+                    item for item in stated["imported"] if item["code"] != "4100001"
+                ]
+                connection.execute(
+                    "UPDATE geodetic_engine_build_history SET report = ? "
+                    "WHERE sequence = ?",
+                    (json.dumps(stated), sequence),
+                )
+            record_build(connection, register_report(("geodetic_crs", "4100001")))
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        run(
+            geographic_entry,
+            helmert_entry,
+            referenced(bound(), BOUND_REFERENCE),
+            append=True,
+        )
+        with pytest.raises(
+            CatalogDatabaseError, match="OSDU:4100001: the record states no id"
+        ):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_records_of_one_code_are_each_checked_against_their_own_definition(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """One assembled as written does not vouch for another binding otherwise."""
+        other_id = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9101"
+        second = helmert(
+            Code="9101",
+            Name="Example 2020 to WGS 84 (2)",
+            OGCWellKnownText2=CUSTOM_TRANSFORMATION_WKT.replace(
+                'ID["OSDU",9100]', 'ID["OSDU",9101]'
+            ).replace('"X-axis translation",1.5', '"X-axis translation",9.5'),
+        )
+        report = run(
+            *referenced_catalogue(),
+            with_id(second, f"{CT_ENTITY}:OSDU::9101"),
+            referenced(
+                with_id(
+                    bound(Transformation=authority_code(AUTHORITY, 9101)), other_id
+                ),
+                BOUND_REFERENCE | {"name": "Example 2020 * other"},
+            ),
+        )
+        assert rows(
+            output_db, "SELECT identifier FROM geodetic_engine_osdu_bound_crs"
+        ) == [(BOUND_ID,)]
+        (unmapped,) = [
+            item
+            for item in report.identifiers["unmapped"]
+            if item["identifier"] == other_id
+        ]
+        assert unmapped["type"] == BOUND_CRS
+        assert "not what this build assembles" in unmapped["reason"]
+
+    def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Not only the ids this build states: each stated the earlier shift."""
+        copy_id = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9100_copy"
+        run(
+            *referenced_catalogue(),
+            referenced(with_id(bound(), copy_id), BOUND_REFERENCE | {"name": "copy"}),
+        )
+        geographic_entry, _, bound_entry, *others = referenced_catalogue()
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        report = run(
+            geographic_entry,
+            referenced(
+                with_id(helmert(OGCWellKnownText2=shifted), HELMERT_ID),
+                HELMERT_REFERENCE,
+            ),
+            bound_entry,
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        assert report.overrides["persistable_references_removed"] == [copy_id]
+        assert copy_id not in references(output_db)
+        # Recorded again by this build, so it states the bound CRS as it is.
+        assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(
         self, run: Build, output_db: Path
     ) -> None:
@@ -1608,6 +1721,37 @@ def referenced_catalogue() -> tuple[dict[str, Any], ...]:
         referenced(bound_entry, BOUND_REFERENCE),
         referenced(projected, PROJECTED_REFERENCE),
         referenced(transformation, TRANSFORMATION_REFERENCE),
+    )
+
+
+def register_report(*imported: tuple[str, str]) -> str:
+    """The report of a register build that wrote these objects, as it is stored.
+
+    A register build fills in no id sections, but writes them, empty.
+    """
+    return BuildReport(
+        built_at="2026-12-15T00:00:00+00:00",
+        proj_version="9.9.0",
+        epsg_version="v13.102",
+        proj_data_version="1.25",
+        database_layout_version="1.7",
+        source="https://georepository.example.test",
+        source_version="1.0",
+        authorities=[AUTHORITY],
+        include_deprecated=True,
+        base_proj_db="proj.db",
+        output_db="proj.db",
+        imported=[
+            {"table": table, "auth_name": AUTHORITY, "code": code}
+            for table, code in imported
+        ],
+    ).to_json()
+
+
+def record_build(connection: sqlite3.Connection, report: str) -> None:
+    """Add a build's report to a database's history, as a build does."""
+    connection.execute(
+        "INSERT INTO geodetic_engine_build_history (report) VALUES (?)", (report,)
     )
 
 

@@ -651,14 +651,19 @@ off:
 | An append that | Without `--overwrite-rows` | With `--overwrite-rows` |
 |---|---|---|
 | States a different pair for a recorded id | Refused | Pair replaced, reference removed |
-| Assembles a bound CRS again with another definition under the same pair, such as another shift under the transformation's code | Not possible: the bound CRS is left as it was | Reference removed, unless the build records it again |
+| Changes a bound CRS, such as one assembled with another shift under the transformation's code, whichever of the ids naming it it states | Not possible: the bound CRS is left as it was | Reference of every id naming it removed, unless the build records it again |
 | Reads a bound record whose bound CRS in the database is not the one it assembles: it leaves the record out, does not import its authority, or finds another definition there that it does not overwrite | Pair and reference kept as they were, and reported unless the record states the same object and pair | Pair and reference kept as they were, and reported unless the record states the same object and pair |
 | Restates a bound record as an unbound CRS under the same id | Refused | Pair and reference removed |
 | Records the first pair for an id that already has a reference, in a database built before pairs were recorded | Accepted if the build records the same reference again, otherwise refused | Reference kept if the bound CRS is restated exactly as it was, otherwise removed |
 
+A register build that changes a bound CRS an OSDU id names removes that id's
+reference in the same way, as in the second row.
+
 A pair and a reference are recorded for a bound record only when the bound CRS
-under its id is the one the build assembles from the record: one it writes, or
-finds there exactly so. Otherwise, as in the third row, the bound CRS there is
+under its id is the one the build assembles from that record: one it writes, or
+finds there exactly so. Each record is checked on its own, so another record
+of the same code, assembled otherwise, does not vouch for it. Otherwise, as in
+the third row, the bound CRS there is
 one an earlier build wrote, and the record's pair and reference may not
 describe it. So they stay as they were: the id is not moved, the reference is
 not replaced, and in a database built before pairs were recorded no pair is
@@ -682,14 +687,18 @@ a pair raises {class}`~geodetic_engine.persistablereference.CatalogDatabaseError
 every other lookup still works. Import the catalogue that published them again
 to record them. `scripts/install-osdu-projdb.sh` does so by itself.
 
-A bound CRS a catalogue build wrote with no id naming it has no pair either:
-its record states no id, or shares its id with another record, or the database
-was built before ids were recorded. The report lists such a record under
-`identifiers.unmapped`. While its bound CRS is in the database, asking for the
-bound record of a pair raises the same error, naming it. Give the record an id
-of its own and import the catalogue again. What a catalogue build wrote is read
-from the build history, so a bound CRS of another source, such as a register
-built with {doc}`projdb`, is not counted.
+A bound CRS of a catalogue with no id naming it has no pair either: its record
+states no id, or shares its id with another record, or the database was built
+before ids were recorded. The report lists such a record under
+`identifiers.unmapped`, with its `type`. While its bound CRS is in the
+database, asking for the bound record of a pair raises the same error, naming
+it. Give the record an id of its own and import the catalogue again.
+
+Whose a bound CRS is, is read from the build history, the latest word winning:
+the build that last wrote it, or a catalogue build that later states a bound
+record of it without recording its id. So a bound CRS a register built with
+{doc}`projdb` wrote last is the register's, and is not counted, even where a
+catalogue once wrote that code.
 
 The same error is raised for a pair whose bound record has no early bound
 reference recorded, and for a database that cannot be read; see

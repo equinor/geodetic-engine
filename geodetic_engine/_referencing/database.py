@@ -1002,8 +1002,8 @@ def _unidentified_bound_records(
     A failed read is raised, not cached and not answered with none.
     """
     with closing(_read_only(found)) as connection:
-        written, reasons = _catalogue_bound_crs(connection, scheme)
-        if not written:
+        claimed = _catalogue_bound_crs(connection, scheme)
+        if not claimed:
             return ()
         table = _identifier_table(connection)
         unnamed: set[tuple[str, str, str]] = set()
@@ -1028,27 +1028,32 @@ def _unidentified_bound_records(
     )
     return tuple(
         sorted(
-            (f"{auth_name}:{code}", reasons.get((auth_name, code), fallback))
-            for _, auth_name, code in unnamed & written
+            (f"{auth_name}:{code}", claimed[(auth_name, code)] or fallback)
+            for _, auth_name, code in unnamed
+            if (auth_name, code) in claimed
         )
     )
 
 
 def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> tuple[set[tuple[str, str, str]], dict[tuple[str, str], str]]:
-    """What the catalogue builds of a database wrote, and why ids went unrecorded.
+) -> dict[tuple[str, str], str | None]:
+    """The bound CRSs a catalogue had the latest word on, and why no id is recorded.
+
+    The build history is read in order, and each object goes to the build that
+    last wrote it, or a catalogue that later stated a bound record of it
+    without its id being recorded. So a bound CRS a register wrote last is the
+    register's, even where a catalogue once wrote that code, and one a register
+    wrote is the catalogue's too once a catalogue states a bound record of it.
 
     Returns:
-        Each object a catalogue build wrote to a table a bound CRS is stored
-        in, as its table, authority and code, the code as proj.db stores it;
-        and the latest reason a build gave for recording no id of the scheme
-        for one, by authority and code.
+        By authority and code, the code as proj.db stores it: the latest reason
+        a catalogue build gave for recording no id of the scheme for it, or
+        None when it gave none.
     """
-    written: set[tuple[str, str, str]] = set()
-    reasons: dict[tuple[str, str], str] = {}
+    claimed: dict[tuple[str, str], str | None] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
-        return written, reasons
+        return claimed
     reports = connection.execute(
         f"SELECT report FROM {_BUILD_HISTORY_TABLE} ORDER BY sequence"
     ).fetchall()
@@ -1057,26 +1062,45 @@ def _catalogue_bound_crs(
             report = json.loads(text)
         except ValueError:
             continue
-        if not isinstance(report, dict) or not _catalogue_build(report):
+        if not isinstance(report, dict):
             continue
+        catalogue = _catalogue_build(report)
         for entry in _entries(report.get("imported")):
             table, auth_name, code = (
                 str(entry.get(part) or "") for part in ("table", "auth_name", "code")
             )
-            if table in _BOUND_TABLES and auth_name and code:
-                written.add((table, auth_name, stored_code(code)))
+            if table not in _BOUND_TABLES or not auth_name or not code:
+                continue
+            key = (auth_name, stored_code(code))
+            if catalogue:
+                claimed[key] = None
+            else:
+                claimed.pop(key, None)
         identifiers = report.get("identifiers")
-        if not isinstance(identifiers, dict) or identifiers.get("scheme") != scheme:
+        if not catalogue or not isinstance(identifiers, dict):
+            continue
+        if identifiers.get("scheme") != scheme:
             continue
         for entry in _entries(identifiers.get("unmapped")):
-            auth_name, code = (
-                str(entry.get(part) or "") for part in ("auth_name", "code")
-            )
-            if auth_name and code:
-                reasons[(auth_name, stored_code(code))] = str(
-                    entry.get("reason") or "its id is not recorded"
-                )
-    return written, reasons
+            auth_name = str(entry.get("auth_name") or "")
+            code = str(entry.get("code") or "")
+            if not auth_name or not code:
+                continue
+            key = (auth_name, stored_code(code))
+            if key in claimed or _bound_record(entry):
+                claimed[key] = str(entry.get("reason") or "its id is not recorded")
+    return claimed
+
+
+def _bound_record(entry: Mapping[str, object]) -> bool:
+    """Whether a report's entry is of a bound CRS record.
+
+    Its type is stated from this version on; an earlier entry says so only in
+    an id of the record, when it has one.
+    """
+    if "type" in entry:
+        return entry["type"] == "BoundCRS"
+    return ":Bound" in str(entry.get("identifier") or "")
 
 
 def _catalogue_build(report: Mapping[str, object]) -> bool:

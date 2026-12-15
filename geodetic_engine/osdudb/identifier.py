@@ -151,10 +151,7 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         # so a pair and reference from the record cannot be told to describe
         # it: what was recorded is kept, and reported unless the record states
         # the same object and pair again.
-        assembled = (
-            record.type != BOUND_CRS
-            or (table, record.auth_name, record.code) in context.assembled_bound
-        )
+        assembled = record.type != BOUND_CRS or _holds_assembled(context, record, table)
         if not assembled and not context.writer.records_binding(
             SCHEME, identifier, target, _stated_pair(record)
         ):
@@ -287,6 +284,23 @@ def _bound_pairs(
             }
         )
     return rows, warnings
+
+
+def _holds_assembled(context: OsduBuildContext, record: Record, table: str) -> bool:
+    """Whether the database holds the very bound CRS this build assembled for a record.
+
+    Read once every object is written, so it is so whether this build wrote it
+    or found it exactly so, and it is so for each record on its own: another
+    record of the same code may have been assembled differently.
+    """
+    assembled = context.bound_definitions.get(id(record))
+    if assembled is None or assembled[0] != table:
+        return False
+    stored = context.writer.connection.execute(
+        f"SELECT text_definition FROM {table} WHERE auth_name = ? AND code = ?",
+        (record.auth_name, record.code),
+    ).fetchone()
+    return stored is not None and stored[0] == assembled[1]
 
 
 def _unassembled(
@@ -435,6 +449,7 @@ def _entry(record: Record, reason: str) -> dict[str, str]:
     """One id the report lists as naming nothing."""
     return {
         "identifier": record.osdu_id or "",
+        "type": record.type,
         "auth_name": record.auth_name,
         "code": record.code,
         "name": record.name,

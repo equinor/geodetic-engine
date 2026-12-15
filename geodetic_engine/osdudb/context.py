@@ -80,10 +80,10 @@ class OsduBuildContext:
     # The catalogue records whose id was recorded, by id. Filled once every
     # object exists, and read by whatever is recorded against those ids.
     recorded_identifiers: dict[str, Record] = field(default_factory=dict)
-    # The bound CRSs, as (table, auth_name, code), that hold what this build
-    # assembled for them: written by it, or found exactly so. Only these have a
-    # pair and a reference recorded for their records.
-    assembled_bound: set[tuple[str, str, str]] = field(default_factory=set)
+    # What this build assembled for each bound record, its table and BOUNDCRS
+    # WKT, by the record's id(): the catalogue keeps every record for the whole
+    # build, and two records may name one object with different definitions.
+    bound_definitions: dict[int, tuple[str, str]] = field(default_factory=dict)
 
     def should_import(self, table: str, auth: str, code: str | None) -> bool:
         """Select new or explicitly replaceable objects, never base definitions."""
