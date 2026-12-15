@@ -169,6 +169,47 @@ def database_fingerprints(identity: DatabaseIdentity) -> tuple[tuple[str, str], 
     return tuple(found)
 
 
+@lru_cache(maxsize=8)
+def registered_chains(
+    identity: DatabaseIdentity,
+) -> Mapping[tuple[str, ...], tuple[str, str, str]]:
+    """Unique active concatenations by endpoint CRS IDs and ordered step IDs."""
+    chains: dict[tuple[str, ...], tuple[str, str, str]] = {}
+    ambiguous: set[tuple[str, ...]] = set()
+    for path, *_ in identity:
+        database = Path(path)
+        if not database.is_file():
+            continue
+        try:
+            with closing(read_only(database)) as connection:
+                if not _has_table(connection, "concatenated_operation_step"):
+                    break
+                rows = connection.execute(
+                    "SELECT c.auth_name, c.code, c.name, "
+                    "c.source_crs_auth_name || ':' || c.source_crs_code, "
+                    "s.step_auth_name || ':' || s.step_code, "
+                    "c.target_crs_auth_name || ':' || c.target_crs_code "
+                    "FROM concatenated_operation c JOIN concatenated_operation_step s "
+                    "ON c.auth_name = s.operation_auth_name "
+                    "AND c.code = s.operation_code "
+                    "WHERE c.deprecated = 0 ORDER BY c.auth_name, c.code, s.step_number"
+                )
+                steps: dict[tuple[str, str, str, str, str], list[str]] = {}
+                for auth, code, name, source, step, target in rows:
+                    chain = (auth, str(code), name, source, target)
+                    steps.setdefault(chain, []).append(step)
+        except sqlite3.Error as error:
+            logger.debug("could not read operation chains of %s: %s", database, error)
+            break
+        for (auth, code, name, source, target), ids in steps.items():
+            key = (source, *ids, target)
+            if key in chains or key[::-1] in chains:
+                ambiguous.update((key, key[::-1]))
+            chains[key] = (auth, code, name)
+        break
+    return {key: value for key, value in chains.items() if key not in ambiguous}
+
+
 def bound_definition(auth_name: str, code: str) -> str | None:
     """The stored ``BOUNDCRS`` WKT for an authority code, if there is one.
 

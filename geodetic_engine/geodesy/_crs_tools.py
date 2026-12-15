@@ -17,7 +17,7 @@ from pyproj import CRS
 from pyproj.crs import CompoundCRS
 from pyproj.exceptions import CRSError
 
-from geodetic_engine.geodesy.crs import CoordinateReferenceSystem
+from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
 from geodetic_engine.geodesy.errors import UnsupportedCRSError
 
 
@@ -77,6 +77,22 @@ def compound(
     return CoordinateReferenceSystem(joined, joined.to_json())
 
 
+def half_turn(axis: AxisSpec) -> float:
+    """Half a turn in axis units, removing conversion noise, not coordinate detail."""
+    value = math.pi / axis.unit_conversion_factor
+    nearest = round(value)
+    # PROJ and WKT can put 200 grads a few ulps to either side of the seam.
+    if nearest > 0 and abs(value - nearest) <= 16 * math.ulp(value):
+        return float(nearest)
+    return value
+
+
+def longitude_scale(source: AxisSpec, target: AxisSpec) -> float:
+    """Signed conversion of longitude differences, independent of prime meridian."""
+    factor = half_turn(target) / half_turn(source)
+    return factor if source.direction.lower() == target.direction.lower() else -factor
+
+
 def longitude(crs: CoordinateReferenceSystem) -> tuple[float, float] | None:
     """Half a turn of a geographic CRS's longitude, and its poles' latitude.
 
@@ -90,10 +106,7 @@ def longitude(crs: CoordinateReferenceSystem) -> tuple[float, float] | None:
         return None
     if lat_axis.direction.lower() not in ("north", "south"):
         return None
-    return (
-        math.pi / lon_axis.unit_conversion_factor,
-        (math.pi / 2) / lat_axis.unit_conversion_factor,
-    )
+    return half_turn(lon_axis), half_turn(lat_axis) / 2
 
 
 def integer_code(crs: CoordinateReferenceSystem) -> tuple[str, int] | None:

@@ -32,6 +32,15 @@ All notable changes to this project are documented here. The format follows
   `CatalogDatabaseError` instead. An OSDU id whose bound records bind more
   than one pair is recorded for none of them, as one published for more than
   one object is (#78).
+- Esri readers can preserve open, ungrouped rings and defer normalization.
+  Choose polygon containment and geographic edge semantics, slice and
+  concatenate batches, and accumulate exact page coverage with
+  `GeographicCoverage` (#79).
+- Geometry transformations accept independent source, target, longitude
+  and latitude step limits and a latitude-weighted midpoint error metric.
+  Esri batches interpolate measures during refinement (#79).
+- Operation candidates expose the datum operation and its steps separately
+  from projection conversions, including registered chains (#79).
 - `CONTRIBUTING.md` describes how to report a bug, propose a feature, set up
   the development environment, write tests and the changelog, and open a
   pull request.
@@ -42,6 +51,10 @@ All notable changes to this project are documented here. The format follows
   not start from its base CRS's geodetic CRS, with a `BindingError` naming
   both, instead of writing a payload that cannot be read back. Reading such a
   payload names both geodetic CRSs as well (#78).
+- Importing geodesy and geometry no longer loads pandas or Shapely.
+  Array-only Esri pipelines defer geometry construction. Step-only refinement
+  skips unnecessary midpoint transformations and processes growing edges in
+  blocks (#79).
 
 ### Fixed
 

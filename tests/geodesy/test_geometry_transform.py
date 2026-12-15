@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import math
+import sys
+from itertools import pairwise
+from types import ModuleType
 from typing import Any
 
 import numpy as np
@@ -20,14 +24,16 @@ from geodetic_engine.geodesy import (
     MissingCoordinateEpochError,
     Transformation,
     TransformationFailedError,
+    cut_antimeridian,
 )
 from geodetic_engine.geodesy import geometry as geometry_module
-from geodetic_engine.geodesy._segments import VERTEX_CHUNK
+from geodetic_engine.geodesy._segments import VERTEX_CHUNK, Refinement
 from geodetic_engine.geodesy.geometry import (
     EsriBatch,
     GeometryResult,
     GeometryResults,
     read_esri_batch,
+    read_geometry,
 )
 
 POLYGON = (
@@ -42,6 +48,635 @@ def ed50_to_utm() -> Transformation:
 
 def _flat(geometry: Any, include_z: bool = False) -> np.ndarray:
     return shapely.get_coordinates(geometry, include_z=include_z)
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_step_only_skips_accepted_midpoints(
+    batch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    tfm = Transformation(4326, 32631)
+    # The chord passes its length test; the midpoint is outside UTM's domain.
+    paths = {"paths": [[[80, 0], [106, 0]]]}
+    if batch:
+        result = read_esri_batch([paths], crs=4326).transform(
+            tfm, max_target_step=20_000_000
+        )
+        assert result.vertex_count == 2
+    else:
+        line = tfm.transform_geometry(paths, max_target_step=20_000_000).geometry
+        assert len(line.coords) == 2
+
+    calls = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.extend(columns[0])
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    identity = Transformation(4326, 4326)
+    data = {"paths": [[[0, 0], [1, 0], [5, 0]]]}
+    if batch:
+        read_esri_batch([data], crs=4326).transform(identity, max_longitude_step=2)
+    else:
+        identity.transform_geometry(data, max_longitude_step=2)
+    assert sorted(calls) == [0, 1, 3, 5]
+
+
+@pytest.mark.parametrize(
+    ("source", "operation", "pts"),
+    [
+        (32631, None, [[450000, 6500000], [450010, 6500000], [450020, 6500000]]),
+        (23031, 1613, [[450000, 6500000], [450010, 6500000], [450020, 6500000]]),
+        (3413, None, [[-80000, -100000], [-79990, -100000], [-79980, -100000]]),
+        (27573, 8094, [[600000, 3200000], [600010, 3200000], [600020, 3200000]]),
+    ],
+)
+def test_step_only_skips_accepted_midpoints_for_projected_sources(
+    source: int,
+    operation: int | None,
+    pts: list[list[int]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[int] = []
+    execute = Transformation._execute
+
+    def count(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(len(columns[0]))
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", count)
+    tfm = Transformation(source, 4326, operation=operation)
+    batch = read_esri_batch([{"paths": [pts]}], crs=source)
+    result = batch.transform(tfm, max_target_step=1.0)
+    assert result.vertex_count == len(pts)
+    assert calls == [len(pts)]
+
+
+@pytest.mark.parametrize("limit", ["max_longitude_step", "max_target_step"])
+def test_step_only_keeps_long_edges_across_the_pacific(limit: str) -> None:
+    source = "+proj=merc +lon_0=180 +datum=WGS84 +units=m +type=crs"
+    tfm = Transformation(source, 4326)
+    west, east = -19_000_000, 19_000_000
+    polygon = {"rings": [[[west, 0], [west, 1_000_000], [east, 1_000_000], [east, 0]]]}
+    batch = read_esri_batch([polygon], crs=source)
+    expected = batch.transform(tfm, max_source_step=10_000_000, **{limit: 30})
+    actual = batch.transform(tfm, **{limit: 30})
+    assert actual.bounds[0] > actual.bounds[2]
+    np.testing.assert_allclose(actual.coordinates, expected.coordinates)
+    assert np.max(np.abs(np.diff(actual.coordinates[:, 0]))) <= 30
+    single = tfm.transform_geometry(polygon, **{limit: 30}).geometry
+    assert single.area == pytest.approx(expected.to_shapely()[0].area)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_vertices=batch.vertex_count, **{limit: 30})
+    tiny_scale = "+proj=merc +lon_0=180 +k_0=1e-6 +datum=WGS84 +units=m +type=crs"
+    tiny_tfm = Transformation(tiny_scale, 4326)
+    tiny_line = read_esri_batch([{"paths": [[[-19, 0], [19, 0]]]}], crs=tiny_scale)
+    tiny_actual = tiny_line.transform(tiny_tfm, **{limit: 30})
+    assert (
+        tiny_actual.vertex_count == 17 and tiny_actual.bounds[0] > tiny_actual.bounds[2]
+    )
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "crs,target,half_turns",
+    [
+        (3857, 4326, 460 / 180),
+        (6933, 4326, 2.0),
+        (32662, 4326, 2.0),
+        (32663, 4326, 2.0),
+        (3785, 4055, 2.0),
+    ],
+)
+@pytest.mark.parametrize(
+    "limits",
+    [{"max_target_step": 250}, {"max_longitude_step": 250}, {"max_error": 0.01}],
+)
+def test_web_mercator_keeps_turns_hidden_by_a_long_chord(
+    direction: int, crs: int, target: int, half_turns: float, limits: dict[str, float]
+) -> None:
+    tfm = Transformation(crs, target)
+    ellipsoid = tfm.source_crs.crs.ellipsoid
+    assert ellipsoid is not None
+    scale = 1.0
+    if crs == 6933:
+        phi = math.radians(30.0)
+        ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
+        scale = math.cos(phi) / math.hypot(math.cos(phi), ratio * math.sin(phi))
+    x = math.pi * ellipsoid.semi_major_metre * scale * half_turns * direction
+    expected_span = direction * 360.0 * half_turns
+    batch = read_esri_batch([{"paths": [[[-x, 0], [x, 0]]]}], crs=crs)
+    lon = batch.transform(tfm, **limits).coordinates[:, 0]
+    assert lon[-1] - lon[0] == pytest.approx(expected_span)
+    assert np.all(direction * np.diff(lon) > 0)
+    for key in ("max_target_step", "max_longitude_step"):
+        if key in limits:
+            assert np.all(np.abs(np.diff(lon)) <= limits[key])
+    line = tfm.transform_geometry(
+        batch.to_shapely()[0], antimeridian="unwrap", **limits
+    )
+    np.testing.assert_allclose(_flat(line.geometry)[:, 0], lon)
+
+
+def test_cylindrical_hidden_turns_respect_lat_ts_and_oblate_spherical_radii() -> None:
+    w9842 = (
+        'PROJCRS["t9842",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+        'ELLIPSOID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],'
+        'CONVERSION["t",METHOD["Equidistant Cylindrical",ID["EPSG",9842]],'
+        'PARAMETER["Latitude of 1st standard parallel",80,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8823]],'
+        'PARAMETER["Longitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+        'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    c9842 = CRS.from_wkt(w9842)
+    ell = c9842.ellipsoid
+    assert ell is not None
+    phi80 = math.radians(80.0)
+    nu80 = ell.semi_major_metre / math.hypot(
+        math.cos(phi80), (ell.semi_minor_metre / ell.semi_major_metre) * math.sin(phi80)
+    )
+    x720 = 4.0 * math.pi * nu80 * math.cos(phi80)
+    moved_9842 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x720, 0.0]]]}], crs=c9842
+    ).transform(Transformation(c9842, 4326), max_longitude_step=1.0, max_error=1e-6)
+    assert moved_9842.coordinates[-1, 0] == pytest.approx(720.0)
+
+    w9823 = (
+        w9842.replace("9842", "9823")
+        .replace('Equidistant Cylindrical"', 'Equidistant Cylindrical (Spherical)"')
+        .replace("80,", "70,")
+    )
+    c9823 = CRS.from_wkt(w9823)
+    phi70 = math.radians(70.0)
+    nu70 = ell.semi_major_metre / math.hypot(
+        math.cos(phi70), (ell.semi_minor_metre / ell.semi_major_metre) * math.sin(phi70)
+    )
+    x360 = 2.0 * math.pi * nu70 * math.cos(phi70)
+    moved_9823 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360, 0.0]]]}], crs=c9823
+    ).transform(Transformation(c9823, 4326), max_longitude_step=1.0)
+    assert moved_9823.coordinates[-1, 0] == pytest.approx(360.0)
+
+    w9841 = (
+        w9842.replace("9842", "9841")
+        .replace('Equidistant Cylindrical"', 'Mercator (variant B)"')
+        .replace("80,", "70,")
+    )
+    c9841 = CRS.from_wkt(w9841)
+    moved_9841 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360, 0.0]]]}], crs=c9841
+    ).transform(Transformation(c9841, 4326), max_longitude_step=10.0)
+    assert moved_9841.coordinates[-1, 0] == pytest.approx(360.0)
+
+    w9841_k0 = (
+        'PROJCRS["t9841k0",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+        'ELLIPSOID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],'
+        'CONVERSION["t",METHOD["Mercator (variant A)",ID["EPSG",9841]],'
+        'PARAMETER["Latitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8801]],'
+        'PARAMETER["Longitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+        'PARAMETER["Scale factor at natural origin",0.5,'
+        'SCALEUNIT["unity",1],ID["EPSG",8805]],'
+        'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    c9841_k0 = CRS.from_wkt(w9841_k0)
+    x360_k0 = 2.0 * math.pi * ell.semi_major_metre * 0.5
+    moved_9841_k0 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360_k0, 0.0]]]}], crs=c9841_k0
+    ).transform(Transformation(c9841_k0, 4326), max_longitude_step=10.0)
+    assert moved_9841_k0.coordinates[-1, 0] == pytest.approx(360.0)
+
+    for iau_code, degrees in ((100003691, 355.0), (200043391, 360.0)):
+        c_iau = CRS.from_authority("IAU_2015", iau_code)
+        assert c_iau.ellipsoid is not None and c_iau.geodetic_crs is not None
+        x_iau = math.radians(degrees) * c_iau.ellipsoid.semi_minor_metre
+        moved_iau = read_esri_batch(
+            [{"paths": [[[0.0, 0.0], [x_iau, 0.0]]]}], crs=c_iau
+        ).transform(Transformation(c_iau, c_iau.geodetic_crs), max_longitude_step=10.0)
+        assert moved_iau.coordinates[-1, 0] == pytest.approx(degrees)
+
+
+def test_antimeridian_touch_turnback_keeps_repeated_vertices_on_same_part() -> None:
+    tfm = Transformation(4326, 3857)
+    for coords, expected_parts in (
+        ([[0, 0], [180, 0], [240, 0], [180, 0], [180, 0], [240, 0]], 2),
+        ([[240, 0], [180, 0], [180, 0], [240, 0]], 1),
+        ([[-240, 0], [-180, 0], [-180, 0], [-240, 0]], 1),
+    ):
+        moved = read_esri_batch([{"paths": [coords]}], crs=4326).transform(tfm)
+        offsets = moved.offsets[0]
+        assert len(offsets) - 1 == expected_parts
+        for start, stop in pairwise(offsets):
+            assert np.ptp(moved.coordinates[start:stop, 0]) > 0
+    line = cut_antimeridian(
+        shapely.LineString([(240, 0), (180, 0), (180, 0), (240, 0)])
+    )
+    assert isinstance(line, shapely.LineString)
+    assert len(line.coords) == 4
+
+
+def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
+    inv = Transformation(3857, 4326)
+    a = 6378137.0
+    xs = a * np.deg2rad([179.95, 180.05, 360.1, 360.2])
+    path = np.column_stack([xs, np.zeros_like(xs), [10, 20, 30, 40], [1, 2, 3, 4]])
+    batch = read_esri_batch(
+        [{"paths": [path.tolist()], "hasZ": True, "hasM": True}], crs=3857
+    )
+    result = batch.transform(inv, max_longitude_step=0.1)
+    assert np.max(np.abs(np.diff(result.coordinates[:, 0]))) <= 0.1
+    assert result.provenance is not None
+    assert result.provenance.count == result.vertex_count
+    assert result.coordinates[-2, 2] == 35.0
+    assert result.coordinates[-2, 3] == 3.5
+
+    exact = batch.transform(
+        inv, max_longitude_step=0.1, max_vertices=result.vertex_count
+    )
+    np.testing.assert_array_equal(exact.coordinates, result.coordinates)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(
+            inv, max_longitude_step=0.1, max_vertices=result.vertex_count - 1
+        )
+
+    # Shifted chord bisection still honours max_refinements.
+    dense_lons = [*np.linspace(179.95, 360.0, 3602), 360.2]
+    dense_xs = a * np.deg2rad(dense_lons)
+    dense = read_esri_batch(
+        [{"paths": [np.column_stack([dense_xs, np.zeros_like(dense_xs)]).tolist()]}],
+        crs=3857,
+    )
+    with pytest.raises(GeometryError, match="max_refinements=1"):
+        dense.transform(inv, max_longitude_step=0.1, max_refinements=1)
+    repaired = dense.transform(inv, max_longitude_step=0.1, max_refinements=2)
+    assert np.max(np.abs(np.diff(repaired.coordinates[:, 0]))) <= 0.1
+
+    # Strict max_source_step rounding splits must not be miscounted as refine depth.
+    x_start = a * np.deg2rad(360.1)
+    x_end = a * np.deg2rad(360.1 + 0.1 * 6)
+    step = (x_end - x_start) / 6
+    src_xs = np.r_[a * np.deg2rad(np.linspace(179.95, 360.1, 3604)), x_end]
+    src_batch = read_esri_batch(
+        [{"paths": [np.column_stack([src_xs, np.zeros_like(src_xs)]).tolist()]}],
+        crs=3857,
+    )
+    src_repaired = src_batch.transform(
+        inv, max_source_step=step, max_longitude_step=0.1, max_refinements=1
+    )
+    assert np.max(np.abs(np.diff(src_repaired.coordinates[:, 0]))) <= 0.1
+
+    # Also verify depth=0 when _check_source_steps splits a 0.2 deg piece to 0.1 deg.
+    from geodetic_engine.geodesy._esri import _edge_depths_and_origins
+    from geodetic_engine.geodesy._segments import densify_rows
+
+    x_end_18 = a * np.deg2rad(360.1 + 0.2 * 18)
+    step_18 = (x_end_18 - x_start) / 18
+    raw_seg = np.array([[x_start, 0.0], [x_end_18, 0.0]])
+    strict_seg, _, _ = densify_rows(
+        raw_seg,
+        np.zeros(2, dtype=np.intp),
+        inv.source_crs,
+        step_18,
+        "straight",
+        Refinement(None, None, 12, max_source_step=step_18),
+    )
+    assert len(strict_seg) == 20
+    depths, origins = _edge_depths_and_origins(
+        np.array([9, 10], dtype=np.intp),
+        np.zeros(2, dtype=np.intp),
+        read_esri_batch([{"paths": [strict_seg.tolist()]}], crs=3857),
+        read_esri_batch([{"paths": [raw_seg.tolist()]}], crs=3857),
+        step_18,
+        12,
+        inv.source_crs,
+    )
+    assert depths.tolist() == [0, 0]
+    assert origins.tolist() == [0, 0]
+
+    # 0 -> 10 with max_source_step=4 differs by 1 ULP between strict and non-strict.
+    raw_010 = np.array([[0.0, 0.0], [10.0, 0.0]])
+    strict_010, _, _ = densify_rows(
+        raw_010,
+        np.zeros(2, dtype=np.intp),
+        inv.source_crs,
+        4.0,
+        "straight",
+        Refinement(None, None, 12, max_source_step=4.0),
+    )
+    depths_010, origins_010 = _edge_depths_and_origins(
+        np.array([0, 1, 2], dtype=np.intp),
+        np.zeros(3, dtype=np.intp),
+        read_esri_batch([{"paths": [strict_010.tolist()]}], crs=3857),
+        read_esri_batch([{"paths": [raw_010.tolist()]}], crs=3857),
+        4.0,
+        12,
+        inv.source_crs,
+    )
+    assert depths_010.tolist() == [0, 0, 0]
+    assert origins_010.tolist() == [0, 0, 0]
+
+    # Post-shift bisection must also re-check max_error on newly created children.
+    inflection = read_esri_batch(
+        [
+            {
+                "paths": [
+                    np.column_stack(
+                        [xs, [0.0, 0.0, -10_000_000.0, 10_000_000.0]]
+                    ).tolist()
+                ]
+            }
+        ],
+        crs=3857,
+    )
+    for metric in ("euclidean", "geographic"):
+        curved = inflection.transform(
+            inv, max_longitude_step=0.1, max_error=0.01, error_metric=metric
+        )
+        coords = curved.coordinates
+        assert np.max(np.abs(np.diff(coords[:, 0]))) <= 0.1
+        tail_start = int(np.flatnonzero(coords[:, 1] == coords[:, 1].min())[0])
+        sub_x, sub_y = coords[tail_start:, 0], coords[tail_start:, 1]
+        mx = a * np.deg2rad(sub_x)
+        my = a * np.log(np.tan(np.pi / 4 + np.deg2rad(sub_y) / 2))
+        mid = inv.transform_arrays(
+            np.column_stack([0.5 * (mx[:-1] + mx[1:]), 0.5 * (my[:-1] + my[1:])])
+        ).to_numpy()
+        mid_lon = mid[:, 0] + (
+            np.rint((0.5 * (sub_x[:-1] + sub_x[1:]) - mid[:, 0]) / 360.0) * 360.0
+        )
+        err_lon = mid_lon - 0.5 * (sub_x[:-1] + sub_x[1:])
+        err_lat = mid[:, 1] - 0.5 * (sub_y[:-1] + sub_y[1:])
+        err = (
+            np.maximum(np.abs(err_lon * np.cos(np.deg2rad(mid[:, 1]))), np.abs(err_lat))
+            if metric == "geographic"
+            else np.hypot(err_lon, err_lat)
+        )
+        assert float(err.max()) <= 0.01
+    with pytest.raises(GeometryError, match="max_vertices"):
+        inflection.transform(
+            inv,
+            max_longitude_step=0.1,
+            max_error=0.01,
+            max_vertices=curved.vertex_count - 1,
+        )
+    # Build a dense lead-in so only the shifted inflection chord needs > 3 refinements.
+    lead_xs = a * np.deg2rad(np.linspace(179.95, 360.1, 3604))
+    lead_pts = np.vstack(
+        (
+            np.column_stack([lead_xs[:-1], np.zeros(len(lead_xs) - 1)]),
+            [lead_xs[-1], -10_000_000.0],
+            [a * np.deg2rad(360.2), 10_000_000.0],
+        )
+    )
+    inflection_dense = read_esri_batch([{"paths": [lead_pts.tolist()]}], crs=3857)
+    with pytest.raises(GeometryError, match="max_refinements=3"):
+        inflection_dense.transform(
+            inv, max_longitude_step=0.1, max_error=0.01, max_refinements=3
+        )
+
+    # Single-geometry antimeridian="unwrap" also repairs shifted input edges in
+    # source space under remaining max_error and max_refinements budgets.
+    inflection_line = inflection.to_shapely()[0]
+    for metric in ("euclidean", "geographic"):
+        unwrapped_geom = inv.transform_geometry(
+            inflection_line,
+            max_longitude_step=0.1,
+            max_error=0.01,
+            error_metric=metric,
+            antimeridian="unwrap",
+        )
+        g_coords = shapely.get_coordinates(unwrapped_geom.geometry)
+        assert np.max(np.abs(np.diff(g_coords[:, 0]))) <= 0.1
+        tail_start = int(np.flatnonzero(g_coords[:, 1] == g_coords[:, 1].min())[0])
+        sub_x, sub_y = g_coords[tail_start:, 0], g_coords[tail_start:, 1]
+        mx = a * np.deg2rad(sub_x)
+        my = a * np.log(np.tan(np.pi / 4 + np.deg2rad(sub_y) / 2))
+        mid = inv.transform_arrays(
+            np.column_stack([0.5 * (mx[:-1] + mx[1:]), 0.5 * (my[:-1] + my[1:])])
+        ).to_numpy()
+        mid_lon = mid[:, 0] + (
+            np.rint((0.5 * (sub_x[:-1] + sub_x[1:]) - mid[:, 0]) / 360.0) * 360.0
+        )
+        err_lon = mid_lon - 0.5 * (sub_x[:-1] + sub_x[1:])
+        err_lat = mid[:, 1] - 0.5 * (sub_y[:-1] + sub_y[1:])
+        err = (
+            np.maximum(np.abs(err_lon * np.cos(np.deg2rad(mid[:, 1]))), np.abs(err_lat))
+            if metric == "geographic"
+            else np.hypot(err_lon, err_lat)
+        )
+        assert float(err.max()) <= 0.01
+    dense_line = dense.to_shapely()[0]
+    with pytest.raises(GeometryError, match="max_refinements=1"):
+        inv.transform_geometry(
+            dense_line,
+            max_longitude_step=0.1,
+            max_refinements=1,
+            antimeridian="unwrap",
+        )
+    dense_ok = inv.transform_geometry(
+        dense_line,
+        max_longitude_step=0.1,
+        max_refinements=2,
+        antimeridian="unwrap",
+    )
+    assert (
+        np.max(np.abs(np.diff(shapely.get_coordinates(dense_ok.geometry)[:, 0]))) <= 0.1
+    )
+
+    # Polar cap shifted non-crossing edges are also repaired in source space before clipping.
+    fwd_polar = Transformation(4326, 3413)
+    inv_polar = Transformation(3413, 4326)
+    cap_xy = fwd_polar.transform_arrays(
+        np.array(
+            [
+                [180.0, 80.0],
+                [90.0, 80.0],
+                [0.139, 80.0],
+                [0.039, 80.0],
+                [-90.0, 80.0],
+                [180.0, 80.0],
+            ]
+        )
+    ).to_numpy()
+    if (
+        np.sum(
+            (cap_xy[:-1, 0] - cap_xy[0, 0]) * (cap_xy[1:, 1] - cap_xy[0, 1])
+            - (cap_xy[1:, 0] - cap_xy[0, 0]) * (cap_xy[:-1, 1] - cap_xy[0, 1])
+        )
+        > 0
+    ):
+        cap_xy = cap_xy[::-1]
+    cap_moved = read_esri_batch([{"rings": [cap_xy.tolist()]}], crs=3413).transform(
+        inv_polar, max_longitude_step=0.1
+    )
+    assert np.max(np.abs(np.diff(cap_moved.coordinates[:, 0]))) <= 0.1
+
+    # Split-mode repair handles curved shifted edges whose midpoint crosses ±half.
+    fwd_laea = Transformation(4258, 3035)
+    inv_laea = Transformation(3035, 4258)
+    laea_line = shapely.LineString(
+        fwd_laea.transform_arrays(
+            np.array(
+                [[-179.95, 50.0], [179.95, 50.0], [-179.99, 50.0], [-179.89, 70.0]]
+            )
+        ).to_numpy()
+    )
+    laea_split = inv_laea.transform_geometry(
+        laea_line, max_longitude_step=0.1, antimeridian="split"
+    )
+    assert not laea_split.geometry.is_empty
+    for part in shapely.get_parts(laea_split.geometry):
+        assert np.max(np.abs(np.diff(shapely.get_coordinates(part)[:, 0]))) <= 0.1
+
+
+def test_multiturn_continuous_path_near_displaced_pole() -> None:
+    tfm = Transformation(4230, 4326, operation="EPSG:1613")
+    near_pole = [
+        [x, 89.99999993] for x in [-180, -60, 60, 180, -60, 60, 180, -60, 40, 100]
+    ]
+    batch_pole = read_esri_batch([{"paths": [near_pole]}], crs=4230, edges="shortest")
+    for kwargs in (
+        {"max_longitude_step": 130.0},
+        {"max_error": 10.0},
+        {"max_target_step": 130.0},
+    ):
+        moved = batch_pole.transform(tfm, **kwargs)
+        assert moved.vertex_count >= len(near_pole)
+
+    # Greenwich-crossing edge with |midpoint lon| > 360 stays westward near a displaced pole.
+    greenwich = [
+        [x, 60.0]
+        for x in [0, 120, -120, 0, 120, -120, 0, 120, -120, 0, 120, -120, 0, 90, -90]
+    ] + [[40, 89.99999993], [100, 89.99999993]]
+    batch_gw = read_esri_batch([{"paths": [greenwich]}], crs=4230, edges="shortest")
+    assert batch_gw.coordinates[13, 0] > 360 and batch_gw.coordinates[14, 0] > 360
+    moved_gw = batch_gw.transform(tfm)
+    ref_gw = read_esri_batch(
+        [{"paths": [[*greenwich[:-2], [40, 89.0], [100, 89.0]]]}],
+        crs=4230,
+        edges="shortest",
+    ).transform(tfm)
+    diff_gw = moved_gw.coordinates[14, 0] - moved_gw.coordinates[13, 0]
+    ref_diff = ref_gw.coordinates[14, 0] - ref_gw.coordinates[13, 0]
+    assert diff_gw == pytest.approx(ref_diff) and diff_gw < 0
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_shortest_datum_shift_keeps_the_hole_without_refinement(deferred: bool) -> None:
+    shell = [[-2, 48], [-2, 52], [197.9999, 52], [197.9999, 48]]
+    hole = [[97, 49], [99, 49], [99, 51], [97, 51]]
+    batch = read_esri_batch(
+        [{"rings": [shell, hole]}], crs=4807, edges="shortest", preserve=deferred
+    )
+    if deferred:
+        batch = batch.normalize()
+    tfm = Transformation(4807, 4326, operation=8094)
+    actual = batch.transform(tfm)
+    reference = batch.transform(tfm, max_source_step=50)
+    assert actual.to_shapely()[0].is_valid
+    np.testing.assert_allclose(actual.bounds, reference.bounds)
+    assert actual.coordinates[2, 0] - actual.coordinates[1, 0] > 180
+
+
+@pytest.mark.parametrize("start,end", [(-180, 0), (0, -180)])
+def test_shortest_half_turn_keeps_direction_without_refinement(
+    start: int, end: int
+) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[start, 50], [end, 50]]]}], crs=4326, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    mapped = batch.transform(tfm)
+    expected = batch.transform(tfm, max_source_step=90)
+    np.testing.assert_allclose(mapped.coordinates, expected.coordinates[[0, -1]])
+    np.testing.assert_array_equal(
+        mapped.provenance.to_numpy(), tfm.transform_arrays(batch.coordinates).to_numpy()
+    )
+
+
+@pytest.mark.parametrize("start,end", [(10, 350), (180, 360), (-360, 360)])
+def test_geographic_steps_keep_planar_direction_across_datum_change(
+    start: int, end: int
+) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[start, 50], [end, 50]]]}], crs=4326, edges="planar"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    actual = batch.transform(tfm, max_longitude_step=50)
+    lon = actual.coordinates[:, 0]
+    assert np.all(np.diff(lon) > 0) and np.diff(lon).max() <= 50
+    assert lon[-1] - lon[0] == pytest.approx((end - start) / 0.9, abs=0.01)
+    direct = batch.transform(tfm)
+    np.testing.assert_allclose(direct.coordinates, actual.coordinates[[0, -1]])
+    np.testing.assert_allclose(
+        direct.provenance.to_numpy(), tfm.transform_arrays(batch.coordinates).to_numpy()
+    )
+
+
+def test_planar_policy_survives_raw_normalization_slicing_and_concatenation() -> None:
+    raw = read_esri_batch(
+        [{"paths": [[[10, 50], [350, 50]]]}], crs=4326, preserve=True, edges="planar"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    page = EsriBatch.concatenate([raw, raw]).slice(1)
+    assert np.diff(page.normalize().transform(tfm).coordinates[:, 0])[0] > 370
+    assert (
+        np.diff(page.normalize(edges="shortest").transform(tfm).coordinates[:, 0])[0]
+        < 0
+    )
+
+
+@pytest.mark.parametrize(
+    "start,end", [(-2, 197.9999), (197.9999, -2), (1, -399), (-399, 1)]
+)
+@pytest.mark.parametrize(
+    "limit", [{"max_longitude_step": 180}, {"max_latitude_step": 1}]
+)
+def test_datum_shift_near_half_turn_preserves_signed_winding(
+    start: float, end: float, limit: dict[str, float]
+) -> None:
+    data = {"paths": [[[start, 50], [end, 50]]]}
+    batch = read_esri_batch([data], crs=4807, edges="planar")
+    tfm = Transformation(4807, 4326, operation=8094)
+    reference = batch.transform(tfm, max_source_step=50)
+    result = batch.transform(tfm, **limit)
+    np.testing.assert_allclose(
+        result.coordinates[[0, -1]], reference.coordinates[[0, -1]]
+    )
+    assert np.all(np.diff(result.coordinates[:, 0]) * (end - start) > 0)
+    single = tfm.transform_geometry(data, antimeridian="unwrap", **limit).geometry
+    np.testing.assert_allclose(_flat(single), result.coordinates)
+
+
+def test_refinement_crosses_work_blocks_but_never_path_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _segments
+
+    monkeypatch.setattr(_segments, "VERTEX_CHUNK", 4)
+    data = {
+        "paths": [
+            [[0, 0], [1, 0], [2, 0], [3, 0], [35, 0]],
+            [[90, 0], [92, 0], [92, 0]],
+        ]
+    }
+    raw = read_esri_batch([data], crs=4326)
+    result = raw.transform(
+        Transformation(4326, 4326), max_target_step=1, max_vertices=40
+    )
+    assert result.offsets[0].tolist() == [0, 36, 40]
+    np.testing.assert_array_equal(
+        result.coordinates[:, 0], [*range(36), 90, 91, 92, 92]
+    )
 
 
 def test_adaptive_projection_reuses_xyz_endpoints(
@@ -335,6 +970,43 @@ def test_measured_path_follows_shifted_projection_seam() -> None:
     assert 0 < exit_[2] < 1
 
 
+@pytest.mark.parametrize("batch", [True, False])
+def test_source_limit_is_checked_after_following_the_datum_seam(
+    batch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Place the Mercator seam inside EPSG:1613's North Sea area of use.
+    tfm = Transformation(
+        4230, "+proj=merc +lon_0=-177 +datum=WGS84 +units=m +type=crs", operation=1613
+    )
+    polygon = {"rings": [[[2.5, 57], [2.5, 61], [3.5, 61], [3.5, 57], [2.5, 57]]]}
+    limit = 2.0000000031
+    calls = []
+    execute = Transformation._execute
+
+    def capture(self: Transformation, columns: Any, *args: Any, **kwargs: Any) -> Any:
+        if self is tfm and kwargs["errcheck"]:
+            calls.append(np.column_stack(columns).copy())
+        return execute(self, columns, *args, **kwargs)
+
+    monkeypatch.setattr(Transformation, "_execute", capture)
+    if batch:
+        result = read_esri_batch([polygon], crs=4230).transform(
+            tfm, max_source_step=limit
+        )
+        offsets = result.offsets[0]
+    else:
+        shape = tfm.transform_geometry(polygon, max_source_step=limit).geometry
+        offsets = np.cumsum([0, *(len(p.exterior.coords) for p in shape.geoms)])
+    rows = calls[-1]
+    assert len(rows) == offsets[-1]
+    for ring in np.split(rows, offsets[1:-1]):
+        assert np.hypot(*np.diff(ring, axis=0).T).max() <= limit
+    with pytest.raises(GeometryError, match="max_vertices"):
+        read_esri_batch([polygon], crs=4230).transform(
+            tfm, max_source_step=limit, max_vertices=len(rows) - 1
+        )
+
+
 def test_batch_unwrap_keeps_measures_and_long_straight_edges() -> None:
     raw = {"hasM": True, "paths": [[[600000, 7000000, 5], [800000, 7000000, 7]]]}
     moved = read_esri_batch([raw], crs=32660).transform(Transformation(32660, 4326))
@@ -382,10 +1054,15 @@ def test_adaptive_mixed_lines_keep_declared_dimensions_through_refinement() -> N
             assert shapely.equals_identical(part, expected)
 
 
-def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
-    transform = Transformation(4720, 4326, operation="EPSG:15876")
-    raw = {"rings": [[[179, -18], [179, -17], [181, -17], [181, -18], [179, -18]]]}
-    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=4720)
+@pytest.mark.parametrize("source,operation,probes", [(4720, 15876, 0), (3857, None, 2)])
+def test_crossing_probes_are_bounded(
+    monkeypatch: pytest.MonkeyPatch, source: int, operation: int | None, probes: int
+) -> None:
+    transform = Transformation(source, 4326, operation=operation)
+    scale = float(6378137 * np.deg2rad(1)) if source == 3857 else 1
+    west, east = 179 * scale, 181 * scale
+    raw = {"rings": [[[west, -18], [west, -17], [east, -17], [east, -18], [west, -18]]]}
+    batch = read_esri_batch([raw] * (VERTEX_CHUNK // 2 + 1), crs=source)
     sizes = []
     execute = Transformation._execute
 
@@ -396,7 +1073,7 @@ def test_crossing_probes_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(Transformation, "_execute", count)
     moved = batch.transform(transform)
     assert max(sizes) <= VERTEX_CHUNK
-    assert sum(sizes) == batch.vertex_count + 2 * batch.feature_count
+    assert sum(sizes) == batch.vertex_count + probes * batch.feature_count
     assert np.ptp(moved.coordinates[:, 0]) == pytest.approx(2)
 
 
@@ -521,6 +1198,623 @@ def test_default_adaptive_budget_limits_growth_across_features(
         )
     with pytest.raises(GeometryError, match="max_vertices"):
         transform.transform_geometries([crossing, crossing], max_error=1)
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_unrepresentable_source_step_is_not_silently_accepted(sparse: bool) -> None:
+    x = 450000.0
+    y = float(np.nextafter(x, np.inf))
+    path = [[x, 0], [y, 0]]
+    if sparse:
+        path.append([y, 0])
+    item = {"paths": [path]}
+    limit = (y - x) / 2
+    tfm = Transformation(3857, 3857)
+    with pytest.raises(GeometryError, match="precision"):
+        read_esri_batch([item], crs=3857).transform(tfm, max_source_step=limit)
+    with pytest.raises(GeometryError, match="precision"):
+        tfm.transform_geometry(item, max_source_step=limit)
+    assert (
+        len(tfm.transform_geometry(item, densify=limit).geometry.coords)
+        == len(path) + 1
+    )
+
+
+@pytest.mark.parametrize("length,sparse", [(2, False), (5, False), (2, True)])
+def test_extreme_measures_interpolate_without_overflow(
+    length: int, sparse: bool
+) -> None:
+    path = [[0, 0, -1e308], [length, 0, 1e308]]
+    if sparse:
+        path.append(path[-1])
+    batch = read_esri_batch([{"paths": [path], "hasM": True}], crs=3857)
+    with np.errstate(over="raise", invalid="raise"):
+        result = batch.transform(Transformation(3857, 3857), max_source_step=1)
+    expected = np.linspace(-1, 1, length + 1)
+    np.testing.assert_allclose(result.coordinates[: length + 1, 2] / 1e308, expected)
+    assert result.coordinates[-1, 2] == 1e308
+
+
+@pytest.mark.parametrize("source,operation", [(4326, None), (4230, 1613)])
+def test_extreme_measures_remain_finite_at_projection_seams(
+    source: int, operation: int | None
+) -> None:
+    path = [[170, 50, -1e308], [190, 55, 1e308]]
+    batch = read_esri_batch([{"paths": [path], "hasM": True}], crs=source)
+    with np.errstate(over="raise", invalid="raise"):
+        moved = batch.transform(Transformation(source, 3857, operation=operation))
+    measures = moved.coordinates[:, 2]
+    assert np.isfinite(measures).all()
+    assert np.max(np.abs(measures[1:-1])) < 1e305
+
+
+def test_rounded_source_steps_respect_part_boundaries_and_budget() -> None:
+    tfm = Transformation(3857, 3857)
+    batch = read_esri_batch([{"paths": [[[0, 0], [1, 0]], [[5, 0], [5, 0]]]}], crs=3857)
+    exact = batch.transform(tfm, max_source_step=0.25, max_refinements=0)
+    assert exact.offsets[0].tolist() == [0, 5, 7]
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(tfm, max_source_step=0.1, max_refinements=0)
+    sampled = batch.transform(tfm, max_source_step=0.1, max_refinements=1)
+    first, second = np.split(sampled.coordinates, [sampled.offsets[0][1]])
+    assert np.diff(first[:, 0]).max() <= 0.1
+    assert second.tolist() == [[5, 0], [5, 0]]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_source_step=0.1, max_vertices=sampled.vertex_count - 1)
+
+
+@pytest.mark.parametrize("limit", ["max_longitude_step", "max_target_step"])
+def test_seam_chord_rounding_bisects_instead_of_failing_validation(limit: str) -> None:
+    fwd = Transformation(4326, 3857)
+    inv = Transformation(3857, 4326)
+    x1 = float(fwd.transform_arrays([[np.nextafter(179.0, 0.0), 0.0]]).to_numpy()[0, 0])
+    x2 = float(6378137 * np.deg2rad(181.0))
+    batch = read_esri_batch([{"paths": [[[x1, 0.0], [x2, 0.0]]]}], crs=3857)
+    moved = batch.transform(inv, **{limit: 2.0})
+    assert moved.vertex_count == 3
+    assert np.max(np.abs(np.diff(moved.coordinates[:, 0]))) <= 2.0
+
+
+def test_independent_source_step_on_straight_edges_and_measures() -> None:
+    tfm = Transformation(3857, 4326)
+    raw = {"paths": [[[0, 0], [10_000_000, 0]]]}
+    batch = read_esri_batch([raw], crs=3857)
+    options = {
+        "max_source_step": 200_000,
+        "max_target_step": 15,
+        "max_error": 0.01,
+        "error_metric": "geographic",
+    }
+    moved = batch.transform(tfm, **options)
+    assert moved.vertex_count == 51
+    assert len(tfm.transform_geometry(raw, **options).geometry.coords) == 51
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, **options, max_vertices=50)
+    measured = read_esri_batch(
+        [
+            None,
+            {
+                "paths": [
+                    [[0, 0, 0, 1], [0, 0, 0, 1], [10, 0, 2, 3]],
+                    [[1000, 0, 4, 5], [1001, 0, 6, 7]],
+                ],
+                "hasZ": True,
+                "hasM": True,
+            },
+        ],
+        crs=3857,
+    )
+    refined = measured.transform(tfm, max_source_step=5, max_error=0.01)
+    assert refined.offsets[0].tolist() == [0, 4, 6]
+    np.testing.assert_array_equal(
+        refined.coordinates[:, 2:], [[0, 1], [0, 1], [1, 2], [2, 3], [4, 5], [6, 7]]
+    )
+    assert len(refined.provenance.columns) == 3
+
+
+def test_list_transform_while_pandas_is_partially_imported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "pandas", ModuleType("pandas"))
+    result = Transformation(4326, 3857).transform_geometries(["POINT (0 0)"])
+    assert result.geometries == [shapely.Point(0, 0)]
+
+
+@pytest.mark.parametrize("limit", ["max_target_step", "max_longitude_step"])
+def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
+    batch = read_esri_batch(
+        [{"paths": [[[600000, 7000000], [800000, 7000000]]]}], crs=32660, preserve=True
+    )
+    tfm = Transformation(32660, 4326)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(tfm, **{limit: 1})
+    continuous = batch.normalize().transform(tfm, **{limit: 1})
+    assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize(
+    "longitudes",
+    [
+        [-10, 120, -120, 10],
+        [0, 120, -120, 0, 120, -120, 0, 120],
+    ],
+)
+def test_continuous_multiturn_transform(direction: int, longitudes: list[int]) -> None:
+    path = [[x * direction, 5, i] for i, x in enumerate(longitudes)]
+    batch = read_esri_batch(
+        [None, {"paths": [path], "hasM": True}], crs=4326, edges="shortest"
+    )
+    original = batch.coordinates.copy()
+    assert np.max(np.abs(original[:, 0])) > 360
+    identity = Transformation(4326, 4326)
+    mapped = batch.transform(identity)
+    np.testing.assert_allclose(mapped.coordinates, original)
+    dense = batch.transform(
+        identity, max_source_step=45, max_longitude_step=25, max_error=1e-7
+    )
+    assert np.all(direction * np.diff(dense.coordinates[:, 0]) > 0)
+    assert np.max(np.abs(np.diff(dense.coordinates[:, 0]))) <= 25
+    np.testing.assert_allclose(dense.coordinates[[0, -1]], original[[0, -1]])
+    mercator = Transformation(4326, 3857)
+    projected = mapped.slice(1).transform(mercator)
+    assert len(projected.offsets[0]) > 2
+    for start, stop in zip(
+        projected.offsets[0][:-1], projected.offsets[0][1:], strict=True
+    ):
+        assert np.all(direction * np.diff(projected.coordinates[start:stop, 0]) > 0)
+    keep = np.flatnonzero(projected.coordinates[:, 2] % 1 == 0)
+    expected = mercator.transform_arrays(np.asarray(path)[:, :2]).to_numpy()
+    np.testing.assert_allclose(projected.coordinates[keep, :2], expected, atol=1e-7)
+    np.testing.assert_array_equal(batch.coordinates, original)
+
+
+@pytest.mark.parametrize("end", [-10, 10])
+def test_raw_multiturn_refines_the_uncut_target_chord(end: int) -> None:
+    path = [[x, 50] for x in [-10, 120, -120, end]]
+    raw = read_esri_batch(
+        [{"paths": [path]}], crs=4326, preserve=True, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    moved = raw.transform(tfm)
+    np.testing.assert_array_equal(moved.coordinates, moved.provenance.to_numpy())
+    with pytest.raises(GeometryError, match="max_refinements"):
+        raw.transform(tfm, max_longitude_step=50)
+    normalized = raw.normalize().transform(tfm, max_longitude_step=50)
+    assert np.all(np.diff(normalized.coordinates[:, 0]) > 0)
+
+
+@pytest.mark.parametrize("kind", ["paths", "rings"])
+def test_single_multiturn_read_can_be_transformed_without_relaxing_range_checks(
+    kind: str,
+) -> None:
+    xs = [-10, 120, -120, 10]
+    path = [[x, 10] for x in xs]
+    if kind == "rings":
+        path.extend([x, 0] for x in reversed(xs))
+    item = {kind: [path]}
+    shape, crs = read_geometry(item, crs=4326, edges="shortest")
+    tfm = Transformation(crs, 3857)
+    actual = tfm.transform_geometry(shape).geometry
+    expected = read_esri_batch([item], crs=4326, edges="shortest").transform(tfm)
+    assert actual.equals(expected.to_shapely()[0])
+    with pytest.raises(CoordinateOutOfRangeError):
+        tfm.transform_geometry(shapely.LineString([(0, 0), (370, 5)]))
+
+
+def test_multiturn_projection_limits_each_edge_and_total_growth() -> None:
+    path = [[x, 5] for x in [0, 120, -120] * 66]
+    batch = read_esri_batch([{"paths": [path]}], crs=4326, edges="shortest")
+    tfm = Transformation(4326, 3857)
+    count = len(path) + 2 * 66
+    projected = batch.transform(tfm, max_vertices=count)
+    assert projected.vertex_count == count
+    assert projected.feature_offsets.tolist() == [0, 67]
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, max_vertices=count - 1)
+
+
+@pytest.mark.parametrize("options", [{}, {"max_error": 1e-7}, {"max_target_step": 100}])
+def test_multiturn_edited_edge_and_operation_provenance(
+    options: dict[str, float],
+) -> None:
+    path = [[x, 5] for x in [0, 120, -120] * 3]
+    batch = read_esri_batch([{"paths": [path]}], crs=4326, edges="shortest")
+    batch.coordinates[-3, 0] = 290
+    result = batch.transform(Transformation(4326, 4326), **options)
+    lon = result.coordinates[:, 0]
+    assert np.all(np.diff(lon) > 0)
+    assert lon[-1] == 600
+    if "max_target_step" in options:
+        assert np.diff(lon).max() <= 100
+    else:
+        np.testing.assert_array_equal(result.coordinates, batch.coordinates)
+    folded = np.where(np.abs(lon) > 360, lon - np.rint(lon / 360) * 360, lon)
+    np.testing.assert_array_equal(result.provenance.to_numpy()[:, 0], folded)
+
+
+def test_multiturn_reprojection_preserves_range_checks_and_path_boundaries() -> None:
+    path = [[-10, 70], [120, 70], [-120, 70], [10, 70]]
+    raw = read_esri_batch([{"paths": [path]}], crs=4326, preserve=True)
+    continuous = raw.normalize(edges="shortest")
+    local = read_esri_batch([{"paths": [[[2, 60], [3, 60]]]}], crs=4326)
+    combined = EsriBatch.concatenate([local, continuous])
+    polar = Transformation(4326, 3413)
+    projected = combined.transform(polar, max_target_step=5_000_000)
+    np.testing.assert_allclose(
+        projected.slice(1).coordinates,
+        polar.transform_arrays(path).to_numpy(),
+        atol=1e-7,
+    )
+    combined.coordinates[-1, 0] = 400
+    with pytest.raises(CoordinateOutOfRangeError, match="longitude"):
+        combined.transform(polar)
+
+
+def test_multiturn_ring_survives_deferred_normalization() -> None:
+    xs = [-10, 120, -120, 10]
+    ring = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    data = [{"rings": [ring]}]
+    direct = read_esri_batch(data, crs=4326, edges="shortest")
+    raw = read_esri_batch(data, crs=4326, preserve=True, edges="shortest")
+    tfm = Transformation(4326, 3857)
+    expected = direct.transform(tfm).to_shapely()[0]
+    assert expected.is_valid
+    assert expected.bounds[0] == pytest.approx(-20037508.342789244)
+    assert expected.bounds[2] == pytest.approx(20037508.342789244)
+    assert (
+        raw.normalize(edges="shortest").transform(tfm).to_shapely()[0].equals(expected)
+    )
+
+
+@pytest.mark.parametrize("options", [{}, {"max_target_step": 25}])
+def test_multiturn_shell_lifts_its_hole_but_not_a_local_part(
+    options: dict[str, float],
+) -> None:
+    xs = [-10, 120, -120, 10]
+    shell = [[x, 10] for x in xs] + [[x, 0] for x in reversed(xs)]
+    hole = [[300, 2], [330, 2], [330, 8], [300, 8]]
+    local = [[350, 40], [350, 45], [355, 45], [355, 40]]
+    batch = read_esri_batch(
+        [{"rings": [shell, hole, local]}], crs=4326, edges="shortest"
+    )
+    tfm = Transformation(4326, 4807, operation=8094)
+    moved = batch.transform(tfm, **options)
+    polygon, other = moved.to_shapely()[0].geoms
+    assert polygon.is_valid and polygon.interiors[0].bounds[0] > 300
+    np.testing.assert_allclose(
+        _flat(other)[:-1], tfm.transform_arrays(local).to_numpy()
+    )
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"max_source_step": 40, "max_target_step": 25}]
+)
+def test_multiturn_datum_change_keeps_other_paths_on_their_own_sheet(
+    options: dict[str, float],
+) -> None:
+    tfm = Transformation(4326, 4807, operation=8094)
+    path = [[x, 50] for x in [-10, 120, -120, 10]]
+    local = [[350, 50], [351, 50]]
+    batch = read_esri_batch([{"paths": [path, local]}], crs=4326, edges="shortest")
+    moved = batch.transform(tfm, **options)
+    first, second = np.split(moved.coordinates, [moved.offsets[0][1]])
+    assert np.all(np.diff(first[:, 0]) > 0)
+    assert first[-1, 0] - first[0, 0] > 400
+    np.testing.assert_allclose(second, tfm.transform_arrays(local).to_numpy())
+    restored = moved.transform(Transformation(4807, 4326, operation=8094))
+    np.testing.assert_allclose(
+        restored.coordinates[[0, len(first) - 1], 0], [-10, 370], atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("west,east,sign", [(40, 100, 1), (-180, -130, -1)])
+@pytest.mark.parametrize(
+    "options", [{}, {"max_longitude_step": 30}, {"max_target_step": 10}]
+)
+def test_displaced_pole_preserves_cap_and_step_limits(
+    west: int, east: int, sign: int, options: dict[str, float]
+) -> None:
+    tfm = Transformation(9057, 9056, operation="ESRI:108469")
+    low, high = sorted([sign * 89.99999985, sign * 89.99999993])
+    ring = [[west, low], [west, high], [east, high], [east, low], [west, low]]
+    item = {"rings": [ring]}
+    local = {"rings": [[[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]]}
+    batch = read_esri_batch([local, item, None], crs=9057)
+    moved = batch.transform(tfm, **options)
+    cap = moved.slice(1, 2)
+    expected = tfm.transform_geometry(item, **options).geometry
+    assert cap.to_shapely()[0].equals(expected)
+    assert cap.bounds[0::2] == (-180, 180)
+    assert sign * 90 in cap.bounds[1::2]
+    assert cap.provenance.count < cap.vertex_count
+    np.testing.assert_array_equal(
+        moved.slice(0, 1).coordinates,
+        batch.slice(0, 1).transform(tfm, **options).coordinates,
+    )
+    if options:
+        delta = np.diff(cap.coordinates, axis=0)
+        assert np.max(np.abs(delta[:, 0])) <= options.get("max_longitude_step", 180)
+        assert np.hypot(*delta.T).max() <= options.get("max_target_step", 180)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(tfm, **options, max_vertices=moved.vertex_count - 1)
+
+
+def test_displaced_pole_does_not_introduce_a_jump_after_line_refinement() -> None:
+    tfm = Transformation(9057, 9056, operation="ESRI:108469")
+    line = {"paths": [[[40, 89.99999993], [100, 89.99999993]]]}
+    batch = read_esri_batch([line], crs=9057)
+    result = batch.transform(tfm, max_longitude_step=30)
+    assert np.max(np.abs(np.diff(result.coordinates[:, 0]))) <= 30
+    np.testing.assert_array_equal(result.coordinates, result.provenance.to_numpy())
+
+
+@pytest.mark.parametrize("repeats", [(3,), (0, 6), (6, 0)])
+def test_polar_budget_counts_actual_overlay_vertices(repeats: tuple[int, ...]) -> None:
+    t = 100_000
+    polygons = [
+        {"rings": [[[-t, -t]] * (n + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]}
+        for n in repeats
+    ]
+    batch = read_esri_batch(polygons, crs=3413)
+    tfm = Transformation(3413, 4326)
+    expected = batch.transform(tfm, max_latitude_step=30)
+    assert expected.vertex_count == batch.vertex_count
+    result = batch.transform(
+        tfm, max_latitude_step=30, max_vertices=expected.vertex_count
+    )
+    np.testing.assert_array_equal(result.coordinates, expected.coordinates)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        batch.transform(
+            tfm, max_latitude_step=30, max_vertices=expected.vertex_count - 1
+        )
+
+
+@pytest.mark.parametrize("repeats", [10, 50])
+def test_polar_refinement_with_repeated_vertices_fits_output_budget(
+    repeats: int,
+) -> None:
+    t = 100_000
+    polygon = {
+        "rings": [[[-t, -t]] * (repeats + 1) + [[-t, t], [t, t], [t, -t], [-t, -t]]]
+    }
+    tfm = Transformation(3413, 4326)
+    batch = read_esri_batch([polygon], crs=3413)
+    expected = batch.transform(tfm, max_longitude_step=30)
+    limit = max(batch.vertex_count, expected.vertex_count)
+    result = batch.transform(tfm, max_longitude_step=30, max_vertices=limit)
+    np.testing.assert_array_equal(result.coordinates, expected.coordinates)
+    single = tfm.transform_geometry(polygon, max_longitude_step=30, max_vertices=limit)
+    assert single.geometry.equals(expected.to_shapely()[0])
+    if expected.vertex_count > batch.vertex_count:
+        with pytest.raises(GeometryError, match="max_vertices"):
+            batch.transform(
+                tfm, max_longitude_step=30, max_vertices=expected.vertex_count - 1
+            )
+        with pytest.raises(GeometryError, match="max_vertices"):
+            tfm.transform_geometry(
+                polygon, max_longitude_step=30, max_vertices=expected.vertex_count - 1
+            )
+
+    nonpolar = {
+        "rings": [
+            [[t, t]] * (repeats + 1) + [[t, 2 * t], [2 * t, 2 * t], [2 * t, t], [t, t]]
+        ]
+    }
+    np_batch = read_esri_batch([nonpolar], crs=3413)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        np_batch.transform(
+            tfm, max_longitude_step=1, max_vertices=np_batch.vertex_count
+        )
+
+
+def test_target_line_split_checks_budget_before_allocating_pieces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy import _antimeridian
+
+    inv = Transformation(3857, 4326)
+    a = 6378137.0
+    xs = a * np.deg2rad(np.where(np.arange(100) % 2 == 0, 179.0, 181.0))
+    line = shapely.LineString(np.column_stack([xs, np.zeros_like(xs)]))
+    cuts = 0
+    original_interpolate = _antimeridian.interpolate
+
+    def counting_interpolate(*args: Any, **kwargs: Any) -> Any:
+        nonlocal cuts
+        cuts += 1
+        return original_interpolate(*args, **kwargs)
+
+    monkeypatch.setattr(_antimeridian, "interpolate", counting_interpolate)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        inv.transform_geometry(
+            line, max_longitude_step=5, max_vertices=120, antimeridian="split"
+        )
+    assert cuts == 0
+
+
+@pytest.mark.parametrize("batch", [True, False])
+def test_polar_closure_obeys_target_steps_and_total_budget(batch: bool) -> None:
+    t = 1_000_000
+    polygon = {"rings": [[[-t, -t], [-t, t], [t, t], [t, -t], [-t, -t]]]}
+    tfm = Transformation(3413, 4326)
+    options = {
+        "max_longitude_step": 15,
+        "max_latitude_step": 0.5,
+        "max_target_step": 12,
+    }
+
+    def project(max_vertices: int) -> np.ndarray:
+        if batch:
+            return (
+                read_esri_batch([polygon], crs=3413)
+                .transform(tfm, **options, max_vertices=max_vertices)
+                .coordinates
+            )
+        return shapely.get_coordinates(
+            tfm.transform_geometry(
+                polygon, **options, max_vertices=max_vertices
+            ).geometry
+        )
+
+    rows = project(1000)
+    delta = np.diff(rows, axis=0)
+    assert np.max(np.abs(delta[:, 0])) <= 15
+    assert np.max(np.abs(delta[:, 1])) <= 0.5
+    assert np.max(np.linalg.norm(delta, axis=1)) <= 12
+    assert rows[:, 1].max() == 90
+    np.testing.assert_array_equal(project(len(rows)), rows)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        project(len(rows) - 1)
+
+
+def test_polar_closure_checks_total_before_expanding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    t = 100_000
+    polygon = {"rings": [[[-t, -t], [-t, t], [t, t], [t, -t], [-t, -t]]]}
+    tfm = Transformation(3413, 4326)
+    limit = (90 - tfm.transform_geometry(polygon).geometry.bounds[1]) / 2**60
+    repeat = np.repeat
+
+    def bounded(values: Any, repeats: Any, *args: Any, **kwargs: Any) -> Any:
+        if np.max(repeats, initial=0) > 100:
+            pytest.fail("attempted to expand a closure beyond the vertex budget")
+        return repeat(values, repeats, *args, **kwargs)
+
+    monkeypatch.setattr(np, "repeat", bounded)
+    with pytest.raises(GeometryError, match="max_vertices"):
+        tfm.transform_geometries(
+            [polygon] * 5, max_latitude_step=limit, max_refinements=60, max_vertices=100
+        )
+
+
+def test_polar_closure_checks_rounded_coordinates() -> None:
+    # Fix the endpoint rather than relying on the last bit of a PROJ result.
+    rows = np.array([[180.0, 88.69455383515991], [180.0, 90.0]])
+    limit = float(90 - rows[0, 1]) / 2
+
+    def close(depth: int, vertices: int) -> np.ndarray:
+        budget = Refinement(None, vertices, depth, max_latitude_step=limit)
+        budget.reserve_input(len(rows))
+        return budget.refine_closure(rows, np.zeros(len(rows), dtype=np.intp), 0)[0]
+
+    with pytest.raises(GeometryError, match="max_refinements"):
+        close(1, 4)
+    result = close(2, 4)
+    assert np.max(np.abs(np.diff(result[:, 1]))) <= limit
+    with pytest.raises(GeometryError, match="max_vertices"):
+        close(2, len(result) - 1)
+
+
+def test_closure_refinement_interpolates_extreme_z_without_overflow() -> None:
+    rows = np.array([[180.0, 88.0, -1e308], [180.0, 90.0, 1e308]])
+    budget = Refinement(None, 100, 12, max_latitude_step=0.5)
+    budget.reserve_input(len(rows))
+    refined, _ = budget.refine_closure(rows, np.zeros(len(rows), dtype=np.intp), 0)
+    assert np.isfinite(refined).all()
+    assert refined[len(refined) // 2, 2] == 0.0
+
+    # End-to-end target seam closure between finite -1e308 and +1e308 heights.
+    a = 6378137.0
+    west, east = a * math.radians(179.0), a * math.radians(181.0)
+    south = 0.0
+    north = a * math.log(math.tan(math.pi / 4 + math.radians(10.0) / 2))
+    ring = [
+        (west, south, -1e308),
+        (east, south, -1e308),
+        (east, north, 1e308),
+        (west, north, 1e308),
+        (west, south, -1e308),
+    ]
+    split = Transformation(3857, 4326).transform_geometry(
+        shapely.Polygon(ring), max_latitude_step=2.5, antimeridian="split"
+    )
+    coords = shapely.get_coordinates(split.geometry, include_z=True)
+    assert np.isfinite(coords).all()
+    seam = coords[np.isclose(np.abs(coords[:, 0]), 180.0)]
+    assert len(seam) >= 10
+    assert np.any(seam[:, 2] == 0.0)
+
+
+def test_engineering_target_supports_step_but_not_midpoint_error() -> None:
+    tfm = Transformation(5800, 5800)
+    batch = read_esri_batch([{"paths": [[[0, 0], [8, 0]]]}], crs=5800)
+    result = batch.transform(tfm, max_target_step=2)
+    assert result.coordinates[:, 0].tolist() == [0, 2, 4, 6, 8]
+    with pytest.raises(GeometryError, match="max_error"):
+        batch.transform(tfm, max_error=1)
+
+
+def test_target_step_limits_and_geographic_metric() -> None:
+    raw = {"paths": [[[0, 0], [8, 4]]]}
+    batch = read_esri_batch([raw], crs=4326)
+    identity = Transformation(4326, 4326)
+    for options in (
+        {"max_target_step": 3},
+        {"max_longitude_step": 2},
+        {"max_latitude_step": 1},
+    ):
+        assert batch.transform(identity, **options).vertex_count == 5
+        assert (
+            len(identity.transform_geometries([raw], **options).geometries[0].coords)
+            == 5
+        )
+        with pytest.raises(GeometryError, match="max_refinements"):
+            batch.transform(identity, **options, max_refinements=1)
+    with pytest.raises(GeometryError, match="geographic target"):
+        batch.transform(Transformation(4326, 3857), max_latitude_step=1)
+    with pytest.raises(ValueError, match="max_target_step"):
+        batch.transform(identity, max_target_step=float("nan"))
+    polar = read_esri_batch([{"paths": [[[-80000, -100000], [0, -100000]]]}], crs=3413)
+    tfm = Transformation(3413, 4326)
+    assert (
+        polar.transform(tfm, max_error=0.2, error_metric="geographic").vertex_count == 2
+    )
+    assert polar.transform(tfm, max_error=0.2).vertex_count > 2
+
+
+@pytest.mark.parametrize(
+    "source,target,operation",
+    [
+        (3857, 4326, None),
+        ("ESRI:102100", 4326, None),
+        ("ESRI:102113", 4326, None),
+        (32631, 4326, None),
+        (23031, 4230, None),
+        (23031, 4326, 1613),
+        (25832, 4258, None),
+        (3413, 4326, None),
+        (4720, 4720, None),
+        (4807, 4326, 8094),
+    ],
+)
+def test_refinement_keeps_original_vertices_within_one_mm(
+    source: object, target: int, operation: int | None
+) -> None:
+    edge = (
+        [[1, 50], [2, 51]]
+        if source in (4807, 4720)
+        else [[450000, 6500000], [460000, 6510000]]
+    )
+    if source == "ESRI:102113":
+        with pytest.raises(AmbiguousOperationError):
+            Transformation(source, target)
+        batch = read_esri_batch(
+            [{"paths": [edge], "spatialReference": {"wkid": 102113}}], preserve=True
+        )
+    else:
+        batch = read_esri_batch(
+            [{"paths": [edge]}], crs=CRS(source).to_wkt(), preserve=True
+        )
+    tfm = Transformation(batch.crs, target, operation=operation)
+    actual = batch.transform(tfm, max_source_step=1 if source in (4807, 4720) else 5000)
+    expected = tfm.transform_arrays(np.array(edge, dtype=float)).to_numpy()
+    _, _, distance = (
+        CRS(target).get_geod().inv(*expected.T, *actual.coordinates[[0, -1]].T)
+    )
+    assert np.max(distance) <= 0.001
+    assert actual.provenance.operation == tfm.operation
 
 
 def test_adaptive_limits_are_explicit_and_shared() -> None:
@@ -845,6 +2139,43 @@ def test_none_and_empty_geometries_need_no_height_for_a_3d_target(
     assert to_3d.transform_geometries([value, None]).wkt() == [value, None]
 
 
+def test_polygon_duplicate_rows_counts_vectorized_and_nested_collections() -> None:
+    from geodetic_engine.geodesy.geometry import _polygon_duplicate_rows
+
+    p1 = shapely.from_wkt("POLYGON ((0 0, 0 0, 1 0, 1 1, 0 1, 0 0))")
+    p2 = shapely.from_wkt(
+        "POLYGON ((0 0, 10 0, 10 10, 0 10, 0 0), (2 2, 2 2, 2 2, 4 2, 4 4, 2 4, 2 2))"
+    )
+    p_m = shapely.from_wkt("POLYGON M ((0 0 1, 0 0 2, 1 0 3, 1 1 4, 0 1 5, 0 0 6))")
+    mp = shapely.MultiPolygon([p1, p2])
+    nested = shapely.GeometryCollection(
+        [
+            shapely.from_wkt("GEOMETRYCOLLECTION EMPTY"),
+            shapely.Point(0, 0),
+            shapely.GeometryCollection(
+                [
+                    mp,
+                    shapely.from_wkt("POLYGON EMPTY"),
+                    shapely.from_wkt("MULTIPOLYGON EMPTY"),
+                ]
+            ),
+        ]
+    )
+    empty_only = np.array(
+        [
+            None,
+            shapely.from_wkt("POLYGON EMPTY"),
+            shapely.from_wkt("MULTIPOLYGON EMPTY"),
+            shapely.from_wkt("GEOMETRYCOLLECTION EMPTY"),
+        ],
+        dtype=object,
+    )
+    assert _polygon_duplicate_rows(empty_only) == 0
+    mixed = np.array([None, p1, p_m, mp, nested], dtype=object)
+    # p1: 1, p_m: 1, mp: 1 + 2 = 3, nested: 1 + 2 = 3 -> 8 total.
+    assert _polygon_duplicate_rows(mixed) == 8
+
+
 def test_an_srid_must_be_the_source_crs(ed50_to_utm: Transformation) -> None:
     with pytest.raises(GeometryError, match="EPSG:4326"):
         ed50_to_utm.transform_geometry("SRID=4326;POINT (2 60)")
@@ -1046,6 +2377,13 @@ def test_densify_adds_vertices_in_source_units(ed50_to_utm: Transformation) -> N
     assert len(result.geometry.coords) == 5
     with pytest.raises(ValueError, match="densify"):
         ed50_to_utm.transform_geometry("LINESTRING (2 60, 3 60)", densify=0)
+
+
+def test_densify_interpolates_heights_as_earlier_releases() -> None:
+    line = "LINESTRING Z (500000 6000000 0.1, 500600 6000000 0.3)"
+    moved = Transformation(32631, 32631).transform_geometry(line, densify=100)
+    heights = [z for _, _, z in moved.geometry.coords]
+    assert heights[1:-1] == [0.1 + k / 6 * (0.3 - 0.1) for k in range(1, 6)]
 
 
 def test_a_batch_comes_back_in_its_container(ed50_to_utm: Transformation) -> None:
