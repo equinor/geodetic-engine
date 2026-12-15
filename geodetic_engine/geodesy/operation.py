@@ -547,7 +547,7 @@ class AreaOfUse:
 class OperationStep:
     """One substantive coordinate operation within a candidate.
 
-    A step is a datum transformation in its own right, not the axis-order
+    A step is a conversion or a datum transformation, not the axis-order
     bookkeeping PROJ inserts around them. A candidate has more than one
     whenever PROJ had to chain operations to span the pair, which a bound CRS
     on either side reliably causes: the bound CRS contributes its own datum
@@ -627,6 +627,12 @@ class OperationCandidate:
         steps: The substantive operations this candidate applies, in pipeline
             order, excluding the axis-order bookkeeping PROJ inserts around
             them. Always at least one.
+        datum_steps: Only the transformations, excluding projections and other
+            conversions, in application order.
+        datum_operation: Identity of the datum change when one operation names
+            all its steps, including a uniquely registered concatenation.
+            None for a pure conversion or an unidentified chain. Accuracy,
+            area, grids, epoch and usability describe the offered route.
         projjson: PROJJSON of the pipeline PROJ would build, empty where PROJ
             does not build the candidate here. Read it through
             :meth:`to_json_dict` or :meth:`to_wkt` rather than directly.
@@ -656,6 +662,14 @@ class OperationCandidate:
     declare, not in the ``xy`` order of this package's values, so what there
     is to export would take a longitude for a latitude once it could be run.
     """
+
+    datum_steps: tuple[OperationStep, ...] = field(default=(), compare=False)
+    datum_operation: OperationStep | None = field(default=None, compare=False)
+
+    @property
+    def available(self) -> bool:
+        """Whether PROJ built this route, even if it is a ballpark."""
+        return bool(self.projjson)
 
     @property
     def authority_code(self) -> str | None:
@@ -1760,24 +1774,36 @@ def fully_requested(
     return [_shift_tokens(s) for s in actual] == [_shift_tokens(s) for s in expected]
 
 
-def _changes_nothing(definition: dict[str, Any]) -> bool:
+def _changes_nothing(
+    definition: dict[str, Any], operation: CoordinateOperation | None = None
+) -> bool:
     """Whether a transformation goes from a datum to itself and computes nothing.
 
     PROJ inserts one, such as "Null geographic offset from ED50 to ED50", where
     the CRS converted from and the base of a bound CRS state one datum in two
     axis orders. It changes neither datum nor coordinate, so it needs no request.
     """
+    try:
+        if operation is None:
+            operation = CoordinateOperation.from_json_dict(definition)
+        pipeline = operation.to_proj4()
+    except (CRSError, ProjError):
+        return False
+    # These steps cannot cancel in optimize_steps. Most candidates therefore
+    # need neither a pipeline parse nor two CRS reconstructions.
+    if pipeline and _DATUM_SHIFTS.intersection(pipeline.split()):
+        return False
+    raw = _pipeline_opt.parse_steps(pipeline)
+    if raw is None or _pipeline_opt.optimize_steps(raw):
+        return False
     source = _node_datums(definition, "source_crs")
     target = _node_datums(definition, "target_crs")
-    if len(source) != 1 or len(target) != 1 or not source[0].equals(target[0]):
-        return False
-    try:
-        raw = _pipeline_opt.parse_steps(
-            CoordinateOperation.from_json_dict(definition).to_proj4()
-        )
-    except CRSError:
-        return False
-    return raw is not None and not _pipeline_opt.optimize_steps(raw)
+    return len(source) == len(target) == 1 and source[0].equals(target[0])
+
+
+_DATUM_SHIFTS = frozenset(
+    {"+proj=helmert", "+proj=hgridshift", "+proj=vgridshift", "+proj=longlat"}
+)
 
 
 _CRS_PARAM_PREFIXES = (
@@ -2053,6 +2079,16 @@ def _shift_tokens(step: str) -> tuple[str, ...]:
     return tuple(sorted(shifted))
 
 
+def is_datum_step(
+    node: dict[str, Any], operation: CoordinateOperation | None = None
+) -> bool:
+    """Whether a node changes reference frame rather than representation."""
+    return node.get("type") in (
+        "Transformation",
+        "PointMotionOperation",
+    ) and not _changes_nothing(node, operation)
+
+
 def datum_operation_count(definition: dict[str, Any]) -> int:
     """How many datum transformations an operation tree applies.
 
@@ -2079,9 +2115,7 @@ def datum_operation_count(definition: dict[str, Any]) -> int:
     return sum(
         1
         for node in operation_nodes(definition)
-        if node is not definition
-        and node.get("type") in ("Transformation", "PointMotionOperation")
-        and not _changes_nothing(node)
+        if node is not definition and is_datum_step(node)
     )
 
 

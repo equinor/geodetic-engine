@@ -53,9 +53,11 @@ from geodetic_engine._referencing.database import (
     database_identity,
     grid_download,
     other_grid_file_name,
+    registered_chains,
 )
 from geodetic_engine._referencing.projjson import operation_nodes
 from geodetic_engine.geodesy import _compose, _datum, _pipeline_opt
+from geodetic_engine.geodesy._crs_tools import half_turn
 from geodetic_engine.geodesy._extent import (
     check_columns_within_area,
     extent_predicate,
@@ -91,6 +93,7 @@ from geodetic_engine.geodesy.operation import (
     grid_usages,
     has_inverted_step,
     is_ballpark,
+    is_datum_step,
     matched_request_directions,
     operation_names,
     operation_references,
@@ -1047,6 +1050,10 @@ class Transformation:
 
 
 def _require_unmasked(values: object) -> None:
+    # MaskedArray is a subclass. Plain numeric buffers cannot hide nested
+    # masks and should not trigger NumPy's lazy import of the ma package.
+    if type(values) is np.ndarray and not values.dtype.hasobject:
+        return
     pending = [values]
     visited: set[int] = set()
     while pending:
@@ -1462,14 +1469,23 @@ def available_operations(
         allow_ballpark=allow_ballpark,
         allow_superseded=allow_superseded,
     )
+    # Pin chain metadata to the registry used to build this group, even if
+    # another thread switches the search path while we describe its routes.
+    database = database_identity()
+    endpoints = (_geographic_endpoint_id(source), _geographic_endpoint_id(target))
     group = _offered(source, target, search)
-    candidates = [_describe_candidate(found) for found in group.transformers]
-    withheld = [_describe_unavailable(found) for found in group.unavailable_operations]
+    candidates = [
+        _describe_candidate(found, database, endpoints) for found in group.transformers
+    ]
+    withheld = [
+        _describe_unavailable(found, database, endpoints)
+        for found in group.unavailable_operations
+    ]
     if any(_reads_only_installed_files(candidate) for candidate in withheld):
         # Withheld over the name of a grid, then, not for want of the file.
         built: dict[_StepKey, OperationCandidate] = {}
         for transformer in _built_by_file_name(source, target, search):
-            described = _describe_candidate(transformer)
+            described = _describe_candidate(transformer, database, endpoints)
             built.setdefault(_step_key(described), described)
         withheld = [
             _as_built(candidate, built.get(_step_key(candidate)))
@@ -1543,7 +1559,11 @@ def _offered(
         )
 
 
-def _describe_candidate(transformer: Transformer) -> OperationCandidate:
+def _describe_candidate(
+    transformer: Transformer,
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
+) -> OperationCandidate:
     """Describe one candidate transformer without applying or requesting it."""
     definition = transformer.to_json_dict()
     operations = _operations_of(transformer.operations, definition)
@@ -1555,6 +1575,8 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
             grid_usages(operations),
             built=True,
         ),
+        database=database,
+        endpoints=endpoints,
         area=transformer.area_of_use,
         accuracy=transformer.accuracy,
         description=transformer.description,
@@ -1562,7 +1584,11 @@ def _describe_candidate(transformer: Transformer) -> OperationCandidate:
     )
 
 
-def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
+def _describe_unavailable(
+    operation: CoordinateOperation,
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
+) -> OperationCandidate:
     """Describe a candidate PROJ reports it cannot build here.
 
     Its grids are the files its pipeline would read, not the names it states;
@@ -1575,6 +1601,8 @@ def _describe_unavailable(operation: CoordinateOperation) -> OperationCandidate:
         definition,
         _operations_of(operation.operations, definition),
         _operation_grids(operation),
+        database=database,
+        endpoints=endpoints,
         area=operation.area_of_use,
         accuracy=operation.accuracy,
         description=operation.name,
@@ -1752,12 +1780,22 @@ def _candidate(
     operations: tuple[CoordinateOperation, ...],
     grids: tuple[GridUsage, ...],
     *,
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
     area: Any,
     accuracy: float | None,
     description: str,
     built: bool,
 ) -> OperationCandidate:
-    steps = _substantive_steps(operations)
+    substantive = tuple(
+        (op, op.to_json_dict()) for op in operations if not _is_bookkeeping(op)
+    )
+    steps = tuple(_operation_step(op, node) for op, node in substantive)
+    datum = [
+        (index, step, node)
+        for index, (step, (op, node)) in enumerate(zip(steps, substantive, strict=True))
+        if is_datum_step(node, op)
+    ]
     # The whole candidate's own id, which a registered concatenated operation
     # such as EPSG:8047 carries even though it applies two Helmerts. Absent
     # only when PROJ assembled the chain itself, and then no code may be
@@ -1789,6 +1827,8 @@ def _candidate(
         requires_epoch=requires_epoch(definition, operations),
         grids=grids,
         steps=steps,
+        datum_steps=tuple(step for _, step, _ in datum),
+        datum_operation=_datum_operation(datum, steps, definition, database, endpoints),
         projjson=json.dumps(definition) if built else "",
         usable=built and not ballpark and all(grid.available for grid in grids),
     )
@@ -1814,22 +1854,82 @@ def _candidate_name(
     )
 
 
-def _substantive_steps(
-    operations: tuple[CoordinateOperation, ...],
-) -> tuple[OperationStep, ...]:
-    """Every operation that does geodetic work, not the axis bookkeeping."""
-    return tuple(
-        OperationStep(
-            auth_name=None if identifier is None else identifier[0],
-            code=None if identifier is None else identifier[1],
-            name=str(node.get("name") or operation.name),
-            method_name=(str(operation.method_name) if operation.method_name else None),
-        )
-        for operation in operations
-        if not _is_bookkeeping(operation)
-        for node in (operation.to_json_dict(),)
-        for identifier in (_identifier(node),)
+def _operation_step(
+    operation: CoordinateOperation, node: dict[str, Any]
+) -> OperationStep:
+    identifier = _identifier(node)
+    return OperationStep(
+        auth_name=None if identifier is None else identifier[0],
+        code=None if identifier is None else identifier[1],
+        name=str(node.get("name") or operation.name),
+        method_name=str(operation.method_name) if operation.method_name else None,
     )
+
+
+def _geographic_endpoint_id(
+    crs: CoordinateReferenceSystem,
+) -> tuple[str, str] | None:
+    """Authority ID of the geographic CRS at a non-bound endpoint."""
+    raw = crs.crs
+    if raw.is_bound:
+        return None
+    if raw.is_compound and raw.sub_crs_list:
+        raw = raw.sub_crs_list[0]
+    geog = raw.geodetic_crs
+    if geog is None or not geog.is_geographic:
+        return None
+    authority = geog.to_authority()
+    return None if authority is None else (authority[0], str(authority[1]))
+
+
+def _is_geocentric_bridge(step: OperationStep) -> bool:
+    """Whether a step is an unnamed geographic/geocentric representation bridge."""
+    return (
+        step.authority_code is None
+        and step.method_name is not None
+        and step.method_name.strip().lower() == "geographic/geocentric conversions"
+    )
+
+
+def _datum_operation(
+    datum: list[tuple[int, OperationStep, dict[str, Any]]],
+    steps: tuple[OperationStep, ...],
+    definition: dict[str, Any],
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None],
+) -> OperationStep | None:
+    """Recover a registered chain flattened between projection conversions."""
+    if not datum:
+        return None
+    if len(datum) == 1:
+        return datum[0][1]
+    bridges = sum(_is_geocentric_bridge(step) for step in steps)
+    if len(datum) + bridges == len(steps) and (identity := _identifier(definition)):
+        name = str(definition["name"]).removesuffix(_VISUALIZATION_SUFFIX)
+        return OperationStep(*identity, name, None)
+    first_idx, _, first_node = datum[0]
+    last_idx, _, last_node = datum[-1]
+    source = _identifier(first_node.get("source_crs", {}))
+    target = _identifier(last_node.get("target_crs", {}))
+    if first_idx > 0 and _is_geocentric_bridge(steps[first_idx - 1]) and endpoints[0]:
+        source = endpoints[0]
+    if (
+        last_idx + 1 < len(steps)
+        and _is_geocentric_bridge(steps[last_idx + 1])
+        and endpoints[1]
+    ):
+        target = endpoints[1]
+    ids = [step.authority_code for _, step, _ in datum if step.authority_code]
+    if source is None or target is None or len(ids) != len(datum):
+        return None
+    key = (":".join(source), *ids, ":".join(target))
+    chains = registered_chains(database)
+    if match := chains.get(key):
+        return OperationStep(*match, None)
+    if match := chains.get(key[::-1]):
+        auth, code, name = match
+        return OperationStep(auth, code, f"Inverse of {name}", None)
+    return None
 
 
 def _is_bookkeeping(operation: CoordinateOperation) -> bool:
@@ -3966,10 +4066,10 @@ def _range_checks(
         axis = source.axes[declared_index]
         direction = axis.direction.lower()
         if direction in _NORTHINGS:
-            limit = (math.pi / 2) / axis.unit_conversion_factor
+            limit = half_turn(axis) / 2
             checks.insert(0, (value_index, axis, limit))
         elif direction in _EASTINGS:
-            limit = (2 * math.pi) / axis.unit_conversion_factor
+            limit = 2 * half_turn(axis)
             checks.append((value_index, axis, limit))
     return checks
 
