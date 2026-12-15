@@ -7,9 +7,25 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- Esri readers can preserve open, ungrouped rings and defer normalization.
+  Choose polygon containment and geographic edge semantics, slice and
+  concatenate batches, and accumulate exact page coverage with
+  `GeographicCoverage` (#79).
+- Geometry transformations accept independent source, target, longitude
+  and latitude step limits and a latitude-weighted midpoint error metric.
+  Esri batches interpolate measures during refinement (#79).
+- Operation candidates expose the datum operation and its steps separately
+  from projection conversions, including registered chains (#79).
 - `CONTRIBUTING.md` describes how to report a bug, propose a feature, set up
   the development environment, write tests and the changelog, and open a
   pull request.
+
+### Changed
+
+- Importing geodesy and geometry no longer loads pandas or Shapely.
+  Array-only Esri pipelines defer geometry construction. Step-only refinement
+  skips unnecessary midpoint transformations and processes growing edges in
+  blocks (#79).
 
 ## 0.5.1 - 2026-12-14
 
