@@ -110,7 +110,7 @@ from geodetic_engine.geodesy.result import (
 if TYPE_CHECKING:
     from geodetic_engine.geodesy._antimeridian import Antimeridian
     from geodetic_engine.geodesy._esri import EsriRings
-    from geodetic_engine.geodesy._segments import Segments
+    from geodetic_engine.geodesy._segments import ErrorMetric, Segments
     from geodetic_engine.geodesy.geometry import (
         AxisOrder,
         GeometryResult,
@@ -781,6 +781,11 @@ class Transformation:
         coordinate_epoch: float | None = None,
         axis_order: AxisOrder = "xy",
         densify: float | None = None,
+        max_source_step: float | None = None,
+        max_target_step: float | None = None,
+        max_longitude_step: float | None = None,
+        max_latitude_step: float | None = None,
+        error_metric: ErrorMetric = "euclidean",
         max_error: float | None = None,
         max_vertices: int | None = None,
         max_refinements: int = 12,
@@ -820,9 +825,17 @@ class Transformation:
                 by at most this horizontal distance in target units. Applied
                 after any fixed ``densify`` step. This samples midpoints, not
                 the maximum deviation along the entire curve.
+            max_source_step: Straight source segment limit in source units.
+                Use instead of ``densify`` for straight segments.
+            max_target_step: Maximum horizontal chord length in target units.
+            max_longitude_step: Maximum longitude change in target angular units.
+            max_latitude_step: Maximum latitude change in target angular units.
+            error_metric: ``"euclidean"`` or ``"geographic"`` for the larger
+                of latitude error and cosine-weighted longitude error.
             max_vertices: Total vertex limit across the call, including points,
                 closed rings and inserted vertices. Defaults to the input count
-                plus 1,000,000 with ``max_error`` and no limit otherwise.
+                plus 1,000,000 with ``max_error`` or step limits, and no
+                limit otherwise.
             max_refinements: Maximum adaptive bisections per edge. Failure to
                 meet either budget raises ``GeometryError``.
             segments: What a segment is in the source CRS: ``"straight"``, as
@@ -870,6 +883,11 @@ class Transformation:
                 coordinate_epoch=coordinate_epoch,
                 axis_order=axis_order,
                 densify=densify,
+                max_source_step=max_source_step,
+                max_target_step=max_target_step,
+                max_longitude_step=max_longitude_step,
+                max_latitude_step=max_latitude_step,
+                error_metric=error_metric,
                 max_error=max_error,
                 max_vertices=max_vertices,
                 max_refinements=max_refinements,
@@ -888,6 +906,11 @@ class Transformation:
         coordinate_epoch: float | None = None,
         axis_order: AxisOrder = "xy",
         densify: float | None = None,
+        max_source_step: float | None = None,
+        max_target_step: float | None = None,
+        max_longitude_step: float | None = None,
+        max_latitude_step: float | None = None,
+        error_metric: ErrorMetric = "euclidean",
         max_error: float | None = None,
         max_vertices: int | None = None,
         max_refinements: int = 12,
@@ -923,6 +946,11 @@ class Transformation:
                 coordinate_epoch=coordinate_epoch,
                 axis_order=axis_order,
                 densify=densify,
+                max_source_step=max_source_step,
+                max_target_step=max_target_step,
+                max_longitude_step=max_longitude_step,
+                max_latitude_step=max_latitude_step,
+                error_metric=error_metric,
                 max_error=max_error,
                 max_vertices=max_vertices,
                 max_refinements=max_refinements,
