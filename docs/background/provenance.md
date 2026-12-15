@@ -18,7 +18,9 @@ A {class}`~geodetic_engine.geodesy.TransformationResult` records:
 
 The fingerprints are what make a result auditable after the database changes.
 The same EPSG code can have different parameters in two `proj.db` files, and
-the fingerprint says which one answered.
+the fingerprint says which one answered. A fingerprint is of the database's
+contents as PROJ reads them: a change committed in SQLite's WAL mode, still in
+the write-ahead log, changes it as it will change the file once checkpointed.
 {doc}`/user-guide/geodesy/results` shows all of this with real output.
 
 Operation metadata includes `execution_direction`, relative to the raw

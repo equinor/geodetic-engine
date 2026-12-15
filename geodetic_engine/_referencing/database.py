@@ -25,7 +25,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -161,13 +161,49 @@ def stored_code(code: str) -> str:
 
 @lru_cache(maxsize=32)
 def database_fingerprints(identity: DatabaseIdentity) -> tuple[tuple[str, str], ...]:
-    """Return SHA-256 fingerprints of the databases in one resolution context."""
+    """Return SHA-256 fingerprints of the databases in one resolution context.
+
+    A fingerprint is of a database's contents, as PROJ reads them. In SQLite's
+    WAL mode a committed change stays in the write-ahead log until a
+    checkpoint, so a database whose log holds any is fingerprinted from one
+    snapshot of its pages, which is what its file holds once checkpointed: the
+    same contents give the same fingerprint wherever they are kept.
+    """
     found = []
-    for path, _, _, size, *_ in identity:
-        if size:
-            with Path(path).open("rb") as stream:
-                found.append((path, hashlib.file_digest(stream, "sha256").hexdigest()))
+    for path, _, _, size, *rest in identity:
+        if not size:
+            continue
+        # Entries of the identity: the file's times, then the log's size.
+        logged = len(rest) > 2 and rest[2]
+        found.append((path, _snapshot_digest(path) if logged else _file_digest(path)))
     return tuple(found)
+
+
+def _file_digest(path: str) -> str:
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _snapshot_digest(path: str) -> str:
+    """The SHA-256 of a database's pages, read in one transaction.
+
+    What its file holds once the write-ahead log is checkpointed. Should the
+    database not open, the file and the log as they are stand in for it, so
+    that a change in either still changes the fingerprint.
+    """
+    try:
+        with closing(read_only(path)) as connection:
+            return hashlib.sha256(connection.serialize()).hexdigest()
+    except sqlite3.Error as error:
+        logger.debug("could not read a snapshot of %s: %s", path, error)
+    digest = hashlib.sha256()
+    for part in (path, f"{path}-wal"):
+        try:
+            with Path(part).open("rb") as stream:
+                digest.update(hashlib.file_digest(stream, "sha256").digest())
+        except OSError:
+            pass
+    return digest.hexdigest()
 
 
 @lru_cache(maxsize=8)
@@ -905,8 +941,8 @@ def restated_bound_records(
     cannot write the bound CRS it states, leaves the id with the pair recorded
     before, so a lookup by the pair the record now states would find nothing.
     Such a record counts, as :func:`unidentified_bound_records` counts one,
-    until a later build changes what is recorded for its id, writes its bound
-    CRS again or moves an id off it.
+    whatever its code holds now, until a later build changes what is recorded
+    for its id, writes its bound CRS again or moves its id off it.
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
@@ -1148,8 +1184,13 @@ def _bound_gaps(found: DatabaseFile, scheme: str) -> _BoundGaps:
                 key = (str(auth_name), str(code))
                 if key in claimed:
                     held[key] = held.get(key, False) or bool(has_id)
+        # Restated records count whatever their code holds now; the others
+        # only while their bound CRS is in the database.
         stated = {
-            identifier for key in held for identifier in claimed[key] if identifier
+            identifier
+            for key, claim in claimed.items()
+            for identifier, record in claim.records.items()
+            if identifier and (key in held or record.pair is not None)
         }
         recordings = (
             {}
@@ -1163,15 +1204,14 @@ def _bound_gaps(found: DatabaseFile, scheme: str) -> _BoundGaps:
     )
     unidentified: list[tuple[str, str]] = []
     restated: list[tuple[tuple[str, str, str, str], str, str, str]] = []
-    for (auth_name, code), has_id in held.items():
-        records = claimed[(auth_name, code)]
+    for (auth_name, code), claim in claimed.items():
         # Each record counts on its own: an id naming the bound CRS vouches
         # for its own record, and a record recorded since under another code
         # is accounted for there.
         unaccounted = sorted(
             (
                 (identifier, record)
-                for identifier, record in records.items()
+                for identifier, record in claim.records.items()
                 if _unaccounted(identifier, record, recordings)
             ),
             key=lambda item: item[0],
@@ -1182,6 +1222,9 @@ def _bound_gaps(found: DatabaseFile, scheme: str) -> _BoundGaps:
             for identifier, record in unaccounted
             if record.pair is not None
         )
+        if (auth_name, code) not in held:
+            continue
+        has_id = held[(auth_name, code)]
         unaccounted = [item for item in unaccounted if item[1].pair is None]
         if unaccounted:
             identifier, record = unaccounted[0]
@@ -1189,7 +1232,7 @@ def _bound_gaps(found: DatabaseFile, scheme: str) -> _BoundGaps:
                 reason = f"another record of it: {record.why}" if has_id else record.why
             else:
                 reason = f"its record {identifier!r} has no id recorded: {record.why}"
-        elif has_id or records:
+        elif has_id or claim.records or not claim.written:
             continue
         else:
             # Written by a catalogue build that reported no record of it, as
@@ -1221,6 +1264,23 @@ class _Unrecorded:
     why: str
     kept: _Recording | None = None
     pair: tuple[str, str, str, str] | None = None
+
+
+@dataclass
+class _Claim:
+    """What the build history tells of a bound CRS a catalogue had the word on.
+
+    Attributes:
+        records: Each bound record of it whose binding a build did not
+            record, by its id, ``""`` for one that states none.
+        written: Whether a catalogue build wrote it and no id has been moved
+            off it since: with no record of it reported and no id naming it,
+            its records are then not known, as in a database built before ids
+            were recorded.
+    """
+
+    records: dict[str, _Unrecorded] = field(default_factory=dict)
+    written: bool = False
 
 
 def _unaccounted(
@@ -1293,7 +1353,7 @@ def _compared_pair(values: object) -> tuple[str, str, str, str] | None:
 
 def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> dict[tuple[str, str], dict[str, _Unrecorded]]:
+) -> dict[tuple[str, str], _Claim]:
     """The bound CRSs a catalogue had the latest word on, and their records left out.
 
     The build history is read in order, and each object goes to the build that
@@ -1301,21 +1361,21 @@ def _catalogue_bound_crs(
     without its id being recorded. So a bound CRS a register wrote last is the
     register's, even where a catalogue once wrote that code, and one a register
     wrote is the catalogue's too once a catalogue states a bound record of it.
-    One a catalogue build moved an id off, to another object, is no longer any
-    record's, unless that build wrote it again.
+    One a catalogue build moved an id off, to another object, is no longer
+    that record's, unless that build wrote it again.
 
     Each bound record whose binding a catalogue build did not record is kept,
-    by its id, until a later build has the word on the object: one that writes
-    it, or moves an id off it. That is a record whose id was not recorded, and
-    one whose id an earlier build recorded otherwise, kept as it was, while
-    the record states a pair not recorded for it. Whether a later build
-    recorded either since is for the caller to tell.
+    by its id, until a later build writes the object, or moves that record's
+    id off it: a move leaves the other records of the object as they were.
+    That is a record whose id was not recorded, and one whose id an earlier
+    build recorded otherwise, kept as it was, while the record states a pair
+    not recorded for it. Whether a later build recorded either since is for
+    the caller to tell.
 
     Returns:
-        By authority and code, the code as proj.db stores it: each such bound
-        record of it, by its id, ``""`` for one that states none.
+        By authority and code, the code as proj.db stores it.
     """
-    claimed: dict[tuple[str, str], dict[str, _Unrecorded]] = {}
+    claimed: dict[tuple[str, str], _Claim] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
         return claimed
     reports = connection.execute(
@@ -1338,9 +1398,12 @@ def _catalogue_bound_crs(
             identifiers = None
         if identifiers is not None:
             # Before what it wrote: an object it moved an id off and wrote
-            # again is the catalogue's still.
-            for key in _moved_off(report):
-                claimed.pop(key, None)
+            # again is the catalogue's still. The moved record is no longer
+            # one of its records, but any other left without its binding is.
+            for key, identifier in _moved_off(report):
+                if (claim := claimed.get(key)) is not None:
+                    claim.records.pop(identifier, None)
+                    claim.written = False
         for entry in _entries(report.get("imported")):
             table, auth_name, code = (
                 str(entry.get(part) or "") for part in ("table", "auth_name", "code")
@@ -1349,7 +1412,7 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if catalogue:
-                claimed[key] = {}
+                claimed[key] = _Claim(written=True)
             else:
                 claimed.pop(key, None)
         if identifiers is None:
@@ -1361,9 +1424,9 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if key in claimed or _bound_record(entry):
-                claimed.setdefault(key, {})[str(entry.get("identifier") or "")] = (
-                    _Unrecorded(str(entry.get("reason") or "its id is not recorded"))
-                )
+                claimed.setdefault(key, _Claim()).records[
+                    str(entry.get("identifier") or "")
+                ] = _Unrecorded(str(entry.get("reason") or "its id is not recorded"))
         for entry in _entries(identifiers.get("warnings")):
             kept = entry.get("recorded")
             identifier = str(entry.get("identifier") or "")
@@ -1379,23 +1442,23 @@ def _catalogue_bound_crs(
                 and _bound_record(entry)
             ):
                 continue
-            claimed.setdefault((auth_name, stored_code(code)), {})[identifier] = (
-                _Unrecorded(
-                    str(entry.get("reason") or "its binding is not recorded"),
-                    (
-                        str(kept.get("table_name") or ""),
-                        str(kept.get("auth_name") or ""),
-                        stored_code(str(kept.get("code") or "")),
-                        _compared_pair(kept.get("pair")),
-                    ),
-                    pair,
-                )
+            claimed.setdefault((auth_name, stored_code(code)), _Claim()).records[
+                identifier
+            ] = _Unrecorded(
+                str(entry.get("reason") or "its binding is not recorded"),
+                (
+                    str(kept.get("table_name") or ""),
+                    str(kept.get("auth_name") or ""),
+                    stored_code(str(kept.get("code") or "")),
+                    _compared_pair(kept.get("pair")),
+                ),
+                pair,
             )
     return claimed
 
 
-def _moved_off(report: Mapping[str, object]) -> list[tuple[str, str]]:
-    """The bound CRSs a build moved an id off, to another object.
+def _moved_off(report: Mapping[str, object]) -> list[tuple[tuple[str, str], str]]:
+    """The bound CRSs a build moved an id off, to another object, and the id.
 
     A build reports each id it moved as the object it named before and the one
     it names now, as ``"<table> <auth>:<code>"``, or ``"nothing: <why>"`` for
@@ -1403,19 +1466,19 @@ def _moved_off(report: Mapping[str, object]) -> list[tuple[str, str]]:
     the inactive flag moves nothing.
 
     Returns:
-        By authority and code, the code as proj.db stores it.
+        By authority and code, the code as proj.db stores it, with the id.
     """
     overrides = report.get("overrides")
     if not isinstance(overrides, dict):
         return []
-    moved: list[tuple[str, str]] = []
+    moved: list[tuple[tuple[str, str], str]] = []
     for entry in _entries(overrides.get("identifiers")):
         previous = _named_object(entry.get("previous"))
         now = _named_object(entry.get("now"))
         if previous is None or now is None or previous == now:
             continue
         if previous[0] in _BOUND_TABLES:
-            moved.append(previous[1:])
+            moved.append((previous[1:], str(entry.get("identifier") or "")))
     return moved
 
 

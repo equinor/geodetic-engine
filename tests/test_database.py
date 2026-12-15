@@ -174,6 +174,33 @@ def test_info_follows_the_database_proj_reads(tmp_path: Path) -> None:
     assert database.info().epsg_version == get_database_metadata("EPSG.VERSION")
 
 
+def test_a_fingerprint_follows_a_change_held_in_the_write_ahead_log(
+    tmp_path: Path,
+) -> None:
+    """Committed in WAL mode, a change leaves the file as it was until a checkpoint."""
+    copy = tmp_path / "proj.db"
+    shutil.copyfile(installed_proj_db(), copy)
+
+    def fingerprints() -> tuple[tuple[str, str], ...]:
+        return database.info().fingerprints
+
+    with closing(sqlite3.connect(copy)) as writer:
+        writer.execute("PRAGMA journal_mode = WAL")
+        writer.execute("PRAGMA wal_autocheckpoint = 0")
+        before = reading_proj_data(tmp_path, fingerprints)
+        with writer:
+            writer.execute(
+                "UPDATE helmert_transformation_table SET tx = 999 "
+                "WHERE auth_name = 'EPSG' AND code = '1612'"
+            )
+        changed = reading_proj_data(tmp_path, fingerprints)
+    assert changed != before
+    # Checkpointed as the writer closed: the file holds what was fingerprinted.
+    assert changed == (
+        (str(copy.resolve()), hashlib.sha256(copy.read_bytes()).hexdigest()),
+    )
+
+
 def test_no_proj_db_on_the_search_path_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

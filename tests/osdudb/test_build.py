@@ -1781,6 +1781,60 @@ class TestOsduIds:
         assert found is not None
         assert found.identifier == BOUND_ID
 
+    def test_a_restated_record_counts_whatever_its_code_holds_now(
+        self, run: Build, base_proj_db: Path, output_db: Path
+    ) -> None:
+        """Its new code holds an unbound CRS, a register's, which an append keeps."""
+        run(*referenced_catalogue(), second_transformation())
+        unbound = geodetic_crs_row(output_db, "4100") | {
+            "code": "4100002",
+            "name": "Example 2020 of a register",
+        }
+        overwrite_as_register(base_proj_db, output_db, unbound)
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        restated = bound(Code="4100002", Transformation=authority_code(AUTHORITY, 9101))
+        run(
+            geographic_entry,
+            helmert_entry,
+            second_transformation(),
+            referenced(with_id(restated, BOUND_ID), OTHER_REFERENCE),
+            *others,
+            append=True,
+        )
+        with pytest.raises(CatalogDatabaseError, match="could not record that"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+
+    def test_moving_one_id_off_a_bound_crs_leaves_its_other_records_counted(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Another record of the code, its id not recorded, still binds its pair."""
+        shared = bound(Transformation=authority_code(AUTHORITY, 9101))
+        run(
+            *referenced_catalogue(),
+            second_transformation(),
+            referenced(with_id(shared, OTHER_ID), OTHER_REFERENCE),
+        )
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        moved = referenced(with_id(bound(Code="4100002"), BOUND_ID), BOUND_REFERENCE)
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            second_transformation(),
+            moved,
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        assert [item["identifier"] for item in report.overrides["identifiers"]] == [
+            BOUND_ID
+        ]
+        with pytest.raises(CatalogDatabaseError, match=f"its record '{OTHER_ID}'"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+
     def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
         self, run: Build, output_db: Path
     ) -> None:

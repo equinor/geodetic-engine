@@ -196,13 +196,19 @@ osdu_references() {
 # again pairs, then how many are not and the catalogues that recorded them;
 # "missing" when the database has no pair table at all. Matched by id, not by
 # the object an id names: another catalogue's id for the same bound CRS is
-# paired only by importing that catalogue.
+# paired only by importing that catalogue. A bound record of the catalogue
+# whose bound CRS is in the database under no id at all, as in one built
+# before ids were recorded and appended to since, is counted as the
+# catalogue's too: importing it again records the id and its pair. One whose
+# id the catalogue publishes for another record as well is not, as no build
+# records it.
 bound_pair_gaps() {
     [[ -f "$1" ]] || return 0
     python3 - "$1" "$2" 2>/dev/null <<'EOF' || true
 import json
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import closing
 
 path = sys.argv[1].translate(str.maketrans({"%": "%25", "?": "%3F", "#": "%23"}))
@@ -213,15 +219,22 @@ with open(sys.argv[2], encoding="utf-8") as stream:
 # version separator, which data.ID repeats after the entity type.
 entity = "reference-data--CoordinateReferenceSystem"
 stated = set()
+published = Counter()
+codes = {}
 for record in records:
     data = record.get("data") or {}
-    if data.get("CoordinateReferenceSystemType") != "BoundCRS":
-        continue
+    ids = set()
     if isinstance(data.get("ID"), str):
-        stated.add(f"{entity}:{data['ID']}")
+        ids.add(f"{entity}:{data['ID']}")
     raw = record.get("id")
     if isinstance(raw, str) and f"{entity}:" in raw:
-        stated.add(raw[raw.index(f"{entity}:"):].rstrip(":"))
+        ids.add(raw[raw.index(f"{entity}:"):].rstrip(":"))
+    published.update(ids)
+    if data.get("CoordinateReferenceSystemType") != "BoundCRS":
+        continue
+    stated |= ids
+    for identifier in ids:
+        codes[identifier] = (data.get("CodeSpace"), data.get("Code"))
 with closing(sqlite3.connect(uri, uri=True)) as db:
     if not db.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' "
@@ -242,11 +255,35 @@ with closing(sqlite3.connect(uri, uri=True)) as db:
         "(SELECT 1 FROM geodetic_engine_osdu_bound_crs b "
         "WHERE b.scheme = i.scheme AND b.identifier = i.identifier)"
     ).fetchall()
-ours = sum(1 for identifier, _ in rows if identifier in stated)
+    recorded = {
+        identifier
+        for (identifier,) in db.execute(
+            "SELECT identifier FROM geodetic_engine_osdu_object_identifier "
+            "WHERE scheme = 'OSDU'"
+        )
+    }
+    unnamed = " ".join(
+        f"{'UNION ALL ' if table == 'projected_crs' else ''}SELECT 1 FROM {table} o "
+        "WHERE o.auth_name = ?1 AND o.code = ?2 "
+        "AND ltrim(o.text_definition) LIKE 'BOUNDCRS%' AND NOT EXISTS (SELECT 1 "
+        "FROM geodetic_engine_osdu_object_identifier i WHERE i.scheme = 'OSDU' "
+        f"AND i.table_name = '{table}' AND i.auth_name = o.auth_name "
+        "AND i.code = o.code)"
+        for table in ("geodetic_crs", "projected_crs")
+    )
+    unrecorded = sum(
+        1
+        for identifier, (auth_name, code) in codes.items()
+        if identifier not in recorded
+        and published[identifier] == 1
+        and code
+        and db.execute(unnamed, (auth_name, code)).fetchone() is not None
+    )
+paired = sum(1 for identifier, _ in rows if identifier in stated)
 others = sorted(
     {str(source or "no source") for identifier, source in rows if identifier not in stated}
 )
-print(ours, len(rows) - ours, ", ".join(others))
+print(paired + unrecorded, len(rows) - paired, ", ".join(others))
 EOF
 }
 

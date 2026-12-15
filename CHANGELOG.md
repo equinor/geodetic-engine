@@ -48,7 +48,8 @@ All notable changes to this project are documented here. The format follows
   reference generated from the proj.db PROJ reads is generated again once it
   changes so. A change committed to its write-ahead log leaves the database
   file as it was, so an answer cached for the file before the change was
-  returned (#78).
+  returned. A result's `database_fingerprints` and those of
+  `database.info()` are of the contents, such a change included (#78).
 
 ## 0.5.2 - 2026-12-15
 

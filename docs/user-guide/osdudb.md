@@ -691,7 +691,9 @@ none, and appending another catalogue to it creates the table without them. So
 while any OSDU id naming a bound CRS has no pair, asking for the bound record of
 a pair raises {class}`~geodetic_engine.persistablereference.CatalogDatabaseError`;
 every other lookup still works. Import the catalogue that published them again
-to record them. `scripts/install-osdu-projdb.sh` does so by itself.
+to record them. `scripts/install-osdu-projdb.sh` does so by itself, also when
+the bound CRSs of the catalogue it installs are under no id at all, as in a
+database built before ids were recorded and appended to since.
 
 A bound record of a catalogue whose id is not recorded has no pair either: it
 states no id, or shares its id with a record of another object or binding
@@ -703,16 +705,17 @@ same error, naming it, even when another record's id names that bound CRS: that
 id vouches for its own record's pair, not for this one's. Give each record an
 id and a code of its own and import the catalogue again. Such a record counts
 until its id is recorded, under whichever code, or a later build writes its
-bound CRS again, as importing with `--overwrite-rows` does, or moves an id off
-it. So a bound CRS left under no id once its record's id is recorded under a
-code of its own, as one an id published for two objects leaves, is no
-record's and is not counted.
+bound CRS again, as importing with `--overwrite-rows` does. Moving another
+record's id off that bound CRS leaves it counted. So a bound CRS left under no
+id once its record's id is recorded under a code of its own, as one an id
+published for two objects leaves, is no record's and is not counted.
 
 The same holds for a bound record that restates a recorded id with another
 pair, when the build cannot write the bound CRS it states, as in the third row
 of the table above, except that its pair is known: the id keeps its earlier
 pair, which lookups still find, and asking for the bound record of the pair
-the record now states raises the same error rather than generating one. Its
+the record now states raises the same error rather than generating one,
+whatever the record's code holds now, an unbound CRS included. Its
 warning in `identifiers.warnings` states the record's `type`, `auth_name`,
 `code` and `pair`, and how its id stays `recorded`, and it counts until a
 later build changes what is recorded for the id, as importing it with
@@ -723,8 +726,9 @@ the build that last wrote it, or a catalogue build that later states a bound
 record of it without recording its id. So a bound CRS a register built with
 {doc}`projdb` wrote last is the register's, and is not counted, even where a
 catalogue once wrote that code. One a catalogue build with `--overwrite-rows`
-moved an id off, to the code the record now states, is no record's and is not
-counted either, unless that build wrote it again.
+moved an id off, to the code the record now states, is no longer that
+record's, unless that build wrote it again: it is counted only for another
+record of it whose pair is not recorded.
 
 The same error is raised for a pair whose bound record has no early bound
 reference recorded, and for a database that cannot be read; see

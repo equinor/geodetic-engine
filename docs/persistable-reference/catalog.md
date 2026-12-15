@@ -306,7 +306,8 @@ generate as if nothing were published:
   catalogue again. Only what a catalogue build wrote counts: a bound CRS
   of another source, such as an organisation's register, has no OSDU id either
   and publishes nothing, and nor does one a catalogue build moved the record's
-  id off, to the code it now states.
+  id off, to the code it now states, unless another record of it is left
+  without its pair.
 - A bound record restates a recorded id binding the pair, but the build that
   read it could not write the bound CRS it states, appending without
   overwriting or not importing the record's authority, so the id keeps the

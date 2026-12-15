@@ -237,8 +237,14 @@ def test_the_committed_catalogue_is_built_offline_and_rebuilt_when_it_changes(
         # What appending another catalogue to such a build leaves: the table,
         # without the pairs of the bound records it already held.
         "DELETE FROM geodetic_engine_osdu_bound_crs",
+        # One built before ids were recorded, appended to since: the tables,
+        # but no id for the bound CRSs it already held.
+        "DELETE FROM geodetic_engine_osdu_bound_crs; "
+        "DELETE FROM geodetic_engine_osdu_persistable_reference; "
+        "DELETE FROM alias_name WHERE source = 'OSDU_ID'; "
+        "DELETE FROM geodetic_engine_osdu_object_identifier",
     ],
-    ids=["no-table", "appended-to"],
+    ids=["no-table", "appended-to", "built-before-ids"],
 )
 def test_a_build_from_before_bound_crs_pairs_is_imported_again(
     checkout: Path, stock: Path, tmp_path: Path, dropped: str
@@ -254,7 +260,7 @@ def test_a_build_from_before_bound_crs_pairs_is_imported_again(
     built = checkout / "build/proj.db"
     assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
     with closing(sqlite3.connect(built)) as connection, connection:
-        connection.execute(dropped)
+        connection.executescript(dropped)
 
     checked = _run(checkout, stock, _offline_runner(tmp_path), "--check")
     assert "built before the pairs bound CRSs bind were recorded" in checked.stderr
