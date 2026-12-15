@@ -1082,11 +1082,12 @@ def _catalogue_bound_crs(
 def _catalogue_build(report: Mapping[str, object]) -> bool:
     """Whether a build report is of a catalogue build, not of a register's.
 
-    Only a catalogue build records ids. One from before it did is told by its
-    source: a register is read over the GeoRepository API, at a URL, and a
-    catalogue from a manifest file.
+    Only a catalogue build records ids, so only its report fills in their
+    sections; a register's writes them empty. One from before ids were recorded
+    is told by its source: a register is read over the GeoRepository API, at a
+    URL, and a catalogue from a manifest file.
     """
-    if "identifiers" in report or "persistable_references" in report:
+    if report.get("identifiers") or report.get("persistable_references"):
         return True
     return (
         not str(report.get("source") or "").lower().startswith(("http://", "https://"))

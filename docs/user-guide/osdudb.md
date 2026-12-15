@@ -652,17 +652,20 @@ off:
 |---|---|---|
 | States a different pair for a recorded id | Refused | Pair replaced, reference removed |
 | Assembles a bound CRS again with another definition under the same pair, such as another shift under the transformation's code | Not possible: the bound CRS is left as it was | Reference removed, unless the build records it again |
-| Reads a bound record whose bound CRS it does not assemble: it leaves the record out, or does not import its authority | Nothing recorded or changed for it, with a warning, unless it states the very object and pair recorded | The same |
+| Reads a bound record whose bound CRS in the database is not the one it assembles: it leaves the record out, does not import its authority, or finds another definition there that it does not overwrite | Pair and reference kept as they were, and reported unless the record states the same object and pair | Pair and reference kept as they were, and reported unless the record states the same object and pair |
 | Restates a bound record as an unbound CRS under the same id | Refused | Pair and reference removed |
 | Records the first pair for an id that already has a reference, in a database built before pairs were recorded | Accepted if the build records the same reference again, otherwise refused | Reference kept if the bound CRS is restated exactly as it was, otherwise removed |
 
-In the third row the bound CRS under the id, if any, is one an earlier build
-wrote, and the build cannot tell what it binds. So the id, the pair and the
-reference stay as they were: the id is not moved, and in a database built
-before pairs were recorded no pair is recorded for it, which lookups by pair
-then refuse until it is imported again. The warning is listed under the
-report's `identifiers`, or the record under `identifiers.unmapped` when it has
-no id recorded yet.
+A pair and a reference are recorded for a bound record only when the bound CRS
+under its id is the one the build assembles from the record: one it writes, or
+finds there exactly so. Otherwise, as in the third row, the bound CRS there is
+one an earlier build wrote, and the record's pair and reference may not
+describe it. So they stay as they were: the id is not moved, the reference is
+not replaced, and in a database built before pairs were recorded no pair is
+recorded for it, which lookups by pair then refuse until it is imported again
+with `--overwrite-rows`. The record is listed under the report's
+`identifiers.warnings`, or under `identifiers.unmapped` when it has no id
+recorded yet.
 
 A removed reference is reported as removed, as replaced once the build records
 another for the id, or not at all when that is the same reference again.

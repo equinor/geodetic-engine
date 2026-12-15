@@ -307,6 +307,32 @@ def test_a_catalogue_appended_by_hand_without_pairs_is_named_not_imported_again(
     assert named in again.stderr
 
 
+def test_another_catalogues_id_for_an_official_bound_crs_is_not_taken_for_its(
+    checkout: Path, stock: Path, tmp_path: Path
+) -> None:
+    """Importing the official catalogue again pairs only the ids it publishes."""
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
+    built = checkout / "build/proj.db"
+    assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
+    with closing(sqlite3.connect(built)) as connection, connection:
+        connection.execute(
+            "INSERT INTO geodetic_engine_osdu_object_identifier VALUES ('OSDU', ?, "
+            "'geodetic_crs', 'OSDU', 4100001, 0, 'by-hand.json')",
+            (f"{BOUND_ID}_ours",),
+        )
+
+    again = _run(checkout, stock, _offline_runner(tmp_path))
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "already holds the official OSDU catalogue" in again.stdout
+    assert "1 bound CRS record(s) of other catalogues (by-hand.json)" in again.stderr
+
+
 def test_the_status_is_reported_with_proj_data_unset(
     checkout: Path, stock: Path, tmp_path: Path
 ) -> None:

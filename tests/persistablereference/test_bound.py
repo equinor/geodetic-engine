@@ -443,6 +443,38 @@ def test_a_database_replaced_before_the_pair_is_bound_is_read_again(
     assert reference.record.identifier == BOUND_ID
 
 
+def test_a_binding_that_fails_once_its_database_is_replaced_is_tried_again(
+    official: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What the first lookup resolved may name nothing in the replacement."""
+    directory = tmp_path / "proj_data"
+    directory.mkdir()
+    current = directory / "proj.db"
+    shutil.copyfile(installed_proj_db(), current)
+    publishing = tmp_path / "publishing.db"
+    shutil.copyfile(official, publishing)
+    looked_up = bound_module._bound_lookup
+
+    def then_replaced(
+        crs: str, transformation: str, database: Path | None
+    ) -> stored_module._BoundLookup:
+        answer = looked_up(crs, transformation, database)
+        if not publishing.exists():
+            return answer
+        os.replace(publishing, current)
+        # As an OSDU id resolved to a CRS only the earlier database defines.
+        return stored_module._BoundLookup(
+            reference=None, base=("EPSG", "999999"), operation=answer.operation
+        )
+
+    monkeypatch.setattr(bound_module, "_bound_lookup", then_replaced)
+    reference = reading_proj_data(
+        directory, lambda: bound_persistable_reference("EPSG:23031", "EPSG:1612")
+    )
+    assert reference.record is not None
+    assert reference.record.identifier == BOUND_ID
+
+
 def test_a_database_replaced_on_every_read_is_not_answered_for(
     official: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

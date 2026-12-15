@@ -290,8 +290,9 @@ generate as if nothing were published:
 - The database cannot be read, or is replaced every time it is read. One
   replaced while it is read is read again from the start, so the pair is never
   looked up in a database other than the one checked, nor generated from
-  another than the one PROJ read before and after. A `database=` that is not
-  a file raises `FileNotFoundError`.
+  another than the one PROJ read before and after; a failure to generate
+  after a replacement is not taken for a refusal. A `database=` that is not a
+  file raises `FileNotFoundError`.
 - It lacks the pair of any bound record: one built before pairs were recorded,
   perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
 - It holds a bound CRS of the catalogue under no OSDU id, because its record

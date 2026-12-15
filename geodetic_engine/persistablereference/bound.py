@@ -202,21 +202,26 @@ def bound_persistable_reference(
     # worked out again.
     for _ in range(_SNAPSHOT_ATTEMPTS):
         read = _read(database)
+        # Answered from one database, or refused, by the lookup itself.
         found = _bound_lookup(crs, transformation, database)
-        answer = (
-            BoundPersistableReference(found.reference.payload, found.reference)
-            if found.reference is not None
-            else BoundPersistableReference(
-                _generated(
+        if found.reference is not None:
+            answer = BoundPersistableReference(found.reference.payload, found.reference)
+        else:
+            try:
+                generated = _generated(
                     crs,
                     transformation,
                     _named(crs, found.base, database),
                     _named(transformation, found.operation, database),
                     read[0],
-                ),
-                None,
-            )
-        )
+                )
+            except Exception:
+                # What the lookup resolved may name nothing in the database
+                # that has replaced it since: that is no refusal of the pair.
+                if _read(database) == read:
+                    raise
+                continue
+            answer = BoundPersistableReference(generated, None)
         if _read(database) == read:
             return answer
     where = "the active proj.db" if database is None else f"{database} or PROJ's"

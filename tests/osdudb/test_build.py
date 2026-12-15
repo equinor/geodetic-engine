@@ -1183,13 +1183,24 @@ class TestOsduIds:
     ) -> None:
         """A register's bound CRSs have no OSDU id either, and publish nothing."""
         run(*referenced_catalogue())
-        register = {
-            "source": "https://georepository.example.test",
-            "authorities": [AUTHORITY],
-            "imported": [
+        # As a register build writes its report: the id sections there, empty.
+        register = BuildReport(
+            built_at="2026-12-15T00:00:00+00:00",
+            proj_version="9.9.0",
+            epsg_version="v13.102",
+            proj_data_version="1.25",
+            database_layout_version="1.7",
+            source="https://georepository.example.test",
+            source_version="1.0",
+            authorities=["Example"],
+            include_deprecated=True,
+            base_proj_db="proj.db",
+            output_db="proj.db",
+            imported=[
                 {"table": "geodetic_crs", "auth_name": AUTHORITY, "code": "4100002"}
             ],
-        }
+        ).to_json()
+        assert '"identifiers": {}' in register
         with closing(sqlite3.connect(output_db)) as connection, connection:
             columns = ", ".join(
                 row[1]
@@ -1202,7 +1213,7 @@ class TestOsduIds:
             )
             connection.execute(
                 "INSERT INTO geodetic_engine_build_history (report) VALUES (?)",
-                (json.dumps(register),),
+                (register,),
             )
         found = bound_persistable_reference_from_catalog(
             "OSDU:4100", "OSDU:9100", database=output_db
@@ -1368,6 +1379,71 @@ class TestOsduIds:
         with pytest.raises(CatalogDatabaseError, match="no persistable reference"):
             bound_persistable_reference_from_catalog(
                 "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_a_bound_crs_of_an_authority_not_imported_keeps_its_reference(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The record states the same pair, but publishes another shift."""
+        run(*referenced_catalogue())
+        geographic_entry, _, _, *others = referenced_catalogue()
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",2.5'
+        )
+        run(
+            geographic_entry,
+            referenced(
+                with_id(helmert(OGCWellKnownText2=shifted), HELMERT_ID),
+                HELMERT_REFERENCE,
+            ),
+            referenced(
+                with_id(bound(), BOUND_ID),
+                BOUND_REFERENCE | {"name": "Example 2020 * shifted"},
+            ),
+            *others,
+            append=True,
+            overwrite_rows=True,
+            authorities=frozenset({"ANOTHER"}),
+        )
+        # The bound CRS is not written again, so its reference is not either.
+        assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
+
+    def test_an_append_without_overwriting_records_no_pair_for_another_binding(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The bound CRS there binds what an earlier build wrote, not the record."""
+        second = helmert(
+            Code="9101",
+            Name="Example 2020 to WGS 84 (2)",
+            OGCWellKnownText2=CUSTOM_TRANSFORMATION_WKT.replace(
+                'ID["OSDU",9100]', 'ID["OSDU",9101]'
+            ),
+        )
+        second_id = f"{CT_ENTITY}:OSDU::9101"
+        run(
+            *referenced_catalogue(),
+            with_id(second, second_id),
+            osdu_persistable_references=False,
+        )
+        with closing(sqlite3.connect(output_db)) as connection, connection:
+            connection.execute("DROP TABLE geodetic_engine_osdu_bound_crs")
+        geographic_entry, helmert_entry, *_ = referenced_catalogue()
+        rebound = bound(Transformation=authority_code(AUTHORITY, 9101))
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            with_id(second, second_id),
+            referenced(with_id(rebound, BOUND_ID), BOUND_REFERENCE),
+            append=True,
+        )
+        assert BOUND_ID in {
+            item["identifier"] for item in report.identifiers["warnings"]
+        }
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        assert BOUND_ID not in references(output_db)
+        with pytest.raises(CatalogDatabaseError, match="1 bound CRS record"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
             )
 
     def test_validation_refuses_a_pair_for_an_id_naming_no_bound_crs(

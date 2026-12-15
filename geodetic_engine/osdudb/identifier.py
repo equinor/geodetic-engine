@@ -18,14 +18,14 @@ objects is reported and recorded for neither.
 
 A bound CRS record also has the CRS and the transformation it binds recorded
 against its id, as its ``SourceCRS`` and ``Transformation`` state them, so the
-catalogue's bound record can be found by the pair a caller names. A pair is
-recorded for the bound CRS the database holds. When this build did not
-assemble a record's bound CRS, because it left the record out or does not
-import its authority, whatever bound CRS is there is one an earlier build
-wrote, and this build cannot tell what it binds. So nothing is recorded or
-changed for such a record, unless its id already names the object it states
-with the pair it states: the id, the pair and the reference stay as an earlier
-build recorded them, and the record is reported.
+catalogue's bound record can be found by the pair a caller names. A pair and a
+reference describe the bound CRS this build assembles from the record, so they
+are recorded only when that is the bound CRS the database holds: this build
+wrote it, or found it exactly so. Otherwise, because the build left the record
+out, does not import its authority, or appended without overwriting a bound CRS
+an earlier build wrote differently, nothing is recorded or changed for the
+record: its id, pair and reference stay as an earlier build recorded them, and
+the record is reported when it states anything else.
 
 This runs after every object has been written, because the identifier table,
 like PROJ's ``alias_name``, refuses a row for an object that does not exist.
@@ -147,27 +147,29 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
             unmapped.append(_entry(record, _missing(context, record, skipped)))
             continue
         target = (OBJECT_TABLE_NAME[table], record.auth_name, record.code)
-        # A bound CRS this build did not assemble is one an earlier build
-        # wrote, so only what was recorded for it, stated again exactly, is
-        # vouched for.
-        if (
-            record.type == BOUND_CRS
-            and (unassembled := _unassembled(record, identifier, left_out, imported))
-            and not context.writer.records_binding(
-                SCHEME, identifier, target, _stated_pair(record)
-            )
+        # The bound CRS there is not what this build assembled for the record,
+        # so a pair and reference from the record cannot be told to describe
+        # it: what was recorded is kept, and reported unless the record states
+        # the same object and pair again.
+        assembled = (
+            record.type != BOUND_CRS
+            or (table, record.auth_name, record.code) in context.assembled_bound
+        )
+        if not assembled and not context.writer.records_binding(
+            SCHEME, identifier, target, _stated_pair(record)
         ):
+            unassembled = _unassembled(record, identifier, left_out, imported)
             if context.writer.recorded_identifier(SCHEME, identifier):
                 warnings.append(
                     {
                         "identifier": identifier,
                         "warning": (
-                            f"{unassembled}, so what an earlier build "
-                            "recorded for the id is kept as it was: the "
-                            "bound CRS it names, and the pair and "
-                            "persistableReference recorded for it, if any. "
-                            "The record now states another bound CRS or "
-                            "pair, or no pair is recorded to compare with"
+                            f"{unassembled}, so what an earlier build recorded "
+                            "for the id is kept as it was: the bound CRS it "
+                            "names, and the pair and persistableReference "
+                            "recorded for it, if any. The record now states "
+                            "another bound CRS or pair, or no pair is recorded "
+                            "to compare with"
                         ),
                     }
                 )
@@ -192,7 +194,9 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
                 "source": source,
             }
         )
-        context.recorded_identifiers[identifier] = record
+        if assembled:
+            # Only then are a pair and a reference recorded for the id.
+            context.recorded_identifiers[identifier] = record
         warnings.extend(_drift(context, record, table))
 
     retired = _retired(context, excluded, by_identifier, source)
@@ -290,8 +294,8 @@ def _unassembled(
     identifier: str,
     left_out: dict[str, str],
     imported: set[str],
-) -> str | None:
-    """Why this build did not assemble a bound record's bound CRS, if it did not."""
+) -> str:
+    """Why the bound CRS a record names is not the one this build assembled."""
     if identifier in left_out:
         return (
             f"this build left {record.auth_name}:{record.code} out "
@@ -299,7 +303,11 @@ def _unassembled(
         )
     if record.auth_name.casefold() not in imported:
         return f"this build does not import {record.auth_name}"
-    return None
+    return (
+        f"{record.auth_name}:{record.code} is not what this build assembles from "
+        "the record, and was not written again (append with overwrite_rows to "
+        "write it)"
+    )
 
 
 def _stated_pair(
