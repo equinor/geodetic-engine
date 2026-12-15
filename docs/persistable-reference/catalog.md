@@ -288,7 +288,8 @@ functions raise
 generate as if nothing were published:
 
 - The database cannot be read, or is replaced every time it is read. One
-  replaced while it is read is read again from the start, so the pair is never
+  replaced or changed while it is read, its SQLite write-ahead log included,
+  is read again from the start, so the pair is never
   looked up in a database other than the one checked, nor generated from
   another than the one PROJ read before and after; a failure to generate
   after a replacement is not taken for a refusal. A `database=` that is not a

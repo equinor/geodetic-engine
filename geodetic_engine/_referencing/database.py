@@ -25,7 +25,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -537,9 +537,11 @@ def _has_table(connection: sqlite3.Connection, table: str) -> bool:
 
 
 # A database file as read at one moment: its resolved path, device, inode,
-# size and modification time. Results are cached against this, so a database
-# rebuilt in place is read afresh.
-type DatabaseFile = tuple[str, int, int, int, int]
+# size and modification time, then the size and modification time of its
+# write-ahead log, zeros when it has none. Results are cached against this, so
+# a database rebuilt in place, or changed in SQLite's WAL mode, where a
+# committed change stays in the log until a checkpoint, is read afresh.
+type DatabaseFile = tuple[str, int, int, int, int, int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -593,7 +595,7 @@ def database_file(database: Path | None = None) -> DatabaseFile | None:
     if database is None:
         for entry, device, inode, size, modified, _ in database_identity():
             if Path(entry).is_file():
-                return (entry, device, inode, size, modified)
+                return (entry, device, inode, size, modified, *_write_ahead_log(entry))
         return None
     path = Path(database)
     try:
@@ -602,13 +604,28 @@ def database_file(database: Path | None = None) -> DatabaseFile | None:
         return None
     if not path.is_file():
         return None
+    resolved = str(path.resolve())
     return (
-        str(path.resolve()),
+        resolved,
         stat.st_dev,
         stat.st_ino,
         stat.st_size,
         stat.st_mtime_ns,
+        *_write_ahead_log(resolved),
     )
+
+
+def _write_ahead_log(database: str) -> tuple[int, int]:
+    """The size and modification time of a database's WAL file, zeros for none.
+
+    In SQLite's WAL mode a committed change is written to the log, not the
+    database file, until a checkpoint, so the file alone looks unchanged.
+    """
+    try:
+        stat = Path(f"{database}-wal").stat()
+    except OSError:
+        return (0, 0)
+    return (stat.st_size, stat.st_mtime_ns)
 
 
 def persistable_references_present(database: Path | None = None) -> bool:
@@ -1044,10 +1061,7 @@ def _unidentified_bound_records(
                 if key in claimed:
                     held[key] = held.get(key, False) or bool(has_id)
         stated = {
-            identifier
-            for key in held
-            for identifier in claimed[key].records
-            if identifier
+            identifier for key in held for identifier in claimed[key] if identifier
         }
         recorded = (
             set()
@@ -1061,27 +1075,28 @@ def _unidentified_bound_records(
     )
     unidentified: list[tuple[str, str]] = []
     for (auth_name, code), has_id in held.items():
-        claim = claimed[(auth_name, code)]
-        if not has_id:
-            unidentified.append((f"{auth_name}:{code}", claim.reason or fallback))
-            continue
-        # An id naming it vouches for its own record, not for another record
-        # of the same code whose id was not recorded.
+        records = claimed[(auth_name, code)]
+        # Each record counts on its own: an id naming the bound CRS vouches
+        # for its own record, and a record recorded since under another code
+        # is accounted for there.
         unaccounted = sorted(
             (identifier, why)
-            for identifier, why in claim.records.items()
+            for identifier, why in records.items()
             if identifier not in recorded
         )
         if unaccounted:
             identifier, why = unaccounted[0]
-            unidentified.append(
-                (
-                    f"{auth_name}:{code}",
-                    f"its record {identifier!r} has no id recorded: {why}"
-                    if identifier
-                    else f"another record of it: {why}",
-                )
-            )
+            if identifier:
+                reason = f"its record {identifier!r} has no id recorded: {why}"
+            else:
+                reason = f"another record of it: {why}" if has_id else why
+        elif has_id or records:
+            continue
+        else:
+            # Written by a catalogue build that reported no record of it, as
+            # one before ids were recorded did.
+            reason = fallback
+        unidentified.append((f"{auth_name}:{code}", reason))
     return tuple(sorted(unidentified))
 
 
@@ -1104,24 +1119,9 @@ def _recorded_among(
     return found
 
 
-@dataclass
-class _Claim:
-    """What a catalogue stated last about a bound CRS it had the latest word on.
-
-    Attributes:
-        reason: The latest reason it gave for recording no id of the scheme
-            for the bound CRS, None when it gave none.
-        records: Each bound record of it whose id was not recorded, by that
-            id, ``""`` for one that states none, with why, as a clause.
-    """
-
-    reason: str | None = None
-    records: dict[str, str] = field(default_factory=dict)
-
-
 def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> dict[tuple[str, str], _Claim]:
+) -> dict[tuple[str, str], dict[str, str]]:
     """The bound CRSs a catalogue had the latest word on, and their records left out.
 
     The build history is read in order, and each object goes to the build that
@@ -1138,9 +1138,11 @@ def _catalogue_bound_crs(
     caller to tell.
 
     Returns:
-        By authority and code, the code as proj.db stores it.
+        By authority and code, the code as proj.db stores it: each bound
+        record of it whose id was not recorded, by that id, ``""`` for one
+        that states none, with why, as a clause.
     """
-    claimed: dict[tuple[str, str], _Claim] = {}
+    claimed: dict[tuple[str, str], dict[str, str]] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
         return claimed
     reports = connection.execute(
@@ -1174,7 +1176,7 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if catalogue:
-                claimed[key] = _Claim()
+                claimed[key] = {}
             else:
                 claimed.pop(key, None)
         if identifiers is None:
@@ -1186,10 +1188,9 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if key in claimed or _bound_record(entry):
-                why = str(entry.get("reason") or "its id is not recorded")
-                claim = claimed.setdefault(key, _Claim())
-                claim.reason = why
-                claim.records[str(entry.get("identifier") or "")] = why
+                claimed.setdefault(key, {})[str(entry.get("identifier") or "")] = str(
+                    entry.get("reason") or "its id is not recorded"
+                )
     return claimed
 
 

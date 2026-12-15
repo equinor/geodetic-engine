@@ -702,8 +702,11 @@ bound CRS is in the database, asking for the bound record of a pair raises the
 same error, naming it, even when another record's id names that bound CRS: that
 id vouches for its own record's pair, not for this one's. Give each record an
 id and a code of its own and import the catalogue again. Such a record counts
-until its id is recorded, or a later build writes its bound CRS again, as
-importing with `--overwrite-rows` does, or moves an id off it.
+until its id is recorded, under whichever code, or a later build writes its
+bound CRS again, as importing with `--overwrite-rows` does, or moves an id off
+it. So a bound CRS left under no id once its record's id is recorded under a
+code of its own, as one an id published for two objects leaves, is no
+record's and is not counted.
 
 Whose a bound CRS is, is read from the build history, the latest word winning:
 the build that last wrote it, or a catalogue build that later states a bound

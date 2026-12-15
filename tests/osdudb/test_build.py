@@ -1651,6 +1651,65 @@ class TestOsduIds:
         assert found is not None
         assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
 
+    def test_bound_crs_an_ambiguous_id_left_are_no_records_once_it_is_recorded(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Recorded under a code of its own, no record of theirs is unaccounted."""
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        run(
+            geographic_entry,
+            helmert_entry,
+            with_id(bound(), BOUND_ID),
+            with_id(bound(Code="4100002"), BOUND_ID),
+            *others,
+        )
+        with pytest.raises(CatalogDatabaseError, match="more than one object"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+        run(
+            geographic_entry,
+            helmert_entry,
+            referenced(with_id(bound(Code="4100003"), BOUND_ID), BOUND_REFERENCE),
+            *others,
+            append=True,
+        )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert (found.identifier, found.code) == (BOUND_ID, "4100003")
+
+    def test_a_change_held_in_the_write_ahead_log_is_read(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """In WAL mode a commit leaves the database file as it was."""
+        run(*referenced_catalogue())
+        with closing(sqlite3.connect(output_db)) as writer:
+            writer.execute("PRAGMA journal_mode = WAL")
+            writer.execute("PRAGMA wal_autocheckpoint = 0")
+            assert bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+            before = output_db.stat()
+            with writer:
+                writer.execute(
+                    "DELETE FROM geodetic_engine_osdu_persistable_reference "
+                    "WHERE identifier = ?",
+                    (BOUND_ID,),
+                )
+            after = output_db.stat()
+            assert (after.st_size, after.st_mtime_ns) == (
+                before.st_size,
+                before.st_mtime_ns,
+            )
+            with pytest.raises(
+                CatalogDatabaseError, match="but no persistable reference"
+            ):
+                bound_persistable_reference_from_catalog(
+                    "OSDU:4100", "OSDU:9100", database=output_db
+                )
+
     def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
         self, run: Build, output_db: Path
     ) -> None:

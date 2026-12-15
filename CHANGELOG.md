@@ -43,6 +43,13 @@ All notable changes to this project are documented here. The format follows
   both, instead of writing a payload that cannot be read back. Reading such a
   payload names both geodetic CRSs as well (#78).
 
+### Fixed
+
+- A proj.db changed in place in SQLite's WAL mode is read afresh by the
+  catalogue lookups, by OSDU id as well as by pair. A change committed to its
+  write-ahead log leaves the database file as it was, so an answer cached for
+  the file before the change was returned (#78).
+
 ## 0.5.1 - 2026-12-14
 
 ### Added
