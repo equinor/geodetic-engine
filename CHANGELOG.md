@@ -29,6 +29,9 @@ All notable changes to this project are documented here. The format follows
   bound CRS of the catalogue under no OSDU id (including one built before ids
   were recorded), cannot be read, or has no early bound reference for the
   record binding the pair raises `CatalogDatabaseError` instead (#78).
+- `CONTRIBUTING.md` describes how to report a bug, propose a feature, set up
+  the development environment, write tests and the changelog, and open a
+  pull request.
 
 ### Changed
 
