@@ -2333,26 +2333,19 @@ def _has_full_turn(
 
 
 def _canonicalize_longitudes(
-    values: FloatArray,
-    half: float,
-    period: float,
-    existing: FloatArray | None = None,
-) -> tuple[FloatArray, FloatArray]:
-    """Fold out-of-range longitudes into ``[-half, half)`` and track ULP noise."""
+    values: FloatArray, half: float, period: float
+) -> FloatArray:
+    """Fold out-of-range longitudes into ``[-half, half)`` exactly."""
     outside = np.abs(values) > half
     if not outside.any():
-        noise = np.zeros(len(values)) if existing is None else existing
-        return values, noise
+        return values
     out = values.copy()
-    noise = np.zeros(len(values)) if existing is None else existing.copy()
-    raw = values[outside]
     # Adding half first can round the first float beyond the seam onto it.
-    reduced = np.fmod(raw, period)
+    reduced = np.fmod(values[outside], period)
     reduced[reduced >= half] -= period
     reduced[reduced < -half] += period
     out[outside] = reduced
-    noise[outside] = np.maximum(noise[outside], 0.5 * np.spacing(np.abs(raw)))
-    return out, noise
+    return out
 
 
 def _sorted_intervals(
@@ -2362,61 +2355,14 @@ def _sorted_intervals(
     period = 2 * half
     if _has_full_turn(low, high, period, exact=exact):
         return np.array([-half]), np.array([half])
-    lo, _ = _canonicalize_longitudes(low, half, period)
-    hi, _ = _canonicalize_longitudes(high, half, period)
+    lo = _canonicalize_longitudes(low, half, period)
+    hi = _canonicalize_longitudes(high, half, period)
     crossing = lo > hi
     if crossing.any():
         lo = np.concatenate((lo, np.full(crossing.sum(), -half)))
         hi = np.concatenate((np.where(crossing, half, hi), hi[crossing]))
     order = np.argsort(lo, kind="stable")
     return lo[order], np.maximum.accumulate(hi[order])
-
-
-def _merge_exact_intervals(
-    low: FloatArray,
-    high: FloatArray,
-    half: float,
-    *,
-    low_noise: FloatArray | None = None,
-    high_noise: FloatArray | None = None,
-) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray]:
-    """Merge exact longitude intervals and retain per-endpoint wrapping noise."""
-    period = 2 * half
-    if _has_full_turn(low, high, period, exact=True):
-        return np.array([-half]), np.array([half]), np.zeros(1), np.zeros(1)
-    lo, lo_noise = _canonicalize_longitudes(low, half, period, low_noise)
-    hi, hi_noise = _canonicalize_longitudes(high, half, period, high_noise)
-    crossing = lo > hi
-    if crossing.any():
-        n_cross = int(crossing.sum())
-        zeros = np.zeros(n_cross)
-        lo = np.concatenate((lo, np.full(n_cross, -half)))
-        lo_noise = np.concatenate((lo_noise, zeros))
-        hi = np.concatenate((np.where(crossing, half, hi), hi[crossing]))
-        hi_noise = np.concatenate(
-            (np.where(crossing, 0.0, hi_noise), hi_noise[crossing])
-        )
-    has_noise = bool(lo_noise.any() or hi_noise.any())
-    order = np.lexsort((lo_noise, lo)) if has_noise else np.argsort(lo, kind="stable")
-    lo, hi = lo[order], hi[order]
-    lo_noise, hi_noise = lo_noise[order], hi_noise[order]
-    run_hi = np.maximum.accumulate(hi)
-    gaps = lo[1:] > run_hi[:-1]
-    keep_start = np.r_[True, gaps]
-    keep_end = np.r_[gaps, True]
-    starts = lo[keep_start]
-    start_noise = lo_noise[keep_start]
-    ends = run_hi[keep_end]
-    if not hi_noise.any():
-        end_noise = np.zeros(len(ends))
-    else:
-        end_noise = np.empty(len(ends), dtype=np.float64)
-        for g, (gs, ge) in enumerate(
-            zip(np.flatnonzero(keep_start), np.flatnonzero(keep_end), strict=True)
-        ):
-            at_end = hi[gs : ge + 1] == ends[g]
-            end_noise[g] = float(hi_noise[gs : ge + 1][at_end].min())
-    return starts, ends, start_noise, end_noise
 
 
 def _gap_diff(
@@ -2442,8 +2388,6 @@ def _circular_bounds(
     *,
     prefer_nonwrapping: bool = False,
     exact: bool = False,
-    start_noise: FloatArray | None = None,
-    end_noise: FloatArray | None = None,
 ) -> tuple[float, float, float, float]:
     """Complement the largest gap; streaming coverage prefers non-wrapping ties."""
     period = 2 * half
@@ -2463,30 +2407,17 @@ def _circular_bounds(
     if prefer_nonwrapping:
         n = len(starts)
 
-        def within_tie(cand: int) -> bool:
-            if gaps[cand] <= eps:
-                return False
-            diff = _gap_diff(starts, ends, period, i, cand)
-            if diff <= 0.0:
-                return True
-            if start_noise is None or end_noise is None:
-                return False
-            noise = (
-                float(end_noise[i])
-                + float(start_noise[(i + 1) % n])
-                + float(end_noise[cand])
-                + float(start_noise[(cand + 1) % n])
+        def is_tie(cand: int) -> bool:
+            return (
+                bool(gaps[cand] > eps)
+                and _gap_diff(starts, ends, period, i, cand) == 0.0
             )
-            if noise == 0.0:
-                return False
-            limit = min(noise, 16 * math.ulp(period), float(gaps[i]) * 1e-6)
-            return diff <= limit
 
-        if within_tie(n - 1):
+        if is_tie(n - 1):
             i = n - 1
-        elif n > 1 and ends[0] == -half and within_tie(0):
+        elif n > 1 and ends[0] == -half and is_tie(0):
             return float(starts[1]), south, half, north
-        elif n > 1 and starts[-1] == half and within_tie(n - 2):
+        elif n > 1 and starts[-1] == half and is_tie(n - 2):
             return -half, south, float(ends[-2]), north
     west, east = float(starts[(i + 1) % len(starts)]), float(ends[i])
     if west == half and east == -half:
@@ -4467,7 +4398,6 @@ class GeographicCoverage:
             raise GeometryError("GeographicCoverage requires a geographic CRS")
         self._col, self._half, _ = info
         self._low = self._high = np.empty(0)
-        self._low_noise = self._high_noise = np.empty(0)
         self._pending_low: list[FloatArray] = []
         self._pending_high: list[FloatArray] = []
         self._pending = 0
@@ -4476,34 +4406,23 @@ class GeographicCoverage:
     def _coalesce(self) -> None:
         if not self._pending_low:
             return
-        pending_low = (
+        if len(self._low):
+            self._pending_low.append(self._low)
+            self._pending_high.append(self._high)
+        low = (
             self._pending_low[0]
             if len(self._pending_low) == 1
             else np.concatenate(self._pending_low)
         )
-        pending_high = (
+        high = (
             self._pending_high[0]
             if len(self._pending_high) == 1
             else np.concatenate(self._pending_high)
         )
-        if len(self._low):
-            low = np.concatenate((self._low, pending_low))
-            high = np.concatenate((self._high, pending_high))
-            zeros = np.zeros(len(pending_low))
-            low_noise: FloatArray | None = np.concatenate((self._low_noise, zeros))
-            high_noise: FloatArray | None = np.concatenate((self._high_noise, zeros))
-        else:
-            low, high = pending_low, pending_high
-            low_noise = high_noise = None
-        self._low, self._high, self._low_noise, self._high_noise = (
-            _merge_exact_intervals(
-                low,
-                high,
-                self._half,
-                low_noise=low_noise,
-                high_noise=high_noise,
-            )
-        )
+        starts, ends = _sorted_intervals(low, high, self._half, exact=True)
+        gaps = starts[1:] > ends[:-1]
+        self._low = starts[np.r_[True, gaps]]
+        self._high = ends[np.r_[gaps, True]]
         self._pending_low.clear()
         self._pending_high.clear()
         self._pending = 0
@@ -4561,8 +4480,6 @@ class GeographicCoverage:
             self._north,
             prefer_nonwrapping=True,
             exact=True,
-            start_noise=self._low_noise,
-            end_noise=self._high_noise,
         )
         return (
             (west, south, east, north) if self._col == 0 else (south, west, north, east)

@@ -1122,29 +1122,39 @@ def test_coverage_coalesces_repeated_pages_and_prefers_nonwrapping_ties() -> Non
     assert coverage.bounds() == (0, 0, 180, 2)
     coverage.add(read_esri_batch([{"paths": [[[-100, 0], [180, 1]]]}], crs=4326))
     assert coverage.bounds() == (-100, 0, 180, 2)
-    # Canonicalized half-turn ties (359.9 -> -0.1 ± ulp) still prefer non-wrapping,
-    # including when the two pages are coalesced separately.
-    for pts in ([[179.9, 0], [359.9, 0]], [[0.1, 0], [180.1, 0]]):
+    # Exact wrapped half-turn ties prefer non-wrapping, including across pages.
+    for pts in ([[179.75, 0], [359.75, 0]], [[0.25, 0], [180.25, 0]]):
         tie = GeographicCoverage(4326)
         tie.add(read_esri_batch([{"points": pts}], crs=4326))
         west, _, east, _ = tie.bounds()
         assert west < east
     paged_tie = GeographicCoverage(4326)
-    paged_tie.add(read_esri_batch([{"x": 359.9, "y": 0}], crs=4326))
+    paged_tie.add(read_esri_batch([{"x": 359.75, "y": 0}], crs=4326))
     assert paged_tie.bounds() is not None
-    paged_tie.add(read_esri_batch([{"x": 179.9, "y": 0}], crs=4326))
+    paged_tie.add(read_esri_batch([{"x": 179.75, "y": 0}], crs=4326))
     west, _, east, _ = paged_tie.bounds()
     assert west < east
-    # Canonical unequal gaps must pick the strictly tighter envelope, not widen it.
+    # Strictly unequal gaps pick the tighter envelope, even with wrapped longitudes.
     unequal = GeographicCoverage(4326)
     unequal.add(
         read_esri_batch([{"points": [[-90.0, 0], [90.00000000000003, 0]]}], crs=4326)
     )
     assert unequal.bounds() == (90.00000000000003, 0.0, -90.0, 0.0)
-    # Exact canonical half-turn tie still prefers the non-wrapping envelope.
-    exact_tie = GeographicCoverage(4326)
-    exact_tie.add(read_esri_batch([{"points": [[-90.0, 0], [90.0, 0]]}], crs=4326))
-    assert exact_tie.bounds() == (-90.0, 0.0, 90.0, 0.0)
+    wrapped_unequal = GeographicCoverage(4326)
+    wrapped_unequal.add(
+        read_esri_batch(
+            [{"points": [[300.0, 0], [60.00000000000001, 0], [180.0, 0]]}], crs=4326
+        )
+    )
+    assert wrapped_unequal.bounds() == (60.00000000000001, 0.0, -60.0, 0.0)
+    # Exact canonical and wrapped 3-way ties prefer the non-wrapping envelope.
+    for pts, expected in (
+        ([[-90.0, 0], [90.0, 0]], (-90.0, 0.0, 90.0, 0.0)),
+        ([[300.0, 0], [60.0, 0], [180.0, 0]], (-60.0, 0.0, 180.0, 0.0)),
+    ):
+        exact_tie = GeographicCoverage(4326)
+        exact_tie.add(read_esri_batch([{"points": pts}], crs=4326))
+        assert exact_tie.bounds() == expected
     # Latitude extrema still update after full-world longitude coverage is reached.
     world = GeographicCoverage(4326)
     world.add(read_esri_batch([{"paths": [[[-180, 10], [180, 20]]]}], crs=4326))
@@ -1254,6 +1264,18 @@ def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:
     assert valid.is_valid
     with pytest.raises(GeometryError):
         read_geometry({"xmin": 0, "ymin": 0, "xmax": 1, "ymax": 1}, preserve=True)
+
+    for bad, kind_name in (("[1, 2]", "list"), ("null", "NoneType"), ([1, 2], "list")):
+        expected = f"esrijson is a JSON object, not {kind_name}"
+        with pytest.raises(TypeError, match=expected):
+            read_geometry(bad, format="esrijson")
+        for opts in (
+            {"preserve": True},
+            {"containment": "valid"},
+            {"edges": "planar"},
+        ):
+            with pytest.raises(TypeError, match=expected):
+                read_geometry(bad, format="esrijson", **opts)
 
 
 @pytest.mark.parametrize("item", [{"x": 1, "y": 2}, {"points": [[1, 2], [3, 4]]}])

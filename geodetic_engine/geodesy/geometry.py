@@ -332,12 +332,13 @@ def read_geometry(
         if format not in (None, "esrijson") or axis_order != "xy":
             raise ValueError("Esri topology options require Esri JSON in xy order")
         _validate_policies(esri_rings, containment, edges)
-        if isinstance(value, str | bytes | bytearray):
-            value = _json(value)
+        if value is not None:
+            if isinstance(value, str | bytes | bytearray):
+                value = _json(value)
             if not isinstance(value, Mapping):
-                raise GeometryError("Esri JSON is a JSON object")
-        if value is not None and not isinstance(value, Mapping):
-            raise TypeError("expected an Esri JSON geometry")
+                raise TypeError(
+                    f"esrijson is a JSON object, not {type(value).__name__}"
+                )
         if preserve is not False or (
             value is not None and ("paths" in value or "rings" in value)
         ):
