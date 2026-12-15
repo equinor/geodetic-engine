@@ -21,7 +21,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import numpy as np
 from numpy.typing import NDArray
@@ -399,13 +399,21 @@ class Refinement:
             )
 
     def refine_closure(
-        self, rows: FloatArray, parts: IndexArray, lon: int
+        self,
+        rows: FloatArray,
+        parts: IndexArray,
+        lon: int,
+        *,
+        allowed: NDArray[np.bool_] | None = None,
     ) -> tuple[FloatArray, IndexArray]:
         """Bisect newly generated seam and pole edges, which have no source chord."""
         if len(rows) < 2:
             return rows, parts
         delta = np.diff(rows[:, :2], axis=0)
-        edges = np.flatnonzero((parts[1:] == parts[:-1]) & self._long_steps(delta, lon))
+        mask = (parts[1:] == parts[:-1]) & self._long_steps(delta, lon)
+        if allowed is not None:
+            mask &= allowed
+        edges = np.flatnonzero(mask)
         if not len(edges):
             return rows, parts
         span = delta[edges]
@@ -799,6 +807,126 @@ def interpolate(
 ) -> FloatArray:
     """Blend finite ordinates without subtracting opposite-sign extremes."""
     return np.where(start == end, start, (1.0 - fraction) * start + fraction * end)
+
+
+def recover_edge_depths(
+    edges: IndexArray,
+    edge_parts: IndexArray,
+    refined_rows: FloatArray,
+    refined_offsets: NDArray[np.integer[Any]],
+    before_rows: FloatArray,
+    before_offsets: NDArray[np.integer[Any]],
+    source_crs: CoordinateReferenceSystem,
+    densify_step: float | None,
+    *,
+    strict_source_step: bool,
+    max_refinements: int,
+    has_m: bool = False,
+    part_has_z: NDArray[np.bool_] | None = None,
+) -> tuple[IndexArray, IndexArray]:
+    """Recover bisection depths and pre-refinement origins in one pass per part."""
+    depths = np.empty(len(edges), dtype=np.intp)
+    orig_rows = np.empty(len(edges), dtype=np.intp)
+    breaks = np.flatnonzero(edge_parts[1:] != edge_parts[:-1]) + 1
+    starts = np.r_[0, breaks]
+    ends = np.r_[breaks, len(edges)]
+    for run_start, run_end in zip(starts.tolist(), ends.tolist(), strict=True):
+        part = int(edge_parts[run_start])
+        ss, se = int(refined_offsets[part]), int(refined_offsets[part + 1])
+        bs, be = int(before_offsets[part]), int(before_offsets[part + 1])
+        if se - ss == be - bs:
+            depths[run_start:run_end] = 0
+            orig_rows[run_start:run_end] = bs + (edges[run_start:run_end] - ss)
+            continue
+        p0 = before_rows[bs:be]
+        s_coords = refined_rows[ss:se]
+        width = (
+            (3 if part_has_z[part] else 2)
+            if part_has_z is not None
+            else refined_rows.shape[1]
+        )
+        j = 0
+        prev_i = 0
+        i = 0
+        cached_j = -1
+        seg = p0[:0, :width]
+        sub_j = 0
+        sub_prev = 0
+        sub_i = 0
+        for idx in range(run_start, run_end):
+            lk = int(edges[idx]) - ss
+            while i <= lk and j < len(p0) - 1:
+                prev_i = i
+                target = p0[j + 1, :width]
+                i = prev_i + 1
+                while i < len(s_coords) - 1 and not np.array_equal(
+                    s_coords[i, :width], target, equal_nan=True
+                ):
+                    i += 1
+                j += 1
+            cur_j = j - 1
+            orig_rows[idx] = bs + cur_j
+            a0, b0 = p0[cur_j, :width], p0[cur_j + 1, :width]
+            if densify_step is not None:
+                if cur_j != cached_j:
+                    cached_j = cur_j
+                    seg_budget = (
+                        Refinement(
+                            None,
+                            None,
+                            max_refinements,
+                            max_source_step=densify_step,
+                        )
+                        if strict_source_step
+                        else None
+                    )
+                    seg, _, _ = densify_rows(
+                        np.vstack((a0, b0)),
+                        np.zeros(2, dtype=np.intp),
+                        source_crs,
+                        densify_step,
+                        "straight",
+                        seg_budget,
+                        has_m=has_m,
+                    )
+                    sub_j = 0
+                    sub_prev = 0
+                    sub_i = 0
+                sub_s = s_coords[prev_i : i + 1, :width]
+                sub_lk = lk - prev_i
+                while sub_i <= sub_lk and sub_j < len(seg) - 1:
+                    sub_prev = sub_i
+                    target = seg[sub_j + 1]
+                    sub_i = sub_prev + 1
+                    while sub_i < len(sub_s) - 1 and not np.array_equal(
+                        sub_s[sub_i], target, equal_nan=True
+                    ):
+                        sub_i += 1
+                    sub_j += 1
+                cur_sub = sub_j - 1
+                a_edge, b_edge = seg[cur_sub], seg[cur_sub + 1]
+            else:
+                a_edge, b_edge = a0, b0
+            src_a, src_b = s_coords[lk, :width], s_coords[lk + 1, :width]
+            lo, hi = a_edge.copy(), b_edge.copy()
+            depth = 0
+            while depth < max_refinements and not (
+                np.array_equal(lo, src_a, equal_nan=True)
+                and np.array_equal(hi, src_b, equal_nan=True)
+            ):
+                mid = 0.5 * lo + 0.5 * hi
+                axis = int(np.argmax(np.abs(hi[:2] - lo[:2])))
+                if (
+                    (src_b[axis] <= mid[axis])
+                    if hi[axis] >= lo[axis]
+                    else (src_b[axis] >= mid[axis])
+                ):
+                    hi = mid
+                else:
+                    lo = mid
+                depth += 1
+            depths[idx] = depth
+    return depths, orig_rows
 
 
 def _check_source_steps(

@@ -777,6 +777,70 @@ def test_deferred_shortest_normalization_restores_exact_zero_closing_step() -> N
     assert edited.normalize().coordinates[3, 0] == -0.2
 
 
+def test_raw_geographic_transform_preserves_resolved_half_turn_markers() -> None:
+    raw = read_esri_batch(
+        [{"paths": [[[100, 0], [-255.9, 0], [-75.9, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    expected = raw.normalize()
+    moved = raw.transform(Transformation(4326, 4326))
+    np.testing.assert_array_equal(moved.normalize().coordinates, expected.coordinates)
+
+    # Genuine datum-wrapped jumps and edited >180 jumps must not be falsely locked.
+    crossing = read_esri_batch(
+        [{"paths": [[[179, 50], [-179, 50]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    datum_moved = crossing.transform(Transformation(4326, 4807, operation=8094))
+    datum_norm = datum_moved.normalize()
+    assert abs(datum_norm.coordinates[1, 0] - datum_norm.coordinates[0, 0]) < 10.0
+
+    edited = read_esri_batch(
+        [{"paths": [[[0, 0], [10, 0]]]}],
+        crs=4326,
+        preserve=True,
+        edges="shortest",
+    )
+    edited.coordinates[1, 0] = 300.0
+    assert (
+        edited.transform(Transformation(4326, 4326)).normalize().coordinates[1, 0]
+        == -60.0
+    )
+
+
+def test_concatenate_caches_first_page_provenance_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from geodetic_engine.geodesy.result import ArrayTransformationResult
+
+    tfm = Transformation(4326, 3857)
+    pages = [
+        read_esri_batch([{"x": float(i), "y": 1.0}], crs=4326).transform(tfm)
+        for i in range(4)
+    ]
+    seen: list[int] = []
+    original = ArrayTransformationResult.metadata_json_dict
+
+    def spy(self: ArrayTransformationResult) -> dict[str, Any]:
+        seen.append(id(self))
+        return original(self)
+
+    monkeypatch.setattr(ArrayTransformationResult, "metadata_json_dict", spy)
+    joined = EsriBatch.concatenate(pages)
+    assert joined.feature_count == 4
+    assert seen.count(id(pages[0].provenance)) == 1
+    assert len(seen) == 4
+
+    seen.clear()
+    same = EsriBatch.concatenate([pages[0], pages[0], pages[0]])
+    assert same.feature_count == 3
+    assert seen == []
+
+
 def test_shortest_half_turn_boundaries_and_distant_sheet_directions() -> None:
     just_over = float(np.nextafter(180.0, np.inf))
     line = read_esri_batch(
@@ -885,6 +949,16 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
     huge_shell = [[0, 0], [0, huge], [huge, huge], [huge, 0]]
     huge_geom, _ = read_geometry({"rings": [huge_shell]})
     assert huge_geom.is_valid
+
+    # Opposite-sign infinite cross terms (+inf and -inf) must not raise ValueError in fsum.
+    h = 1e155
+    unit_shell = [[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]
+    bowtie = [[0, 0], [h, h], [h, 0], [0, h], [0, 0]]
+    with np.errstate(over="ignore", invalid="ignore"):
+        pair_geom, _ = read_geometry({"rings": [unit_shell, bowtie]})
+        pair_batch = read_esri_batch([{"rings": [unit_shell, bowtie]}])
+    assert pair_geom.is_valid and pair_geom.area == 1.0
+    assert pair_batch.to_shapely()[0].area == 1.0
 
 
 @pytest.mark.parametrize("start", [0, 2])

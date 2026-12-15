@@ -64,6 +64,7 @@ from geodetic_engine.geodesy._segments import (
     densify_rows,
     interpolate,
     longitude_lift,
+    recover_edge_depths,
     vertex_batches,
 )
 from geodetic_engine.geodesy._wkb import (
@@ -774,8 +775,8 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
 def _fsum_area2(cross: FloatArray) -> float:
     try:
         return math.fsum(cross)
-    except OverflowError:
-        with np.errstate(over="ignore"):
+    except (OverflowError, ValueError):
+        with np.errstate(over="ignore", invalid="ignore"):
             return float(np.sum(cross))
 
 
@@ -3102,6 +3103,7 @@ class EsriBatch:
             raise GeometryError("concatenate requires at least one batch")
         first = pages[0]
         prov = first.provenance
+        first_meta: dict[str, Any] | None = None
         for page in pages[1:]:
             if (
                 page.kind != first.kind
@@ -3123,11 +3125,13 @@ class EsriBatch:
                     "and edge policy"
                 )
             other = page.provenance
-            if (other is None) != (prov is None) or (
-                other is not None
-                and prov is not None
-                and other.metadata_json_dict() != prov.metadata_json_dict()
-            ):
+            if other is prov:
+                continue
+            if other is None or prov is None:
+                raise GeometryError("batches must share transformation provenance")
+            if first_meta is None:
+                first_meta = prov.metadata_json_dict()
+            if other.metadata_json_dict() != first_meta:
                 raise GeometryError("batches must share transformation provenance")
         spans = None
         if prov is not None:
@@ -3619,9 +3623,18 @@ class EsriBatch:
             sizes = np.diff(offsets[0])
             if shift is not None and budget is not None and budget.has_step_limits:
                 # Target cap overlays are longitude-first here. Only expand
-                # the affected rings, not all other features in the page.
+                # generated seam and pole edges on the affected rings.
                 owners = np.repeat(np.arange(len(sizes), dtype=np.intp), sizes)
-                coords, owners = budget.refine_closure(coords, owners, 0)
+                x, y = coords[:, 0], coords[:, 1]
+                allowed = (
+                    ((x[:-1] == -half) & (x[1:] == -half))
+                    | ((x[:-1] == half) & (x[1:] == half))
+                    | ((y[:-1] == -pole) & (y[1:] == -pole))
+                    | ((y[:-1] == pole) & (y[1:] == pole))
+                )
+                coords, owners = budget.refine_closure(
+                    coords, owners, 0, allowed=allowed
+                )
                 sizes = np.bincount(owners)
             if center or width < half or datum is not None:
                 coords[:, 0] = np.clip(coords[:, 0], -width, width) + center
@@ -3805,7 +3818,9 @@ class EsriBatch:
             _provenance_offsets=None,
             _edges=source._edges if transformation.target_crs.is_geographic else "auto",
             _extended=None,
-            _resolved=None,
+            _resolved=_transformed_resolved(
+                self, source, moved, transformation, target_info
+            ),
             _closing=None,
         )
         if lines and not self.preserve:
@@ -5034,6 +5049,72 @@ def _duplicate_ring_rows(coords: FloatArray, offsets: OffsetArray) -> int:
     return int(same.sum())
 
 
+def _transformed_resolved(
+    original: EsriBatch,
+    source: EsriBatch,
+    moved: FloatArray,
+    transformation: Transformation,
+    target_info: tuple[int, float, float] | None,
+) -> FloatArray | None:
+    """Preserve rounded half-turn markers on raw geographic shortest-edge batches."""
+    if (
+        not original.preserve
+        or original._edges != "shortest"
+        or target_info is None
+        or original.kind not in ("polyline", "polygon")
+        or len(moved) < 2
+    ):
+        return None
+    tcol, thalf, _ = target_info
+    offsets = source.offsets[0]
+    tlon = moved[:, tcol]
+    tdiffs = np.abs(np.diff(tlon))
+    tdiffs[offsets[1:-1] - 1] = 0.0
+    over = np.flatnonzero(
+        (tdiffs > thalf) & (tdiffs <= thalf + 16 * math.ulp(2 * thalf))
+    )
+    if not len(over):
+        return None
+    src_info = _geographic_axis_info(transformation.source_crs)
+    if src_info is None:
+        return None
+    scol, shalf, _ = src_info
+    src_locked = _unchanged_edges(
+        original.coordinates[:, scol], original.offsets[0], original._resolved
+    )
+    slon = source.coordinates[:, scol]
+    valid = np.abs(slon[over + 1] - slon[over]) <= shalf
+    if src_locked is not None:
+        if source.coordinates is original.coordinates:
+            valid |= src_locked[over + 1]
+        else:
+            o_lon = original.coordinates[:, scol]
+            o_off = original.offsets[0]
+            s_parts = np.searchsorted(offsets[1:], over, side="right")
+            for idx, (edge, part) in enumerate(
+                zip(over.tolist(), s_parts.tolist(), strict=True)
+            ):
+                if valid[idx]:
+                    continue
+                os_, oe = int(o_off[part]), int(o_off[part + 1])
+                if oe - os_ < 2:
+                    continue
+                a_x, b_x = slon[edge], slon[edge + 1]
+                part_lock = np.flatnonzero(src_locked[os_ + 1 : oe]) + os_
+                if any(
+                    o_lon[k] == a_x and o_lon[k + 1] == b_x for k in part_lock.tolist()
+                ):
+                    valid[idx] = True
+    kept = over[valid]
+    if not len(kept):
+        return None
+    saved = np.full(len(moved), np.nan, dtype=np.float64)
+    saved[kept] = tlon[kept]
+    saved[kept + 1] = tlon[kept + 1]
+    saved.flags.writeable = False
+    return saved
+
+
 def _edge_depths_and_origins(
     edges: NDArray[np.intp],
     edge_parts: NDArray[np.intp],
@@ -5044,101 +5125,19 @@ def _edge_depths_and_origins(
     source_crs: CoordinateReferenceSystem,
 ) -> tuple[NDArray[np.intp], NDArray[np.intp]]:
     """Recover bisection depths and pre-refinement origins in one pass per part."""
-    depths = np.empty(len(edges), dtype=np.intp)
-    orig_rows = np.empty(len(edges), dtype=np.intp)
-    breaks = np.flatnonzero(edge_parts[1:] != edge_parts[:-1]) + 1
-    starts = np.r_[0, breaks]
-    ends = np.r_[breaks, len(edges)]
-    for run_start, run_end in zip(starts.tolist(), ends.tolist(), strict=True):
-        part = int(edge_parts[run_start])
-        ss, se = int(source.offsets[0][part]), int(source.offsets[0][part + 1])
-        bs, be = (
-            int(before_refinement.offsets[0][part]),
-            int(before_refinement.offsets[0][part + 1]),
-        )
-        if se - ss == be - bs:
-            depths[run_start:run_end] = 0
-            orig_rows[run_start:run_end] = bs + (edges[run_start:run_end] - ss)
-            continue
-        p0 = before_refinement.coordinates[bs:be]
-        s_coords = source.coordinates[ss:se]
-        j = 0
-        prev_i = 0
-        i = 0
-        cached_j = -1
-        seg = p0[:0]
-        sub_j = 0
-        sub_prev = 0
-        sub_i = 0
-        for idx in range(run_start, run_end):
-            lk = int(edges[idx]) - ss
-            while i <= lk and j < len(p0) - 1:
-                prev_i = i
-                target = p0[j + 1]
-                i = prev_i + 1
-                while i < len(s_coords) - 1 and not np.array_equal(
-                    s_coords[i], target, equal_nan=True
-                ):
-                    i += 1
-                j += 1
-            cur_j = j - 1
-            orig_rows[idx] = bs + cur_j
-            a0, b0 = p0[cur_j], p0[cur_j + 1]
-            if max_source_step is not None:
-                if cur_j != cached_j:
-                    cached_j = cur_j
-                    seg, _, _ = densify_rows(
-                        np.vstack((a0, b0)),
-                        np.zeros(2, dtype=np.intp),
-                        source_crs,
-                        max_source_step,
-                        "straight",
-                        Refinement(
-                            None,
-                            None,
-                            max_refinements,
-                            max_source_step=max_source_step,
-                        ),
-                        has_m=source.has_m,
-                    )
-                    sub_j = 0
-                    sub_prev = 0
-                    sub_i = 0
-                sub_s = s_coords[prev_i : i + 1]
-                sub_lk = lk - prev_i
-                while sub_i <= sub_lk and sub_j < len(seg) - 1:
-                    sub_prev = sub_i
-                    target = seg[sub_j + 1]
-                    sub_i = sub_prev + 1
-                    while sub_i < len(sub_s) - 1 and not np.array_equal(
-                        sub_s[sub_i], target, equal_nan=True
-                    ):
-                        sub_i += 1
-                    sub_j += 1
-                cur_sub = sub_j - 1
-                a_edge, b_edge = seg[cur_sub], seg[cur_sub + 1]
-            else:
-                a_edge, b_edge = a0, b0
-            src_a, src_b = s_coords[lk], s_coords[lk + 1]
-            lo, hi = a_edge.copy(), b_edge.copy()
-            depth = 0
-            while depth < max_refinements and not (
-                np.array_equal(lo, src_a, equal_nan=True)
-                and np.array_equal(hi, src_b, equal_nan=True)
-            ):
-                mid = 0.5 * lo + 0.5 * hi
-                axis = int(np.argmax(np.abs(hi[:2] - lo[:2])))
-                if (
-                    (src_b[axis] <= mid[axis])
-                    if hi[axis] >= lo[axis]
-                    else (src_b[axis] >= mid[axis])
-                ):
-                    hi = mid
-                else:
-                    lo = mid
-                depth += 1
-            depths[idx] = depth
-    return depths, orig_rows
+    return recover_edge_depths(
+        edges,
+        edge_parts,
+        source.coordinates,
+        source.offsets[0],
+        before_refinement.coordinates,
+        before_refinement.offsets[0],
+        source_crs,
+        max_source_step,
+        strict_source_step=max_source_step is not None,
+        max_refinements=max_refinements,
+        has_m=source.has_m,
+    )
 
 
 def _refine_shifted_steps(

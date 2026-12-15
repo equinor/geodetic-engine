@@ -357,6 +357,55 @@ def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
             inv, max_longitude_step=0.1, max_error=0.01, max_refinements=3
         )
 
+    # Single-geometry antimeridian="unwrap" also repairs shifted input edges in
+    # source space under remaining max_error and max_refinements budgets.
+    inflection_line = inflection.to_shapely()[0]
+    for metric in ("euclidean", "geographic"):
+        unwrapped_geom = inv.transform_geometry(
+            inflection_line,
+            max_longitude_step=0.1,
+            max_error=0.01,
+            error_metric=metric,
+            antimeridian="unwrap",
+        )
+        g_coords = shapely.get_coordinates(unwrapped_geom.geometry)
+        assert np.max(np.abs(np.diff(g_coords[:, 0]))) <= 0.1
+        tail_start = int(np.flatnonzero(g_coords[:, 1] == g_coords[:, 1].min())[0])
+        sub_x, sub_y = g_coords[tail_start:, 0], g_coords[tail_start:, 1]
+        mx = a * np.deg2rad(sub_x)
+        my = a * np.log(np.tan(np.pi / 4 + np.deg2rad(sub_y) / 2))
+        mid = inv.transform_arrays(
+            np.column_stack([0.5 * (mx[:-1] + mx[1:]), 0.5 * (my[:-1] + my[1:])])
+        ).to_numpy()
+        mid_lon = mid[:, 0] + (
+            np.rint((0.5 * (sub_x[:-1] + sub_x[1:]) - mid[:, 0]) / 360.0) * 360.0
+        )
+        err_lon = mid_lon - 0.5 * (sub_x[:-1] + sub_x[1:])
+        err_lat = mid[:, 1] - 0.5 * (sub_y[:-1] + sub_y[1:])
+        err = (
+            np.maximum(np.abs(err_lon * np.cos(np.deg2rad(mid[:, 1]))), np.abs(err_lat))
+            if metric == "geographic"
+            else np.hypot(err_lon, err_lat)
+        )
+        assert float(err.max()) <= 0.01
+    dense_line = dense.to_shapely()[0]
+    with pytest.raises(GeometryError, match="max_refinements=1"):
+        inv.transform_geometry(
+            dense_line,
+            max_longitude_step=0.1,
+            max_refinements=1,
+            antimeridian="unwrap",
+        )
+    dense_ok = inv.transform_geometry(
+        dense_line,
+        max_longitude_step=0.1,
+        max_refinements=2,
+        antimeridian="unwrap",
+    )
+    assert (
+        np.max(np.abs(np.diff(shapely.get_coordinates(dense_ok.geometry)[:, 0]))) <= 0.1
+    )
+
 
 @pytest.mark.parametrize("deferred", [False, True])
 def test_shortest_datum_shift_keeps_the_hole_without_refinement(deferred: bool) -> None:
