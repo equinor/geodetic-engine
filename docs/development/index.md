@@ -1,5 +1,9 @@
 # Development
 
+How to report issues, branch, write the changelog and open a pull request is
+in [CONTRIBUTING.md](https://github.com/equinor/geodetic-engine/blob/main/CONTRIBUTING.md).
+This page covers the environment, the checks and the documentation build.
+
 ## Environment
 
 Use the devcontainer ({doc}`/getting-started/installation`). CI builds and
