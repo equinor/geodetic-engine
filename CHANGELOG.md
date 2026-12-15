@@ -26,9 +26,12 @@ All notable changes to this project are documented here. The format follows
   catalogue again to look bound records up by their pair. A reference is
   generated only once the database can tell the catalogue publishes no bound
   record for the pair. One that lacks the pair of any bound record, holds a
-  bound CRS of the catalogue under no OSDU id (including one built before ids
-  were recorded), cannot be read, or has no early bound reference for the
-  record binding the pair raises `CatalogDatabaseError` instead (#78).
+  bound CRS of the catalogue with a bound record under no recorded OSDU id
+  (including one built before ids were recorded), cannot be read, or has no
+  early bound reference for the record binding the pair raises
+  `CatalogDatabaseError` instead. An OSDU id whose bound records bind more
+  than one pair is recorded for none of them, as one published for more than
+  one object is (#78).
 - `CONTRIBUTING.md` describes how to report a bug, propose a feature, set up
   the development environment, write tests and the changelog, and open a
   pull request.

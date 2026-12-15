@@ -295,11 +295,14 @@ generate as if nothing were published:
   file raises `FileNotFoundError`.
 - It lacks the pair of any bound record: one built before pairs were recorded,
   perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
-- It holds a bound CRS of the catalogue under no OSDU id, because its record
-  states none or shares one with another record, or the database was built
-  before ids were recorded. A pair is recorded against the record's id, so
-  this one's is recorded nowhere. Give the record an id of its own and import
-  the catalogue again. Only what a catalogue build wrote counts: a bound CRS
+- It holds a bound CRS of the catalogue with a bound record under no recorded
+  OSDU id, because the record states none, shares one with a record of another
+  object or binding another pair, or shares its code with another bound record
+  whose bound CRS the database holds, or the database was built before ids
+  were recorded. A pair is recorded against the record's id, so this one's is
+  recorded nowhere, and an id another record of the code has does not vouch
+  for it. Give each record an id and a code of its own and import the
+  catalogue again. Only what a catalogue build wrote counts: a bound CRS
   of another source, such as an organisation's register, has no OSDU id either
   and publishes nothing, and nor does one a catalogue build moved the record's
   id off, to the code it now states.

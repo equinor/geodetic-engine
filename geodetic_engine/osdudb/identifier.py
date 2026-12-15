@@ -14,7 +14,8 @@ convention for spelling ids is good practice, not a guarantee.
 
 An id that names nothing in the database is reported, with the reason, rather
 than recorded against a guess. An id the catalogue publishes for two different
-objects is reported and recorded for neither.
+objects, or for bound records binding two different pairs, is reported and
+recorded for neither.
 
 A bound CRS record also has the CRS and the transformation it binds recorded
 against its id, as its ``SourceCRS`` and ``Transformation`` state them, so the
@@ -38,6 +39,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+from geodetic_engine._referencing.database import stored_code
 from geodetic_engine._referencing.osdu_id import SCHEME
 from geodetic_engine.osdudb import translate as tr
 from geodetic_engine.osdudb.catalog import (
@@ -120,28 +122,36 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         # inactive flag is not part of what an id names, so one object
         # published both active and inactive is not ambiguous.
         targets = {(record.auth_name, record.code) for record in records}
-        if len(targets) > 1:
-            named = ", ".join(sorted(f"{auth}:{code}" for auth, code in targets))
+        # Among the records that speak for the id, as its reference does: a
+        # pair and a reference recorded for it must state one binding.
+        speaking = [
+            item for item in records if not tr.is_deprecated(item.data)
+        ] or records
+        bindings = {_binding(item): _binding_text(item) for item in speaking}
+        if len(targets) > 1 or len(bindings) > 1:
+            what, named = (
+                ("object", ", ".join(sorted(f"{a}:{c}" for a, c in targets)))
+                if len(targets) > 1
+                else ("binding", "; ".join(sorted(bindings.values())))
+            )
             for record in records:
                 unmapped.append(
                     _entry(
                         record,
                         f"the catalogue publishes {identifier!r} for more than "
-                        f"one object ({named}), so it is recorded for none",
+                        f"one {what} ({named}), so it is recorded for none",
                     )
                 )
             ambiguous.append(
                 (
                     SCHEME,
                     identifier,
-                    f"the catalogue publishes it for more than one object ({named})",
+                    f"the catalogue publishes it for more than one {what} ({named})",
                 )
             )
             continue
         # An active record speaks for the object over an inactive one.
-        record = next(
-            (item for item in records if not tr.is_deprecated(item.data)), records[0]
-        )
+        record = speaking[0]
         table = _table(context, record)
         if table is None:
             unmapped.append(_entry(record, _missing(context, record, skipped)))
@@ -155,7 +165,9 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         if not assembled and not context.writer.records_binding(
             SCHEME, identifier, target, _stated_pair(record)
         ):
-            unassembled = _unassembled(record, identifier, left_out, imported)
+            unassembled = _unassembled(
+                context, record, table, identifier, left_out, imported
+            )
             if context.writer.recorded_identifier(SCHEME, identifier):
                 warnings.append(
                     {
@@ -294,17 +306,27 @@ def _holds_assembled(context: OsduBuildContext, record: Record, table: str) -> b
     record of the same code may have been assembled differently.
     """
     assembled = context.bound_definitions.get(id(record))
-    if assembled is None or assembled[0] != table:
-        return False
+    return assembled is not None and assembled == (
+        table,
+        _stored_definition(context, record, table),
+    )
+
+
+def _stored_definition(
+    context: OsduBuildContext, record: Record, table: str
+) -> str | None:
+    """The text definition the database holds under a record's code."""
     stored = context.writer.connection.execute(
         f"SELECT text_definition FROM {table} WHERE auth_name = ? AND code = ?",
         (record.auth_name, record.code),
     ).fetchone()
-    return stored is not None and stored[0] == assembled[1]
+    return None if stored is None or stored[0] is None else str(stored[0])
 
 
 def _unassembled(
+    context: OsduBuildContext,
     record: Record,
+    table: str,
     identifier: str,
     left_out: dict[str, str],
     imported: set[str],
@@ -317,6 +339,19 @@ def _unassembled(
         )
     if record.auth_name.casefold() not in imported:
         return f"this build does not import {record.auth_name}"
+    held = (table, _stored_definition(context, record, table))
+    for other in context.catalog.records(BOUND_CRS):
+        if (
+            other is not record
+            and (other.auth_name, other.code) == (record.auth_name, record.code)
+            and context.bound_definitions.get(id(other)) == held
+        ):
+            return (
+                f"{record.auth_name}:{record.code} is the bound CRS of another "
+                f"record of the code, binding {_binding_text(other)}: the "
+                "catalogue publishes more than one bound CRS under it (give "
+                "each a code of its own)"
+            )
     return (
         f"{record.auth_name}:{record.code} is not what this build assembles from "
         "the record, and was not written again (append with overwrite_rows to "
@@ -332,6 +367,37 @@ def _stated_pair(
         *tr.authority_code(record.data.get("SourceCRS")),
         *tr.authority_code(record.data.get("Transformation")),
     )
+
+
+def _binding(record: Record) -> tuple[str | None, ...] | None:
+    """The pair a bound record binds, as a lookup matches it; None for another.
+
+    An authority in any case and a code as proj.db stores one, so two
+    spellings of one pair are one binding.
+    """
+    if record.type != BOUND_CRS:
+        return None
+    base_auth, base_code, operation_auth, operation_code = _stated_pair(record)
+    return (
+        base_auth and base_auth.casefold(),
+        base_code and stored_code(base_code),
+        operation_auth and operation_auth.casefold(),
+        operation_code and stored_code(operation_code),
+    )
+
+
+def _binding_text(record: Record) -> str:
+    """What a record binds, for a report."""
+    if record.type != BOUND_CRS:
+        return f"a {record.type}, binding nothing"
+    base_auth, base_code, operation_auth, operation_code = _stated_pair(record)
+    base = f"{base_auth}:{base_code}" if base_auth and base_code else "no CRS"
+    operation = (
+        f"{operation_auth}:{operation_code}"
+        if operation_auth and operation_code
+        else "no transformation"
+    )
+    return f"{base} to {operation}"
 
 
 def _retired(

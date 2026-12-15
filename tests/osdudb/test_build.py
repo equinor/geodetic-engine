@@ -697,6 +697,7 @@ CT_ENTITY = "reference-data--CoordinateTransformation"
 GEOGRAPHIC_ID = f"{CRS_ENTITY}:Geographic2D:OSDU::4100"
 HELMERT_ID = f"{CT_ENTITY}:OSDU::9100"
 BOUND_ID = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9100"
+OTHER_ID = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9101"
 EPSG_PROJECTED_ID = f"{CRS_ENTITY}:Projected:EPSG::23031"
 EPSG_TRANSFORMATION_ID = f"{CT_ENTITY}:EPSG::1612"
 
@@ -1503,20 +1504,12 @@ class TestOsduIds:
         self, run: Build, output_db: Path
     ) -> None:
         """One assembled as written does not vouch for another binding otherwise."""
-        other_id = f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9101"
-        second = helmert(
-            Code="9101",
-            Name="Example 2020 to WGS 84 (2)",
-            OGCWellKnownText2=CUSTOM_TRANSFORMATION_WKT.replace(
-                'ID["OSDU",9100]', 'ID["OSDU",9101]'
-            ).replace('"X-axis translation",1.5', '"X-axis translation",9.5'),
-        )
         report = run(
             *referenced_catalogue(),
-            with_id(second, f"{CT_ENTITY}:OSDU::9101"),
+            second_transformation(),
             referenced(
                 with_id(
-                    bound(Transformation=authority_code(AUTHORITY, 9101)), other_id
+                    bound(Transformation=authority_code(AUTHORITY, 9101)), OTHER_ID
                 ),
                 BOUND_REFERENCE | {"name": "Example 2020 * other"},
             ),
@@ -1527,10 +1520,136 @@ class TestOsduIds:
         (unmapped,) = [
             item
             for item in report.identifiers["unmapped"]
-            if item["identifier"] == other_id
+            if item["identifier"] == OTHER_ID
         ]
         assert unmapped["type"] == BOUND_CRS
-        assert "not what this build assembles" in unmapped["reason"]
+        assert (
+            "the bound CRS of another record of the code, binding OSDU:4100 to "
+            "OSDU:9100" in unmapped["reason"]
+        )
+        # Its pair is recorded nowhere, though the bound CRS has an id.
+        with pytest.raises(CatalogDatabaseError, match=f"its record '{OTHER_ID}'"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+
+    def test_a_record_sharing_a_code_counts_until_its_id_is_recorded(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Appending the catalogue once the record has a code of its own."""
+        shared = bound(Transformation=authority_code(AUTHORITY, 9101))
+        run(
+            *referenced_catalogue(),
+            second_transformation(),
+            referenced(with_id(shared, OTHER_ID), OTHER_REFERENCE),
+        )
+        own = bound(Code="4100002", Transformation=authority_code(AUTHORITY, 9101))
+        run(
+            *referenced_catalogue(),
+            second_transformation(),
+            referenced(with_id(own, OTHER_ID), OTHER_REFERENCE),
+            append=True,
+        )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9101", database=output_db
+        )
+        assert found is not None
+        assert (found.identifier, found.code) == (OTHER_ID, "4100002")
+
+    def test_a_record_with_no_id_sharing_a_code_counts_until_it_is_written_again(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """An id another record of the code has does not vouch for it."""
+        shared = bound(Transformation=authority_code(AUTHORITY, 9101))
+        run(
+            *referenced_catalogue(),
+            second_transformation(),
+            referenced(shared, OTHER_REFERENCE),
+        )
+        with pytest.raises(
+            CatalogDatabaseError,
+            match="OSDU:4100001: another record of it: the record states no id",
+        ):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+        # Written again from a catalogue that no longer publishes the record.
+        run(
+            *referenced_catalogue(),
+            second_transformation(),
+            append=True,
+            overwrite_rows=True,
+        )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert found.identifier == BOUND_ID
+
+    def test_an_id_whose_records_bind_two_pairs_is_recorded_for_neither(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Else one's reference would be recorded under the other's pair."""
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            with_id(bound(), BOUND_ID),
+            second_transformation(),
+            referenced(
+                with_id(
+                    bound(Transformation=authority_code(AUTHORITY, 9101)), BOUND_ID
+                ),
+                OTHER_REFERENCE,
+            ),
+            *others,
+        )
+        assert BOUND_ID not in {row[0] for row in identifiers(output_db)}
+        assert rows(output_db, "SELECT * FROM geodetic_engine_osdu_bound_crs") == []
+        assert BOUND_ID not in references(output_db)
+        reasons = [
+            item["reason"]
+            for item in report.identifiers["unmapped"]
+            if item["identifier"] == BOUND_ID
+        ]
+        assert len(reasons) == 2
+        assert all(
+            "more than one binding (OSDU:4100 to OSDU:9100; OSDU:4100 to OSDU:9101)"
+            in reason
+            for reason in reasons
+        )
+        with pytest.raises(CatalogDatabaseError, match="OSDU:4100001"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
+    def test_an_inactive_record_binding_another_pair_leaves_its_id_alone(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The active record speaks for the id, its pair and its reference."""
+        geographic_entry, helmert_entry, bound_entry, *others = referenced_catalogue()
+        run(
+            geographic_entry,
+            helmert_entry,
+            bound_entry,
+            second_transformation(),
+            referenced(
+                with_id(
+                    bound(
+                        Transformation=authority_code(AUTHORITY, 9101),
+                        InactiveIndicator=True,
+                    ),
+                    BOUND_ID,
+                ),
+                OTHER_REFERENCE,
+            ),
+            *others,
+        )
+        found = bound_persistable_reference_from_catalog(
+            "OSDU:4100", "OSDU:9100", database=output_db
+        )
+        assert found is not None
+        assert references(output_db)[BOUND_ID][-1] == payload(BOUND_REFERENCE)
 
     def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
         self, run: Build, output_db: Path
@@ -1795,6 +1914,24 @@ BOUND_REFERENCE = envelope(
     lateBoundCRS=GEOGRAPHIC_REFERENCE,
     singleCT=HELMERT_REFERENCE,
 )
+# What a bound record of the same code binding OSDU:9101 publishes.
+OTHER_REFERENCE = BOUND_REFERENCE | {"name": "Example 2020 * other"}
+
+
+def second_transformation() -> dict[str, Any]:
+    """OSDU:9101, from Example 2020 with another shift, under its id."""
+    return with_id(
+        helmert(
+            Code="9101",
+            Name="Example 2020 to WGS 84 (2)",
+            OGCWellKnownText2=CUSTOM_TRANSFORMATION_WKT.replace(
+                'ID["OSDU",9100]', 'ID["OSDU",9101]'
+            ).replace('"X-axis translation",1.5', '"X-axis translation",9.5'),
+        ),
+        f"{CT_ENTITY}:OSDU::9101",
+    )
+
+
 PROJECTED_REFERENCE = envelope(
     "LBC", "EPSG", "23031", "ED_1950_UTM_Zone_31N", wkt=PROJCS_23031
 )

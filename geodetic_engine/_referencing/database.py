@@ -25,7 +25,7 @@ import re
 import sqlite3
 from collections.abc import Mapping
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -812,26 +812,30 @@ def unpaired_bound_records(scheme: str, found: DatabaseFile) -> tuple[str, ...]:
 def unidentified_bound_records(
     scheme: str, found: DatabaseFile
 ) -> tuple[tuple[str, str], ...]:
-    """The bound CRSs a catalogue build wrote that no id of a scheme names.
+    """The bound CRSs a catalogue build wrote with a bound record under no id.
 
     A pair is recorded against the id of the record stating it, so a bound
-    CRS with no id has its pair recorded nowhere, and
-    :func:`unpaired_bound_records` does not see it. That is one whose record
-    states no id or shares one with another record, and every one in a
-    database built before ids were recorded.
+    record with no id recorded has its pair recorded nowhere, and
+    :func:`unpaired_bound_records` does not see it. That is one that states no
+    id, shares one with a record of another object or binding another pair, or
+    shares its code with another bound record whose bound CRS the database
+    holds, and every one in a database built before ids were recorded. Each
+    record counts on its own: an id another record of the code has does not
+    vouch for it.
 
-    Told from the build history, which lists what each build wrote. Only what
-    a catalogue build wrote is looked for, so a bound CRS of another source,
-    such as an organisation's register, is not taken for one, however many of
-    them the database holds without an id.
+    Told from the build history, which lists what each build wrote and the
+    records whose id it did not record. Only what a catalogue build wrote is
+    looked for, so a bound CRS of another source, such as an organisation's
+    register, is not taken for one, however many of them the database holds
+    without an id.
 
     Args:
         scheme: The identifying scheme, for example ``"OSDU"``.
         found: The proj.db to read, as :func:`required_database_file` gives it.
 
     Returns:
-        Each such bound CRS as ``"AUTH:CODE"`` with why no id names it,
-        sorted; empty when the database has no build history.
+        Each such bound CRS as ``"AUTH:CODE"`` with why, sorted; empty when the
+        database has no build history.
 
     Raises:
         sqlite3.Error: If the database cannot be read.
@@ -1021,39 +1025,104 @@ def _unidentified_bound_records(
         if not claimed:
             return ()
         table = _identifier_table(connection)
-        unnamed: set[tuple[str, str, str]] = set()
+        held: dict[tuple[str, str], bool] = {}
         for crs in _BOUND_TABLES:
             named = (
-                ""
+                "0"
                 if table is None
-                else f" AND NOT EXISTS (SELECT 1 FROM {table} i WHERE i.scheme = ? "
+                else f"EXISTS (SELECT 1 FROM {table} i WHERE i.scheme = ? "
                 f"AND i.table_name = '{crs}' AND i.auth_name = o.auth_name "
                 "AND i.code = o.code)"
             )
             rows = connection.execute(
-                f"SELECT o.auth_name, o.code FROM {crs} o "
-                f"WHERE ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'{named}",
+                f"SELECT o.auth_name, o.code, {named} FROM {crs} o "
+                f"WHERE ltrim(o.text_definition) LIKE '{_BOUND_KEYWORD}%'",
                 () if table is None else (scheme,),
             ).fetchall()
-            unnamed.update((crs, str(auth_name), str(code)) for auth_name, code in rows)
+            for auth_name, code, has_id in rows:
+                key = (str(auth_name), str(code))
+                if key in claimed:
+                    held[key] = held.get(key, False) or bool(has_id)
+        stated = {
+            identifier
+            for key in held
+            for identifier in claimed[key].records
+            if identifier
+        }
+        recorded = (
+            set()
+            if table is None or not stated
+            else _recorded_among(connection, table, scheme, stated)
+        )
     fallback = (
         "the database was built before OSDU ids were recorded"
         if table is None
         else "no OSDU id is recorded for it"
     )
-    return tuple(
-        sorted(
-            (f"{auth_name}:{code}", claimed[(auth_name, code)] or fallback)
-            for _, auth_name, code in unnamed
-            if (auth_name, code) in claimed
+    unidentified: list[tuple[str, str]] = []
+    for (auth_name, code), has_id in held.items():
+        claim = claimed[(auth_name, code)]
+        if not has_id:
+            unidentified.append((f"{auth_name}:{code}", claim.reason or fallback))
+            continue
+        # An id naming it vouches for its own record, not for another record
+        # of the same code whose id was not recorded.
+        unaccounted = sorted(
+            (identifier, why)
+            for identifier, why in claim.records.items()
+            if identifier not in recorded
         )
-    )
+        if unaccounted:
+            identifier, why = unaccounted[0]
+            unidentified.append(
+                (
+                    f"{auth_name}:{code}",
+                    f"its record {identifier!r} has no id recorded: {why}"
+                    if identifier
+                    else f"another record of it: {why}",
+                )
+            )
+    return tuple(sorted(unidentified))
+
+
+def _recorded_among(
+    connection: sqlite3.Connection, table: str, scheme: str, identifiers: set[str]
+) -> set[str]:
+    """Which of some ids of a scheme the identifier table records."""
+    found: set[str] = set()
+    ordered = sorted(identifiers)
+    for start in range(0, len(ordered), 500):
+        chunk = ordered[start : start + 500]
+        found.update(
+            str(identifier)
+            for (identifier,) in connection.execute(
+                f"SELECT identifier FROM {table} WHERE scheme = ? "
+                f"AND identifier IN ({', '.join('?' * len(chunk))})",
+                (scheme, *chunk),
+            )
+        )
+    return found
+
+
+@dataclass
+class _Claim:
+    """What a catalogue stated last about a bound CRS it had the latest word on.
+
+    Attributes:
+        reason: The latest reason it gave for recording no id of the scheme
+            for the bound CRS, None when it gave none.
+        records: Each bound record of it whose id was not recorded, by that
+            id, ``""`` for one that states none, with why, as a clause.
+    """
+
+    reason: str | None = None
+    records: dict[str, str] = field(default_factory=dict)
 
 
 def _catalogue_bound_crs(
     connection: sqlite3.Connection, scheme: str
-) -> dict[tuple[str, str], str | None]:
-    """The bound CRSs a catalogue had the latest word on, and why no id is recorded.
+) -> dict[tuple[str, str], _Claim]:
+    """The bound CRSs a catalogue had the latest word on, and their records left out.
 
     The build history is read in order, and each object goes to the build that
     last wrote it, or a catalogue that later stated a bound record of it
@@ -1063,12 +1132,15 @@ def _catalogue_bound_crs(
     One a catalogue build moved an id off, to another object, is no longer any
     record's, unless that build wrote it again.
 
+    Each bound record whose id a catalogue build did not record is kept, by
+    its id, until a later build has the word on the object: one that writes
+    it, or moves an id off it. Whether its id is recorded since is for the
+    caller to tell.
+
     Returns:
-        By authority and code, the code as proj.db stores it: the latest reason
-        a catalogue build gave for recording no id of the scheme for it, or
-        None when it gave none.
+        By authority and code, the code as proj.db stores it.
     """
-    claimed: dict[tuple[str, str], str | None] = {}
+    claimed: dict[tuple[str, str], _Claim] = {}
     if not _has_table(connection, _BUILD_HISTORY_TABLE):
         return claimed
     reports = connection.execute(
@@ -1102,7 +1174,7 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if catalogue:
-                claimed[key] = None
+                claimed[key] = _Claim()
             else:
                 claimed.pop(key, None)
         if identifiers is None:
@@ -1114,7 +1186,10 @@ def _catalogue_bound_crs(
                 continue
             key = (auth_name, stored_code(code))
             if key in claimed or _bound_record(entry):
-                claimed[key] = str(entry.get("reason") or "its id is not recorded")
+                why = str(entry.get("reason") or "its id is not recorded")
+                claim = claimed.setdefault(key, _Claim())
+                claim.reason = why
+                claim.records[str(entry.get("identifier") or "")] = why
     return claimed
 
 

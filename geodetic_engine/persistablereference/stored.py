@@ -424,9 +424,11 @@ def bound_persistable_reference_from_catalog(
             their pair, being built before pairs were recorded and perhaps
             appended to since (import the catalogue again with
             ``geodetic-osdudb``); when it holds a bound CRS of the catalogue
-            under no OSDU id, because its record states none or shares one
-            with another record, or the database was built before ids were
-            recorded, so that its pair is recorded nowhere; and
+            with a bound record under no recorded OSDU id, because the record
+            states none, shares one with a record binding another pair, or
+            shares its code with another bound record, or the database was
+            built before ids were recorded, so that its pair is recorded
+            nowhere; and
             when an active bound record binds the pair but no early bound
             reference is recorded for it, because the record states none or
             an unusable one, references were not recorded, or the one it
@@ -525,12 +527,12 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
         named = "; ".join(f"{code}: {reason}" for code, reason in unidentified[:3])
         raise CatalogDatabaseError(
             f"{where} holds {len(unidentified)} bound CRS(s) of the catalogue it "
-            f"was built from under no OSDU id ({named}"
-            f"{'; ...' if len(unidentified) > 3 else ''}), so the CRS and "
-            "transformation they bind are not recorded and whether one binds "
-            f"{crs} and {transformation} cannot be told. Import the catalogue "
-            "again with geodetic-osdudb, once a record that states no id, or "
-            "shares one, has an id of its own"
+            f"was built from with a bound record under no recorded OSDU id "
+            f"({named}{'; ...' if len(unidentified) > 3 else ''}), so the CRS "
+            "and transformation such a record binds are not recorded and whether "
+            f"one binds {crs} and {transformation} cannot be told. Import the "
+            "catalogue again with geodetic-osdudb, once each record has an id "
+            "and a code of its own"
         )
     # The active records speak for the pair; an inactive one is not preferred
     # to an active one for publishing a reference the active one does not.

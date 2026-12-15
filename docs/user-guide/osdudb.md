@@ -463,8 +463,10 @@ The report accounts for every record:
   skipped by the build, not in the base `proj.db` (`--authority EPSG` imports
   it), or the record states no id;
 - an id the catalogue publishes for two different objects is recorded for
-  neither; one object published under one id both active and inactive is not
-  ambiguous, and is recorded from its active record;
+  neither, and so is one whose bound records, all of them active or all
+  inactive, bind more than one pair; one object published under one id both
+  active and inactive is not ambiguous, and is recorded from its active
+  record;
 - where the catalogue and `proj.db` disagree about an object, usually an EPSG
   rename, it is reported and the id still names the object.
 
@@ -476,7 +478,8 @@ database. A persistable reference recorded for a moved id stated the earlier
 object, so it goes with it, even with persistable references turned off; the
 build lists it under the overrides as removed, or as replaced when the
 catalogue publishes a different one for the id. The same holds for an append
-that publishes an earlier id for more than one object: it is refused, and with
+that publishes an earlier id for more than one object, or more than one
+binding: it is refused, and with
 `--overwrite-rows` the id is removed with its alias and persistable reference,
 so it stops resolving rather than going on naming the earlier object.
 
@@ -690,12 +693,17 @@ a pair raises {class}`~geodetic_engine.persistablereference.CatalogDatabaseError
 every other lookup still works. Import the catalogue that published them again
 to record them. `scripts/install-osdu-projdb.sh` does so by itself.
 
-A bound CRS of a catalogue with no id naming it has no pair either: its record
-states no id, or shares its id with another record, or the database was built
-before ids were recorded. The report lists such a record under
-`identifiers.unmapped`, with its `type`. While its bound CRS is in the
-database, asking for the bound record of a pair raises the same error, naming
-it. Give the record an id of its own and import the catalogue again.
+A bound record of a catalogue whose id is not recorded has no pair either: it
+states no id, or shares its id with a record of another object or binding
+another pair, or shares its code with another bound record whose bound CRS the
+database holds, or the database was built before ids were recorded. The report
+lists such a record under `identifiers.unmapped`, with its `type`. While its
+bound CRS is in the database, asking for the bound record of a pair raises the
+same error, naming it, even when another record's id names that bound CRS: that
+id vouches for its own record's pair, not for this one's. Give each record an
+id and a code of its own and import the catalogue again. Such a record counts
+until its id is recorded, or a later build writes its bound CRS again, as
+importing with `--overwrite-rows` does, or moves an id off it.
 
 Whose a bound CRS is, is read from the build history, the latest word winning:
 the build that last wrote it, or a catalogue build that later states a bound
