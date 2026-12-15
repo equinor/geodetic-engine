@@ -16,6 +16,9 @@ All notable changes to this project are documented here. The format follows
   Esri batches interpolate measures during refinement (#79).
 - Operation candidates expose the datum operation and its steps separately
   from projection conversions, including registered chains (#79).
+- `CONTRIBUTING.md` describes how to report a bug, propose a feature, set up
+  the development environment, write tests and the changelog, and open a
+  pull request.
 
 ### Changed
 

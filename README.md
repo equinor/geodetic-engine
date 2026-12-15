@@ -164,7 +164,9 @@ uv run ruff check geodetic_engine tests && uv run mypy geodetic_engine
 uv run lint-imports            # the import layering contracts
 ```
 
-See [Development](https://equinor.github.io/geodetic-engine/dev/development/index.html).
+See [Development](https://equinor.github.io/geodetic-engine/dev/development/index.html),
+and [CONTRIBUTING.md](https://github.com/equinor/geodetic-engine/blob/main/CONTRIBUTING.md)
+for how to report issues and open pull requests.
 The PROJ, proj-data and pyproj releases are pinned in one file,
 `.devcontainer/pins.env`; to move them, follow
 [runbooks/upgrading-proj-and-pyproj.md](https://github.com/equinor/geodetic-engine/blob/main/runbooks/upgrading-proj-and-pyproj.md).
