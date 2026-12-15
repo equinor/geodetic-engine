@@ -727,9 +727,10 @@ the build that last wrote it, or a catalogue build that later states a bound
 record of it without recording its id. So a bound CRS a register built with
 {doc}`projdb` wrote last is the register's, and is not counted, even where a
 catalogue once wrote that code. One a catalogue build with `--overwrite-rows`
-moved an id off, to the code the record now states, is no longer that
-record's, unless that build wrote it again: it is counted only for another
-record of it whose pair is not recorded.
+moved an id off, to the code the record now states, or removed it from, as it
+removes an id the catalogue now publishes for more than one object, is no
+longer that record's, unless that build wrote it again: it is counted only for
+another record of it whose pair is not recorded.
 
 The same error is raised for a pair whose bound record has no early bound
 reference recorded, and for a database that cannot be read; see

@@ -1458,12 +1458,13 @@ def _catalogue_bound_crs(
 
 
 def _moved_off(report: Mapping[str, object]) -> list[tuple[tuple[str, str], str]]:
-    """The bound CRSs a build moved an id off, to another object, and the id.
+    """The bound CRSs a build moved an id off, and the id.
 
     A build reports each id it moved as the object it named before and the one
     it names now, as ``"<table> <auth>:<code>"``, or ``"nothing: <why>"`` for
-    one it removed; that object keeps the build's word on it. A change of only
-    the inactive flag moves nothing.
+    one it removed, as it removes an id the catalogue now publishes for more
+    than one object: either way the id is off the earlier object. A change of
+    only the inactive flag moves nothing.
 
     Returns:
         By authority and code, the code as proj.db stores it, with the id.
@@ -1475,7 +1476,8 @@ def _moved_off(report: Mapping[str, object]) -> list[tuple[tuple[str, str], str]
     for entry in _entries(overrides.get("identifiers")):
         previous = _named_object(entry.get("previous"))
         now = _named_object(entry.get("now"))
-        if previous is None or now is None or previous == now:
+        removed = str(entry.get("now") or "").startswith("nothing:")
+        if previous is None or (now is None and not removed) or previous == now:
             continue
         if previous[0] in _BOUND_TABLES:
             moved.append((previous[1:], str(entry.get("identifier") or "")))

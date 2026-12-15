@@ -1863,6 +1863,60 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9101", database=output_db
             )
 
+    def test_a_bound_crs_its_id_was_removed_from_is_no_records(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The id now published for two other objects, no record states the binding."""
+        run(*referenced_catalogue())
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            with_id(epsg_projected(), BOUND_ID),
+            with_id(epsg_projected(Code="23032"), BOUND_ID),
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        (removed,) = report.overrides["identifiers"]
+        assert removed["identifier"] == BOUND_ID
+        assert removed["previous"] == "geodetic_crs OSDU:4100001"
+        assert removed["now"].startswith("nothing: ")
+        assert (
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+            is None
+        )
+
+    def test_a_bound_crs_its_id_was_removed_from_counts_records_still_stating_it(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Removed for binding two pairs there, its records' pairs are not recorded."""
+        run(*referenced_catalogue(), second_transformation())
+        geographic_entry, helmert_entry, bound_entry, *others = referenced_catalogue()
+        report = run(
+            geographic_entry,
+            helmert_entry,
+            second_transformation(),
+            bound_entry,
+            referenced(
+                with_id(
+                    bound(Transformation=authority_code(AUTHORITY, 9101)), BOUND_ID
+                ),
+                OTHER_REFERENCE,
+            ),
+            *others,
+            append=True,
+            overwrite_rows=True,
+        )
+        (removed,) = report.overrides["identifiers"]
+        assert removed["now"].startswith("nothing: ")
+        with pytest.raises(CatalogDatabaseError, match="OSDU:4100001"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9100", database=output_db
+            )
+
     def test_every_id_naming_a_changed_bound_crs_loses_its_reference(
         self, run: Build, output_db: Path
     ) -> None:
