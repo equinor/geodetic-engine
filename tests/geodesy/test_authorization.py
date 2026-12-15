@@ -74,6 +74,24 @@ def test_registered_chain_uses_the_group_database(
     assert candidate.datum_operation.authority_code == "EPSG:8094"
 
 
+@pytest.mark.parametrize(
+    "source,target,expected",
+    [
+        ("EPSG:4283", "EPSG:9057", "EPSG:9687"),
+        ("EPSG:9000", "EPSG:4283", "EPSG:9683"),
+        ("EPSG:9309", "EPSG:4283", "EPSG:9685"),
+        ("EPSG:3107", "EPSG:9057", "EPSG:9687"),
+        ("EPSG:9057", "EPSG:3107", "EPSG:9687"),
+    ],
+)
+def test_registered_chain_recognizes_geocentric_bridges(
+    source: str, target: str, expected: str
+) -> None:
+    candidate = available_operations(source, target)[0]
+    assert candidate.datum_operation is not None
+    assert candidate.datum_operation.authority_code == expected
+
+
 def test_unreadable_optional_chain_metadata(tmp_path: Path) -> None:
     from geodetic_engine._referencing.database import registered_chains
 

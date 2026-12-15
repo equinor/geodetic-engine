@@ -170,27 +170,38 @@ def _projected_span_limit(
         "9842",
     ):
         # Cylindrical projections: easting is linear in longitude.
+        a, b = ellipsoid.semi_major_metre, ellipsoid.semi_minor_metre
+        radius = b if code == "1026" else a
         scale = 1.0
         if code == "9804" and "8805" in params:
             scale = float(params["8805"].value)
-        elif code in ("9805", "1028", "1029", "9834", "9835") and "8823" in params:
+        elif (
+            code in ("9805", "1028", "1029", "9823", "9834", "9835", "9842")
+            and "8823" in params
+        ):
             lat_ts = params["8823"]
             phi = float(lat_ts.value) * lat_ts.unit_conversion_factor
             scale = math.cos(phi)
-            if code not in ("1029", "9834"):
-                ratio = ellipsoid.semi_minor_metre / ellipsoid.semi_major_metre
-                scale /= math.hypot(scale, ratio * math.sin(phi))
-        if not (math.isfinite(scale) and scale > 0):
+            if code == "9834":
+                if b != a:
+                    # PROJ builds EPSG 9834 with +R_A (3-term authalic series).
+                    e2 = 1.0 - (b * b) / (a * a)
+                    radius = a * (1.0 - e2 * (1 / 6 + e2 * (17 / 360 + e2 * 67 / 3024)))
+            else:
+                scale /= math.hypot(scale, (b / a) * math.sin(phi))
+        elif code == "9834" and b != a:
+            e2 = 1.0 - (b * b) / (a * a)
+            radius = a * (1.0 - e2 * (1 / 6 + e2 * (17 / 360 + e2 * 67 / 3024)))
+        if not (
+            math.isfinite(scale) and scale > 0 and math.isfinite(radius) and radius > 0
+        ):
             return None
         for col, index in enumerate(source.value_axis_order[:2]):
             axis = source.axes[index]
             if axis.direction.lower() in ("east", "west"):
                 return (
                     col,
-                    math.pi
-                    * ellipsoid.semi_major_metre
-                    * scale
-                    / axis.unit_conversion_factor,
+                    math.pi * radius * scale / axis.unit_conversion_factor,
                 )
         return None
     if code in ("9807", "9801", "9809", "9810", "9829"):
@@ -626,12 +637,28 @@ class Refinement:
                     yield points[:-1], moved[:-1], origins
                     continue
                 work = moved
+                use_lifted: NDArray[np.bool_] | None = None
+                suspect_edge: NDArray[np.bool_] | None = None
                 if lift is not None and continuous is not None:
                     selected = continuous[np.r_[origins, origins[-1] + 1]]
                     if selected.any():
                         work = moved[:, :2].copy()
-                        lift(points, work, selected)
+                        residual = lift(points, work, selected)
+                        edge_cont = continuous[origins[a]]
+                        # Near a displaced pole, np.rint can jump by a full turn;
+                        # fall back to raw wrapped coords for those edges.
+                        if np.any(np.abs(residual) >= 0.25):
+                            suspect_v = np.zeros(len(points), dtype=bool)
+                            suspect_v[selected] = np.abs(residual) >= 0.25
+                            suspect_edge = edge_cont & (suspect_v[a] | suspect_v[a + 1])
+                            use_lifted = edge_cont & ~suspect_edge
+                        else:
+                            use_lifted = edge_cont
                 delta = work[a + 1, :2] - work[a, :2]
+                if suspect_edge is not None and suspect_edge.any():
+                    delta = delta.copy()
+                    sa = a[suspect_edge]
+                    delta[suspect_edge] = moved[sa + 1, :2] - moved[sa, :2]
                 # A datum shift can move a just-under-half-turn edge past
                 # the seam. Compare signed displacements, not source length.
                 expected = None
@@ -656,7 +683,10 @@ class Refinement:
                     if source_failed is not None:
                         needed |= source_failed
                     if expected is not None and half is not None:
-                        needed |= np.abs(expected - delta[:, col]) > half
+                        lost_turn = np.abs(expected - delta[:, col]) > half
+                        if suspect_edge is not None:
+                            lost_turn &= ~suspect_edge
+                        needed |= lost_turn
                     elif probe and span is not None:
                         needed |= (
                             np.hypot(
@@ -673,36 +703,46 @@ class Refinement:
                         expected = expected[needed]
                     if source_failed is not None:
                         source_failed = source_failed[needed]
+                    if use_lifted is not None:
+                        use_lifted = use_lifted[needed]
+                    if suspect_edge is not None:
+                        suspect_edge = suspect_edge[needed]
                 samples = 0.5 * points[a] + 0.5 * points[a + 1]
                 if self.follow_seam is not None:
                     width = rows.shape[1] - has_m
                     self.follow_seam(points[:, :width], a, samples[:, :width])
                 mid = project(samples, origins[a])
                 middle = mid[:, :2]
-                if lift is not None and continuous is not None:
-                    mid_selected = continuous[origins[a]]
-                    if mid_selected.any():
-                        middle = middle.copy()
-                        lift(samples, middle, mid_selected)
-                error = middle - work[a, :2] - 0.5 * delta
+                if lift is not None and use_lifted is not None and use_lifted.any():
+                    middle = middle.copy()
+                    lift(samples, middle, use_lifted)
+                base_a = work[a, :2]
+                base_b = work[a + 1, :2]
+                if suspect_edge is not None and suspect_edge.any():
+                    base_a = base_a.copy()
+                    base_b = base_b.copy()
+                    sa = a[suspect_edge]
+                    base_a[suspect_edge] = moved[sa, :2]
+                    base_b[suspect_edge] = moved[sa + 1, :2]
+                error = middle - base_a - 0.5 * delta
                 if half is not None and self.wrap_longitude:
                     # A long chord through Greenwich has its midpoint between
                     # its endpoints. Only wrap a confirmed crossing.
                     step = delta[:, col]
                     across = np.flatnonzero(np.abs(step) > half)
-                    if continuous is not None:
-                        across = across[~continuous[origins[a[across]]]]
+                    if use_lifted is not None:
+                        across = across[~use_lifted[across]]
                     if len(across):
                         across = across[
                             np.abs(error[across, col]) > 0.5 * np.abs(step[across])
                         ]
                         turns = np.rint(step[across] / (2 * half))
-                        wrapped = (
-                            work[a[across] + 1, col] - turns * (2 * half)
-                        ) - work[a[across], col]
+                        wrapped = (base_b[across, col] - turns * (2 * half)) - base_a[
+                            across, col
+                        ]
                         step[across] = wrapped
                         error[across, col] = (
-                            middle[across, col] - work[a[across], col] - 0.5 * wrapped
+                            middle[across, col] - base_a[across, col] - 0.5 * wrapped
                         )
                     residual = error[:, col]
                     outside = np.abs(residual) > half
@@ -720,7 +760,10 @@ class Refinement:
                         failed |= np.abs(error[:, col]) > half / 2
                     if expected is not None:
                         # Subdivide if even the seam-corrected chord lost a turn.
-                        failed |= np.abs(expected - delta[:, col]) > half
+                        lost_turn = np.abs(expected - delta[:, col]) > half
+                        if suspect_edge is not None:
+                            lost_turn &= ~suspect_edge
+                        failed |= lost_turn
                 if self.max_error is not None:
                     failed |= self._exceeds_error(error, mid, axes)
                 if not failed.any():

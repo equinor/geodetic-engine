@@ -32,6 +32,8 @@ from typing import TYPE_CHECKING, Final, Literal
 import numpy as np
 from numpy.typing import NDArray
 
+from geodetic_engine.geodesy._crs_tools import half_turn
+from geodetic_engine.geodesy._extent import _geographic_horizontal_axes
 from geodetic_engine.geodesy._failures import failing_rows
 from geodetic_engine.geodesy._segments import VERTEX_CHUNK, interpolate
 from geodetic_engine.geodesy.errors import GeodesyError, GeometryError
@@ -106,6 +108,7 @@ def middles(
     epoch: float | None,
     *,
     longitude_column: int = 0,
+    continuous: NDArray[np.bool_] | None = None,
 ) -> FloatArray:
     """The longitude the middle of each source segment from ``at`` goes to, or NaN.
 
@@ -116,8 +119,18 @@ def middles(
         at: The rows each segment starts at; it ends at the next.
         epoch: The coordinate epoch they were transformed at.
         longitude_column: The target longitude axis in value order.
+        continuous: Optional mask of rows on validated multi-turn geographic parts.
     """
     middle = 0.5 * rows[at] + 0.5 * rows[at + 1]
+    if continuous is not None and len(at):
+        src_axes = _geographic_horizontal_axes(transformation.source_crs)
+        if src_axes is not None:
+            scol, saxis, _, _ = src_axes
+            sfull = 2 * half_turn(saxis)
+            lon_mid = middle[:, scol]
+            outside = continuous[at] & (np.abs(lon_mid) > sfull)
+            if outside.any():
+                middle[outside, scol] -= np.rint(lon_mid[outside] / sfull) * sfull
     lon = np.full(len(at), np.nan)
     flat = (
         np.isnan(middle[:, 2])

@@ -2324,10 +2324,16 @@ def _repair_shifted_lines(
         if mode == "unwrap":
             delta = work_dst[children + 1, :2] - work_dst[children, :2]
         else:
-            rt_a = work_dst[children, 0] - full * work_turn[children]
-            rt_b = work_dst[children + 1, 0] - full * work_turn[children + 1]
+            same_sheet = work_turn[children] == work_turn[children + 1]
+            unw_dx = work_dst[children + 1, 0] - work_dst[children, 0]
+            rt_dx = (work_dst[children + 1, 0] - full * work_turn[children + 1]) - (
+                work_dst[children, 0] - full * work_turn[children]
+            )
             delta = np.column_stack(
-                (rt_b - rt_a, work_dst[children + 1, 1] - work_dst[children, 1])
+                (
+                    np.where(same_sheet, rt_dx, unw_dx),
+                    work_dst[children + 1, 1] - work_dst[children, 1],
+                )
             )
         failed = budget._long_steps(delta, 0)
         if budget.max_error is not None:

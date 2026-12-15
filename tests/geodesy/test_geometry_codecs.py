@@ -811,6 +811,23 @@ def test_raw_geographic_transform_preserves_resolved_half_turn_markers() -> None
         == -60.0
     )
 
+    # Two locked half-turns separated by one unlocked edge must not lock the middle edge.
+    tfm_paris = Transformation("EPSG:4275", "EPSG:4807", operation="EPSG:1763")
+    pts_two = [
+        [-0.12999999999999545, 45.0],
+        [179.87, 45.0],
+        [-62.849999999999994, 45.0],
+        [117.15, 45.0],
+    ]
+    raw_two = read_esri_batch(
+        [{"paths": [pts_two]}], crs=4275, preserve=True, edges="shortest"
+    )
+    norm_two = raw_two.transform(tfm_paris).normalize()
+    truth_two = raw_two.normalize().transform(tfm_paris)
+    np.testing.assert_allclose(
+        np.diff(norm_two.coordinates[:, 0]), np.diff(truth_two.coordinates[:, 0])
+    )
+
 
 def test_concatenate_caches_first_page_provenance_metadata(
     monkeypatch: pytest.MonkeyPatch,
@@ -944,19 +961,42 @@ def test_equal_area_shells_break_ties_by_input_order_across_sheets() -> None:
             assert len(geom.geoms[0].interiors) == 1
             assert len(geom.geoms[1].interiors) == 0
 
-    # Extreme planar coordinates whose cross terms sum past float64 max do not crash fsum.
-    huge = 1e154
-    huge_shell = [[0, 0], [0, huge], [huge, huge], [huge, 0]]
-    huge_geom, _ = read_geometry({"rings": [huge_shell]})
-    assert huge_geom.is_valid
+    # Extreme finite planar rings scale by exact powers of two without inf/NaN or fsum errors.
+    huge_shell = [[0, 0], [0, 1.2e154], [1.2e154, 1.2e154], [1.2e154, 0]]
+    huge_hole = [
+        [1e153, 1e153],
+        [2e153, 1e153],
+        [2e153, 2e153],
+        [1e153, 2e153],
+    ]
+    with np.errstate(over="ignore", invalid="ignore"):
+        huge_batch = read_esri_batch(
+            [{"rings": [huge_shell, huge_hole]}], rings="strict"
+        )
+    assert len(huge_batch.to_shapely()[0].interiors) == 1
 
-    # Opposite-sign infinite cross terms (+inf and -inf) must not raise ValueError in fsum.
+    diag_ring = [[0, 0], [1e154, 1.5e154], [1.5e154, 1e154], [0, 0]]
+    small_shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    small_hole = [[1, 1], [2, 1], [2, 2], [1, 2]]
+    diag_batch = read_esri_batch(
+        [{"rings": [diag_ring, small_shell, small_hole]}], rings="strict"
+    )
+    assert diag_batch.vertex_count == 14
+    assert len(diag_batch.to_shapely()[0].geoms) == 2
+
+    with pytest.raises(GeometryError, match="counterclockwise"):
+        read_esri_batch(
+            [{"rings": [[[0, 0], [2e200, 1e200], [1e200, 2e200], [0, 0]]]}],
+            rings="strict",
+        )
+
     h = 1e155
     unit_shell = [[0, 0], [0, 1], [1, 1], [1, 0], [0, 0]]
     bowtie = [[0, 0], [h, h], [h, 0], [0, h], [0, 0]]
-    with np.errstate(over="ignore", invalid="ignore"):
-        pair_geom, _ = read_geometry({"rings": [unit_shell, bowtie]})
-        pair_batch = read_esri_batch([{"rings": [unit_shell, bowtie]}])
+    with pytest.raises(GeometryError, match="zero area"):
+        read_esri_batch([{"rings": [unit_shell, bowtie]}], rings="strict")
+    pair_geom, _ = read_geometry({"rings": [unit_shell, bowtie]}, esri_rings="lenient")
+    pair_batch = read_esri_batch([{"rings": [unit_shell, bowtie]}], rings="lenient")
     assert pair_geom.is_valid and pair_geom.area == 1.0
     assert pair_batch.to_shapely()[0].area == 1.0
 
@@ -1123,6 +1163,26 @@ def test_coverage_preserves_positive_gaps_while_legacy_bounds_keep_tolerance() -
     extreme = GeographicCoverage(4326)
     extreme.add(read_esri_batch([{"paths": [[[-1e308, 0], [1e308, 0]]]}], crs=4326))
     assert extreme.bounds() == (-180.0, 0.0, 180.0, 0.0)
+
+    # 1-ULP antimeridian-crossing extents in merge_bounds must not explode to full world.
+    assert EsriBatch.merge_bounds([(180.0, 0.0, near_west, 10.0)], crs=4326) == (
+        180.0,
+        0.0,
+        near_west,
+        10.0,
+    )
+    assert EsriBatch.merge_bounds([(near_east, 0.0, -180.0, 10.0)], crs=4326) == (
+        near_east,
+        0.0,
+        -180.0,
+        10.0,
+    )
+    assert EsriBatch.merge_bounds([(180.0, 0.0, -180.0, 10.0)], crs=4326) == (
+        -180.0,
+        0.0,
+        180.0,
+        10.0,
+    )
 
 
 def test_read_geometry_enforces_containment_valid_on_esri_envelopes() -> None:

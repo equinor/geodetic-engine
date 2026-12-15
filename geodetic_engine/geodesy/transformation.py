@@ -1500,16 +1500,20 @@ def available_operations(
     # Pin chain metadata to the registry used to build this group, even if
     # another thread switches the search path while we describe its routes.
     database = database_identity()
+    endpoints = (_geographic_endpoint_id(source), _geographic_endpoint_id(target))
     group = _offered(source, target, search)
-    candidates = [_describe_candidate(found, database) for found in group.transformers]
+    candidates = [
+        _describe_candidate(found, database, endpoints) for found in group.transformers
+    ]
     withheld = [
-        _describe_unavailable(found, database) for found in group.unavailable_operations
+        _describe_unavailable(found, database, endpoints)
+        for found in group.unavailable_operations
     ]
     if any(_reads_only_installed_files(candidate) for candidate in withheld):
         # Withheld over the name of a grid, then, not for want of the file.
         built: dict[_StepKey, OperationCandidate] = {}
         for transformer in _built_by_file_name(source, target, search):
-            described = _describe_candidate(transformer, database)
+            described = _describe_candidate(transformer, database, endpoints)
             built.setdefault(_step_key(described), described)
         withheld = [
             _as_built(candidate, built.get(_step_key(candidate)))
@@ -1584,7 +1588,9 @@ def _offered(
 
 
 def _describe_candidate(
-    transformer: Transformer, database: DatabaseIdentity
+    transformer: Transformer,
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
 ) -> OperationCandidate:
     """Describe one candidate transformer without applying or requesting it."""
     definition = transformer.to_json_dict()
@@ -1598,6 +1604,7 @@ def _describe_candidate(
             built=True,
         ),
         database=database,
+        endpoints=endpoints,
         area=transformer.area_of_use,
         accuracy=transformer.accuracy,
         description=transformer.description,
@@ -1606,7 +1613,9 @@ def _describe_candidate(
 
 
 def _describe_unavailable(
-    operation: CoordinateOperation, database: DatabaseIdentity
+    operation: CoordinateOperation,
+    database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
 ) -> OperationCandidate:
     """Describe a candidate PROJ reports it cannot build here.
 
@@ -1621,6 +1630,7 @@ def _describe_unavailable(
         _operations_of(operation.operations, definition),
         _operation_grids(operation),
         database=database,
+        endpoints=endpoints,
         area=operation.area_of_use,
         accuracy=operation.accuracy,
         description=operation.name,
@@ -1799,6 +1809,7 @@ def _candidate(
     grids: tuple[GridUsage, ...],
     *,
     database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None] = (None, None),
     area: Any,
     accuracy: float | None,
     description: str,
@@ -1809,8 +1820,8 @@ def _candidate(
     )
     steps = tuple(_operation_step(op, node) for op, node in substantive)
     datum = [
-        (step, node)
-        for step, (op, node) in zip(steps, substantive, strict=True)
+        (index, step, node)
+        for index, (step, (op, node)) in enumerate(zip(steps, substantive, strict=True))
         if is_datum_step(node, op)
     ]
     # The whole candidate's own id, which a registered concatenated operation
@@ -1844,8 +1855,8 @@ def _candidate(
         requires_epoch=requires_epoch(definition, operations),
         grids=grids,
         steps=steps,
-        datum_steps=tuple(step for step, _ in datum),
-        datum_operation=_datum_operation(datum, definition, len(steps), database),
+        datum_steps=tuple(step for _, step, _ in datum),
+        datum_operation=_datum_operation(datum, steps, definition, database, endpoints),
         projjson=json.dumps(definition) if built else "",
         usable=built and not ballpark and all(grid.available for grid in grids),
     )
@@ -1883,23 +1894,60 @@ def _operation_step(
     )
 
 
+def _geographic_endpoint_id(
+    crs: CoordinateReferenceSystem,
+) -> tuple[str, str] | None:
+    """Authority ID of the geographic CRS at a non-bound endpoint."""
+    raw = crs.crs
+    if raw.is_bound:
+        return None
+    if raw.is_compound and raw.sub_crs_list:
+        raw = raw.sub_crs_list[0]
+    geog = raw.geodetic_crs
+    if geog is None or not geog.is_geographic:
+        return None
+    authority = geog.to_authority()
+    return None if authority is None else (authority[0], str(authority[1]))
+
+
+def _is_geocentric_bridge(step: OperationStep) -> bool:
+    """Whether a step is an unnamed geographic/geocentric representation bridge."""
+    return (
+        step.authority_code is None
+        and step.method_name is not None
+        and step.method_name.strip().lower() == "geographic/geocentric conversions"
+    )
+
+
 def _datum_operation(
-    datum: list[tuple[OperationStep, dict[str, Any]]],
+    datum: list[tuple[int, OperationStep, dict[str, Any]]],
+    steps: tuple[OperationStep, ...],
     definition: dict[str, Any],
-    step_count: int,
     database: DatabaseIdentity,
+    endpoints: tuple[tuple[str, str] | None, tuple[str, str] | None],
 ) -> OperationStep | None:
     """Recover a registered chain flattened between projection conversions."""
     if not datum:
         return None
     if len(datum) == 1:
-        return datum[0][0]
-    if len(datum) == step_count and (identity := _identifier(definition)):
+        return datum[0][1]
+    bridges = sum(_is_geocentric_bridge(step) for step in steps)
+    if len(datum) + bridges == len(steps) and (identity := _identifier(definition)):
         name = str(definition["name"]).removesuffix(_VISUALIZATION_SUFFIX)
         return OperationStep(*identity, name, None)
-    source = _identifier(datum[0][1].get("source_crs", {}))
-    target = _identifier(datum[-1][1].get("target_crs", {}))
-    ids = [step.authority_code for step, _ in datum if step.authority_code]
+    first_idx, _, first_node = datum[0]
+    last_idx, _, last_node = datum[-1]
+    source = _identifier(first_node.get("source_crs", {}))
+    target = _identifier(last_node.get("target_crs", {}))
+    if first_idx > 0 and _is_geocentric_bridge(steps[first_idx - 1]) and endpoints[0]:
+        source = endpoints[0]
+    if (
+        last_idx + 1 < len(steps)
+        and _is_geocentric_bridge(steps[last_idx + 1])
+        and endpoints[1]
+    ):
+        target = endpoints[1]
+    ids = [step.authority_code for _, step, _ in datum if step.authority_code]
     if source is None or target is None or len(ids) != len(datum):
         return None
     key = (":".join(source), *ids, ":".join(target))

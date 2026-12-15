@@ -750,6 +750,31 @@ def _materialize_paired_rings(
     return ring_arrays, ring_lengths, part_ring_counts
 
 
+def _scaled_deltas(
+    xy: FloatArray, ox: FloatArray | float, oy: FloatArray | float
+) -> tuple[FloatArray, FloatArray]:
+    """Translate and, if needed, scale by a power of two so dx*dy stays finite."""
+    with np.errstate(over="ignore"):
+        dx = xy[:, 0] - ox
+        dy = xy[:, 1] - oy
+    if not len(dx):
+        return dx, dy
+    peak = max(float(np.max(np.abs(dx))), float(np.max(np.abs(dy))))
+    if peak > 1e150:
+        if not math.isfinite(peak):
+            raw_peak = float(np.max(np.abs(xy)))
+            _, exp = math.frexp(raw_peak)
+            factor = math.ldexp(1.0, 50 - exp)
+            dx = xy[:, 0] * factor - ox * factor
+            dy = xy[:, 1] * factor - oy * factor
+        else:
+            _, exp = math.frexp(peak)
+            factor = math.ldexp(1.0, 50 - exp)
+            dx = dx * factor
+            dy = dy * factor
+    return dx, dy
+
+
 def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatArray:
     """Twice the signed area of every closed ring, translated to its first vertex.
 
@@ -764,8 +789,7 @@ def _signed_areas2(xy: FloatArray, offsets: NDArray[np.integer[Any]]) -> FloatAr
     starts = offsets[:-1]
     ox = np.repeat(xy[starts, 0], lengths)
     oy = np.repeat(xy[starts, 1], lengths)
-    dx = xy[:, 0] - ox
-    dy = xy[:, 1] - oy
+    dx, dy = _scaled_deltas(xy, ox, oy)
     cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
     if ring_count > 1:
         cross[offsets[1:-1] - 1] = 0.0
@@ -791,8 +815,7 @@ def _canonical_signed_areas2(
     starts = offsets[:-1]
     ox = np.repeat(np.minimum.reduceat(xy[:, 0], starts), lengths)
     oy = np.repeat(np.minimum.reduceat(xy[:, 1], starts), lengths)
-    dx = xy[:, 0] - ox
-    dy = xy[:, 1] - oy
+    dx, dy = _scaled_deltas(xy, ox, oy)
     cross = dx[:-1] * dy[1:] - dx[1:] * dy[:-1]
     return np.fromiter(
         (_fsum_area2(cross[s : e - 1]) for s, e in pairwise(offsets.tolist())),
@@ -804,8 +827,7 @@ def _canonical_signed_areas2(
 def _ring_area2_fsum(xy: FloatArray) -> float:
     if len(xy) < 4:
         return 0.0
-    dx = xy[:, 0] - float(xy[:, 0].min())
-    dy = xy[:, 1] - float(xy[:, 1].min())
+    dx, dy = _scaled_deltas(xy, float(xy[:, 0].min()), float(xy[:, 1].min()))
     return abs(_fsum_area2(dx[:-1] * dy[1:] - dx[1:] * dy[:-1]))
 
 
@@ -883,16 +905,19 @@ def _resolved_longitudes(
     offsets: OffsetArray,
     info: tuple[int, float, float] | None,
 ) -> FloatArray | None:
-    """Remember unwrapped longitudes when sheet rounding pushed a step past half."""
+    """Remember per-edge endpoints when sheet rounding pushed a step past half."""
     if info is None or len(coords) < 2:
         return None
     col, half, _ = info
     lon = coords[:, col]
     diffs = np.abs(np.diff(lon))
     diffs[offsets[1:-1] - 1] = 0
-    if not np.any(diffs > half):
+    over = np.flatnonzero(diffs > half)
+    if not len(over):
         return None
-    saved = lon.copy()
+    saved = np.full((len(lon), 2), np.nan, dtype=np.float64)
+    saved[over + 1, 0] = lon[over]
+    saved[over + 1, 1] = lon[over + 1]
     saved.flags.writeable = False
     return saved
 
@@ -900,11 +925,11 @@ def _resolved_longitudes(
 def _unchanged_edges(
     lon: FloatArray, offsets: OffsetArray, saved: FloatArray | None
 ) -> NDArray[np.bool_] | None:
-    """Edges whose endpoints still hold their read-time unwrapped longitudes."""
+    """Edges whose endpoints still hold their saved unwrapped longitudes."""
     if saved is None or len(lon) < 2:
         return None
     locked = np.zeros(len(lon), dtype=bool)
-    locked[1:] = (lon[1:] == saved[1:]) & (lon[:-1] == saved[:-1])
+    locked[1:] = (lon[:-1] == saved[1:, 0]) & (lon[1:] == saved[1:, 1])
     locked[offsets[:-1]] = False
     return locked if locked.any() else None
 
@@ -2213,7 +2238,23 @@ def _sorted_intervals(
     else:
         eps = 1e-9 * (period / 360)
         full_turn = bool(np.any(span >= period - eps))
-    if full_turn or np.any(span[span < 0] % period == 0):
+    neg_full = False
+    if not full_turn:
+        with np.errstate(invalid="ignore"):
+            neg = np.flatnonzero((span < 0) & (span % period == 0))
+        if len(neg):
+            neg_full = any(
+                math.fsum(
+                    (
+                        float(high[idx]),
+                        -float(low[idx]),
+                        period * round((float(low[idx]) - float(high[idx])) / period),
+                    )
+                )
+                == 0.0
+                for idx in neg.tolist()
+            )
+    if full_turn or neg_full:
         return np.array([-half]), np.array([half])
 
     def canonical(values: FloatArray) -> FloatArray:
@@ -3173,7 +3214,7 @@ class EsriBatch:
                 [
                     p._resolved
                     if p._resolved is not None
-                    else np.full(p.vertex_count, np.nan)
+                    else np.full((p.vertex_count, 2), np.nan)
                     for p in pages
                 ]
             )
@@ -3873,6 +3914,7 @@ class EsriBatch:
                     coordinate_epoch,
                     info,
                     check_rows,
+                    continuous=continuous,
                 )
             if info is not None and budget.has_step_limits:
                 result, source, shift = _refine_shifted_steps(
@@ -5108,9 +5150,9 @@ def _transformed_resolved(
     kept = over[valid]
     if not len(kept):
         return None
-    saved = np.full(len(moved), np.nan, dtype=np.float64)
-    saved[kept] = tlon[kept]
-    saved[kept + 1] = tlon[kept + 1]
+    saved = np.full((len(moved), 2), np.nan, dtype=np.float64)
+    saved[kept + 1, 0] = tlon[kept]
+    saved[kept + 1, 1] = tlon[kept + 1]
     saved.flags.writeable = False
     return saved
 
@@ -5156,22 +5198,37 @@ def _refine_shifted_steps(
 ) -> tuple[EsriBatch, EsriBatch, NDArray[np.intp] | None]:
     """Bisect chords that only exceeded target step limits after sheet shifting."""
     col, half, _ = info
+    full = 2 * half
     edges = budget.failing_target_steps(result.coordinates, result.offsets[0], col)
+    in_cap: NDArray[np.bool_] | None = None
+    if caps:
+        assert shift is not None
+        rings, parts, _ = result.offsets
+        in_cap = np.zeros(len(result.coordinates), dtype=bool)
+        for part in caps:
+            in_cap[int(rings[parts[part]]) : int(rings[parts[part + 1]])] = True
+        noncap_edges = edges[~in_cap[edges]]
+        cap_xy = result.coordinates[:, :2].copy()
+        cap_xy[in_cap, col] = (
+            cap_xy[in_cap, col] + full * shift[in_cap]
+        ) - full * shift[in_cap]
+        cap_cand = budget.failing_target_steps(cap_xy, result.offsets[0], col)
+        cap_edges = cap_cand[
+            in_cap[cap_cand]
+            & (shift[cap_cand] == shift[cap_cand + 1])
+            & (shift[cap_cand] != 0)
+        ]
+        if len(noncap_edges) and len(cap_edges):
+            edges = np.sort(np.concatenate((noncap_edges, cap_edges)))
+        elif len(cap_edges):
+            edges = cap_edges
+        else:
+            edges = noncap_edges
     if not len(edges):
         return result, source, shift
-    if caps:
-        rings, parts, _ = result.offsets
-        keep = np.ones(len(edges), dtype=bool)
-        for part in caps:
-            lo, hi = int(rings[parts[part]]), int(rings[parts[part + 1]])
-            keep &= (edges < lo) | (edges >= hi)
-        edges = edges[keep]
-        if not len(edges):
-            return result, source, shift
     assert result.provenance is not None
     prov = result.provenance
     spatial_width = 3 if result.has_z else 2
-    full = 2 * half
     edge_parts = np.searchsorted(source.offsets[0][1:], edges, side="right")
     depths, orig_rows = _edge_depths_and_origins(
         edges,
@@ -5183,6 +5240,7 @@ def _refine_shifted_steps(
         transformation.source_crs,
     )
     edge_cont = None if winding is None else winding[edge_parts]
+    edge_cap = in_cap[edges] if in_cap is not None else np.zeros(len(edges), dtype=bool)
     axes = (
         _geographic_horizontal_axes(transformation.target_crs)
         if budget.max_error is not None
@@ -5190,7 +5248,16 @@ def _refine_shifted_steps(
     )
     pairs = np.column_stack((edges, edges + 1)).ravel()
     work_src = source.coordinates[pairs].copy()
-    work_dst = result.coordinates[pairs].copy()
+    work_raw = result.coordinates[pairs].copy()
+    work_dst = work_raw.copy()
+    work_turn = (
+        shift[pairs].copy()
+        if shift is not None
+        else np.zeros(len(pairs), dtype=np.intp)
+    )
+    if edge_cap.any():
+        pair_cap = np.repeat(edge_cap, 2)
+        work_dst[pair_cap, col] += full * work_turn[pair_cap]
     work_prov = np.column_stack([c[pairs] for c in prov.columns])
     owners = np.repeat(np.arange(len(edges), dtype=np.intp), 2)
     left = np.arange(0, 2 * len(edges), 2, dtype=np.intp)
@@ -5200,7 +5267,7 @@ def _refine_shifted_steps(
         at: NDArray[np.intp],
         rows: NDArray[np.intp],
         cont: NDArray[np.bool_] | None,
-    ) -> tuple[FloatArray, FloatArray, FloatArray]:
+    ) -> tuple[FloatArray, FloatArray, FloatArray, FloatArray, NDArray[np.intp]]:
         mid_src = 0.5 * work_src[at] + 0.5 * work_src[at + 1]
         mid_prov = np.empty((len(at), spatial_width), dtype=np.float64)
         cursor = 0
@@ -5219,23 +5286,29 @@ def _refine_shifted_steps(
             for axis, column in enumerate(block.columns):
                 mid_prov[cursor:stop, axis] = column
             cursor = stop
-        mid_dst = np.empty_like(mid_src)
-        mid_dst[:, :spatial_width] = mid_prov
+        mid_raw = np.empty_like(mid_src)
+        mid_raw[:, :spatial_width] = mid_prov
         if result.has_m:
-            mid_dst[:, -1] = mid_src[:, -1]
+            mid_raw[:, -1] = mid_src[:, -1]
         avg_lon = 0.5 * work_dst[at, col] + 0.5 * work_dst[at + 1, col]
-        mid_dst[:, col] += np.rint((avg_lon - mid_dst[:, col]) / full) * full
-        return mid_src, mid_dst, mid_prov
+        mid_turn = np.rint((avg_lon - mid_raw[:, col]) / full).astype(np.intp)
+        mid_dst = mid_raw.copy()
+        mid_dst[:, col] = mid_raw[:, col] + mid_turn * full
+        return mid_src, mid_dst, mid_raw, mid_prov, mid_turn
 
-    cached_mid: tuple[FloatArray, FloatArray, FloatArray] | None = None
+    cached_mid: (
+        tuple[FloatArray, FloatArray, FloatArray, FloatArray, NDArray[np.intp]] | None
+    ) = None
     while len(left):
         budget._check_depth(int(levels.max()))
         budget.reserve(len(left))
         if cached_mid is not None:
-            mid_src, mid_dst, mid_prov = cached_mid
+            mid_src, mid_dst, mid_raw, mid_prov, mid_turn = cached_mid
             cached_mid = None
         else:
-            mid_src, mid_dst, mid_prov = project_midpoints(left, orig_rows, edge_cont)
+            mid_src, mid_dst, mid_raw, mid_prov, mid_turn = project_midpoints(
+                left, orig_rows, edge_cont
+            )
         if any(
             np.all(mid_src[:, :2] == work_src[end, :2], axis=1).any()
             for end in (left, left + 1)
@@ -5245,33 +5318,59 @@ def _refine_shifted_steps(
             )
         work_src = np.insert(work_src, left + 1, mid_src, axis=0)
         work_dst = np.insert(work_dst, left + 1, mid_dst, axis=0)
+        work_raw = np.insert(work_raw, left + 1, mid_raw, axis=0)
         work_prov = np.insert(work_prov, left + 1, mid_prov, axis=0)
+        work_turn = np.insert(work_turn, left + 1, mid_turn)
         owners = np.insert(owners, left + 1, owners[left])
         left += np.arange(len(left))
         children = np.column_stack((left, left + 1)).ravel()
         child_levels = np.repeat(levels + 1, 2)
         child_rows = np.repeat(orig_rows, 2)
         child_cont = None if edge_cont is None else np.repeat(edge_cont, 2)
+        child_cap = np.repeat(edge_cap, 2)
         delta = work_dst[children + 1, :2] - work_dst[children, :2]
+        if child_cap.any():
+            cap_same = child_cap & (work_turn[children] == work_turn[children + 1])
+            if cap_same.any():
+                delta = delta.copy()
+                c_idx = children[cap_same]
+                rt_a = work_dst[c_idx, col] - full * work_turn[c_idx]
+                rt_b = work_dst[c_idx + 1, col] - full * work_turn[c_idx + 1]
+                delta[cap_same, col] = rt_b - rt_a
         failed = budget._long_steps(delta, col)
         if budget.max_error is not None:
-            child_src, child_dst, child_prov = project_midpoints(
+            child_src, child_dst, child_raw, child_prov, child_turn = project_midpoints(
                 children, child_rows, child_cont
             )
-            error = child_dst[:, :2] - work_dst[children, :2] - 0.5 * delta
+            unw_delta = work_dst[children + 1, :2] - work_dst[children, :2]
+            error = child_dst[:, :2] - work_dst[children, :2] - 0.5 * unw_delta
             failed |= budget._exceeds_error(error, child_dst, axes)
             if failed.any():
-                cached_mid = (child_src[failed], child_dst[failed], child_prov[failed])
+                cached_mid = (
+                    child_src[failed],
+                    child_dst[failed],
+                    child_raw[failed],
+                    child_prov[failed],
+                    child_turn[failed],
+                )
         left = children[failed]
         levels = child_levels[failed]
         orig_rows = child_rows[failed]
+        edge_cap = child_cap[failed]
         if child_cont is not None:
             edge_cont = child_cont[failed]
     within = owners[1:] == owners[:-1]
     interior = within[1:] & within[:-1]
-    at = edges[owners[1:-1][interior]]
+    ins_owners = owners[1:-1][interior]
+    at = edges[ins_owners]
+    ins_dst = work_dst[1:-1][interior]
+    if in_cap is not None:
+        ins_cap = in_cap[at]
+        if ins_cap.any():
+            ins_dst = ins_dst.copy()
+            ins_dst[ins_cap] = work_raw[1:-1][interior][ins_cap]
     new_src = np.insert(source.coordinates, at + 1, work_src[1:-1][interior], axis=0)
-    new_dst = np.insert(result.coordinates, at + 1, work_dst[1:-1][interior], axis=0)
+    new_dst = np.insert(result.coordinates, at + 1, ins_dst, axis=0)
     new_cols = tuple(
         np.insert(column, at + 1, work_prov[1:-1][interior, axis])
         for axis, column in enumerate(prov.columns)
@@ -5282,7 +5381,12 @@ def _refine_shifted_steps(
     new_first[1:] += np.cumsum(added)
     new_offsets = (new_first, *source.offsets[1:])
     if shift is not None:
-        shift = np.insert(shift, at + 1, shift[at])
+        ins_shift = shift[at].copy()
+        if in_cap is not None:
+            ins_cap = in_cap[at]
+            if ins_cap.any():
+                ins_shift[ins_cap] = work_turn[1:-1][interior][ins_cap]
+        shift = np.insert(shift, at + 1, ins_shift)
     source = replace(source, coordinates=new_src, offsets=new_offsets)
     result = replace(
         result,
@@ -5300,6 +5404,8 @@ def _unwrap_geographic_parts(
     epoch: float | None,
     info: tuple[int, float, float],
     check_rows: NDArray[np.bool_] | None,
+    *,
+    continuous: NDArray[np.bool_] | None = None,
 ) -> tuple[EsriBatch, list[int], NDArray[np.intp] | None]:
     """Resolve target crossings after inverse projection or near a displaced pole."""
     col, half, _ = info
@@ -5316,7 +5422,14 @@ def _unwrap_geographic_parts(
     edges = crossing_edges(
         lon,
         np.flatnonzero(jumps),
-        lambda at: middles(transformation, rows, at, epoch, longitude_column=col),
+        lambda at: middles(
+            transformation,
+            rows,
+            at,
+            epoch,
+            longitude_column=col,
+            continuous=continuous,
+        ),
     )
     if not len(edges):
         return batch, [], None

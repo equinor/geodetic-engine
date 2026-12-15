@@ -179,6 +179,59 @@ def test_web_mercator_keeps_turns_hidden_by_a_long_chord(
     np.testing.assert_allclose(_flat(line.geometry)[:, 0], lon)
 
 
+def test_cylindrical_hidden_turns_respect_lat_ts_and_oblate_spherical_radii() -> None:
+    w9842 = (
+        'PROJCRS["t9842",BASEGEOGCRS["WGS 84",DATUM["World Geodetic System 1984",'
+        'ELLIPSOID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0]],'
+        'CONVERSION["t",METHOD["Equidistant Cylindrical",ID["EPSG",9842]],'
+        'PARAMETER["Latitude of 1st standard parallel",80,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8823]],'
+        'PARAMETER["Longitude of natural origin",0,'
+        'ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",8802]],'
+        'PARAMETER["False easting",0,LENGTHUNIT["metre",1],ID["EPSG",8806]],'
+        'PARAMETER["False northing",0,LENGTHUNIT["metre",1],ID["EPSG",8807]]],'
+        'CS[Cartesian,2],AXIS["easting",east,LENGTHUNIT["metre",1]],'
+        'AXIS["northing",north,LENGTHUNIT["metre",1]]]'
+    )
+    c9842 = CRS.from_wkt(w9842)
+    ell = c9842.ellipsoid
+    assert ell is not None
+    phi80 = math.radians(80.0)
+    nu80 = ell.semi_major_metre / math.hypot(
+        math.cos(phi80), (ell.semi_minor_metre / ell.semi_major_metre) * math.sin(phi80)
+    )
+    x720 = 4.0 * math.pi * nu80 * math.cos(phi80)
+    moved_9842 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x720, 0.0]]]}], crs=c9842
+    ).transform(Transformation(c9842, 4326), max_longitude_step=1.0, max_error=1e-6)
+    assert moved_9842.coordinates[-1, 0] == pytest.approx(720.0)
+
+    w9823 = (
+        w9842.replace("9842", "9823")
+        .replace('Equidistant Cylindrical"', 'Equidistant Cylindrical (Spherical)"')
+        .replace("80,", "70,")
+    )
+    c9823 = CRS.from_wkt(w9823)
+    phi70 = math.radians(70.0)
+    nu70 = ell.semi_major_metre / math.hypot(
+        math.cos(phi70), (ell.semi_minor_metre / ell.semi_major_metre) * math.sin(phi70)
+    )
+    x360 = 2.0 * math.pi * nu70 * math.cos(phi70)
+    moved_9823 = read_esri_batch(
+        [{"paths": [[[0.0, 0.0], [x360, 0.0]]]}], crs=c9823
+    ).transform(Transformation(c9823, 4326), max_longitude_step=1.0)
+    assert moved_9823.coordinates[-1, 0] == pytest.approx(360.0)
+
+    for iau_code, degrees in ((100003691, 355.0), (200043391, 360.0)):
+        c_iau = CRS.from_authority("IAU_2015", iau_code)
+        assert c_iau.ellipsoid is not None and c_iau.geodetic_crs is not None
+        x_iau = math.radians(degrees) * c_iau.ellipsoid.semi_minor_metre
+        moved_iau = read_esri_batch(
+            [{"paths": [[[0.0, 0.0], [x_iau, 0.0]]]}], crs=c_iau
+        ).transform(Transformation(c_iau, c_iau.geodetic_crs), max_longitude_step=10.0)
+        assert moved_iau.coordinates[-1, 0] == pytest.approx(degrees)
+
+
 def test_antimeridian_touch_turnback_keeps_repeated_vertices_on_same_part() -> None:
     tfm = Transformation(4326, 3857)
     for coords, expected_parts in (
@@ -405,6 +458,83 @@ def test_seam_shifted_chords_bisect_to_meet_target_step_limits() -> None:
     assert (
         np.max(np.abs(np.diff(shapely.get_coordinates(dense_ok.geometry)[:, 0]))) <= 0.1
     )
+
+    # Polar cap shifted non-crossing edges are also repaired in source space before clipping.
+    fwd_polar = Transformation(4326, 3413)
+    inv_polar = Transformation(3413, 4326)
+    cap_xy = fwd_polar.transform_arrays(
+        np.array(
+            [
+                [180.0, 80.0],
+                [90.0, 80.0],
+                [0.139, 80.0],
+                [0.039, 80.0],
+                [-90.0, 80.0],
+                [180.0, 80.0],
+            ]
+        )
+    ).to_numpy()
+    if (
+        np.sum(
+            (cap_xy[:-1, 0] - cap_xy[0, 0]) * (cap_xy[1:, 1] - cap_xy[0, 1])
+            - (cap_xy[1:, 0] - cap_xy[0, 0]) * (cap_xy[:-1, 1] - cap_xy[0, 1])
+        )
+        > 0
+    ):
+        cap_xy = cap_xy[::-1]
+    cap_moved = read_esri_batch([{"rings": [cap_xy.tolist()]}], crs=3413).transform(
+        inv_polar, max_longitude_step=0.1
+    )
+    assert np.max(np.abs(np.diff(cap_moved.coordinates[:, 0]))) <= 0.1
+
+    # Split-mode repair handles curved shifted edges whose midpoint crosses ±half.
+    fwd_laea = Transformation(4258, 3035)
+    inv_laea = Transformation(3035, 4258)
+    laea_line = shapely.LineString(
+        fwd_laea.transform_arrays(
+            np.array(
+                [[-179.95, 50.0], [179.95, 50.0], [-179.99, 50.0], [-179.89, 70.0]]
+            )
+        ).to_numpy()
+    )
+    laea_split = inv_laea.transform_geometry(
+        laea_line, max_longitude_step=0.1, antimeridian="split"
+    )
+    assert not laea_split.geometry.is_empty
+    for part in shapely.get_parts(laea_split.geometry):
+        assert np.max(np.abs(np.diff(shapely.get_coordinates(part)[:, 0]))) <= 0.1
+
+
+def test_multiturn_continuous_path_near_displaced_pole() -> None:
+    tfm = Transformation(4230, 4326, operation="EPSG:1613")
+    near_pole = [
+        [x, 89.99999993] for x in [-180, -60, 60, 180, -60, 60, 180, -60, 40, 100]
+    ]
+    batch_pole = read_esri_batch([{"paths": [near_pole]}], crs=4230, edges="shortest")
+    for kwargs in (
+        {"max_longitude_step": 130.0},
+        {"max_error": 10.0},
+        {"max_target_step": 130.0},
+    ):
+        moved = batch_pole.transform(tfm, **kwargs)
+        assert moved.vertex_count >= len(near_pole)
+
+    # Greenwich-crossing edge with |midpoint lon| > 360 stays westward near a displaced pole.
+    greenwich = [
+        [x, 60.0]
+        for x in [0, 120, -120, 0, 120, -120, 0, 120, -120, 0, 120, -120, 0, 90, -90]
+    ] + [[40, 89.99999993], [100, 89.99999993]]
+    batch_gw = read_esri_batch([{"paths": [greenwich]}], crs=4230, edges="shortest")
+    assert batch_gw.coordinates[13, 0] > 360 and batch_gw.coordinates[14, 0] > 360
+    moved_gw = batch_gw.transform(tfm)
+    ref_gw = read_esri_batch(
+        [{"paths": [[*greenwich[:-2], [40, 89.0], [100, 89.0]]]}],
+        crs=4230,
+        edges="shortest",
+    ).transform(tfm)
+    diff_gw = moved_gw.coordinates[14, 0] - moved_gw.coordinates[13, 0]
+    ref_diff = ref_gw.coordinates[14, 0] - ref_gw.coordinates[13, 0]
+    assert diff_gw == pytest.approx(ref_diff) and diff_gw < 0
 
 
 @pytest.mark.parametrize("deferred", [False, True])
