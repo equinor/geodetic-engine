@@ -132,6 +132,13 @@ A database built before WKT 2 was recorded gives `"WKT1_ESRI_PE"` as before,
 and raises {class}`~geodetic_engine.geodesy.NoEsriDefinitionError` for
 `"WKT2_ESRI_PE"` until it is built again.
 
+Esri states a few transformations in WKT 2 alone: in release 3.6.0, the
+eleven velocity-grid transformations between realizations of NAD83(CSRS),
+EPSG:10708 to EPSG:10718. For those `"WKT1_ESRI_PE"` raises
+{class}`~geodetic_engine.geodesy.NoEsriDefinitionError` and says to ask for
+`"WKT2_ESRI_PE"`. Their persistableReference is refused, as it is without
+Esri's data: ESRI WKT 1 has no method for a velocity grid.
+
 ## What it does not write
 
 ESRI WKT states geographic, geocentric, projected, vertical and compound CRSs

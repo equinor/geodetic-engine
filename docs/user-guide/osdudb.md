@@ -751,7 +751,8 @@ Esri states for each CRS and transformation the database holds, so that
 `to_wkt("WKT1_ESRI_PE")` and `to_wkt("WKT2_ESRI_PE")` can give it back and generated
 persistable references can use it; see {ref}`esri-wkt`, which also credits
 Esri's data and its licence. `--official` uses the release committed in
-`catalogs/esri/`, as `scripts/install-osdu-projdb.sh` does. `DIR` is a
+`catalogs/esri/`, as `scripts/install-osdu-projdb.sh` does, unless `--esri`,
+the `esri_release` key or `GEODETIC_ENGINE_ESRI_RELEASE` names another. `DIR` is a
 release, or a directory of releases, of which the one the database's
 `ESRI.VERSION` names is taken; any other is refused, as is a file that does not
 match its `source.json`.
@@ -766,14 +767,18 @@ CREATE TABLE geodetic_engine_esri_definition(
     latest_auth_name TEXT NOT NULL,   -- the code Esri lists it under now:
     latest_code TEXT NOT NULL,        --   this object's, unless Esri moved it
     name TEXT NOT NULL,               -- Esri's name
-    wkt TEXT NOT NULL,                -- Esri's ESRI WKT 1, verbatim
+    wkt TEXT,                         -- Esri's ESRI WKT 1, verbatim; NULL for none
     wkt2 TEXT,                        -- Esri's WKT 2, verbatim; NULL for none
     esri_version TEXT,                -- the PE version Esri added it in
     deprecated BOOLEAN NOT NULL,      -- Esri marks it deprecated or superseded
     release TEXT NOT NULL,            -- e.g. 3.6.0
     source TEXT,                      -- Esri/projection-engine-db-doc@<commit>
-    PRIMARY KEY (table_name, auth_name, code)
+    PRIMARY KEY (table_name, auth_name, code),
+    CHECK (wkt IS NOT NULL OR wkt2 IS NOT NULL)
 );
+-- The lookup by code, which compares the authority without case.
+CREATE INDEX idx_geodetic_engine_esri_definition_code
+    ON geodetic_engine_esri_definition(auth_name COLLATE NOCASE, code, table_name);
 ```
 
 - **Keyed by the object.** Esri states one definition per code, so a row is
@@ -788,6 +793,8 @@ CREATE TABLE geodetic_engine_esri_definition(
   table, and a table of an earlier layout, such as one without `wkt2`; one
   that records none, such as a custom catalogue built on top with `--append`,
   leaves it as it was.
+- **Either WKT.** An entry Esri states in one WKT only is recorded with the
+  other `NULL`: `to_wkt` raises for the one missing, and names the other.
 - **Reported.** The build report's `esri_definitions` gives the release, the
   counts by Esri list, and every entry left out and why: most are Esri's
   vertical transformations, which PROJ does not import.

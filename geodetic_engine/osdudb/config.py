@@ -142,7 +142,7 @@ class OsduBuildConfig:
             ``geodetic_engine_esri_definition``, replacing what an earlier
             build recorded there. None, the default, records nothing and leaves
             that table as it was. ``geodetic-osdudb build --official`` uses the
-            release committed with the catalogue.
+            release committed with the catalogue when none is set.
         source_file: The config file the settings were read from, if any.
     """
 

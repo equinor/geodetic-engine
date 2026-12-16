@@ -811,9 +811,12 @@ class OperationCandidate:
 # to pass, not one alias quietly standing in for all of them.
 type OperationReference = OperationCandidate
 
-# The tokens of an authority code, as Operation.from_authority checks them.
+# The tokens of an authority code, as Operation.from_authority checks them. A
+# code may hold brackets and slashes, as PROJ's own operation codes do
+# (PROJ:ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]), but nothing that would make
+# it two codes or more than a code: no whitespace, colon, comma or plus.
 _AUTHORITY_TOKEN = re.compile(r"[A-Za-z][\w.-]*", re.ASCII)
-_CODE_TOKEN = re.compile(r"[\w.-]+", re.ASCII)
+_CODE_TOKEN = re.compile(r"[\w.\-\[\]/]+", re.ASCII)
 
 
 @runtime_checkable
@@ -1583,7 +1586,11 @@ class Operation:
             EsriDataUnavailableError: If Esri's text is asked of a database
                 that records no Esri data.
             ValueError: If ``version`` is not a WKT version, or is WKT 1 GDAL,
-                which states no coordinate operation.
+                which states no coordinate operation; or the operation applies
+                a datum transformation inverted, which PROJ's WKT and
+                ``WKT1_ESRI`` state with its forward parameters
+                (OSGeo/PROJ#4866), as some registered chains do. Esri's own
+                text, ``WKT1_ESRI_PE`` and ``WKT2_ESRI_PE``, is not affected.
 
         Example:
             >>> found = Operation.from_user_input("EPSG:1612")
@@ -2017,6 +2024,10 @@ def states_an_operation(reference: object) -> bool:
     if isinstance(reference, CombinedOperation):
         sides = (*reference.horizontal, *reference.vertical)
         return any(map(states_an_operation, sides))
+    if isinstance(reference, Operation):
+        # On a side of a combination built without combined(), which would
+        # have put in what it applies.
+        return reference._looked_up_by is None
     return isinstance(reference, StatedOperation | CoordinateOperation)
 
 

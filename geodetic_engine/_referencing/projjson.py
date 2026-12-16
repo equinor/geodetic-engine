@@ -101,7 +101,10 @@ def stated_authority_code(definition: object) -> str | None:
     The ``ID`` of the object as a whole, not of a part of it. PROJ keeps the
     one a definition states and gives an object it looked up in its database
     that object's, so reading it compares nothing: it is what the object says
-    it is, not what it resembles.
+    it is, not what it resembles. An authority PROJ wraps, such as
+    ``INVERSE(EPSG)`` for an operation it applies backwards or
+    ``DERIVED_FROM(EPSG)`` for one it changed, names no registered object, so
+    it is no code to read the object back by.
 
     Args:
         definition: PROJJSON of a CRS or a coordinate operation, as a dict.
@@ -116,6 +119,9 @@ def stated_authority_code(definition: object) -> str | None:
         >>> stated_authority_code({"type": "BoundCRS", "source_crs": {
         ...     "id": {"authority": "EPSG", "code": 23031}}}) is None
         True
+        >>> stated_authority_code({"type": "Transformation",
+        ...     "id": {"authority": "INVERSE(EPSG)", "code": 1612}}) is None
+        True
     """
     if not isinstance(definition, dict):
         return None
@@ -123,6 +129,6 @@ def stated_authority_code(definition: object) -> str | None:
     if not isinstance(stated, dict):
         return None
     authority, code = stated.get("authority"), stated.get("code")
-    if authority is None or code is None:
+    if authority is None or code is None or "(" in str(authority):
         return None
     return f"{authority}:{code}"

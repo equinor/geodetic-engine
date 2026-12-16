@@ -79,7 +79,9 @@ change: "Migrating from 0.5".
   one stated. An operation given by name or as a PROJ pipeline is refused.
   `from_authority`, `from_osdu_id` and `from_persistable_reference` read only
   that kind of reference, as the `CoordinateReferenceSystem` constructors of
-  those names do. An `Operation` is accepted as `operation=` wherever one is
+  those names do; `from_authority` takes every code `from_user_input` does,
+  such as PROJ's `ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]`. An `Operation`
+  is accepted as `operation=` wherever one is
   named: read from a code or an OSDU id, it is applied as that code is;
   stated outright, as its definition (#83).
 - `CRSNotFoundError` and `NotACRSError` tell an authority code or OSDU record
@@ -88,7 +90,10 @@ change: "Migrating from 0.5".
   `OperationNotFoundError` and `NotAnOperationError` do the same for
   `Operation`, and an OSDU transformation id the database does not
   record raises `OperationNotFoundError` wherever an operation is named. Each
-  is a subclass of the error raised before (#83).
+  is a subclass of the error raised before. A CRS given as an OGC URN,
+  `urn:ogc:def:crs:EPSG::1612`, is told apart as one given as `AUTH:CODE`
+  is, and `bound_crs()` raises these four for a CRS or a transformation that
+  names nothing or the other kind of object (#83).
 - ESRI WKT 1 from Esri's own data, for exporting a CRS or transformation as
   ArcGIS states it. Esri's
   [projection-engine-db-doc](https://github.com/Esri/projection-engine-db-doc)
@@ -102,9 +107,15 @@ change: "Migrating from 0.5".
   object of each code, with Esri's WKT 2 beside it, in
   `geodetic_engine_esri_definition`, with the code
   Esri moved a superseded one to; `--official`, the bundled database and
-  `scripts/install-osdu-projdb.sh` use the committed release. A release for
-  another ArcGIS Pro version than the database's is refused. The build report
-  lists the entries left out, and `inspect` counts the definitions.
+  `scripts/install-osdu-projdb.sh` use the committed release, unless `--esri`
+  or `esri_release` names another; of several releases for one ArcGIS Pro
+  version, the latest by number is taken. A release for another ArcGIS Pro
+  version than the database's is refused. An entry Esri states in WKT 2 alone,
+  such as the velocity grids of NAD83(CSRS) from `EPSG:10708`, is recorded
+  without ESRI WKT 1. The build report lists the entries left out, `inspect`
+  counts the definitions, and validation refuses one whose object the database
+  no longer defines. `download-esri` reads PROJ's `esri.sql` at the tag of the
+  release asked for, and refuses a release missing any list a build reads.
 - `CoordinateReferenceSystem.to_wkt(version=...)` and
   `Operation.to_wkt(version=...)` export in every WKT version
   pyproj writes, `WKT2_2019` by default, and in two more, typed by
@@ -118,7 +129,13 @@ change: "Migrating from 0.5".
   CRS, a conversion and other objects ESRI WKT cannot state raise
   `UnsupportedEsriObjectError`, an object Esri does not list
   `NoEsriDefinitionError`, and a database without Esri's data
-  `EsriDataUnavailableError`.
+  `EsriDataUnavailableError`. Esri's text is given only for the object
+  registered under the code stated: a CRS that states no code, or is not the
+  CRS registered under the one it states, raises `UnsupportedEsriObjectError`
+  rather than taking the code PROJ identifies it with. An operation applying a
+  datum step inverted, as some registered chains such as `EPSG:4837` do,
+  raises `ValueError` for every version but the `_PE` ones: WKT states the
+  step's forward parameters, so it would read back reversed.
 
 ### Changed
 

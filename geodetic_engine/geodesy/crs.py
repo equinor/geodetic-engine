@@ -58,6 +58,7 @@ from geodetic_engine.geodesy.errors import (
     UnembeddableOperationError,
     UnresolvableCRSError,
 )
+from geodetic_engine.geodesy.operation import Operation
 from geodetic_engine.persistablereference import (
     CatalogPersistableReference,
     CrsReference,
@@ -87,6 +88,12 @@ _CODE = re.compile(r"[\w.-]+\Z", re.ASCII)
 # An authority code written as such, AUTH:CODE, and nothing else: what PROJ
 # looks up in its database rather than reads as a definition.
 _AUTHORITY_CODE = re.compile(r"(?P<auth>[A-Za-z][\w.-]*):(?P<code>[\w.-]+)", re.ASCII)
+
+# The same code as an OGC URN, urn:ogc:def:crs:AUTH:[VERSION]:CODE.
+_CRS_URN = re.compile(
+    r"urn:ogc:def:crs:(?P<auth>[A-Za-z][\w.-]*):[\w.]*:(?P<code>[\w.-]+)",
+    re.ASCII | re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -642,23 +649,53 @@ def bound_crs(crs: str, transformation: str) -> CoordinateReferenceSystem:
         AmbiguousCatalogReferenceError: If active bound records binding the
             pair publish different bound CRSs.
         FileNotFoundError: If no proj.db is on PROJ's data path.
-        ValueError: If either is not an identifier, names no object, or names
-            the other kind of object.
+        CRSNotFoundError: If ``crs`` names nothing in the active proj.db.
+        NotACRSError: If ``crs`` names another kind of object.
+        UnresolvableCRSError: If ``crs`` names a CRS PROJ cannot construct.
+        OperationNotFoundError: If ``transformation`` names nothing in the
+            active proj.db.
+        NotAnOperationError: If ``transformation`` names another kind of
+            object.
+        ValueError: If either is not an identifier, or ``transformation`` is
+            the OSDU id of a CRS record, as :meth:`Operation.from_user_input
+            <geodetic_engine.geodesy.Operation.from_user_input>` refuses it.
 
     Example:
         >>> bound = bound_crs("EPSG:23029", "EPSG:1612")
         >>> bound.crs.is_bound, bound.stated_authority_code
         (True, None)
-        >>> 'ID["EPSG",1612]' in bound.crs.to_wkt()
+        >>> 'ID["EPSG",1612]' in bound.to_wkt()
         True
     """
-    bound = _pair_crs(crs, transformation)
+    try:
+        bound = _pair_crs(crs, transformation)
+    except ValueError:
+        _unbindable(crs, transformation)
+        raise
     if bound.identifier is None:
         # Its WKT 2 reads back as the same bound CRS, codes and all.
         return CoordinateReferenceSystem(bound.crs, str(bound.crs.to_wkt()))
     return CoordinateReferenceSystem(bound.crs, bound.identifier)._looked_up_by(
         bound.authority_code
     )
+
+
+def _unbindable(crs: str, transformation: str) -> None:
+    """Raise what an identifier of a pair that names nothing to bind names.
+
+    The pair is looked up where its persistable reference is, which says only
+    ``ValueError``; looked up again as a CRS and as an operation, each tells a
+    code naming nothing apart from one naming the other kind of object, as
+    :meth:`CoordinateReferenceSystem.from_user_input` and
+    :meth:`Operation.from_user_input` do. Returns when both are fine, or
+    either is not an identifier, for the error already raised.
+    """
+    if parse_osdu_id(crs) is not None or _AUTHORITY_CODE.fullmatch(crs.strip()):
+        CoordinateReferenceSystem.from_user_input(crs)
+    if parse_osdu_id(transformation) is not None or _AUTHORITY_CODE.fullmatch(
+        transformation.strip()
+    ):
+        Operation.from_user_input(transformation)
 
 
 def _normalize(value: Any) -> str:
@@ -737,7 +774,7 @@ def _unresolved(definition: str, error: CRSError) -> UnresolvableCRSError:
     # cannot tell the difference.
     detail = skip_reason(definition) or str(error)
     message = f"could not resolve {definition!r} as a CRS: {detail}"
-    named = _AUTHORITY_CODE.fullmatch(definition)
+    named = _AUTHORITY_CODE.fullmatch(definition) or _CRS_URN.fullmatch(definition)
     objects = None if named is None else objects_named(named["auth"], named["code"])
     if objects is None or any(table in CRS_OBJECT_TABLES for table, _ in objects):
         # Not an identifier, a database that cannot say, or a CRS that is
@@ -842,7 +879,10 @@ def _rebound(
     definition = bound_definition(*authority) if authority else None
     described = f"{authority[0]}:{authority[1]}" if authority else crs.name
     code = (
-        (registered_authority(authority[0], database_identity()), str(authority[1]))
+        (
+            registered_authority(authority[0], database_identity()),
+            stored_code(str(authority[1])),
+        )
         if definition is not None and authority
         else None
     )

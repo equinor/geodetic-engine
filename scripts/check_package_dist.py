@@ -248,9 +248,16 @@ def _check_contents(
             f"no bundled release of Esri's projection engine data documents "
             f"{esri_version}, which the bundled proj.db's ESRI objects come from"
         )
+    # The latest by number, as a build takes it: 3.6.10 after 3.6.2.
+    latest = max(
+        matching,
+        key=lambda release: tuple(
+            int(number) for number in re.findall(r"\d+", str(release.get("release")))
+        ),
+    )
     expected_esri = (
-        str(matching[-1].get("release")),
-        f"{_ESRI_PROJECT}@{matching[-1].get('commit')}",
+        str(latest.get("release")),
+        f"{_ESRI_PROJECT}@{latest.get('commit')}",
     )
     recorded_esri = [
         (str(release), str(source))

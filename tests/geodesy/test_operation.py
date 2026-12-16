@@ -13,6 +13,7 @@ import pytest
 from pyproj.crs import CoordinateOperation
 
 from geodetic_engine.geodesy import (
+    CombinedOperation,
     NotAnOperationError,
     Operation,
     OperationNotAvailableError,
@@ -21,6 +22,7 @@ from geodetic_engine.geodesy import (
     available_operations,
     transform,
 )
+from geodetic_engine.geodesy.operation import states_an_operation
 from geodetic_engine.persistablereference import parse_persistable_reference
 
 GEOGTRAN = (
@@ -146,8 +148,14 @@ def test_a_code_alone_is_read_by_authority_and_code() -> None:
     assert Operation.from_authority(" epsg ", "08517").stated_authority_code == (
         "EPSG:8517"
     )
-    with pytest.raises(ValueError, match="is not a code"):
-        Operation.from_authority("EPSG", "1133 +proj=noop")
+    # PROJ's own codes hold brackets and slashes.
+    code = "ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]"
+    assert Operation.from_authority("PROJ", code) == Operation.from_user_input(
+        f"PROJ:{code}"
+    )
+    for refused in ("1133 +proj=noop", "1133,1134", "1133+5335", "EPSG:1133"):
+        with pytest.raises(ValueError, match="is not a code"):
+            Operation.from_authority("EPSG", refused)
     with pytest.raises(ValueError, match="is not an authority name"):
         Operation.from_authority("urn:ogc", 1133)
     with pytest.raises(TypeError, match="a code is a string or an integer"):
@@ -204,3 +212,12 @@ def test_one_call_keeps_operations_apart() -> None:
         for code in ("EPSG:1612", "EPSG:1613")
     )
     assert first != second
+
+
+def test_a_combination_built_directly_states_what_an_operation_on_it_states() -> None:
+    """A stated operation is resolved every time, never kept: on a side too."""
+    stated = Operation.from_user_input(CoordinateOperation.from_epsg(3858))
+    looked_up = Operation.from_user_input("EPSG:3858")
+
+    assert states_an_operation(CombinedOperation(("EPSG:1133",), (stated,)))
+    assert not states_an_operation(CombinedOperation(("EPSG:1133",), (looked_up,)))

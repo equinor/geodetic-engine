@@ -77,8 +77,8 @@ runs them against a small database built on the spot.
 
 An unresolvable input raises
 {class}`~geodetic_engine.geodesy.UnresolvableCRSError`, not a raw pyproj error.
-For an identifier, an authority code or an OSDU record id, the error says
-which of two things went wrong. PROJ reports both as "crs not found":
+For an identifier, an authority code, its OGC URN or an OSDU record id, the
+error says which of two things went wrong. PROJ reports both as "crs not found":
 
 - {class}`~geodetic_engine.geodesy.CRSNotFoundError`: the identifier names
   nothing in the database.
@@ -179,7 +179,7 @@ from geodetic_engine.geodesy import bound_crs, transform
 # ED50 / UTM zone 29N bound by ED50 to WGS 84 (23).
 bound = bound_crs("EPSG:23029", "EPSG:1612")
 print(bound.crs.is_bound, "|", bound.crs.coordinate_operation.name)
-print(bound.crs.to_wkt()[:70], "...")
+print(bound.to_wkt()[:70], "...")
 
 result = transform(bound, "EPSG:4326", (500000.0, 7000000.0))
 print(result.operation.route, result.operation.authority_code)

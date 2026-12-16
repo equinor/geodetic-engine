@@ -29,6 +29,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
@@ -101,7 +102,14 @@ class EsriRelease:
         """
         name = f"pe_list_{esri_type}.json"
         path = self.path / name
-        recorded = self.provenance.get("files", {}).get(name, {})
+        files = self.provenance.get("files")
+        recorded = files.get(name) if isinstance(files, dict) else None
+        if not isinstance(recorded, dict):
+            raise ConfigurationError(
+                f"{PROVENANCE_FILE} of the Esri release in {self.path} records no "
+                f"SHA-256 for {name}; download the release again with "
+                "geodetic-osdudb download-esri"
+            )
         try:
             content = path.read_bytes()
         except OSError as error:
@@ -117,8 +125,12 @@ class EsriRelease:
             listed = json.loads(content)
         except ValueError as error:
             raise ConfigurationError(f"{path} is not JSON: {error}") from error
-        lists = [value for value in listed.values() if isinstance(value, list)]
-        if not isinstance(listed, dict) or len(lists) != 1:
+        lists = (
+            [value for value in listed.values() if isinstance(value, list)]
+            if isinstance(listed, dict)
+            else []
+        )
+        if len(lists) != 1:
             raise ConfigurationError(f"{path} is not one of Esri's pe_list files")
         return [entry for entry in lists[0] if isinstance(entry, dict)]
 
@@ -148,6 +160,16 @@ def read_release(directory: Path) -> EsriRelease:
             "has to stay with its data"
         )
     return EsriRelease(directory, release, arcgis_pro, provenance)
+
+
+def release_key(release: str) -> tuple[int, ...]:
+    """A release's numbers, to order releases by: ``"3.6.10"`` after ``"3.6.2"``.
+
+    Example:
+        >>> release_key("3.6.10") > release_key("3.6.2")
+        True
+    """
+    return tuple(int(number) for number in re.findall(r"\d+", release))
 
 
 def select_release(path: Path, esri_version: str | None) -> EsriRelease:
@@ -186,7 +208,8 @@ def select_release(path: Path, esri_version: str | None) -> EsriRelease:
                 )
                 + "; add it with geodetic-osdudb download-esri"
             )
-        release = matching[-1]
+        # The latest by number: 3.6.10 after 3.6.2.
+        release = max(matching, key=lambda item: release_key(item.release))
     if release.esri_version != esri_version:
         stated = esri_version or "no Esri release"
         raise ConfigurationError(
@@ -242,10 +265,10 @@ def esri_definition_rows(
             superseded = wkid != latest
             auth = _authority(entry)
             reason: str | None = None
-            wkt = entry.get("wkt")
-            if not isinstance(wkid, int) or not isinstance(latest, int):
+            wkt, wkt2 = _text(entry.get("wkt")), _text(entry.get("wkt2"))
+            if not _code(wkid) or not _code(latest):
                 reason = "no code"
-            elif not isinstance(wkt, str) or not wkt.strip():
+            elif wkt is None and wkt2 is None:
                 reason = "no WKT"
             elif not entry.get("name"):
                 reason = "no name"
@@ -279,7 +302,7 @@ def esri_definition_rows(
                                 "latest_code": str(latest),
                                 "name": str(entry["name"]),
                                 "wkt": wkt,
-                                "wkt2": _text(entry.get("wkt2")),
+                                "wkt2": wkt2,
                                 "esri_version": entry.get("version"),
                                 "deprecated": int(
                                     entry.get("deprecated", "no") != "no"
@@ -359,6 +382,11 @@ def collect_esri_definitions(context: Any) -> dict[str, Any]:
         "removed": removed,
         **summary,
     }
+
+
+def _code(value: object) -> bool:
+    """Whether a JSON value is an Esri code: an integer, and not a boolean."""
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def _text(value: object) -> str | None:

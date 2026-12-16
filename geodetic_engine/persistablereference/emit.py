@@ -189,9 +189,10 @@ def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
         UnsupportedMethodError: If ESRI has no equivalent for the method or one
             of its parameters.
         UnsupportedReferenceError: If the operation is not a single step
-            between two geographic CRSs, states offsets across a prime
-            meridian change that ESRI cannot state unambiguously, or states an
-            accuracy that is not one non-negative number of metres.
+            between two geographic CRSs, is one PROJ applies inverted, states
+            offsets across a prime meridian change that ESRI cannot state
+            unambiguously, or states an accuracy that is not one non-negative
+            number of metres.
         MalformedReferenceError: If PROJ will not write either CRS as ESRI WKT.
 
     Example:
@@ -200,6 +201,13 @@ def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
         'GEOGTRAN["ED50 to WGS 84 (23)",'
     """
     definition = operation.to_json_dict()
+    if has_inverted_step(definition):
+        # PROJJSON keeps the forward parameters (OSGeo/PROJ#4866).
+        raise UnsupportedReferenceError(
+            f"{_described(operation.name)} applies a datum transformation "
+            "inverted, which PROJJSON states with its forward parameters, so "
+            "writing it would state the transformation the wrong way round"
+        )
     if definition.get("type") != "Transformation":
         raise UnsupportedReferenceError(
             f"{_described(operation.name)} is a {definition.get('type')}, and a "
@@ -252,18 +260,19 @@ def esri_geogtran(
 
     Returns:
         Esri's ``GEOGTRAN`` and Esri's name for it; None when the operation
-        has no id, the active database records no Esri definition for it, or
-        Esri's definition is not this transformation, as Esri's EPSG:1640 is
-        not EPSG's.
+        has no id or is one PROJ applies inverted, the active database records
+        no Esri definition for it, or Esri's definition is not this
+        transformation, as Esri's EPSG:1640 is not EPSG's.
 
     Example:
         >>> operation = CoordinateOperation.from_authority("EPSG", "1612")
         >>> esri_geogtran(operation)[1]  # doctest: +SKIP
         'ED_1950_To_WGS_1984_23'
     """
-    identifier = _identifier(operation.to_json_dict())
+    definition = operation.to_json_dict()
+    identifier = _identifier(definition)
     found = database_file()
-    if identifier is None or found is None:
+    if identifier is None or found is None or has_inverted_step(definition):
         return None
     auth_name, code = (str(child) for child in identifier.children)
     try:
@@ -275,10 +284,20 @@ def esri_geogtran(
     except sqlite3.Error as error:
         logger.debug("could not read Esri's definitions from %s: %s", found[0], error)
         return None
+    # A GEOGTRAN, not Esri's VERTTRAN, nor an entry Esri states in WKT 2 only.
     row = next(
-        (row for row in rows if row.table_name in _SINGLE_TRANSFORMATION_TABLES), None
+        (
+            row
+            for row in rows
+            if row.table_name in _SINGLE_TRANSFORMATION_TABLES
+            and row.esri_type == "geogtran"
+            and row.wkt is not None
+        ),
+        None,
     )
-    if row is None or not _states_same(row.wkt, operation.to_json(), found):
+    if row is None or row.wkt is None:
+        return None
+    if not _states_same(row.wkt, operation.to_json(), found):
         return None
     text = row.wkt.rstrip()
     if name:
@@ -388,9 +407,10 @@ def _reads_alike(identified: str, written: str, identity: DatabaseIdentity) -> b
     database, so the answer is kept per database PROJ reads.
     """
     try:
+        before = CRS.from_wkt(written)
         return bool(
             CRS.from_wkt(identified).equals(
-                CRS.from_wkt(written), ignore_axis_order=True
+                before, ignore_axis_order=before.is_geographic
             )
         )
     except CRSError:

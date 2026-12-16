@@ -587,7 +587,8 @@ BOUND_CRS_DDL: Final[tuple[str, ...]] = (
 # vocabulary like the identifier table, so it joins with crs_view and
 # coordinate_operation_view: one Esri definition per object. wkt is Esri's ESRI
 # WKT 1 and wkt2 its WKT 2, which names methods and parameters as Esri does,
-# both verbatim; wkt2 is NULL where Esri states none. wkid is the code
+# both verbatim; either is NULL where Esri states none, but not both. wkid is
+# the code
 # Esri lists the definition under, latest_auth_name and latest_code the object
 # Esri has since moved it to when Esri superseded the code, and the same object
 # otherwise. A build importing a release replaces every row, so the table only
@@ -633,16 +634,18 @@ ESRI_DEFINITION_DDL: Final[tuple[str, ...]] = (
     latest_auth_name TEXT NOT NULL CHECK (length(latest_auth_name) >= 1),
     latest_code TEXT NOT NULL CHECK (length(latest_code) >= 1),
     name TEXT NOT NULL CHECK (length(name) >= 1),
-    wkt TEXT NOT NULL CHECK (length(wkt) >= 2),
+    wkt TEXT CHECK (wkt IS NULL OR length(wkt) >= 2),
     wkt2 TEXT CHECK (wkt2 IS NULL OR length(wkt2) >= 2),
     esri_version TEXT,
     deprecated BOOLEAN NOT NULL CHECK (deprecated IN (0, 1)),
     release TEXT NOT NULL CHECK (length(release) >= 1),
     source TEXT,
-    CONSTRAINT pk_{ESRI_DEFINITION_TABLE} PRIMARY KEY (table_name, auth_name, code)
+    CONSTRAINT pk_{ESRI_DEFINITION_TABLE} PRIMARY KEY (table_name, auth_name, code),
+    CONSTRAINT ck_{ESRI_DEFINITION_TABLE}_wkt CHECK (wkt IS NOT NULL OR wkt2 IS NOT NULL)
 )""",  # noqa: E501
+    # As the lookup by code compares the authority, without case.
     f"CREATE INDEX IF NOT EXISTS idx_{ESRI_DEFINITION_TABLE}_code "
-    f"ON {ESRI_DEFINITION_TABLE}(auth_name, code)",
+    f"ON {ESRI_DEFINITION_TABLE}(auth_name COLLATE NOCASE, code, table_name)",
     f"""CREATE TRIGGER IF NOT EXISTS {ESRI_DEFINITION_TABLE}_insert_trigger
 BEFORE INSERT ON {ESRI_DEFINITION_TABLE}
 FOR EACH ROW BEGIN

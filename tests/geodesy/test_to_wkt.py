@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import sqlite3
 from collections.abc import Callable
@@ -23,7 +24,12 @@ from geodetic_engine.geodesy import (
     UnsupportedEsriObjectError,
 )
 from geodetic_engine.osdudb.build import build
-from geodetic_engine.persistablereference import esriwkt, geogtran
+from geodetic_engine.persistablereference import (
+    UnsupportedMethodError,
+    esriwkt,
+    geogtran,
+    to_persistable_reference,
+)
 from tests.osdudb.conftest import make_config, write_catalog
 from tests.osdudb.test_build import (
     BOUND_ID,
@@ -40,7 +46,7 @@ from tests.support import (
     write_esri_release,
 )
 
-(SHIFT,) = committed_esri_entries("geogtran", 1612)
+(SHIFT, VELOCITY) = committed_esri_entries("geogtran", 1612, 10708)
 (UTM31, MERCATOR) = committed_esri_entries("projcs", 23031, 3857)
 (WGS84,) = committed_esri_entries("geogcs", 4326)
 
@@ -63,7 +69,8 @@ def database(tmp_path_factory: pytest.TempPathFactory) -> Path:
                     "deprecated": "codechange",
                 },
             ],
-            "geogtran": [SHIFT],
+            # Stated in WKT 2 alone.
+            "geogtran": [SHIFT, VELOCITY],
         },
     )
     catalog = write_catalog(root / "CRS_CT.json", *identified_catalogue())
@@ -193,7 +200,7 @@ def _altered() -> Operation:
                 "WKT1_ESRI_PE"
             ),
             UnsupportedEsriObjectError,
-            "neither resolved from a code",
+            "states no code",
         ),
         (
             lambda: crs("EPSG:4978").to_wkt("WKT1_ESRI"),
@@ -248,12 +255,91 @@ def test_a_database_built_before_wkt2_was_recorded_still_gives_esri_wkt1(
 ) -> None:
     older = tmp_path / "proj.db"
     shutil.copyfile(database, older)
+    # The layout before WKT 2 was recorded: no wkt2, and no check naming it.
     with closing(sqlite3.connect(older)) as connection, connection:
-        connection.execute(
-            "ALTER TABLE geodetic_engine_esri_definition DROP COLUMN wkt2"
+        connection.executescript(
+            "CREATE TABLE earlier AS SELECT table_name, auth_name, code, "
+            "esri_type, wkid, latest_auth_name, latest_code, name, wkt, "
+            "esri_version, deprecated, release, source "
+            "FROM geodetic_engine_esri_definition WHERE wkt IS NOT NULL; "
+            "DROP TABLE geodetic_engine_esri_definition; "
+            "ALTER TABLE earlier RENAME TO geodetic_engine_esri_definition;"
         )
     utm = crs("EPSG:23031")
 
     assert _in(older, lambda: utm.to_wkt("WKT1_ESRI_PE")) == UTM31["wkt"]
     with pytest.raises(NoEsriDefinitionError, match="states no WKT 2 for EPSG:23031"):
         _in(older, lambda: utm.to_wkt("WKT2_ESRI_PE"))
+
+
+def test_an_operation_esri_states_in_wkt2_alone_is_given_in_wkt2_alone(
+    database: Path,
+) -> None:
+    def export(version: str) -> str:
+        return Operation.from_authority("EPSG", 10708).to_wkt(version)
+
+    with pytest.raises(NoEsriDefinitionError, match="only WKT 2: ask for WKT2_ESRI"):
+        _in(database, lambda: export("WKT1_ESRI_PE"))
+    assert _in(database, lambda: export("WKT2_ESRI_PE")) == VELOCITY["wkt2"]
+    # Nor is Esri's WKT 2 taken for its GEOGTRAN, which has no such method.
+    with pytest.raises(UnsupportedMethodError, match="method 1114"):
+        _in(
+            database,
+            lambda: to_persistable_reference(CoordinateOperation.from_epsg(10708)),
+        )
+
+
+def _payload_without_auth_code(code: int) -> str:
+    """A persistable reference of a CRS, its codes taken out."""
+    written = json.loads(to_persistable_reference(CRS.from_epsg(code)))
+    written["wkt"] = written["wkt"].rsplit(",AUTHORITY[", 1)[0] + "]"
+    return json.dumps(written)
+
+
+def test_a_crs_proj_only_takes_for_a_registered_one_gets_no_esri_text(
+    database: Path,
+) -> None:
+    """PROJ identifies NGO 1948 (Oslo) / NGO zone VIII as EPSG:27398 it does not equal."""
+    ngo = CoordinateReferenceSystem.from_user_input(_payload_without_auth_code(27398))
+    assert ngo.crs.to_authority(min_confidence=100) == ("EPSG", "27398")
+    with pytest.raises(UnsupportedEsriObjectError, match="states no code"):
+        _in(database, lambda: ngo.to_wkt("WKT1_ESRI_PE"))
+
+
+def test_a_crs_stating_a_code_it_is_not_gets_no_esri_text(database: Path) -> None:
+    altered = CRS.from_epsg(23031).to_json_dict()
+    altered["conversion"]["parameters"][1]["value"] = 4
+    utm = CoordinateReferenceSystem.from_user_input(CRS.from_json_dict(altered))
+    assert utm.stated_authority_code == "EPSG:23031"
+    with pytest.raises(UnsupportedEsriObjectError, match="not the CRS registered"):
+        _in(database, lambda: utm.to_wkt("WKT1_ESRI_PE"))
+
+
+def test_axis_order_matters_to_esri_s_wkt2_only(database: Path) -> None:
+    """ESRI WKT 1 states no axes; Esri's WKT 2 states the registered order."""
+    swapped = CRS.from_epsg(4326).to_json_dict()
+    swapped["coordinate_system"]["axis"].reverse()
+    lon_lat = CoordinateReferenceSystem.from_user_input(CRS.from_json_dict(swapped))
+    assert lon_lat.stated_authority_code == "EPSG:4326"
+    assert _in(database, lambda: lon_lat.to_wkt("WKT1_ESRI_PE")) == WGS84["wkt"]
+    with pytest.raises(UnsupportedEsriObjectError, match="not the CRS registered"):
+        _in(database, lambda: lon_lat.to_wkt("WKT2_ESRI_PE"))
+
+
+def test_a_bound_crs_is_refused_in_every_esri_version_before_the_database(
+    database: Path,
+) -> None:
+    """A database without Esri's data does not turn the refusal into another."""
+    towgs84 = "+proj=utm +zone=31 +ellps=intl +towgs84=-87,-98,-121 +units=m"
+    for database_read, bound in ((database, BOUND_ID), (installed_proj_db(), towgs84)):
+        for version in ("WKT1_ESRI", "WKT1_ESRI_PE", "WKT2_ESRI_PE"):
+            with pytest.raises(UnsupportedEsriObjectError, match="bound to a"):
+                _in(database_read, lambda b=bound, v=version: crs(b).to_wkt(v))
+
+
+def test_proj_s_wkt_of_a_chain_applying_a_step_inverted_is_refused() -> None:
+    """PROJ's WKT states the inverted step with its forward parameters."""
+    chain = Operation.from_user_input("EPSG:4837")
+    for version in ("WKT2_2019", "WKT1_ESRI"):
+        with pytest.raises(ValueError, match="applies a datum transformation inverted"):
+            chain.to_wkt(version)  # type: ignore[arg-type]

@@ -756,11 +756,8 @@ def bound_pair(crs: str, *, database: Path | None = None) -> BoundPair | None:
         )
     if unidentified is not None:
         raise CatalogDatabaseError(
-            f"{where} holds {crs} as a bound CRS of the catalogue it was built "
-            f"from with a bound record under no recorded OSDU id ({unidentified}), "
-            "so the CRS and transformation it binds are not recorded. Import the "
-            "catalogue again with geodetic-osdudb, once each record has an id "
-            "and a code of its own"
+            f"{where} {unidentified}. Import the catalogue again with "
+            "geodetic-osdudb, once each record has an id and a code of its own"
         )
     # As for a reference: the active records speak for the bound CRS.
     active = [binding for binding in bindings if not binding.deprecated] or list(
@@ -798,10 +795,12 @@ def _bindings(
 
     Returns:
         The records: the one an OSDU id names, or every one naming a code.
-        Then, for a code alone, why a bound record of it has its pair
-        recorded nowhere, when one has: an id another record of the code has
-        does not say which of them the bound CRS under the code was written
-        from.
+        Then why the pair cannot be told, when it cannot, as a clause after
+        the database: for a code, a bound record of it has its pair recorded
+        nowhere, since an id another record of the code has does not say which
+        of them the bound CRS under the code was written from; for an id the
+        database does not record, a bound record of the catalogue is under no
+        recorded id, and the id may be its.
 
     Raises:
         ValueError: If the value is not an identifier, or is the OSDU id of a
@@ -820,7 +819,9 @@ def _bindings(
         auth_name, code = str(target.auth_name), stored_code(str(target.code))
         gap = next(
             (
-                reason
+                f"holds {value} as a bound CRS of the catalogue it was built from "
+                f"with a bound record under no recorded OSDU id ({reason}), so "
+                "the CRS and transformation it binds are not recorded"
                 for held, reason in unidentified_bound_records(SCHEME, found)
                 if _same_code(held, auth_name, code)
             ),
@@ -836,6 +837,17 @@ def _bindings(
         if recorded_object(SCHEME, (identifier,), found) is not None:
             binding = bound_binding(SCHEME, identifier, found)
             return (() if binding is None else (binding,)), None
+    # Not recorded: no record publishes it, unless bound records are under no
+    # recorded id, as in a database built before ids were recorded.
+    unrecorded = unidentified_bound_records(SCHEME, found)
+    if unrecorded:
+        held, reason = unrecorded[0]
+        return (), (
+            f"records no OSDU id {target.osdu.identifier!r}, but holds "
+            f"{len(unrecorded)} bound CRS(s) of the catalogue it was built from "
+            f"whose bound record is under no recorded id ({held}: {reason}), so "
+            "whether the id is one of theirs cannot be told"
+        )
     return (), None
 
 

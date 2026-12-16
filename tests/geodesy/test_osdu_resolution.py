@@ -252,6 +252,20 @@ def test_a_bound_crs_id_resolves_to_the_bound_crs(osdu_database: Path) -> None:
     }
 
 
+def test_a_bound_crs_code_spelled_with_leading_zeros_is_found_by_it(
+    osdu_database: Path,
+) -> None:
+    """Found by its code, not by a name another bound CRS could share."""
+    assert database_module.bound_definition(
+        BOUND_AUTHORITY.lower(), f"0{BOUND_CODE}"
+    ) == database_module.bound_definition(BOUND_AUTHORITY, BOUND_CODE)
+    crs = CoordinateReferenceSystem.from_authority(
+        BOUND_AUTHORITY.lower(), f"0{BOUND_CODE}"
+    )
+    assert crs.crs.is_bound
+    assert crs.stated_authority_code == f"{BOUND_AUTHORITY}:{BOUND_CODE}"
+
+
 def test_a_bound_crs_id_applies_its_own_transformation(osdu_database: Path) -> None:
     by_id = Transformation(f"{NAMESPACE}:{BOUND}", "EPSG:4326").transform([POINT])
     by_code = Transformation(f"{BOUND_AUTHORITY}:{BOUND_CODE}", "EPSG:4326").transform(

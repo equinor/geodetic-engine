@@ -372,12 +372,16 @@ persistable reference, {func}`~geodetic_engine.geodesy.bound_crs` gives it as
 a {class}`~geodetic_engine.geodesy.CoordinateReferenceSystem`. It finds and
 checks the pair the same way, so the two agree on the bound CRS, but writes no
 persistable reference. So it also binds a pair ESRI WKT cannot state, and it
-takes a catalogue record whose reference is missing or not early bound:
+takes a catalogue record whose reference is missing or not early bound. An
+identifier that names nothing, or the other kind of object, raises what
+{class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` and
+{class}`~geodetic_engine.geodesy.Operation` raise for it, such as
+{class}`~geodetic_engine.geodesy.CRSNotFoundError`, rather than `ValueError`:
 
 ```python
 from geodetic_engine.geodesy import bound_crs
 
-bound_crs("EPSG:23029", "EPSG:1612").crs.to_wkt(pretty=True)
+bound_crs("EPSG:23029", "EPSG:1612").to_wkt(pretty=True)
 bound_crs("EPSG:23031", "EPSG:1612").stated_authority_code  # 'OSDU:23031023'
 ```
 

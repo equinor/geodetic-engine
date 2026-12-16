@@ -48,6 +48,7 @@ import httpx
 
 from geodetic_engine import _pins
 from geodetic_engine.osdudb.errors import CatalogDownloadError
+from geodetic_engine.projdb.schema import ESRI_DEFINITION_TYPES
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +77,8 @@ _LICENSE: Final = "Apache-2.0"
 _ROOT_FILES: Final = ("license.txt", "README.md")
 _LIST: Final = re.compile(r"pe_list_\w+\.json")
 _TAG: Final = re.compile(r"v(\d+\.\d+\.\d+)")
+# A PROJ release, which PROJ tags as it is, 9.9.0.
+_PROJ_RELEASE: Final = re.compile(r"\d+\.\d+\.\d+")
 # esri.sql states its version in its first lines; it is a few MB in all.
 _HEAD_LINES: Final = 50
 # A release is some 25 MB; no single file of one comes near this.
@@ -144,6 +147,10 @@ def download_esri_release(
         '3.6.0'
     """
     proj_version = proj_version or _pins.read().proj_version
+    if not _PROJ_RELEASE.fullmatch(proj_version):
+        raise CatalogDownloadError(
+            f"{proj_version!r} is not a PROJ release, such as 9.9.0"
+        )
     headers = {"Accept": "application/vnd.github+json"}
     if token := os.environ.get("GITHUB_TOKEN"):
         headers["Authorization"] = f"Bearer {token}"
@@ -157,12 +164,16 @@ def download_esri_release(
         listed = _listing(client, "json", commit, _LIST) | _listing(
             client, "", commit, re.compile("|".join(map(re.escape, _ROOT_FILES)))
         )
-        missing = [name for name in _ROOT_FILES if name not in listed]
-        if missing or not any(_LIST.fullmatch(name) for name in listed):
+        # Every list a build reads: one missing would be a build without it.
+        wanted = (
+            *_ROOT_FILES,
+            *(f"pe_list_{kind}.json" for kind in ESRI_DEFINITION_TYPES),
+        )
+        missing = [name for name in wanted if name not in listed]
+        if missing:
             raise CatalogDownloadError(
-                f"{ESRI_PROJECT} at {tag} ({commit}) has no "
-                f"{', '.join(missing) or 'json/pe_list_*.json files'}; it is not "
-                "a release of Esri's projection engine data"
+                f"{ESRI_PROJECT} at {tag} ({commit}) has no {', '.join(missing)}; "
+                "it is not a release of Esri's projection engine data"
             )
         destination.mkdir(parents=True, exist_ok=True)
         target = destination / release
@@ -172,7 +183,12 @@ def download_esri_release(
             for name, (path, blob) in sorted(listed.items()):
                 logger.info("downloading %s at %s", path, tag)
                 files[name] = _fetch(client, commit, path, blob, staged / name)
-            readme = (staged / "README.md").read_text(encoding="utf-8")
+            try:
+                readme = (staged / "README.md").read_text(encoding="utf-8")
+            except UnicodeDecodeError as error:
+                raise CatalogDownloadError(
+                    f"the README.md of {ESRI_PROJECT} at {tag} is not UTF-8: {error}"
+                ) from error
             _write_provenance(
                 staged / PROVENANCE_FILE,
                 tag=tag,
@@ -187,9 +203,13 @@ def download_esri_release(
             if changed:
                 _publish(staged, target)
         except OSError as error:
+            # A note says where a release there was left, when it could not be
+            # put back.
+            kept = "; ".join(getattr(error, "__notes__", ())) or (
+                "a release already there was left as it was"
+            )
             raise CatalogDownloadError(
-                f"could not write the Esri release to {target}: {error}; a "
-                "release already there was left as it was"
+                f"could not write the Esri release to {target}: {error}; {kept}"
             ) from error
         finally:
             shutil.rmtree(staged, ignore_errors=True)
@@ -207,7 +227,8 @@ def download_esri_release(
 
 def _proj_esri_version(client: httpx.Client, proj_version: str) -> str:
     """The ``ESRI.VERSION`` a PROJ release's ``esri.sql`` states."""
-    url = f"{_RAW}/{PROJ_PROJECT}/{proj_version}/{_PROJ_ESRI_SQL}"
+    # The tag, not a branch that could be named the same.
+    url = f"{_RAW}/{PROJ_PROJECT}/refs/tags/{proj_version}/{_PROJ_ESRI_SQL}"
     try:
         with client.stream("GET", url) as response:
             if response.status_code == 404:
@@ -261,7 +282,10 @@ def _get(client: httpx.Client, path: str, **params: str) -> Any:
                 else ""
             )
         )
-    return response.json()
+    try:
+        return response.json()
+    except ValueError as error:
+        raise CatalogDownloadError(f"{url} answered with no JSON: {error}") from error
 
 
 class _Missing(CatalogDownloadError):
@@ -412,18 +436,32 @@ def _same_release(target: Path, staged: Path) -> bool:
 
 
 def _publish(staged: Path, target: Path) -> None:
-    """Replace a release directory with a staged one, keeping the old on failure."""
+    """Replace a release directory with a staged one, keeping the old on failure.
+
+    The old one is moved aside into a directory of its own, so that two
+    downloads at once never share, or remove, each other's.
+    """
     staged.chmod(0o755)
-    backup: Path | None = None
+    aside: Path | None = None
     if target.exists():
-        backup = target.with_name(f".{target.name}.previous")
-        shutil.rmtree(backup, ignore_errors=True)
-        os.replace(target, backup)
+        aside = Path(
+            tempfile.mkdtemp(prefix=f".{target.name}.previous.", dir=target.parent)
+        )
+        os.replace(target, aside / target.name)
     try:
         os.replace(staged, target)
-    except OSError:
-        if backup is not None:
-            os.replace(backup, target)
+    except OSError as error:
+        if aside is not None:
+            try:
+                os.replace(aside / target.name, target)
+            except OSError as restoring:
+                # The failure to publish is raised, not this one.
+                error.add_note(
+                    f"the release that was in {target} could not be put back, and "
+                    f"is in {aside / target.name}: {restoring}"
+                )
+            else:
+                shutil.rmtree(aside, ignore_errors=True)
         raise
-    if backup is not None:
-        shutil.rmtree(backup, ignore_errors=True)
+    if aside is not None:
+        shutil.rmtree(aside, ignore_errors=True)

@@ -287,7 +287,7 @@ def bound_definition(auth_name: str, code: str) -> str | None:
         'BOUNDCRS[SOURCECRS[GEOGCRS["ED50",...'
     """
     return _definitions(database_identity()).by_code.get(
-        (auth_name.casefold(), str(code))
+        (auth_name.casefold(), stored_code(str(code)))
     )
 
 
@@ -1294,7 +1294,8 @@ class EsriDefinitionRow:
             definition under now, this object's unless Esri superseded it.
         latest_code: That code.
         name: Esri's name for it.
-        wkt: Esri's ESRI WKT 1, verbatim.
+        wkt: Esri's ESRI WKT 1, verbatim; None where Esri states none, as for
+            a few transformations it states in WKT 2 only.
         wkt2: Esri's WKT 2, verbatim; None where Esri states none, or the
             database was built before it was recorded.
         esri_version: The Projection Engine version Esri added it in.
@@ -1311,7 +1312,7 @@ class EsriDefinitionRow:
     latest_auth_name: str
     latest_code: str
     name: str
-    wkt: str
+    wkt: str | None
     wkt2: str | None
     esri_version: str | None
     deprecated: bool
@@ -1362,26 +1363,31 @@ def object_tables(found: DatabaseFile, auth_name: str, code: str) -> tuple[str, 
 
 @lru_cache(maxsize=8)
 def _esri_definitions_recorded(found: DatabaseFile) -> bool:
+    return bool(_esri_columns(found))
+
+
+@lru_cache(maxsize=8)
+def _esri_columns(found: DatabaseFile) -> frozenset[str]:
+    """The columns of a database file's Esri table; none when it has no table."""
     with closing(_read_only(found)) as connection:
-        return _has_table(connection, _ESRI_DEFINITION_TABLE)
+        return frozenset(
+            str(column)
+            for (column,) in connection.execute(
+                f"SELECT name FROM pragma_table_info('{_ESRI_DEFINITION_TABLE}')"
+            )
+        )
 
 
 @lru_cache(maxsize=1024)
 def _esri_definition_rows(
     found: DatabaseFile, auth_name: str, code: str
 ) -> tuple[EsriDefinitionRow, ...]:
-    if not _esri_definitions_recorded(found):
+    columns = _esri_columns(found)
+    if not columns:
         return ()
+    # A database built before WKT 2 was recorded has no wkt2 column.
+    wkt2 = "wkt2" if "wkt2" in columns else "NULL"
     with closing(_read_only(found)) as connection:
-        # A database built before WKT 2 was recorded has no wkt2 column.
-        wkt2 = (
-            "wkt2"
-            if connection.execute(
-                f"SELECT 1 FROM pragma_table_info('{_ESRI_DEFINITION_TABLE}') "
-                "WHERE name = 'wkt2'"
-            ).fetchone()
-            else "NULL"
-        )
         rows = connection.execute(
             "SELECT table_name, auth_name, code, esri_type, wkid, latest_auth_name, "
             f"latest_code, name, wkt, {wkt2}, esri_version, deprecated, release, "
@@ -1399,7 +1405,7 @@ def _esri_definition_rows(
             str(latest_auth),
             str(latest_code),
             str(name),
-            str(wkt),
+            _optional(wkt),
             _optional(wkt2_text),
             _optional(esri_version),
             bool(deprecated),

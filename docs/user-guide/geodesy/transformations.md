@@ -403,7 +403,7 @@ from geodetic_engine.geodesy import Operation
 
 found = Operation.from_user_input("urn:ogc:def:coordinateOperation:EPSG::8517")
 print(found.stated_authority_code, "|", found.operation.type_name)
-print(found.operation.to_wkt()[:60])
+print(found.to_wkt()[:60])
 ```
 
 - A code, an OGC URN or the id of an OSDU `CoordinateTransformation` record

@@ -23,6 +23,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Final, Literal, NoReturn
 
+from pyproj import CRS
 from pyproj.crs import CoordinateOperation
 from pyproj.enums import WktVersion
 from pyproj.exceptions import CRSError
@@ -34,13 +35,14 @@ from geodetic_engine._referencing.database import (
     esri_definition_rows,
     esri_definitions_recorded,
     object_tables,
-    recorded_object,
     required_database_file,
     stored_bound_definition,
     stored_code,
 )
-from geodetic_engine._referencing.osdu_id import SCHEME
-from geodetic_engine._referencing.projjson import stated_authority_code
+from geodetic_engine._referencing.projjson import (
+    has_inverted_step,
+    stated_authority_code,
+)
 from geodetic_engine.geodesy.errors import (
     EsriDataUnavailableError,
     NoEsriDefinitionError,
@@ -50,7 +52,7 @@ from geodetic_engine.geodesy.errors import (
 from geodetic_engine.persistablereference import esriwkt
 from geodetic_engine.persistablereference.emit import geogtran
 from geodetic_engine.persistablereference.errors import PersistableReferenceError
-from geodetic_engine.persistablereference.stored import ResolvedCrs, _crs_target
+from geodetic_engine.persistablereference.stored import ResolvedCrs
 
 type WktVersionName = Literal[
     "WKT2_2015",
@@ -71,11 +73,15 @@ Esri's Projection Engine states for the object."""
 # The Esri versions, by the column of geodetic_engine_esri_definition they read.
 _ESRI_PE: Final = {"WKT1_ESRI_PE": "wkt", "WKT2_ESRI_PE": "wkt2"}
 _PROJ: Final = tuple(version.value for version in WktVersion)
-_ESRI_WKT1: Final = frozenset({"WKT1_ESRI", "WKT1_ESRI_PE"})
 _BOUND: Final = (
     "is a CRS bound to a transformation, which ESRI WKT cannot state as one "
     "object: PROJ would write the CRS alone. Export the CRS and the "
     "transformation each, or the persistableReference of the pair"
+)
+_BOUND_PE: Final = (
+    "is a CRS bound to a transformation, which Esri's data defines no WKT for. "
+    "Export the CRS and the transformation each, or the persistableReference "
+    "of the pair"
 )
 # The proj.db tables Esri's lists hold objects of, as a build records them.
 _ESRI_TABLES: Final = frozenset(
@@ -137,11 +143,13 @@ def crs_wkt(
     """A CRS as WKT; see ``CoordinateReferenceSystem.to_wkt``."""
     name = version_name(version)
     crs = value.crs
-    if name in _ESRI_WKT1 and crs.is_bound:
-        raise UnsupportedEsriObjectError(f"{crs.name!r} {_BOUND}")
+    if crs.is_bound and (name == "WKT1_ESRI" or name in _ESRI_PE):
+        raise UnsupportedEsriObjectError(
+            f"{crs.name!r} {_BOUND if name == 'WKT1_ESRI' else _BOUND_PE}"
+        )
     if name in _ESRI_PE:
-        found = _database()
-        return _esri_pe(found, *_crs_named(value, found), name, pretty)
+        named = _crs_named(value, name)
+        return _esri_pe(_database(), *named, name, pretty)
     try:
         return str(crs.to_wkt(name, pretty=pretty))
     except CRSError as error:
@@ -160,8 +168,15 @@ def operation_wkt(
     """An operation as WKT; see ``Operation.to_wkt``."""
     name = version_name(version)
     if name in _ESRI_PE:
-        found = _database()
-        return _esri_pe(found, *_operation_named(operation, stated), name, pretty)
+        named = _operation_named(operation, stated)
+        return _esri_pe(_database(), *named, name, pretty)
+    if has_inverted_step(operation.to_json_dict()):
+        # PROJJSON and WKT keep the forward parameters (OSGeo/PROJ#4866).
+        raise ValueError(
+            f"{operation.name!r} applies a datum transformation inverted, which "
+            f"{name} states with its forward parameters, so the WKT would read "
+            "back as the transformation the other way round"
+        )
     if name == "WKT1_ESRI":
         try:
             node = geogtran(operation)
@@ -217,6 +232,11 @@ def _esri_pe(
         for row in esri_definition_rows(found, auth_name, code):
             if row.table_name in allowed and table in (None, row.table_name):
                 text = row.wkt if _ESRI_PE[name] == "wkt" else row.wkt2
+                if text is None and name == "WKT1_ESRI_PE":
+                    raise NoEsriDefinitionError(
+                        "Esri's data recorded in the database states no ESRI WKT "
+                        f"1 for {described}, only WKT 2: ask for WKT2_ESRI_PE"
+                    )
                 if text is None:
                     raise NoEsriDefinitionError(
                         f"Esri's data recorded in the database states no WKT 2 "
@@ -253,7 +273,7 @@ def _refuse(
     relevant = [name for name in named if name in allowed]
     for name in relevant:
         if stored_bound_definition(found, name, auth_name, code) is not None:
-            raise UnsupportedEsriObjectError(f"{described} {_BOUND}")
+            raise UnsupportedEsriObjectError(f"{described} {_BOUND_PE}")
     if any(name in _ESRI_TABLES for name in relevant):
         raise NoEsriDefinitionError(
             "Esri's projection engine data recorded in the database defines no "
@@ -267,35 +287,37 @@ def _refuse(
 
 
 def _crs_named(
-    value: ResolvedCrs, found: DatabaseFile
-) -> tuple[str, str, str, str | None, frozenset[str]]:
-    """What a CRS was resolved from: in words, authority, code, table if known."""
-    target = _crs_target(value)
-    if target is None:
-        raise UnsupportedEsriObjectError(
-            f"{value.crs.name!r} was neither resolved from a code or an OSDU id, "
-            "nor is a CRS PROJ is certain is a registered one"
-        )
-    if target.osdu is None:
-        return (
-            target.described,
-            str(target.auth_name),
-            str(target.code),
-            None,
-            CRS_OBJECT_TABLES,
-        )
-    named = recorded_object(SCHEME, target.osdu.candidates(), found)
-    if named is None:
-        raise NoEsriDefinitionError(
-            f"{target.described!r} names nothing in the database"
-        )
-    return (
-        f"{target.described!r} ({named.auth_name}:{named.code})",
-        named.auth_name,
-        named.code,
-        named.table_name,
-        CRS_OBJECT_TABLES,
+    value: ResolvedCrs, name: str
+) -> tuple[str, str, str, None, frozenset[str]]:
+    """The code a CRS states, when it is the CRS registered under that code.
+
+    The code is the one the CRS was looked up by, or that its definition
+    states, never one PROJ finds by comparing definitions: PROJ takes a CRS
+    for a registered one it does not equal. It has to equal the registered
+    CRS, axis order aside for ESRI WKT 1, which states none.
+    """
+    crs = value.crs
+    stated = getattr(value, "stated_authority_code", None) or stated_authority_code(
+        crs.to_json_dict()
     )
+    if stated is None:
+        raise UnsupportedEsriObjectError(
+            f"{crs.name!r} states no code: it was neither looked up by a code or "
+            "an OSDU id nor defined with one, so it is no registered CRS Esri's "
+            "data could define"
+        )
+    auth_name, _, code = stated.partition(":")
+    try:
+        registered: CRS | None = CRS.from_authority(auth_name, code)
+    except CRSError:
+        registered = None
+    if registered is None or not crs.equals(
+        registered, ignore_axis_order=name == "WKT1_ESRI_PE"
+    ):
+        raise UnsupportedEsriObjectError(
+            f"{crs.name!r} states {stated}, but is not the CRS registered as {stated}"
+        )
+    return stated, auth_name, code, None, CRS_OBJECT_TABLES
 
 
 def _operation_named(

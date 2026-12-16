@@ -103,7 +103,14 @@ def test_a_code_that_names_nothing_is_told_from_one_that_names_something_else() 
         CoordinateReferenceSystem.from_user_input("EPSG:1612")
     with pytest.raises(NotACRSError):
         CoordinateReferenceSystem.from_authority("epsg", 1612)
-    for unknown in ("EPSG:99999999", 99999999, "NOAUTHORITY:1"):
+    with pytest.raises(NotACRSError):
+        CoordinateReferenceSystem.from_user_input("urn:ogc:def:crs:EPSG::1612")
+    for unknown in (
+        "EPSG:99999999",
+        99999999,
+        "NOAUTHORITY:1",
+        "urn:ogc:def:crs:EPSG::99999999",
+    ):
         with pytest.raises(CRSNotFoundError, match="could not resolve"):
             CoordinateReferenceSystem.from_user_input(unknown)
     with pytest.raises(CRSNotFoundError):

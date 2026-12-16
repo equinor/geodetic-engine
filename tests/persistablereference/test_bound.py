@@ -24,6 +24,10 @@ from pyproj.crs import CoordinateOperation
 from geodetic_engine._referencing.helmert import collapse_concatenated
 from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
+    CRSNotFoundError,
+    NotACRSError,
+    NotAnOperationError,
+    OperationNotFoundError,
     Transformation,
     bound_crs,
 )
@@ -415,6 +419,25 @@ def test_what_names_nothing_to_bind_is_a_value_error(
         bound_persistable_reference(crs, transformation, database=official)
 
 
+@pytest.mark.parametrize(
+    ("crs", "transformation", "error"),
+    [
+        ("EPSG:99999999", "EPSG:1612", CRSNotFoundError),
+        (f"{CRS_ENTITY}:Projected:EPSG::99999", "EPSG:1612", CRSNotFoundError),
+        ("EPSG:1612", "EPSG:1612", NotACRSError),
+        (f"{CT_ENTITY}:EPSG::1612", "EPSG:1612", NotACRSError),
+        ("EPSG:23031", "EPSG:99999", OperationNotFoundError),
+        ("EPSG:23031", "EPSG:23031", NotAnOperationError),
+    ],
+)
+def test_bound_crs_says_what_an_identifier_names_instead(
+    official: Path, crs: str, transformation: str, error: type[Exception]
+) -> None:
+    """As CoordinateReferenceSystem and Operation do, not as a ValueError."""
+    with pytest.raises(error):
+        reading_proj_data(official.parent, lambda: bound_crs(crs, transformation))
+
+
 def test_a_database_with_no_references_publishes_nothing(stock: Path) -> None:
     assert (
         bound_persistable_reference_from_catalog(
@@ -800,6 +823,9 @@ def test_a_bound_crs_under_no_recorded_id_says_to_rebuild(
     )
     with pytest.raises(CatalogDatabaseError, match="under no recorded OSDU id"):
         bound_pair(CHAIN_CODE, database=outdated)
+    # By its id too: None would say that no bound record publishes the CRS.
+    with pytest.raises(CatalogDatabaseError, match="under no recorded id"):
+        bound_pair(CHAIN_ID, database=outdated)
 
 
 def test_records_of_one_bound_crs_binding_different_pairs_are_not_chosen_between(

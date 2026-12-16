@@ -355,7 +355,8 @@ holds_version() {
 # The committed release of Esri's projection engine data that a database's ESRI
 # objects come from, the ESRI.VERSION PROJ records in its metadata, such as
 # "ArcGIS Pro 3.6": its source as a build records it, then its directory, on
-# one line. Empty when none is committed for it.
+# one line, the latest release last, by number. Empty when none is committed
+# for it.
 esri_release_for() {
     [[ -n "$1" && -d "$ESRI_DIR" ]] || return 0
     local version
@@ -363,24 +364,32 @@ esri_release_for() {
     [[ -n "$version" ]] || return 0
     python3 - "$ESRI_DIR" "$version" <<'EOF'
 import json
+import re
 import sys
 from pathlib import Path
 
-for provenance in sorted(Path(sys.argv[1]).glob("*/source.json")):
+found = []
+for provenance in Path(sys.argv[1]).glob("*/source.json"):
     try:
         stated = json.loads(provenance.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         continue
     if f"ArcGIS Pro {stated.get('arcgis_pro')}" == sys.argv[2]:
+        release = str(stated.get("release") or provenance.parent.name)
         source = f"Esri/projection-engine-db-doc@{stated.get('commit')}"
-        print(f"{source} {provenance.parent}")
+        found.append(
+            (tuple(map(int, re.findall(r"\d+", release))), f"{source} {provenance.parent}")
+        )
+for _, line in sorted(found):
+    print(line)
 EOF
 }
 
 # Whether a database records the ESRI WKT of one Esri release, and no other,
-# with its WKT 2, which a database built before it was recorded lacks.
+# in the current layout: with its WKT 2, and an ESRI WKT 1 that may be NULL,
+# which a database built before either lacks.
 holds_esri_release() {
-    [[ "$(query "$1" "SELECT count(*) FROM pragma_table_info('geodetic_engine_esri_definition') WHERE name = 'wkt2'")" == 1 ]] \
+    [[ "$(query "$1" "SELECT count(*) FROM pragma_table_info('geodetic_engine_esri_definition') WHERE name = 'wkt2' OR (name = 'wkt' AND \"notnull\" = 0)")" == 2 ]] \
         && [[ "$(query "$1" "SELECT group_concat(DISTINCT source) FROM geodetic_engine_esri_definition")" == "$2" ]]
 }
 

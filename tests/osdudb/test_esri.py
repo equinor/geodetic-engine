@@ -8,6 +8,7 @@ entries, so these need no network.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 from contextlib import closing
@@ -22,7 +23,9 @@ from geodetic_engine.osdudb.config import load_config
 from geodetic_engine.osdudb.errors import ConfigurationError
 from geodetic_engine.osdudb.esri import select_release
 from geodetic_engine.projdb.cli import inspect_database
+from geodetic_engine.projdb.errors import ProjDbBuildError
 from geodetic_engine.projdb.schema import ESRI_DEFINITION_TYPES
+from geodetic_engine.projdb.validate import validate
 from tests.support import (
     committed_esri_entries,
     committed_esri_release,
@@ -66,7 +69,7 @@ def _entries() -> dict[str, list[dict[str, Any]]]:
         "geogtran": [
             shift,
             {**shift, "wkid": 999001, "latestWkid": 999001, "authority": "Esri"},
-            {**shift, "wkid": 999002, "latestWkid": 999002, "wkt": ""},
+            {**shift, "wkid": 999002, "latestWkid": 999002, "wkt": "", "wkt2": ""},
             # An old code of 1612's that proj.db does not hold.
             {**shift, "wkid": 999003, "latestWkid": 1612, "deprecated": "codechange"},
         ],
@@ -131,6 +134,128 @@ def test_a_build_records_esri_wkt_against_the_objects_proj_db_holds(
     }
     assert report.as_dict()["counts"]["esri_definitions_recorded"] == 5
     assert inspect_database(output_db)["esri_definitions_by_release"] == {"3.6.0": 5}
+
+
+def test_an_entry_esri_states_in_wkt2_alone_is_recorded_without_wkt1(
+    tmp_path: Path, base_proj_db: Path, output_db: Path
+) -> None:
+    """Esri's velocity grids of NAD83(CSRS), EPSG:10708 on, have no ESRI WKT 1."""
+    (velocity,) = committed_esri_entries("geogtran", 10708)
+    assert not velocity["wkt"]
+    release = write_esri_release(tmp_path / "esri" / "3.6.0", {"geogtran": [velocity]})
+
+    report = _build(tmp_path, base_proj_db, output_db, esri_release=release)
+
+    assert _rows(output_db, "table_name, CAST(code AS TEXT), wkt, wkt2") == [
+        ("grid_transformation", "10708", None, velocity["wkt2"])
+    ]
+    assert report.esri_definitions["left_out"] == []
+
+
+def test_the_lookup_by_code_reads_the_index(
+    tmp_path: Path, base_proj_db: Path, output_db: Path
+) -> None:
+    """As the authority is compared without case, so is it in the index."""
+    release = write_esri_release(tmp_path / "esri" / "3.6.0", _entries())
+    _build(tmp_path, base_proj_db, output_db, esri_release=release)
+
+    with closing(sqlite3.connect(f"file:{output_db}?mode=ro", uri=True)) as connection:
+        plan = connection.execute(
+            "EXPLAIN QUERY PLAN SELECT wkt FROM geodetic_engine_esri_definition "
+            "WHERE auth_name = ? COLLATE NOCASE AND code = ? ORDER BY table_name",
+            ("epsg", "1612"),
+        ).fetchall()
+
+    assert any(
+        "USING INDEX idx_geodetic_engine_esri_definition_code" in row[-1]
+        for row in plan
+    ), plan
+
+
+def test_validation_refuses_esri_wkt_of_an_object_the_database_does_not_define(
+    tmp_path: Path, base_proj_db: Path, output_db: Path
+) -> None:
+    release = write_esri_release(tmp_path / "esri" / "3.6.0", _entries())
+    _build(tmp_path, base_proj_db, output_db, esri_release=release)
+    assert validate(output_db, authorities=[])["esri_definitions_checked"] == 5
+    # As a build appending to the database could leave it: the trigger checks
+    # an insert only.
+    with closing(sqlite3.connect(output_db)) as connection, connection:
+        connection.execute(
+            "UPDATE geodetic_engine_esri_definition SET code = 99999999 "
+            "WHERE code = 1612"
+        )
+
+    with pytest.raises(ProjDbBuildError, match="1 ESRI WKT definitions are of"):
+        validate(output_db, authorities=[])
+
+
+def _recorded_as(release: Path, name: str, content: bytes) -> None:
+    """Replace a file of a release, recording its new SHA-256."""
+    (release / name).write_bytes(content)
+    provenance = json.loads((release / "source.json").read_text(encoding="utf-8"))
+    provenance["files"][name] = {"sha256": hashlib.sha256(content).hexdigest()}
+    (release / "source.json").write_text(json.dumps(provenance), encoding="utf-8")
+
+
+def _files_recorded_as(release: Path, files: object) -> None:
+    provenance = json.loads((release / "source.json").read_text(encoding="utf-8"))
+    (release / "source.json").write_text(
+        json.dumps({**provenance, "files": files}), encoding="utf-8"
+    )
+
+
+@pytest.mark.parametrize(
+    ("alter", "message"),
+    [
+        (
+            lambda release: _recorded_as(release, "pe_list_geogcs.json", b"[]"),
+            "is not one of Esri's pe_list files",
+        ),
+        (lambda release: _files_recorded_as(release, []), "records no SHA-256"),
+        (
+            lambda release: _files_recorded_as(
+                release, {"pe_list_geogcs.json": "0" * 64}
+            ),
+            "records no SHA-256 for pe_list_geogcs.json",
+        ),
+    ],
+)
+def test_a_release_whose_files_are_not_as_esri_writes_them_is_refused(
+    tmp_path: Path, alter: Any, message: str
+) -> None:
+    """With the checksum it records, so only the file's shape is wrong."""
+    release = write_esri_release(tmp_path / "3.6.0", {})
+    alter(release)
+
+    with pytest.raises(ConfigurationError, match=message):
+        select_release(release, "ArcGIS Pro 3.6").entries("geogcs")
+
+
+def test_an_entry_coded_as_a_boolean_has_no_code(
+    tmp_path: Path, base_proj_db: Path, output_db: Path
+) -> None:
+    """JSON's true is an int to Python, and would be read as the code 1."""
+    (wgs84,) = committed_esri_entries("geogcs", 4326)
+    release = write_esri_release(
+        tmp_path / "esri" / "3.6.0",
+        {"geogcs": [wgs84, {**wgs84, "wkid": True, "latestWkid": True}]},
+    )
+
+    report = _build(tmp_path, base_proj_db, output_db, esri_release=release)
+
+    assert [(item["wkid"], item["reason"]) for item in report.esri_definitions[
+        "left_out"
+    ]] == [(True, "no code")]  # fmt: skip
+
+
+def test_of_releases_for_one_esri_version_the_latest_by_number_is_taken(
+    tmp_path: Path,
+) -> None:
+    for release in ("3.6.2", "3.6.10", "3.6.9"):
+        write_esri_release(tmp_path / release, {}, release=release)
+
+    assert select_release(tmp_path, "ArcGIS Pro 3.6").release == "3.6.10"
 
 
 def test_a_directory_of_releases_gives_the_one_proj_db_comes_from(
@@ -222,9 +347,15 @@ def test_a_table_of_an_earlier_layout_is_made_again_with_wkt2(
 ) -> None:
     release = write_esri_release(tmp_path / "esri" / "3.6.0", _entries())
     _build(tmp_path, base_proj_db, output_db, esri_release=release)
+    # The layout before WKT 2 was recorded: no wkt2, and no check naming it.
     with closing(sqlite3.connect(output_db)) as connection, connection:
-        connection.execute(
-            "ALTER TABLE geodetic_engine_esri_definition DROP COLUMN wkt2"
+        connection.executescript(
+            "CREATE TABLE earlier AS SELECT table_name, auth_name, code, "
+            "esri_type, wkid, latest_auth_name, latest_code, name, wkt, "
+            "esri_version, deprecated, release, source "
+            "FROM geodetic_engine_esri_definition; "
+            "DROP TABLE geodetic_engine_esri_definition; "
+            "ALTER TABLE earlier RENAME TO geodetic_engine_esri_definition;"
         )
 
     report = _build(

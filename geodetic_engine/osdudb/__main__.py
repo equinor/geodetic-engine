@@ -32,13 +32,14 @@ import argparse
 import json
 import logging
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from geodetic_engine._referencing.database import persistable_references_present
 from geodetic_engine.errors import GeodeticEngineError
 from geodetic_engine.osdudb.build import build
-from geodetic_engine.osdudb.config import load_config
+from geodetic_engine.osdudb.config import OsduBuildConfig, load_config
 from geodetic_engine.osdudb.download import (
     DEFAULT_CATALOG_DESTINATION,
     LATEST,
@@ -158,7 +159,8 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "record the ESRI WKT of a release of Esri's projection engine data, "
             "a directory geodetic-osdudb download-esri wrote, or a directory of "
-            "them such as catalogs/esri; --official uses the committed one"
+            "them such as catalogs/esri; --official uses the committed one "
+            "unless this or the esri_release setting names one"
         ),
     )
     build_cmd.add_argument(
@@ -408,17 +410,18 @@ def _build(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        with official_catalog() as (catalog, version), official_esri_releases() as esri:
+        with official_catalog() as (catalog, version):
             extra: dict[str, Any] = {"catalog": catalog, "catalog_version": version}
-            if args.esri_release is None:
-                extra["esri_release"] = esri
-            return _run_build(args, extra)
-    return _run_build(args, {})
+            config = load_config(config_file=args.config, **(_overrides(args) | extra))
+            if config.esri_release is not None:
+                # --esri, or the esri_release a file or the environment sets.
+                return _run_build(args, config)
+            with official_esri_releases() as esri:
+                return _run_build(args, replace(config, esri_release=esri))
+    return _run_build(args, load_config(config_file=args.config, **_overrides(args)))
 
 
-def _run_build(args: argparse.Namespace, extra: dict[str, Any]) -> int:
-    config = load_config(config_file=args.config, **(_overrides(args) | extra))
-
+def _run_build(args: argparse.Namespace, config: OsduBuildConfig) -> int:
     return run_build(
         config,
         build,
