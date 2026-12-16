@@ -33,7 +33,15 @@ from tests.osdudb.conftest import (
     authority_code,
     write_catalog,
 )
-from tests.osdudb.test_build import geographic, projected, with_id
+from tests.osdudb.test_build import (
+    BOUND_ID,
+    HELMERT_ID,
+    bound,
+    geographic,
+    helmert,
+    projected,
+    with_id,
+)
 from tests.support import URI_SYNTAX_DIRECTORIES, installed_proj_db
 
 REPOSITORY = Path(__file__).resolve().parents[2]
@@ -220,6 +228,115 @@ def test_the_committed_catalogue_is_built_offline_and_rebuilt_when_it_changes(
     assert back.returncode == 0, back.stdout + back.stderr
     assert "already holds" not in back.stdout
     assert _name(built, "geodetic_crs", "4100") == "Example 2020"
+
+
+@pytest.mark.parametrize(
+    "dropped",
+    [
+        "DROP TABLE geodetic_engine_osdu_bound_crs",
+        # What appending another catalogue to such a build leaves: the table,
+        # without the pairs of the bound records it already held.
+        "DELETE FROM geodetic_engine_osdu_bound_crs",
+        # One built before ids were recorded, appended to since: the tables,
+        # but no id for the bound CRSs it already held.
+        "DELETE FROM geodetic_engine_osdu_bound_crs; "
+        "DELETE FROM geodetic_engine_osdu_persistable_reference; "
+        "DELETE FROM alias_name WHERE source = 'OSDU_ID'; "
+        "DELETE FROM geodetic_engine_osdu_object_identifier",
+    ],
+    ids=["no-table", "appended-to", "built-before-ids"],
+)
+def test_a_build_from_before_bound_crs_pairs_is_imported_again(
+    checkout: Path, stock: Path, tmp_path: Path, dropped: str
+) -> None:
+    """It holds the catalogue, but cannot find a bound record by its pair."""
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
+    built = checkout / "build/proj.db"
+    assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
+    with closing(sqlite3.connect(built)) as connection, connection:
+        connection.executescript(dropped)
+
+    checked = _run(checkout, stock, _offline_runner(tmp_path), "--check")
+    assert "built before the pairs bound CRSs bind were recorded" in checked.stderr
+    again = _run(checkout, stock, _runner(tmp_path))
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "but not the pairs its bound CRSs bind; importing it again" in again.stdout
+    with closing(sqlite3.connect(built)) as connection:
+        assert connection.execute(
+            "SELECT identifier FROM geodetic_engine_osdu_bound_crs"
+        ).fetchall() == [(BOUND_ID,)]
+    rerun = _run(checkout, stock, _offline_runner(tmp_path))
+    assert "already holds the official OSDU catalogue" in rerun.stdout
+
+
+def test_a_catalogue_appended_by_hand_without_pairs_is_named_not_imported_again(
+    checkout: Path, stock: Path, tmp_path: Path
+) -> None:
+    """Importing the official catalogue again would not pair its bound records."""
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
+    built = checkout / "build/proj.db"
+    assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
+    with closing(sqlite3.connect(built)) as connection, connection:
+        columns = ", ".join(
+            row[1]
+            for row in connection.execute("PRAGMA table_info(geodetic_crs)")
+            if row[1] != "code"
+        )
+        connection.execute(
+            f"INSERT INTO geodetic_crs ({columns}, code) SELECT {columns}, 4100002 "
+            "FROM geodetic_crs WHERE auth_name = 'OSDU' AND code = 4100001"
+        )
+        connection.execute(
+            "INSERT INTO geodetic_engine_osdu_object_identifier VALUES ('OSDU', ?, "
+            "'geodetic_crs', 'OSDU', 4100002, 0, 'by-hand.json')",
+            (f"{CRS_ENTITY}:BoundGeographic2D:OSDU::4100_OSDU::9102",),
+        )
+
+    named = "1 bound CRS record(s) of other catalogues (by-hand.json)"
+    checked = _run(checkout, stock, _offline_runner(tmp_path), "--check")
+    assert named in checked.stderr
+    again = _run(checkout, stock, _offline_runner(tmp_path))
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "already holds the official OSDU catalogue" in again.stdout
+    assert named in again.stderr
+
+
+def test_another_catalogues_id_for_an_official_bound_crs_is_not_taken_for_its(
+    checkout: Path, stock: Path, tmp_path: Path
+) -> None:
+    """Importing the official catalogue again pairs only the ids it publishes."""
+    _commit(
+        checkout,
+        FIRST,
+        with_id(geographic(), GEOGRAPHIC_ID),
+        with_id(helmert(), HELMERT_ID),
+        with_id(bound(), BOUND_ID),
+    )
+    built = checkout / "build/proj.db"
+    assert _run(checkout, stock, _runner(tmp_path)).returncode == 0
+    with closing(sqlite3.connect(built)) as connection, connection:
+        connection.execute(
+            "INSERT INTO geodetic_engine_osdu_object_identifier VALUES ('OSDU', ?, "
+            "'geodetic_crs', 'OSDU', 4100001, 0, 'by-hand.json')",
+            (f"{BOUND_ID}_ours",),
+        )
+
+    again = _run(checkout, stock, _offline_runner(tmp_path))
+    assert again.returncode == 0, again.stdout + again.stderr
+    assert "already holds the official OSDU catalogue" in again.stdout
+    assert "1 bound CRS record(s) of other catalogues (by-hand.json)" in again.stderr
 
 
 def test_the_status_is_reported_with_proj_data_unset(

@@ -73,6 +73,7 @@ def _database(path: Path, **changes: Any) -> bytes:
         "metadata": metadata,
         "osdu_crs": True,
         "reference_table": True,
+        "bound_crs_table": True,
         "builds": 1,
         "journal": "delete",
         "report": {
@@ -98,6 +99,8 @@ def _database(path: Path, **changes: Any) -> bytes:
         tables = ["geodetic_engine_osdu_object_identifier"]
         if settings["reference_table"]:
             tables.append("geodetic_engine_osdu_persistable_reference")
+        if settings["bound_crs_table"]:
+            tables.append("geodetic_engine_osdu_bound_crs")
         for table in tables:
             connection.execute(f"CREATE TABLE {table} (scheme TEXT)")
             connection.execute(f"INSERT INTO {table} VALUES ('OSDU')")
@@ -289,6 +292,7 @@ def test_release_wheel_keeps_the_database_alone_in_its_directory(
         ),
         ({"osdu_crs": False}, "no OSDU rows in geodetic_crs, projected_crs"),
         ({"reference_table": False}, "no geodetic_engine_osdu_persistable_reference"),
+        ({"bound_crs_table": False}, "no geodetic_engine_osdu_bound_crs"),
         ({"builds": 2}, "records 2 builds"),
         (
             {

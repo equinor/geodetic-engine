@@ -128,7 +128,10 @@ thing, but they are not the same string, and the package keeps them apart.
 | **Published** | {func}`~geodetic_engine.persistablereference.persistable_reference_from_catalog` reads the exact string an OSDU catalogue publishes for the object, from a `proj.db` built from that catalogue | Writing an OSDU record that names that object: {doc}`catalog` |
 
 A generated payload is never substituted for a published one that the
-catalogue does not state.
+catalogue does not state. For a CRS bound to a transformation,
+{func}`~geodetic_engine.persistablereference.bound_persistable_reference`
+gives the published payload when the catalogue states one and generates one
+otherwise, saying which it returned: {ref}`bound-persistable-reference`.
 
 ## A first example
 
@@ -155,6 +158,7 @@ print(result.coordinates[0], "|", result.operation.name)
 |---|---|
 | Parse a payload, build a CRS, operation or unit from it, transform with it, or write one | {doc}`usage` |
 | Look up, pretty-print or export the exact reference an OSDU catalogue publishes | {doc}`catalog` |
+| Get the payload of a CRS bound to a transformation, both named by code or OSDU id | {ref}`bound-persistable-reference` |
 | Build the `proj.db` those lookups read | {doc}`/user-guide/osdudb` |
 | Find a class or function | {doc}`/api/persistablereference` |
 | Know what a refused method or payload means | {ref}`persistable-reference-errors` |

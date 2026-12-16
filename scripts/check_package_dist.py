@@ -60,6 +60,7 @@ _OFFICIAL_SOURCE = "osdu/data/data-definitions"
 _HISTORY_TABLE = "geodetic_engine_build_history"
 _IDENTIFIER_TABLE = "geodetic_engine_osdu_object_identifier"
 _REFERENCE_TABLE = "geodetic_engine_osdu_persistable_reference"
+_BOUND_CRS_TABLE = "geodetic_engine_osdu_bound_crs"
 # Where the pinned pyproj wheel keeps its own database.
 _WHEEL_BASE = re.compile(r"pyproj[\\/]proj_dir[\\/]share[\\/]proj[\\/]proj\.db$")
 
@@ -190,7 +191,12 @@ def _check_contents(
             "SELECT name FROM sqlite_master WHERE type = 'table'"
         )
     }
-    for table in (_HISTORY_TABLE, _IDENTIFIER_TABLE, _REFERENCE_TABLE):
+    for table in (
+        _HISTORY_TABLE,
+        _IDENTIFIER_TABLE,
+        _REFERENCE_TABLE,
+        _BOUND_CRS_TABLE,
+    ):
         if table not in tables:
             raise ValueError(f"the bundled proj.db has no {table} table")
     counts = {
@@ -199,7 +205,7 @@ def _check_contents(
         ).fetchone()[0]
         for table in ("geodetic_crs", "projected_crs")
     }
-    for table in (_IDENTIFIER_TABLE, _REFERENCE_TABLE):
+    for table in (_IDENTIFIER_TABLE, _REFERENCE_TABLE, _BOUND_CRS_TABLE):
         counts[table] = connection.execute(
             f"SELECT count(*) FROM {table} WHERE scheme = 'OSDU'"
         ).fetchone()[0]

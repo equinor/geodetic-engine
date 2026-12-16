@@ -46,9 +46,12 @@ class BuildReport:
         identifiers: The identifiers another scheme gives objects, an OSDU
             record id for one, as this build recorded them: the scheme, how
             many were recorded and how many of those this build wrote, how many
-            were also written as aliases, every identifier that names nothing
-            in the database and why, and where the source and proj.db disagree
-            about an identified object. Empty for a source that has none.
+            were also written as aliases, how many bound CRS records had the
+            CRS and transformation they bind recorded (``bound_crs_pairs``) and
+            how many of those this build wrote, every identifier that names
+            nothing in the database and why, and where the source and proj.db
+            disagree about an identified object. Empty for a source that has
+            none.
         persistable_references: The OSDU ``PersistableReference`` strings this
             build recorded against record ids: whether recording was enabled,
             how many are recorded, written and unchanged, how many an earlier
@@ -64,9 +67,11 @@ class BuildReport:
             did (``objects``), how many objects were stated exactly as they
             already were (``unchanged``), every id that now names a different
             object or nothing, or changed its inactive flag (``identifiers``),
-            and every record id whose persistableReference was replaced or
+            every record id whose persistableReference was replaced or
             removed (``persistable_references``,
-            ``persistable_references_removed``).
+            ``persistable_references_removed``), and every bound CRS record
+            whose pair was replaced or removed (``bound_crs_pairs``,
+            ``bound_crs_pairs_removed``).
     """
 
     built_at: str
@@ -133,6 +138,9 @@ class BuildReport:
                 "missing_grids": len(self.validation.get("missing_grids", [])),
                 "identifiers_recorded": int(self.identifiers.get("mapped", 0)),
                 "identifiers_unmapped": len(self.identifiers.get("unmapped", [])),
+                "bound_crs_pairs_recorded": int(
+                    self.identifiers.get("bound_crs_pairs", 0)
+                ),
                 "persistable_references_recorded": int(
                     self.persistable_references.get("recorded", 0)
                 ),
@@ -246,11 +254,13 @@ def log_summary(report: BuildReport) -> None:
         for item in identifiers.get("warnings") or ():
             logger.info("  %s: %s", item["identifier"], item["warning"])
         logger.info(
-            "%d %s id(s) recorded, %d written by this build, %d as aliases",
+            "%d %s id(s) recorded, %d written by this build, %d as aliases, "
+            "%d bound CRS pair(s)",
             identifiers.get("mapped", 0),
             scheme,
             identifiers.get("written", 0),
             identifiers.get("aliases_written", 0),
+            identifiers.get("bound_crs_pairs", 0),
         )
 
     if references := report.persistable_references:
@@ -317,6 +327,22 @@ def _log_overrides(overrides: dict[str, Any]) -> None:
     if removed := overrides.get("persistable_references_removed"):
         logger.warning(
             "%d persistableReference(s) an earlier build recorded were REMOVED:",
+            len(removed),
+        )
+        for level, identifier in _listed(removed):
+            logger.log(level, "  %s", identifier)
+    if pairs := overrides.get("bound_crs_pairs"):
+        logger.warning(
+            "%d bound CRS record(s) an earlier build recorded now bind another pair:",
+            len(pairs),
+        )
+        for level, item in _listed(pairs):
+            logger.log(level, "  %s", item["identifier"])
+            logger.log(level, "      %s -> %s", item["previous"], item["now"])
+    if removed := overrides.get("bound_crs_pairs_removed"):
+        logger.warning(
+            "%d bound CRS pair(s) an earlier build recorded were REMOVED, their "
+            "ids no longer naming a bound CRS:",
             len(removed),
         )
         for level, identifier in _listed(removed):

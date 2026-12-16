@@ -23,14 +23,16 @@
 #
 # build/proj.db is reused when it already holds the committed catalogue, so a
 # rebuilt container builds nothing. A catalogue changed by --update, or by a
-# pull that brought a newer one, is imported again, as is any with --force. A
-# database that also holds another source's import, such as the Georepository
-# register's, is added to and never replaced, unless it was built for another
-# PROJ release or database layout than the installed one, after a PROJ upgrade
-# say. PROJ cannot open a database of another layout at all, and one of another
-# release holds that release's EPSG dataset, so it is never linked: it is moved
-# to build/proj.db.stale and the official catalogue is built from scratch.
-# Whatever another source had imported into it has to be built again.
+# pull that brought a newer one, is imported again, as is any with --force, or
+# one built before the pairs bound CRSs bind were recorded, or appended to
+# since. A database that also holds another source's import, such as the
+# Georepository register's, is added to and never replaced, unless it was built
+# for another PROJ release or database layout than the installed one, after a
+# PROJ upgrade say. PROJ cannot open a database of another layout at all, and
+# one of another release holds that release's EPSG dataset, so it is never
+# linked: it is moved to build/proj.db.stale and the official catalogue is built
+# from scratch. Whatever another source had imported into it has to be built
+# again.
 #
 # Catalogues of your own are built on top, after the official one, every time:
 # each *.json in local/catalogs/custom/ in name order, then each --custom. Each
@@ -186,6 +188,143 @@ osdu_references() {
     local count
     count="$(query "$1" "SELECT count(*) FROM geodetic_engine_osdu_persistable_reference WHERE scheme = 'OSDU'")"
     echo "${count:-0}"
+}
+
+# The OSDU ids naming a BOUNDCRS that have no pair recorded, the CRS and
+# transformation it binds, which a lookup by pair requires. Printed as how many
+# are ids of bound records the given catalogue publishes, which importing it
+# again pairs, then how many are not and the catalogues that recorded them;
+# "missing" when the database has no pair table at all. Matched by id, not by
+# the object an id names: another catalogue's id for the same bound CRS is
+# paired only by importing that catalogue. A bound record of the catalogue
+# whose bound CRS is in the database under no id at all, as in one built
+# before ids were recorded and appended to since, is counted as the
+# catalogue's too: importing it again records the id and its pair. One whose
+# id the catalogue publishes for another record as well is not, as no build
+# records it.
+bound_pair_gaps() {
+    [[ -f "$1" ]] || return 0
+    python3 - "$1" "$2" 2>/dev/null <<'EOF' || true
+import json
+import sqlite3
+import sys
+from collections import Counter
+from contextlib import closing
+
+path = sys.argv[1].translate(str.maketrans({"%": "%25", "?": "%3F", "#": "%23"}))
+uri = f"file:{'//' if path.startswith('//') else ''}{path}?mode=ro"
+with open(sys.argv[2], encoding="utf-8") as stream:
+    records = json.load(stream).get("ReferenceData", [])
+# A record's id as a build records it: without its partition or a trailing
+# version separator, which data.ID repeats after the entity type.
+entity = "reference-data--CoordinateReferenceSystem"
+stated = set()
+published = Counter()
+codes = {}
+for record in records:
+    data = record.get("data") or {}
+    ids = set()
+    # data.ID repeats the id after the entity type of the record's own kind.
+    if isinstance(data.get("ID"), str) and f"{entity}:" in str(record.get("kind") or ""):
+        ids.add(f"{entity}:{data['ID']}")
+    raw = record.get("id")
+    if isinstance(raw, str) and f"{entity}:" in raw:
+        ids.add(raw[raw.index(f"{entity}:"):].rstrip(":"))
+    published.update(ids)
+    if data.get("CoordinateReferenceSystemType") != "BoundCRS":
+        continue
+    stated |= ids
+    for identifier in ids:
+        codes[identifier] = (data.get("CodeSpace"), data.get("Code"))
+with closing(sqlite3.connect(uri, uri=True)) as db:
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'geodetic_engine_osdu_bound_crs'"
+    ).fetchone():
+        print("missing")
+        sys.exit()
+    bound = (
+        "ltrim(o.text_definition) LIKE 'BOUNDCRS%' "
+        "AND o.auth_name = i.auth_name AND o.code = i.code"
+    )
+    rows = db.execute(
+        "SELECT i.identifier, i.source "
+        "FROM geodetic_engine_osdu_object_identifier i WHERE i.scheme = 'OSDU' "
+        "AND ((i.table_name = 'geodetic_crs' AND EXISTS (SELECT 1 FROM "
+        f"geodetic_crs o WHERE {bound})) OR (i.table_name = 'projected_crs' AND "
+        f"EXISTS (SELECT 1 FROM projected_crs o WHERE {bound}))) AND NOT EXISTS "
+        "(SELECT 1 FROM geodetic_engine_osdu_bound_crs b "
+        "WHERE b.scheme = i.scheme AND b.identifier = i.identifier)"
+    ).fetchall()
+    recorded = {
+        identifier
+        for (identifier,) in db.execute(
+            "SELECT identifier FROM geodetic_engine_osdu_object_identifier "
+            "WHERE scheme = 'OSDU'"
+        )
+    }
+    unnamed = " ".join(
+        f"{'UNION ALL ' if table == 'projected_crs' else ''}SELECT 1 FROM {table} o "
+        "WHERE o.auth_name = ?1 AND o.code = ?2 "
+        "AND ltrim(o.text_definition) LIKE 'BOUNDCRS%' AND NOT EXISTS (SELECT 1 "
+        "FROM geodetic_engine_osdu_object_identifier i WHERE i.scheme = 'OSDU' "
+        f"AND i.table_name = '{table}' AND i.auth_name = o.auth_name "
+        "AND i.code = o.code)"
+        for table in ("geodetic_crs", "projected_crs")
+    )
+    unrecorded = sum(
+        1
+        for identifier, (auth_name, code) in codes.items()
+        if identifier not in recorded
+        and published[identifier] == 1
+        and code
+        and db.execute(unnamed, (auth_name, code)).fetchone() is not None
+    )
+paired = sum(1 for identifier, _ in rows if identifier in stated)
+others = sorted(
+    {str(source or "no source") for identifier, source in rows if identifier not in stated}
+)
+print(paired + unrecorded, len(rows) - paired, ", ".join(others))
+EOF
+}
+
+# What bound_pair_gaps printed for a database and catalogue, kept until a
+# build changes the database (forget_pair_gaps), as reading the catalogue
+# takes a while.
+pair_gaps_of=""
+pair_gaps=""
+read_pair_gaps() {
+    if [[ "$pair_gaps_of" != "$1|$2" ]]; then
+        pair_gaps="$(bound_pair_gaps "$1" "$2")"
+        pair_gaps_of="$1|$2"
+    fi
+}
+forget_pair_gaps() {
+    pair_gaps_of=""
+}
+
+# Whether a database records the pair of each bound CRS record the given
+# catalogue states. One built before pairs were recorded holds the catalogue
+# but cannot find a bound record by its pair, and appending another catalogue
+# to it creates the table without them, so the catalogue is imported again.
+# Records only other catalogues state are not counted: importing this one
+# again would not pair them. See note_unpaired_elsewhere.
+records_bound_pairs() {
+    read_pair_gaps "$1" "$2"
+    [[ "$(cut -d' ' -f1 <<<"$pair_gaps")" == 0 ]]
+}
+
+# Say which other catalogues left bound CRS records without their pair: ones
+# appended by hand, which this script does not import again.
+note_unpaired_elsewhere() {
+    local others sources
+    read_pair_gaps "$1" "$2"
+    read -r _ others sources <<<"$pair_gaps"
+    [[ -n "$others" && "$others" != 0 ]] || return 0
+    echo "note: build/proj.db holds ${others} bound CRS record(s) of other" \
+        "catalogues (${sources}) without the pair they bind, so no bound record" \
+        "can be found by its pair. This script does not import those catalogues;" \
+        "import each again with geodetic-osdudb build --append" >&2
 }
 
 built_here() {
@@ -396,6 +535,12 @@ if $check_only; then
         if ! holds_version "$BUILT_DB" "$committed"; then
             echo "note: build/proj.db does not hold the committed OSDU catalogue" \
                 "(${committed}); run scripts/install-osdu-projdb.sh to import it" >&2
+        elif ! records_bound_pairs "$BUILT_DB" "$DEFAULT_CATALOG"; then
+            echo "note: build/proj.db was built before the pairs bound CRSs bind" \
+                "were recorded; run scripts/install-osdu-projdb.sh to import the" \
+                "OSDU catalogue again" >&2
+        else
+            note_unpaired_elsewhere "$BUILT_DB" "$DEFAULT_CATALOG"
         fi
     fi
     report ""
@@ -429,10 +574,15 @@ if [[ ! -f "$catalog" ]]; then
     failure="The official OSDU catalogue ${catalog#"${REPO_ROOT}/"} does not exist."
 else
     version="$(version_of "$catalog")"
-    if ! $force && holds_version "$BUILT_DB" "$version"; then
+    if ! $force && holds_version "$BUILT_DB" "$version" \
+        && records_bound_pairs "$BUILT_DB" "$catalog"; then
         echo "build/proj.db already holds the official OSDU catalogue (${version});" \
             "--force imports it again"
     else
+        if ! $force && holds_version "$BUILT_DB" "$version"; then
+            echo "build/proj.db holds the official OSDU catalogue (${version})," \
+                "but not the pairs its bound CRSs bind; importing it again"
+        fi
         build=(--source osdu --catalog "$catalog")
         # Keep what other sources imported. A changed official catalogue
         # replaces what it restates, custom definitions included; those are
@@ -443,6 +593,7 @@ else
             bash "${REPO_ROOT}/scripts/build-projdb.sh" "${build[@]}"; then
             failure="Building the OSDU catalogue into build/proj.db failed; see the log above and build/proj.db.log."
         fi
+        forget_pair_gaps
     fi
 fi
 
@@ -469,6 +620,7 @@ for custom in ${customs[@]+"${customs[@]}"}; do
         ${authorities[@]+"${authorities[@]}"}; then
         unapplied+=("$shown")
     fi
+    forget_pair_gaps
 done
 
 link_active || true
@@ -484,6 +636,8 @@ if [[ ${#customs[@]} -gt ${#unapplied[@]} ]]; then
         "$(( ${#customs[@]} - ${#unapplied[@]} )) applied; see each build's" \
         "summary for what they replaced"
 fi
+
+[[ -f "$catalog" ]] && note_unpaired_elsewhere "$BUILT_DB" "$catalog"
 
 if [[ -n "$failure" || ${#unapplied[@]} -gt 0 ]] && $strict; then
     exit 1

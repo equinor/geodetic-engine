@@ -26,7 +26,6 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from pyproj.crs import CoordinateOperation
-from pyproj.database import get_authorities
 from pyproj.enums import TransformDirection
 from pyproj.exceptions import CRSError, ProjError
 
@@ -35,6 +34,7 @@ from geodetic_engine._referencing.database import (
     IdentifiedObject,
     database_identity,
     recorded_identifiers,
+    registered_authority,
 )
 from geodetic_engine._referencing.osdu_id import (
     SCHEME,
@@ -1169,7 +1169,7 @@ class OperationRequest:
         if separator and code and authority and " " not in authority:
             return cls(
                 text=text,
-                auth_name=_canonical_authority(authority, database_identity()),
+                auth_name=registered_authority(authority, database_identity()),
                 code=code,
                 name=None,
             )
@@ -1521,7 +1521,7 @@ def _stated_code(
     candidates = list(beside)
     carried = _identifier_of(stated.to_json_dict())
     if carried is not None:
-        candidates.insert(0, (_canonical_authority(carried[0], identity), carried[1]))
+        candidates.insert(0, (registered_authority(carried[0], identity), carried[1]))
     defn = _canonical_definition(stated)
     return next(
         (c for c in candidates if _registered_definition(*c, identity) == defn),
@@ -2200,30 +2200,6 @@ def requires_epoch(
         for operation in operations
         for parameter in operation.params
     )
-
-
-@lru_cache(maxsize=32)
-def _canonical_authority(authority: str, identity: DatabaseIdentity) -> str:
-    """Spell an authority the way the PROJ database does.
-
-    PROJ matches authority names case-sensitively, so a request written as
-    ``"EXAMPLE:3000034"`` or ``"example:3000034"`` has to be resolved against
-    the spelling ``proj.db`` actually stores (such as ``"Example"``) before it can be
-    looked up or turned into a URN. Uppercasing instead would leave every
-    authority whose registered name is not uppercase unreachable.
-
-    Args:
-        authority: Authority as the caller wrote it.
-
-    Returns:
-        The registered spelling, or the authority unchanged when PROJ knows
-        no authority by that name.
-    """
-    folded = authority.casefold()
-    for registered in get_authorities():
-        if registered.casefold() == folded:
-            return registered
-    return authority
 
 
 def _identifier_of(node: dict[str, Any]) -> tuple[str, str] | None:

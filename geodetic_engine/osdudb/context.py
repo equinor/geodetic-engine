@@ -80,6 +80,10 @@ class OsduBuildContext:
     # The catalogue records whose id was recorded, by id. Filled once every
     # object exists, and read by whatever is recorded against those ids.
     recorded_identifiers: dict[str, Record] = field(default_factory=dict)
+    # What this build assembled for each bound record, its table and BOUNDCRS
+    # WKT, by the record's id(): the catalogue keeps every record for the whole
+    # build, and two records may name one object with different definitions.
+    bound_definitions: dict[int, tuple[str, str]] = field(default_factory=dict)
 
     def should_import(self, table: str, auth: str, code: str | None) -> bool:
         """Select new or explicitly replaceable objects, never base definitions."""
@@ -95,16 +99,24 @@ class OsduBuildContext:
 
         Records belonging to an authority that is not configured are another
         authority's business, and inactive records are only considered when the
-        configuration asks for them.
+        configuration asks for them. Active records come first, each group in
+        catalogue order: the first record of an object is the one written, and
+        an active record speaks for the object over an inactive one, as it
+        does for the id that names it.
         """
         allowed = {name.casefold() for name in self.config.authorities}
+        inactive: list[Record] = []
         for record in self.catalog.records(*types):
             if record.auth_name.casefold() not in allowed:
                 continue
-            if tr.is_deprecated(record.data) and not self.config.include_deprecated:
-                logger.debug("skipping inactive %s", record.described)
+            if tr.is_deprecated(record.data):
+                if not self.config.include_deprecated:
+                    logger.debug("skipping inactive %s", record.described)
+                else:
+                    inactive.append(record)
                 continue
             yield record
+        yield from inactive
 
     def known_keys(self, table: str) -> set[tuple[str, str]]:
         """Return the keys already present in the database or staged for it."""

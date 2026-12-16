@@ -3,6 +3,61 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- `bound_persistable_reference(crs, transformation)` gives the early bound
+  persistable reference of a CRS bound to a transformation, both named by
+  `AUTH:CODE` or OSDU record id, the authority in any case and the code as
+  proj.db stores one. It returns the catalogue's bound record
+  verbatim when the OSDU catalogue publishes one for the pair. Otherwise it
+  generates an `EBC`, but only for a pair that can be bound: the
+  transformation must start from the CRS's geodetic CRS, one stated from the
+  hub to the CRS is refused, and a concatenated transformation is collapsed
+  into one step or refused. `BindingError` names both geodetic CRSs. A
+  generated reference is kept per pair and database, so a repeated request
+  costs under a millisecond (#78).
+- `bound_persistable_reference_from_catalog(crs, transformation)` finds the
+  catalogue's bound record by the CRS and transformation it binds, rather than
+  by its own id or code (#78).
+- A database built by `geodetic-osdudb` records the CRS and transformation
+  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
+  catalogue again to look bound records up by their pair. A reference is
+  generated only once the database can tell the catalogue publishes no bound
+  record for the pair. One that lacks the pair of any bound record, holds a
+  bound CRS of the catalogue with a bound record under no recorded OSDU id
+  (including one built before ids were recorded), cannot be read, or has no
+  early bound reference for the record binding the pair raises
+  `CatalogDatabaseError` instead, as does a pair a bound record restating a
+  recorded id binds when the build could not record it. An OSDU id whose
+  bound records bind more than one pair is recorded for none of them, as one
+  published for more than one object is. A build's `overrides` list the pair
+  an id loses by moving or being removed, and state each moved id's objects
+  as `previous_object` and `now_object` (#78).
+
+### Changed
+
+- `to_persistable_reference()` refuses a bound CRS whose transformation does
+  not start from its base CRS's geodetic CRS, with a `BindingError` naming
+  both, instead of writing a payload that cannot be read back. Reading such a
+  payload names both geodetic CRSs as well (#78).
+
+### Fixed
+
+- A proj.db changed in place in SQLite's WAL mode is read afresh by the
+  catalogue lookups, by OSDU id as well as by pair, and a bound persistable
+  reference generated from the proj.db PROJ reads is generated again once it
+  changes so. A change committed to its write-ahead log leaves the database
+  file as it was, so an answer cached for the file before the change was
+  returned. A result's `database_fingerprints` and those of
+  `database.info()` are of the contents, such a change included (#78).
+- Where a catalogue publishes one object both active and inactive,
+  `geodetic-osdudb` writes the active record's definition, and assembles a
+  bound CRS from it, even when the inactive one is listed first. A bound CRS written from the inactive record
+  left the active record's id and pair unrecorded, and lookups by pair were
+  refused (#78).
+
 ## 0.5.2 - 2026-12-15
 
 ### Added

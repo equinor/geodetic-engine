@@ -308,6 +308,25 @@ round_trip = parse_persistable_reference(to_persistable_reference(CRS.from_epsg(
 round_trip.to_crs().equals(CRS.from_epsg(23032), ignore_axis_order=True)
 ```
 
+So a bound CRS whose transformation does not start from its own geodetic CRS is
+refused before anything is written. ED50 / UTM zone 31N bound by ETRS89 to
+WGS 84 (1) would give a payload no reader accepts:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+from pyproj.crs import BoundCRS
+
+shift = CoordinateOperation.from_epsg(1149)
+hub = CRS.from_json_dict(shift.to_json_dict()["target_crs"])
+to_persistable_reference(CRS(BoundCRS(CRS.from_epsg(23031), hub, shift).to_json_dict()))
+```
+
+To bind a CRS and a transformation named by their codes or OSDU ids, with these
+checks and the catalogue's own string first, use
+{func}`~geodetic_engine.persistablereference.bound_persistable_reference`
+({ref}`bound-persistable-reference`).
+
 ```{admonition} Generated or published?
 :class: tip
 
@@ -393,6 +412,8 @@ parse_persistable_reference(WGS84_TO_ETRS89_TIME_SPECIFIC).to_operation()
 | {class}`~geodetic_engine.persistablereference.UnsupportedReferenceError` | A well-formed payload states something this package cannot represent, such as a chain whose steps do not join |
 | {class}`~geodetic_engine.persistablereference.UnsupportedMethodError` | The method or a parameter has no exact equivalent (table above) |
 | {class}`~geodetic_engine.persistablereference.UnresolvableGridError` | A grid-based transformation names a grid PROJ's database has no mapping for |
+| {class}`~geodetic_engine.persistablereference.BindingError` | A CRS and a transformation cannot be bound: the transformation does not start from the CRS's geodetic CRS, is stated from the hub, or is a chain that does not collapse into one step |
+| {class}`~geodetic_engine.persistablereference.CatalogDatabaseError` | A database cannot say whether the catalogue publishes a bound record for a pair, or records no early bound reference for the one it does |
 
 All derive from
 {class}`~geodetic_engine.persistablereference.PersistableReferenceError`.

@@ -8,8 +8,11 @@ page reads them back: one at a time, as a listing, or as an export file.
 **Use it when** you are writing an OSDU record that names a CRS or a
 transformation, and the string in it should be the one the catalogue publishes,
 not one generated from PROJ's definition. A generated payload describes the
-same CRS but is not the same bytes. The two are never mixed: a reference the
-catalogue does not state is never filled in with a generated one.
+same CRS but is not the same bytes. The lookups never fill a reference the
+catalogue does not state in with a generated one. Only
+{ref}`bound_persistable_reference() <bound-persistable-reference>` generates
+one, for a CRS and a transformation the catalogue publishes no bound record
+for, and it says when it has.
 
 ```{admonition} Needs a database built from a catalogue
 :class: note
@@ -206,6 +209,119 @@ Transformation(late.payload, "EPSG:4326")
 # AmbiguousOperationError: EPSG:23031 to EPSG:4326 involves a datum change;
 # every datum operation must be named explicitly. ...
 ```
+
+(bound-persistable-reference)=
+## A CRS bound to a transformation
+
+An OSDU record that pins its datum shift names a CRS together with a
+transformation. {func}`~geodetic_engine.persistablereference.bound_persistable_reference`
+gives the early bound (`EBC`) persistable reference of the pair. Both are
+named the way a lookup names them: `AUTH:CODE`, or the id of the record
+publishing it, with or without its partition or a version separator. An
+authority is taken in any case and a code as proj.db stores one, so
+`epsg:023031` names `EPSG:23031`.
+
+```python
+from geodetic_engine.persistablereference import (
+    bound_persistable_reference,
+    bound_persistable_reference_from_catalog,
+)
+
+# Published: the catalogue's bound record, found by the pair it binds.
+reference = bound_persistable_reference("EPSG:23031", "EPSG:1612")
+reference
+# BoundPersistableReference(record='reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612', generated=False)
+reference.persistable_reference  # the string exactly as the record publishes it
+reference.record.name  # 'ED50 * EPSG-Nor N62 2001 / UTM zone 31N [23031,1612]'
+
+# The same pair, named by record ids.
+by_id = bound_persistable_reference(
+    "opendes:reference-data--CoordinateReferenceSystem:Projected:EPSG::23031:",
+    "opendes:reference-data--CoordinateTransformation:EPSG::1612:",
+)
+by_id.persistable_reference == reference.persistable_reference  # True
+
+# Not published: generated from PROJ's definitions.
+generated = bound_persistable_reference("EPSG:23029", "EPSG:1612")
+generated.record  # None
+generated.is_generated  # True
+print(generated.pretty(wkt=True))  # laid out for reading, published or generated
+
+# Refused: ETRS89 to WGS 84 (1) does not start from ED50.
+bound_persistable_reference("EPSG:23031", "EPSG:1149")
+# BindingError: cannot bind EPSG:1149 to EPSG:23031: EPSG:1149 transforms from
+# ETRS89, and ED50 / UTM zone 31N is on ED50
+```
+
+The catalogue's string always comes first, verbatim. The bound record is found
+by the CRS and the transformation it states it binds, not by its id, so a chain
+the build collapsed into one step is found too. When the catalogue publishes
+no bound record for the pair, the pair is checked and one generated:
+
+- The transformation has to start from the CRS's geodetic CRS, ignoring axis
+  order. The error names both.
+- A transformation stated from the hub to the CRS, such as EPSG:9690 (WGS 84 to
+  GDA2020), is refused with a message of its own: it would have to be applied
+  in reverse, which a bound CRS cannot yet state.
+- A concatenated transformation is collapsed into one equivalent step, as the
+  build does, and refused when it does not collapse.
+- A method ESRI WKT cannot state exactly is refused, as
+  {func}`~geodetic_engine.persistablereference.to_persistable_reference`
+  refuses it. There is no approximate payload.
+- A CRS that is already bound, or that is neither geographic nor projected, is
+  refused.
+
+A generated one states no `authCode` and no `ver`, and is read back before it
+is returned. It describes the same bound CRS but is not a catalogue's string,
+so `record` is `None`. Every refusal raises
+{class}`~geodetic_engine.persistablereference.BindingError`, and an identifier
+that names nothing raises `ValueError`.
+
+{func}`~geodetic_engine.persistablereference.bound_persistable_reference_from_catalog`
+is the lookup alone. It returns the bound record's
+{class}`~geodetic_engine.persistablereference.CatalogPersistableReference`, or
+`None` when the database can tell that the catalogue publishes none for the
+pair. A reference is only generated after that. When the database cannot tell,
+or has no early bound reference for the record that binds the pair, both
+functions raise
+{class}`~geodetic_engine.persistablereference.CatalogDatabaseError` rather than
+generate as if nothing were published:
+
+- The database cannot be read, or is replaced every time it is read. One
+  replaced or changed while it is read, its SQLite write-ahead log included,
+  is read again from the start, so the pair is never
+  looked up in a database other than the one checked, nor generated from
+  another than the one PROJ read before and after; a failure to generate
+  after a replacement is not taken for a refusal. A `database=` that is not a
+  file raises `FileNotFoundError`.
+- It lacks the pair of any bound record: one built before pairs were recorded,
+  perhaps appended to since. Import the catalogue again with `geodetic-osdudb`.
+- It holds a bound CRS of the catalogue with a bound record under no recorded
+  OSDU id, because the record states none, shares one with a record of another
+  object or binding another pair, or shares its code with another bound record
+  whose bound CRS the database holds, or the database was built before ids
+  were recorded. A pair is recorded against the record's id, so this one's is
+  recorded nowhere, and an id another record of the code has does not vouch
+  for it. Give each record an id and a code of its own and import the
+  catalogue again. Only what a catalogue build wrote counts: a bound CRS
+  of another source, such as an organisation's register, has no OSDU id either
+  and publishes nothing, and nor does one a catalogue build moved the record's
+  id off, to the code it now states, or removed it from, unless another record
+  of it is left without its pair.
+- A bound record restates a recorded id binding the pair, but the build that
+  read it could not write the bound CRS it states, appending without
+  overwriting or not importing the record's authority, so the id keeps the
+  pair recorded before. Only that pair is refused, and the one recorded is
+  still found. Import the catalogue again with `--overwrite-rows`.
+- An active bound record binds the pair, but no early bound reference is
+  recorded for it: the record states none or an unusable one, the database was
+  built with references off, or the reference it publishes is not early bound.
+  An inactive record binding the same pair is not returned in its place.
+
+A generated reference is kept for each pair and database, so asking again costs
+well under a millisecond. Collapsing a chain takes tens of milliseconds the
+first time, since the collapsed step is checked against PROJ's own rendering of
+the chain.
 
 ## Listing and exporting
 

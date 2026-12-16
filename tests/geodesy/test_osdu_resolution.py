@@ -195,6 +195,7 @@ def legacy_identifier_database(tmp_path: Path) -> Iterator[Path]:
 
 def test_the_table_name_is_spelled_alike_in_both_packages() -> None:
     assert database_module._IDENTIFIER_TABLE == schema.IDENTIFIER_TABLE
+    assert database_module._BOUND_CRS_TABLE == schema.BOUND_CRS_TABLE
 
 
 def test_a_database_with_the_legacy_table_name_still_resolves_ids(

@@ -64,6 +64,9 @@ def collect_bound(context: OsduBuildContext) -> None:
             continue
 
         table = "projected_crs" if base.is_projected else "geodetic_crs"
+        # Whether it is written or left as it is, the record's pair and
+        # reference describe this definition, and nothing else.
+        context.bound_definitions[id(record)] = (table, definition)
         if not context.should_import(table, record.auth_name, record.code):
             continue
 

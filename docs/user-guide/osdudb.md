@@ -463,8 +463,11 @@ The report accounts for every record:
   skipped by the build, not in the base `proj.db` (`--authority EPSG` imports
   it), or the record states no id;
 - an id the catalogue publishes for two different objects is recorded for
-  neither; one object published under one id both active and inactive is not
-  ambiguous, and is recorded from its active record;
+  neither, and so is one whose bound records, all of them active or all
+  inactive, bind more than one pair; one object published under one id both
+  active and inactive is not ambiguous, and is recorded from its active
+  record, whose definition is the one the build writes, wherever the
+  catalogue lists the inactive one;
 - where the catalogue and `proj.db` disagree about an object, usually an EPSG
   rename, it is reported and the id still names the object.
 
@@ -476,7 +479,8 @@ database. A persistable reference recorded for a moved id stated the earlier
 object, so it goes with it, even with persistable references turned off; the
 build lists it under the overrides as removed, or as replaced when the
 catalogue publishes a different one for the id. The same holds for an append
-that publishes an earlier id for more than one object: it is refused, and with
+that publishes an earlier id for more than one object, or more than one
+binding: it is refused, and with
 `--overwrite-rows` the id is removed with its alias and persistable reference,
 so it stops resolving rather than going on naming the earlier object.
 
@@ -611,6 +615,132 @@ CREATE TABLE geodetic_engine_osdu_persistable_reference(
   (`USO`, `UAD`) are already allowed for when units are catalogued.
 
 `geodetic-osdudb inspect` counts the references by kind.
+
+### Bound CRS pairs
+
+Each bound CRS record also has the CRS and the transformation it binds recorded
+against its id, as its `SourceCRS` and `Transformation` state them. This is
+what finds the catalogue's bound record for a pair
+({ref}`bound-persistable-reference`). proj.db cannot answer that by itself: the
+`BOUNDCRS` it stores keeps the base CRS's code, but a chain the build collapsed
+into one step has no code.
+
+```sql
+CREATE TABLE geodetic_engine_osdu_bound_crs(
+    scheme TEXT NOT NULL,                    -- 'OSDU'
+    identifier TEXT NOT NULL,                -- the bound record's id
+    base_crs_auth_name TEXT NOT NULL,        -- its SourceCRS, e.g. EPSG:23031
+    base_crs_code TEXT NOT NULL,
+    transformation_auth_name TEXT NOT NULL,  -- its Transformation, e.g. EPSG:1612
+    transformation_code TEXT NOT NULL,
+    source TEXT,
+    PRIMARY KEY (scheme, identifier),
+    FOREIGN KEY (scheme, identifier)
+        REFERENCES geodetic_engine_osdu_object_identifier(scheme, identifier)
+        ON DELETE CASCADE
+);
+```
+
+Pairs are recorded with the ids, whether or not references are. A code is
+written as proj.db stores one, `001` as `1`, which is what a record id resolves
+to. The same pair again changes nothing, however it is spelled: an authority in
+another case or a code with leading zeros is the same pair. A pair goes with
+its id when the id is moved or removed.
+
+A pair is recorded for the bound CRS the database holds, and a reference found
+by a pair must have been recorded for that pair and that bound CRS. So the pair
+and the reference of a bound record follow its bound CRS, even with references
+off:
+
+| An append that | Without `--overwrite-rows` | With `--overwrite-rows` |
+|---|---|---|
+| States a different pair for a recorded id | Refused | Pair replaced, reference removed |
+| Changes a bound CRS, such as one assembled with another shift under the transformation's code, whichever of the ids naming it it states | Not possible: the bound CRS is left as it was | Reference of every id naming it removed, with a pair recorded or not, unless the build records it again |
+| Reads a bound record whose bound CRS in the database is not the one it assembles: it leaves the record out, does not import its authority, or finds another definition there that it does not overwrite | Pair and reference kept as they were, and reported unless the record states the same object and pair | Pair and reference kept as they were, and reported unless the record states the same object and pair |
+| Restates a bound record as an unbound CRS under the same id | Refused | Pair and reference removed |
+| Records the first pair for an id that already has a reference, in a database built before pairs were recorded | Accepted if the build records the same reference again, otherwise refused | Reference kept if the bound CRS is restated exactly as it was, otherwise removed |
+
+A register build with `--overwrite-rows` that changes a bound CRS an OSDU id
+names does the same, as in the second and fifth rows, before it is validated:
+the reference of every id naming it is removed, and so is the pair of one it
+replaces with an unbound CRS. So a catalogue build that later records the
+first pair for such an id finds no reference stating the earlier bound CRS.
+
+A pair and a reference are recorded for a bound record only when the bound CRS
+under its id is the one the build assembles from that record: one it writes, or
+finds there exactly so. Each record is checked on its own, so another record
+of the same code, assembled otherwise, does not vouch for it. Otherwise, as in
+the third row, the bound CRS there is
+one an earlier build wrote, and the record's pair and reference may not
+describe it. So they stay as they were: the id is not moved, the reference is
+not replaced, and in a database built before pairs were recorded no pair is
+recorded for it, which lookups by pair then refuse until it is imported again
+with `--overwrite-rows`. The record is listed under the report's
+`identifiers.warnings`, or under `identifiers.unmapped` when it has no id
+recorded yet.
+
+A removed reference is reported as removed, as replaced once the build records
+another for the id, or not at all when that is the same reference again.
+Replaced and removed pairs are listed under the report's `overrides`, a pair
+an id loses by moving or being removed included. Each moved id there states
+the objects it named and names in `previous_object` and `now_object`.
+Validation checks each pair belongs to an id naming a bound CRS. The report's
+`identifiers` section counts them under `bound_crs_pairs`, and
+`geodetic-osdudb inspect` counts them by scheme.
+
+A lookup by pair can only tell that a pair is unpublished when every bound
+record has its pair recorded. A database built before pairs were recorded has
+none, and appending another catalogue to it creates the table without them. So
+while any OSDU id naming a bound CRS has no pair, asking for the bound record of
+a pair raises {class}`~geodetic_engine.persistablereference.CatalogDatabaseError`;
+every other lookup still works. Import the catalogue that published them again
+to record them. `scripts/install-osdu-projdb.sh` does so by itself, also when
+the bound CRSs of the catalogue it installs are under no id at all, as in a
+database built before ids were recorded and appended to since.
+
+A bound record of a catalogue whose id is not recorded has no pair either: it
+states no id, or shares its id with a record of another object or binding
+another pair, or shares its code with another bound record whose bound CRS the
+database holds, or the database was built before ids were recorded. The report
+lists such a record under `identifiers.unmapped`, with its `type`. While its
+bound CRS is in the database, asking for the bound record of a pair raises the
+same error, naming it, even when another record's id names that bound CRS: that
+id vouches for its own record's pair, not for this one's. Give each record an
+id and a code of its own and import the catalogue again. Such a record counts
+until its id is recorded, under whichever code, or a later build writes its
+bound CRS again, as importing with `--overwrite-rows` does. Moving another
+record's id off that bound CRS leaves it counted. So a bound CRS left under no
+id once its record's id is recorded under a code of its own, as one an id
+published for two objects leaves, is no record's and is not counted.
+
+The same holds for a bound record that restates a recorded id with another
+pair, when the build cannot write the bound CRS it states, as in the third row
+of the table above or under a code the database does not hold, except that
+its pair is known: the id keeps its earlier
+pair, which lookups still find, and asking for the bound record of the pair
+the record now states raises the same error rather than generating one,
+whatever the record's code holds now, an unbound CRS included. Its
+warning in `identifiers.warnings` states the record's `type`, `auth_name`,
+`code` and `pair`, and how its id stays `recorded`, and it counts until a
+later build changes what is recorded for the id, as importing it with
+`--overwrite-rows` does, or a later catalogue states the id again with the
+object and pair recorded for it, which that build lists under
+`identifiers.restatements_settled`. It is kept by its id: another object a
+later build writes at the code the record states does not change that.
+
+Whose a bound CRS is, is read from the build history, the latest word winning:
+the build that last wrote it, or a catalogue build that later states a bound
+record of it without recording its id. So a bound CRS a register built with
+{doc}`projdb` wrote last is the register's, and is not counted, even where a
+catalogue once wrote that code. One a catalogue build with `--overwrite-rows`
+moved an id off, to the code the record now states, or removed it from, as it
+removes an id the catalogue now publishes for more than one object, is no
+longer that record's, unless that build wrote it again: it is counted only for
+another record of it whose pair is not recorded.
+
+The same error is raised for a pair whose bound record has no early bound
+reference recorded, and for a database that cannot be read; see
+{ref}`bound-persistable-reference`.
 
 ## Errors
 

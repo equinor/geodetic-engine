@@ -18,7 +18,9 @@ A {class}`~geodetic_engine.geodesy.TransformationResult` records:
 
 The fingerprints are what make a result auditable after the database changes.
 The same EPSG code can have different parameters in two `proj.db` files, and
-the fingerprint says which one answered.
+the fingerprint says which one answered. A fingerprint is of the database's
+contents as PROJ reads them: a change committed in SQLite's WAL mode, still in
+the write-ahead log, changes it as it will change the file once checkpointed.
 {doc}`/user-guide/geodesy/results` shows all of this with real output.
 
 Operation metadata includes `execution_direction`, relative to the raw
@@ -91,6 +93,10 @@ Validation runs the foreign key check, recomputes every digest, and checks each
 reference states the kind of object its id names. The build report lists every
 record that states none, or one that could not be used. See
 {ref}`osdu-persistable-references`.
+
+And it holds `geodetic_engine_osdu_bound_crs`, the CRS and the transformation
+each bound CRS record states it binds, keyed and tied to the identifier table
+the same way. Validation checks each belongs to an id naming a bound CRS.
 
 ## Caching and the search path
 

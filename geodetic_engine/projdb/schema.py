@@ -542,6 +542,44 @@ JOIN {PERSISTABLE_REFERENCE_TABLE} r
 )
 
 
+# Written by this package, not by PROJ: the CRS and the transformation each
+# bound CRS record binds, as the record states them, keyed like the identifier
+# table by the record's id. proj.db cannot answer "which bound CRS binds these
+# two": the BOUNDCRS WKT it stores keeps the base CRS's code, but a chain is
+# collapsed into one step that has no code. Codes are as the record states them,
+# not resolved, so a lookup by a pair never depends on how a definition reads.
+# They are spelled as proj.db stores a code, "001" as "1", which is what a
+# record id resolves to and so what a pair is looked up by.
+BOUND_CRS_TABLE: Final = "geodetic_engine_osdu_bound_crs"
+
+BOUND_CRS_COLUMNS: Final[tuple[str, ...]] = (
+    "scheme",
+    "identifier",
+    "base_crs_auth_name",
+    "base_crs_code",
+    "transformation_auth_name",
+    "transformation_code",
+    "source",
+)
+
+BOUND_CRS_DDL: Final[tuple[str, ...]] = (
+    f"""CREATE TABLE IF NOT EXISTS {BOUND_CRS_TABLE}(
+    scheme TEXT NOT NULL CHECK (length(scheme) >= 1),
+    identifier TEXT NOT NULL CHECK (length(identifier) >= 1),
+    base_crs_auth_name TEXT NOT NULL CHECK (length(base_crs_auth_name) >= 1),
+    base_crs_code TEXT NOT NULL CHECK (length(base_crs_code) >= 1),
+    transformation_auth_name TEXT NOT NULL CHECK (length(transformation_auth_name) >= 1),
+    transformation_code TEXT NOT NULL CHECK (length(transformation_code) >= 1),
+    source TEXT,
+    CONSTRAINT pk_{BOUND_CRS_TABLE} PRIMARY KEY (scheme, identifier),
+    CONSTRAINT fk_{BOUND_CRS_TABLE}_identifier FOREIGN KEY (scheme, identifier)
+        REFERENCES {IDENTIFIER_TABLE}(scheme, identifier) ON DELETE CASCADE
+) WITHOUT ROWID""",  # noqa: E501
+    f"CREATE INDEX IF NOT EXISTS idx_{BOUND_CRS_TABLE}_pair ON {BOUND_CRS_TABLE}"
+    "(base_crs_code, transformation_code)",
+)
+
+
 def identifier_alias_source(scheme: str) -> str:
     """The ``alias_name.source`` an identifier scheme's aliases are written under.
 
