@@ -5,8 +5,14 @@ from __future__ import annotations
 import sys
 
 import pytest
+from pyproj import CRS
 
-from geodetic_engine.geodesy import CoordinateReferenceSystem, UnresolvableCRSError
+from geodetic_engine.geodesy import (
+    CoordinateReferenceSystem,
+    CRSNotFoundError,
+    NotACRSError,
+    UnresolvableCRSError,
+)
 
 
 def test_epsg_4326_is_latitude_first() -> None:
@@ -89,6 +95,51 @@ def test_bad_definition_raises_our_own_error() -> None:
     """PROJ's error is wrapped rather than leaking through unannotated."""
     with pytest.raises(UnresolvableCRSError, match="could not resolve"):
         CoordinateReferenceSystem.from_user_input("EPSG:this-is-not-a-crs")
+
+
+def test_a_code_that_names_nothing_is_told_from_one_that_names_something_else() -> None:
+    """PROJ says "crs not found" of both."""
+    with pytest.raises(NotACRSError, match=r"helmert transformation 'ED50 to WGS 84"):
+        CoordinateReferenceSystem.from_user_input("EPSG:1612")
+    with pytest.raises(NotACRSError):
+        CoordinateReferenceSystem.from_authority("epsg", 1612)
+    for unknown in ("EPSG:99999999", 99999999, "NOAUTHORITY:1"):
+        with pytest.raises(CRSNotFoundError, match="could not resolve"):
+            CoordinateReferenceSystem.from_user_input(unknown)
+    with pytest.raises(CRSNotFoundError):
+        CoordinateReferenceSystem.from_authority("EPSG", 99999999)
+    # Only an identifier names something: a definition PROJ cannot read does not.
+    for definition in ("no such name", "EPSG:4326+99999999"):
+        with pytest.raises(UnresolvableCRSError) as refused:
+            CoordinateReferenceSystem.from_user_input(definition)
+        assert type(refused.value) is UnresolvableCRSError
+
+
+@pytest.mark.parametrize(
+    "value", ["EPSG:23031", "epsg:023031", 23031, "urn:ogc:def:crs:EPSG::23031"]
+)
+def test_a_crs_looked_up_states_its_code_as_the_database_spells_it(
+    value: str | int,
+) -> None:
+    crs = CoordinateReferenceSystem.from_user_input(value)
+    assert crs.stated_authority_code == "EPSG:23031"
+    by_tokens = CoordinateReferenceSystem.from_authority("epsg", "023031")
+    assert by_tokens.stated_authority_code == "EPSG:23031"
+
+
+def test_a_definition_states_the_id_it_carries_and_is_given_no_other() -> None:
+    """PROJ identifies the definition without its ID as the CRS it was taken from."""
+    registered = CRS.from_epsg(23031)
+    for stated in (registered, registered.to_wkt(), registered.to_json()):
+        crs = CoordinateReferenceSystem.from_user_input(stated)
+        assert crs.stated_authority_code == "EPSG:23031"
+    unstated = CoordinateReferenceSystem.from_user_input(
+        "+proj=utm +zone=31 +ellps=intl +units=m +no_defs"
+    )
+    assert unstated.authority_code == "EPSG:23031"
+    assert unstated.stated_authority_code is None
+    compound = CoordinateReferenceSystem.from_user_input("EPSG:23031+5773")
+    assert compound.stated_authority_code is None
 
 
 @pytest.mark.skipif(

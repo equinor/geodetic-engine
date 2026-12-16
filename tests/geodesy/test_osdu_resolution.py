@@ -23,10 +23,13 @@ from pyproj.crs import BoundCRS, CoordinateOperation
 from geodetic_engine._referencing import database as database_module
 from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
-    OperationNotAvailableError,
+    CRSNotFoundError,
+    NotACRSError,
+    OperationNotFoundError,
     OperationRequest,
     Transformation,
     UnresolvableCRSError,
+    resolve_operation,
 )
 from geodetic_engine.geodesy.database import (
     grid_dataset,
@@ -47,6 +50,7 @@ BOUND = f"{CRS_ENTITY}:BoundProjected:EPSG::23031_EPSG::1133"
 SKIPPED = f"{CRS_ENTITY}:BoundProjected:EPSG::27573_EPSG::8094"
 ODD = f"{CRS_ENTITY}:Projected:ACME:123"
 TRANSFORMATION = f"{TRANSFORMATION_ENTITY}:EPSG::1612"
+CHAIN = f"{TRANSFORMATION_ENTITY}:EPSG::8517"
 
 POINT = (500000.0, 6600000.0)
 
@@ -82,6 +86,7 @@ def _write(directory: Path) -> Path:
             (BOUND, "projected_crs", BOUND_AUTHORITY, BOUND_CODE),
             (ODD, "geodetic_crs", "EPSG", "4326"),
             (TRANSFORMATION, "helmert_transformation", "EPSG", "1612"),
+            (CHAIN, "concatenated_operation", "EPSG", "8517"),
         ]
         connection.executemany(
             f"INSERT INTO {schema.IDENTIFIER_TABLE} (scheme, identifier, "
@@ -263,10 +268,36 @@ def test_an_id_as_given_is_matched_before_its_version_is_dropped(
     assert crs.authority_code == "EPSG:4326"
 
 
+def test_a_bound_crs_id_resolves_to_a_crs_stating_its_own_code(
+    osdu_database: Path,
+) -> None:
+    """PROJ identifies no code for a bound CRS, and the unwrapped one as its base."""
+    looked_up = [
+        CoordinateReferenceSystem.from_user_input(value)
+        for value in (
+            BOUND,
+            f"{NAMESPACE}:{BOUND}",
+            f"{NAMESPACE}:{BOUND}:",
+            f"{BOUND_AUTHORITY}:{BOUND_CODE}",
+            f"osdu:0{BOUND_CODE}",
+        )
+    ]
+    looked_up.append(
+        CoordinateReferenceSystem.from_osdu_id(BOUND.removeprefix(f"{CRS_ENTITY}:"))
+    )
+    looked_up.append(CoordinateReferenceSystem.from_authority("osdu", BOUND_CODE))
+    for crs in looked_up:
+        assert crs.crs.is_bound
+        assert crs.stated_authority_code == f"{BOUND_AUTHORITY}:{BOUND_CODE}"
+        assert crs.authority_code is None
+    plain = CoordinateReferenceSystem.from_user_input(f"{NAMESPACE}:{PROJECTED}")
+    assert plain.stated_authority_code == "EPSG:23031"
+
+
 def test_a_near_miss_is_refused_rather_than_matched(osdu_database: Path) -> None:
     """PROJ's name search would resolve this alias typo to EPSG:1133's binding."""
     typo = f"{NAMESPACE}:{CRS_ENTITY}:BoundProjected:EPSG::23031_EPSG::113"
-    with pytest.raises(UnresolvableCRSError, match="records no OSDU id"):
+    with pytest.raises(CRSNotFoundError, match="records no OSDU id"):
         CoordinateReferenceSystem.from_user_input(typo)
 
 
@@ -295,9 +326,10 @@ def test_a_database_without_ids_says_how_to_get_them(stock_database: Path) -> No
 
 
 def test_a_transformation_id_is_not_a_crs(osdu_database: Path) -> None:
-    with pytest.raises(UnresolvableCRSError, match="not of a CRS"):
+    """Told from an id that names nothing, which is not found."""
+    with pytest.raises(NotACRSError, match="not of a CRS"):
         CoordinateReferenceSystem.from_user_input(f"{NAMESPACE}:{TRANSFORMATION}")
-    with pytest.raises(UnresolvableCRSError, match="not of a CRS"):
+    with pytest.raises(NotACRSError, match="not of a CRS"):
         CoordinateReferenceSystem.from_osdu_id(f"{NAMESPACE}:{TRANSFORMATION}")
 
 
@@ -340,8 +372,23 @@ def test_a_crs_id_is_not_an_operation(osdu_database: Path) -> None:
 
 
 def test_an_unknown_transformation_id_is_not_available(osdu_database: Path) -> None:
-    with pytest.raises(OperationNotAvailableError, match="records no OSDU id"):
+    with pytest.raises(OperationNotFoundError, match="records no OSDU id"):
         OperationRequest.parse(f"{NAMESPACE}:{TRANSFORMATION_ENTITY}:EPSG::161")
+
+
+def test_a_transformation_id_is_read_into_the_operation_as_registered(
+    osdu_database: Path,
+) -> None:
+    """A chain as the chain it is, with the code its record is recorded against."""
+    for reference in (CHAIN, f"{NAMESPACE}:{CHAIN}:"):
+        found = resolve_operation(reference)
+        assert found.stated_authority_code == "EPSG:8517"
+        assert found.operation == CoordinateOperation.from_epsg(8517)
+        assert found.operation.to_json_dict()["type"] == "ConcatenatedOperation"
+    with pytest.raises(ValueError, match="not of a coordinate transformation"):
+        resolve_operation(f"{NAMESPACE}:{PROJECTED}")
+    with pytest.raises(OperationNotFoundError, match="records no OSDU id"):
+        resolve_operation(f"{NAMESPACE}:{TRANSFORMATION_ENTITY}:EPSG::161")
 
 
 def test_an_object_can_be_asked_for_its_ids(osdu_database: Path) -> None:

@@ -291,8 +291,27 @@ payload = to_persistable_reference(CoordinateOperation.from_epsg(1612))
 print(payload[:260], "...")
 ```
 
-No authority code or version is written unless you supply one. A code is a
-claim about a register, and the package will not make it for you:
+A payload states the codes its definition states, where an OSDU catalogue
+states them. The ESRI WKT of a CRS ends with `AUTHORITY` from the CRS's own id,
+as a `GEOGTRAN` ends with the transformation's. Each step of a concatenated
+transformation, and the CRS and the transformation of a bound CRS, states its
+own id as its `authCode`. A part with no id states none. Members are written in
+alphabetical order, as the catalogue writes them:
+
+```{code-cell} python
+payload = json.loads(to_persistable_reference(CoordinateOperation.from_epsg(8517)))
+print(list(payload), [step["authCode"]["code"] for step in payload["cts"]])
+print(json.loads(to_persistable_reference(CRS.from_epsg(23032)))["wkt"][-50:])
+```
+
+PROJ reads that `AUTHORITY` as the CRS's id. On a geographic CRS it also takes
+the registered axis order, so `EPSG:4326` written and read back declares
+latitude first, as the catalogue's own string does. Coordinate values are in
+`xy` order either way.
+
+The `authCode` of the payload as a whole, and its version, are written only
+when you supply them. The code a payload is published under is a claim about a
+register, and the package will not make it for you:
 
 ```{code-cell} python
 payload = to_persistable_reference(

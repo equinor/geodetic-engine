@@ -76,13 +76,130 @@ runs them against a small database built on the spot.
 ```
 
 An unresolvable input raises
-{class}`~geodetic_engine.geodesy.UnresolvableCRSError`, not a raw pyproj error:
+{class}`~geodetic_engine.geodesy.UnresolvableCRSError`, not a raw pyproj error.
+For an identifier, an authority code or an OSDU record id, the error says
+which of two things went wrong. PROJ reports both as "crs not found":
+
+- {class}`~geodetic_engine.geodesy.CRSNotFoundError`: the identifier names
+  nothing in the database.
+- {class}`~geodetic_engine.geodesy.NotACRSError`: it names another kind of
+  object, and the message says which.
+
+Both are `UnresolvableCRSError`s, so code that catches that keeps working. A
+service can answer the first with "not found" and the second with "bad
+request".
 
 ```{code-cell} python
 :tags: [raises-exception]
 
 CoordinateReferenceSystem.from_user_input("EPSG:999999")
 ```
+
+```{code-cell} python
+:tags: [raises-exception]
+
+CoordinateReferenceSystem.from_user_input("EPSG:1612")  # a transformation
+```
+
+(stated-authority-code)=
+## The code a CRS was given by
+
+A CRS has two codes to offer, and they answer different questions:
+
+```{code-cell} python
+for value in (
+    "epsg:25832",                                 # looked up by code
+    CRS.from_epsg(25832).to_wkt(),                # WKT stating its ID
+    "+proj=utm +zone=32 +ellps=GRS80 +units=m",   # a definition stating none
+):
+    crs = CoordinateReferenceSystem.from_user_input(value)
+    print(f"stated {crs.stated_authority_code!s:11} identified {crs.authority_code}")
+```
+
+{attr}`~geodetic_engine.geodesy.CoordinateReferenceSystem.stated_authority_code`
+is the code that was asked for or stated, and is the one to store beside a
+definition so that reading the code back gives the same CRS:
+
+1. the code of the database object the CRS was looked up as, spelled as the
+   database spells it. A bound CRS has its own code, whether it was named by
+   that code or by the id of the OSDU record publishing it;
+2. else the code the definition states: the `authCode` of a
+   `persistableReference`, or the `ID` of the CRS PROJ built, which is the one
+   WKT or PROJJSON states at its top level, or the registered CRS PROJ took a
+   name, a URN or recognised ESRI WKT for;
+3. else `None`.
+
+{attr}`~geodetic_engine.geodesy.CoordinateReferenceSystem.authority_code` is
+PROJ's identification: it compares the definition with the registered ones and
+gives the code of the closest, at 70 % confidence. That is useful as a label,
+and wrong as a code to store, because the CRS identified can differ from the
+one in hand. The ESRI definition of NGO 1948 (Oslo) / NGO zone VIII has easting
+first; `EPSG:27398`, which it is identified as, has northing first:
+
+```{code-cell} python
+from geodetic_engine.persistablereference import to_persistable_reference
+
+registered = CRS.from_epsg(27398)
+# ESRI WKT as another system writes it: no authCode, no AUTHORITY.
+payload = to_persistable_reference(CRS.from_wkt(registered.to_wkt("WKT1_ESRI")))
+read = CoordinateReferenceSystem.from_persistable_reference(payload)
+
+print("identified:", read.authority_code, "| stated:", read.stated_authority_code)
+print("axes      :", read.axis_abbreviations, "against", [a.abbrev for a in registered.axis_info])
+print("same CRS  :", read.crs.equals(registered))
+```
+
+A bound CRS shows the other side of it: PROJ identifies no code for one,
+although it was looked up by one.
+
+```python
+bound = CoordinateReferenceSystem.from_user_input("OSDU:23031023")
+bound.authority_code  # None
+bound.stated_authority_code  # 'OSDU:23031023'
+
+by_id = CoordinateReferenceSystem.from_osdu_id("BoundProjected:EPSG::23031_EPSG::1612")
+by_id.stated_authority_code  # 'OSDU:23031023'
+```
+
+The CRS and the transformation such a record binds are given by
+{func}`~geodetic_engine.persistablereference.bound_pair`; see
+{ref}`bound-pair`.
+
+(bound-crs-of-a-pair)=
+## A CRS bound to a transformation
+
+{func}`~geodetic_engine.geodesy.bound_crs` binds a CRS to a transformation,
+both named by code or by OSDU record id, and checks that they belong together.
+The result is a {term}`bound CRS`, which settles the datum shift on its own
+and exports as one `BOUNDCRS`:
+
+```{code-cell} python
+from geodetic_engine.geodesy import bound_crs, transform
+
+# ED50 / UTM zone 29N bound by ED50 to WGS 84 (23).
+bound = bound_crs("EPSG:23029", "EPSG:1612")
+print(bound.crs.is_bound, "|", bound.crs.coordinate_operation.name)
+print(bound.crs.to_wkt()[:70], "...")
+
+result = transform(bound, "EPSG:4326", (500000.0, 7000000.0))
+print(result.operation.route, result.operation.authority_code)
+```
+
+- The transformation has to start from the CRS's geodetic CRS, and a
+  concatenated transformation is collapsed into the one step a bound CRS
+  carries. A pair that cannot be bound raises
+  {class}`~geodetic_engine.persistablereference.BindingError`.
+- When the OSDU catalogue the database was built from publishes a bound record
+  for the pair, the result is that record's bound CRS, and
+  `stated_authority_code` is its code. Otherwise the CRS is bound from PROJ's
+  definitions and states no code of its own; its WKT keeps the codes of the CRS
+  and the transformation.
+- {func}`~geodetic_engine.persistablereference.bound_persistable_reference`
+  finds and checks the pair the same way and gives it as an OSDU
+  `persistableReference`: {ref}`bound-persistable-reference`. It also refuses
+  a pair ESRI WKT cannot state, such as NTF bound by `EPSG:9327`, whose method
+  ESRI has no equivalent for. `bound_crs()` binds that pair, since WKT 2 states
+  it, and it takes a catalogue record whose persistable reference is missing.
 
 ## Declared axes versus value order
 

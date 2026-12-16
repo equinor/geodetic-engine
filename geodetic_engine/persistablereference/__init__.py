@@ -30,7 +30,10 @@ Public entry points:
   CRS record binding a CRS to a transformation, found by the pair.
 * :func:`bound_persistable_reference` -- the early bound payload of a CRS and
   a transformation named by id: the catalogue's string when it publishes one,
-  otherwise generated, for a pair that can be bound.
+  otherwise generated, for a pair that can be bound. It comes with the bound
+  CRS and the transformation as PROJ states them.
+* :func:`bound_pair` -- the CRS and the transformation a catalogue's bound
+  CRS record binds, by code.
 * :func:`pretty_persistable_reference` -- any reference laid out for reading,
   its embedded ESRI WKT optionally included.
 
@@ -91,9 +94,11 @@ from geodetic_engine.persistablereference.reference import (
     parse_persistable_reference,
 )
 from geodetic_engine.persistablereference.stored import (
+    BoundPair,
     CatalogPersistableReference,
     Entity,
     ExportFormat,
+    bound_pair,
     bound_persistable_reference_from_catalog,
     export_persistable_references_from_catalog,
     missing_reference_reason,
@@ -107,6 +112,7 @@ __all__ = [
     "AnyReference",
     "AuthorityCode",
     "BindingError",
+    "BoundPair",
     "BoundPersistableReference",
     "CatalogDatabaseError",
     "CatalogPersistableReference",
@@ -122,6 +128,7 @@ __all__ = [
     "UnresolvableGridError",
     "UnsupportedMethodError",
     "UnsupportedReferenceError",
+    "bound_pair",
     "bound_persistable_reference",
     "bound_persistable_reference_from_catalog",
     "export_persistable_references_from_catalog",

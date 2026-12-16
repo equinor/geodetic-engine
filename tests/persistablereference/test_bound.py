@@ -18,17 +18,27 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pyproj import CRS
 from pyproj.crs import CoordinateOperation
 
 from geodetic_engine._referencing.helmert import collapse_concatenated
-from geodetic_engine.geodesy import Transformation
+from geodetic_engine.geodesy import (
+    CoordinateReferenceSystem,
+    Transformation,
+    bound_crs,
+)
 from geodetic_engine.osdudb.build import build
 from geodetic_engine.osdudb.catalog import OsduCatalog
 from geodetic_engine.osdudb.config import OsduBuildConfig
 from geodetic_engine.persistablereference import (
+    AmbiguousCatalogReferenceError,
     BindingError,
+    BoundPair,
+    BoundPersistableReference,
     CatalogDatabaseError,
     Kind,
+    UnsupportedMethodError,
+    bound_pair,
     bound_persistable_reference,
     bound_persistable_reference_from_catalog,
 )
@@ -49,6 +59,9 @@ CATALOGUE = (
 CRS_ENTITY = "reference-data--CoordinateReferenceSystem"
 CT_ENTITY = "reference-data--CoordinateTransformation"
 BOUND_ID = f"{CRS_ENTITY}:BoundProjected:EPSG::23031_EPSG::1612"
+# A bound record of a chain, and the code the catalogue gives its bound CRS.
+CHAIN_ID = f"{CRS_ENTITY}:BoundProjected:EPSG::23032_EPSG::8047"
+CHAIN_CODE = "OSDU:23032015"
 # The digest the issue gives for the catalogue's string of BOUND_ID.
 BOUND_SHA256 = "e0e967a91b12a01c5dc8a60a20952129a24bab986e1a001c8f215fc6d028e662"
 # Each bound record with the transformation record its hub is read from, and
@@ -154,8 +167,11 @@ def test_an_unpublished_pair_is_generated_and_transforms_as_the_pair_does(
     assert repr(reference) == "BoundPersistableReference(record=None, generated=True)"
     stated = json.loads(reference.persistable_reference)
     assert stated["type"] == Kind.EARLY_BOUND_CRS.value
+    # No register has a code for the pair; each part states its own.
     assert "authCode" not in stated
     assert "ver" not in stated
+    assert stated["lateBoundCRS"]["authCode"] == {"auth": "EPSG", "code": "23029"}
+    assert stated["singleCT"]["authCode"] == {"auth": "EPSG", "code": "1612"}
     points = ((800000.0, 7000000.0), (850000.0, 7100000.0))
     expected = Transformation("EPSG:23029", "EPSG:4326", operation="EPSG:1612")
     actual = Transformation(reference.persistable_reference, "EPSG:4326")
@@ -175,7 +191,7 @@ def test_either_kind_is_laid_out_for_reading(official: Path) -> None:
     )
     laid_out = generated.pretty(indent=4)
     assert json.loads(laid_out) == json.loads(generated.persistable_reference)
-    assert laid_out.splitlines()[1].startswith('    "type": "EBC"')
+    assert laid_out.splitlines()[1].startswith('    "lateBoundCRS": {')
     assert '      PROJCS["ED_1950_UTM_Zone_29N",' in (
         generated.pretty(wkt=True).splitlines()
     )
@@ -203,7 +219,163 @@ def test_a_chain_is_collapsed_into_the_one_step_a_bound_crs_carries(
     stated = json.loads(reference.persistable_reference)
     assert "compoundCT" not in stated
     assert stated["singleCT"]["name"].endswith("(collapsed to a single step)")
+    # The collapsed step is no registered object, so it states no code.
+    assert "authCode" not in stated["singleCT"]
     assert reference.parse().to_crs().is_bound
+
+
+def test_a_generated_pair_comes_with_the_bound_crs_it_was_written_from(
+    stock: Path,
+) -> None:
+    """ESRI WKT has no place for the codes, so the string read back has lost them."""
+    reference = bound_persistable_reference("EPSG:23029", "EPSG:1612", database=stock)
+    assert reference.crs.is_bound
+    stated = reference.crs.to_wkt()
+    assert 'ID["EPSG",23029]' in stated
+    assert 'ID["EPSG",1612]' in stated
+    read = reference.parse().to_crs()
+    assert 'ID["EPSG",1612]' not in read.to_wkt()
+    # The same bound CRS, but for ESRI WKT stating a geographic CRS longitude first.
+    assert reference.crs.equals(read, ignore_axis_order=True)
+    assert read.source_crs == reference.crs.source_crs
+    assert read.target_crs == reference.crs.target_crs
+    assert read.coordinate_operation == reference.crs.coordinate_operation
+    assert reference.transformation == CoordinateOperation.from_epsg(1612)
+
+
+def test_a_published_pair_comes_with_the_bound_crs_its_record_resolves_to(
+    official: Path,
+) -> None:
+    def read() -> tuple[BoundPersistableReference, CRS]:
+        return (
+            bound_persistable_reference("EPSG:23031", "EPSG:1612"),
+            CoordinateReferenceSystem.from_osdu_id(BOUND_ID).crs,
+        )
+
+    reference, resolved = reading_proj_data(official.parent, read)
+    assert reference.crs.is_bound
+    assert reference.crs == resolved
+    assert reference.transformation == CoordinateOperation.from_epsg(1612)
+    # Read from the database the record is in, whichever PROJ reads.
+    elsewhere = bound_persistable_reference(
+        "EPSG:23031", "EPSG:1612", database=official
+    )
+    assert elsewhere.crs == resolved
+    # The string and the record are what tells two of these apart.
+    assert elsewhere == reference
+    assert hash(elsewhere) == hash(reference)
+
+
+def test_the_bound_crs_of_a_pair_comes_as_the_packages_own_crs(official: Path) -> None:
+    """For a caller exporting or transforming, who has no use for the reference."""
+
+    def read() -> tuple[CoordinateReferenceSystem, ...]:
+        return (
+            bound_crs("EPSG:23031", "EPSG:1612"),
+            CoordinateReferenceSystem.from_osdu_id(BOUND_ID),
+            bound_crs("EPSG:23029", "EPSG:1612"),
+        )
+
+    published, resolved, generated = reading_proj_data(official.parent, read)
+    # Published: the record's bound CRS, named as the record is.
+    assert published == resolved
+    assert published.definition == BOUND_ID
+    assert published.stated_authority_code == "OSDU:23031023"
+    # Not published: bound from PROJ's definitions, stating no code of its own.
+    assert generated.crs.is_bound
+    assert generated.stated_authority_code is None
+    assert 'ID["EPSG",23029]' in generated.definition
+    assert 'ID["EPSG",1612]' in generated.definition
+    assert CoordinateReferenceSystem.from_user_input(generated.definition) == generated
+    with pytest.raises(BindingError, match="EPSG:1149 transforms from ETRS89"):
+        bound_crs("EPSG:23031", "EPSG:1149")
+
+
+def test_a_pair_esri_wkt_cannot_state_is_bound_without_its_reference(
+    stock: Path,
+) -> None:
+    """NTF to RGF93 v1 (1) is a method ESRI has no equivalent for; WKT 2 states it."""
+    bound = reading_proj_data(stock.parent, lambda: bound_crs("EPSG:4275", "EPSG:9327"))
+    assert bound.crs.is_bound
+    assert 'ID["EPSG",9327]' in bound.crs.to_wkt()
+    with pytest.raises(UnsupportedMethodError, match="EPSG method 1087"):
+        bound_persistable_reference("EPSG:4275", "EPSG:9327", database=stock)
+
+
+def test_a_published_pair_gives_its_bound_crs_without_a_usable_reference(
+    official: Path, tmp_path: Path
+) -> None:
+    """The record still states the bound CRS; only its string is missing."""
+    altered = _altered(
+        official,
+        tmp_path,
+        f"DELETE FROM {PERSISTABLE_REFERENCE_TABLE} WHERE identifier = '{BOUND_ID}'",
+    )
+    bound = reading_proj_data(
+        altered.parent, lambda: bound_crs("EPSG:23031", "EPSG:1612")
+    )
+    assert bound.definition == BOUND_ID
+    assert bound.stated_authority_code == "OSDU:23031023"
+    with pytest.raises(CatalogDatabaseError, match="no persistable reference"):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=altered)
+
+
+def test_records_of_one_pair_publishing_different_bound_crss_are_not_chosen_between(
+    official: Path, tmp_path: Path
+) -> None:
+    other = f"{CRS_ENTITY}:BoundProjected:Another"
+    altered = _altered(
+        official,
+        tmp_path,
+        "INSERT INTO projected_crs (auth_name, code, name, text_definition, "
+        "deprecated) SELECT auth_name, '23031999', name || ' (another)', "
+        "text_definition, 0 "
+        "FROM projected_crs WHERE auth_name = 'OSDU' AND code = 23031023",
+        f"INSERT INTO {IDENTIFIER_TABLE} (scheme, identifier, table_name, "
+        "auth_name, code, deprecated, source) VALUES ('OSDU', "
+        f"'{other}', 'projected_crs', 'OSDU', '23031999', 0, NULL)",
+        f"INSERT INTO {BOUND_CRS_TABLE} (scheme, identifier, base_crs_auth_name, "
+        "base_crs_code, transformation_auth_name, transformation_code, source) "
+        f"VALUES ('OSDU', '{other}', 'EPSG', '23031', 'EPSG', '1612', NULL)",
+    )
+    with pytest.raises(AmbiguousCatalogReferenceError, match="2 different bound"):
+        reading_proj_data(altered.parent, lambda: bound_crs("EPSG:23031", "EPSG:1612"))
+
+
+@pytest.mark.parametrize("database", ["official", "stock"])
+def test_a_chain_is_given_as_registered_beside_the_step_it_collapsed_into(
+    database: str, request: pytest.FixtureRequest
+) -> None:
+    reference = bound_persistable_reference(
+        "EPSG:4160", "EPSG:8517", database=request.getfixturevalue(database)
+    )
+    assert reference.is_generated is (database == "stock")
+    assert reference.transformation.to_json_dict()["type"] == "ConcatenatedOperation"
+    assert reference.transformation == CoordinateOperation.from_epsg(8517)
+    carried = reference.crs.coordinate_operation
+    assert carried is not None
+    assert carried.to_json_dict()["type"] == "Transformation"
+    assert carried.name.endswith("(collapsed to a single step)")
+
+
+def test_a_published_pair_whose_bound_crs_is_gone_is_not_answered_for(
+    official: Path, tmp_path: Path
+) -> None:
+    """The record's id would resolve to something other than what it publishes."""
+    altered = _altered(
+        official,
+        tmp_path,
+        "UPDATE projected_crs SET text_definition = '+proj=utm +zone=31 "
+        "+ellps=intl' WHERE (auth_name, code) IN (SELECT auth_name, code "
+        f"FROM {IDENTIFIER_TABLE} WHERE identifier = '{BOUND_ID}')",
+    )
+    with pytest.raises(CatalogDatabaseError, match="stores no bound CRS under"):
+        bound_persistable_reference("EPSG:23031", "EPSG:1612", database=altered)
+    found = bound_persistable_reference_from_catalog(
+        "EPSG:23031", "EPSG:1612", database=altered
+    )
+    assert found is not None
+    assert found.identifier == BOUND_ID
 
 
 def test_a_chain_that_does_not_collapse_is_refused(stock: Path) -> None:
@@ -558,3 +730,93 @@ def test_a_step_with_no_target_crs_is_refused(
     monkeypatch.setattr(bound_module, "_single_step", lambda *_: Stateless())
     with pytest.raises(BindingError, match="states no target CRS"):
         bound_persistable_reference("EPSG:23029", "EPSG:1612", database=stock)
+
+
+@pytest.mark.parametrize(
+    "crs",
+    [
+        CHAIN_CODE,
+        "osdu:023032015",
+        CHAIN_ID,
+        f"opendes:{CHAIN_ID}:",
+        "BoundProjected:EPSG::23032_EPSG::8047",
+    ],
+)
+def test_a_bound_record_gives_the_pair_it_binds(official: Path, crs: str) -> None:
+    """The chain by its own code, which the BOUNDCRS proj.db stores has lost."""
+    assert bound_pair(crs, database=official) == BoundPair(
+        crs="EPSG:23032", transformation="EPSG:8047"
+    )
+
+
+@pytest.mark.parametrize(
+    "crs",
+    [
+        "EPSG:23031",
+        f"{CRS_ENTITY}:Projected:EPSG::23031",
+        f"{CRS_ENTITY}:BoundProjected:EPSG::23031_EPSG::9999",
+        "OSDU:99999999",
+    ],
+)
+def test_what_no_bound_record_publishes_binds_no_pair(official: Path, crs: str) -> None:
+    assert bound_pair(crs, database=official) is None
+
+
+@pytest.mark.parametrize(
+    ("crs", "message"),
+    [
+        (f"{CT_ENTITY}:EPSG::1612", "not of a CRS"),
+        ("ED50 / UTM zone 31N", "neither an OSDU record id nor"),
+    ],
+)
+def test_what_names_no_crs_has_no_pair_to_give(
+    official: Path, crs: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        bound_pair(crs, database=official)
+
+
+def test_a_bound_record_without_its_pair_says_to_rebuild(
+    official: Path, tmp_path: Path
+) -> None:
+    """None would say that no bound record publishes the CRS."""
+    outdated = _altered(official, tmp_path, f"DROP TABLE {BOUND_CRS_TABLE}")
+    for crs in (CHAIN_CODE, CHAIN_ID):
+        with pytest.raises(CatalogDatabaseError, match="without the CRS and"):
+            bound_pair(crs, database=outdated)
+    assert bound_pair("EPSG:23031", database=outdated) is None
+
+
+def test_a_bound_crs_under_no_recorded_id_says_to_rebuild(
+    official: Path, tmp_path: Path
+) -> None:
+    outdated = _altered(
+        official,
+        tmp_path,
+        f"DROP TABLE {BOUND_CRS_TABLE}",
+        f"DROP VIEW {PERSISTABLE_REFERENCE_TABLE}_view",
+        f"DROP TABLE {PERSISTABLE_REFERENCE_TABLE}",
+        f"DROP TABLE {IDENTIFIER_TABLE}",
+    )
+    with pytest.raises(CatalogDatabaseError, match="under no recorded OSDU id"):
+        bound_pair(CHAIN_CODE, database=outdated)
+
+
+def test_records_of_one_bound_crs_binding_different_pairs_are_not_chosen_between(
+    official: Path, tmp_path: Path
+) -> None:
+    other = f"{CRS_ENTITY}:BoundProjected:Another"
+    altered = _altered(
+        official,
+        tmp_path,
+        f"INSERT INTO {IDENTIFIER_TABLE} (scheme, identifier, table_name, "
+        f"auth_name, code, deprecated, source) SELECT scheme, '{other}', "
+        f"table_name, auth_name, code, 0, source FROM {IDENTIFIER_TABLE} "
+        f"WHERE identifier = '{CHAIN_ID}'",
+        f"INSERT INTO {BOUND_CRS_TABLE} (scheme, identifier, base_crs_auth_name, "
+        "base_crs_code, transformation_auth_name, transformation_code, source) "
+        f"VALUES ('OSDU', '{other}', 'EPSG', '23032', 'EPSG', '1612', NULL)",
+    )
+    with pytest.raises(AmbiguousCatalogReferenceError, match="different pairs"):
+        bound_pair(CHAIN_CODE, database=altered)
+    assert bound_pair(other, database=altered) == BoundPair("EPSG:23032", "EPSG:1612")

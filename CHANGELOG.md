@@ -35,9 +35,68 @@ All notable changes to this project are documented here. The format follows
   published for more than one object is. A build's `overrides` list the pair
   an id loses by moving or being removed, and state each moved id's objects
   as `previous_object` and `now_object` (#78).
+- `bound_persistable_reference()` returns the bound CRS and the transformation
+  with the string, as pyproj objects: `BoundPersistableReference.crs` and
+  `.transformation`. For a catalogue record, `crs` is the `BOUNDCRS` the
+  database stores for it. For a generated reference it is the bound CRS the
+  string was written from, which keeps the authority code of its
+  transformation; the string read back builds the transformation from its
+  parameters, without it. `transformation` is the operation as registered, a
+  concatenated one as the chain. A catalogue record whose bound CRS the
+  database no longer stores raises `CatalogDatabaseError` (#83).
+- `geodesy.bound_crs(crs, transformation)` gives the bound CRS of a pair as a
+  `CoordinateReferenceSystem`, for a caller that exports or transforms with
+  the CRS and has no use for its persistable reference. The pair is found and
+  checked as `bound_persistable_reference()` finds and checks it, so the two
+  agree on the bound CRS: the catalogue's bound record for the pair gives
+  that record's bound CRS, stating its code, and otherwise the CRS is bound
+  from PROJ's definitions. No persistable reference is written, so a pair ESRI
+  WKT cannot state, such as NTF bound by `EPSG:9327`, is bound all the same
+  (#83).
+- `bound_pair(crs)` gives the CRS and the transformation a catalogue's bound
+  CRS record binds, as `AUTH:CODE`, for a record named by its code or its
+  OSDU id: `bound_pair("OSDU:23032015")` is `EPSG:23032` and `EPSG:8047`. It
+  is `None` when no bound record publishes the CRS, and raises
+  `CatalogDatabaseError` when the database cannot tell (#83).
+- `CoordinateReferenceSystem.stated_authority_code` is the code a CRS was
+  looked up by, spelled as the database spells it, else the code its
+  definition states: the `authCode` of a persistable reference or the `ID` of
+  the CRS PROJ built. It is never found by comparing definitions, so a bound
+  CRS looked up by `OSDU:23031023`, or by the id of its record, states
+  `OSDU:23031023`, and a definition stating no code states `None`.
+  `authority_code` is documented as PROJ's identification, which can give the
+  code of a CRS that differs from the one it is asked of, for example in axis
+  order (#83).
+- `resolve_operation(reference)` reads one operation reference, as
+  `Transformation(operation=...)` reads it, into the operation and its stated
+  authority code, without a CRS pair: a code, an OGC URN or an OSDU
+  transformation id gives the operation as registered, and a persistable
+  reference, an ESRI `GEOGTRAN` or a `CoordinateOperation` the one stated. An
+  operation given by name or as a PROJ pipeline is refused (#83).
+- `CRSNotFoundError` and `NotACRSError` tell an authority code or OSDU record
+  id that names nothing from one that names another kind of object, where
+  both raised `UnresolvableCRSError` with PROJ's "crs not found".
+  `OperationNotFoundError` and `NotAnOperationError` do the same for
+  `resolve_operation()`, and an OSDU transformation id the database does not
+  record raises `OperationNotFoundError` wherever an operation is named. Each
+  is a subclass of the error raised before (#83).
 
 ### Changed
 
+- `to_persistable_reference()` identifies the parts of a payload where an OSDU
+  catalogue does. The ESRI WKT of a CRS ends with `AUTHORITY` from the CRS's
+  own id, as a `GEOGTRAN` already did from the transformation's, so the WKT of
+  `EPSG:23031` is the catalogue's. Each step of a `CT`, and the
+  `lateBoundCRS` and `singleCT` of an `EBC`, state their own id as their
+  `authCode`, so the bound CRS `bound_persistable_reference()` generates for
+  `EPSG:23029` and `EPSG:1612` names both, as the catalogue's bound records
+  name theirs. A
+  part with no id, such as a collapsed chain or a CRS from WKT without `ID`,
+  states none, and the payload's own `authCode` is still written only when
+  `authority=` is given. Members are written in alphabetical order, as all of
+  the catalogue's strings have them. PROJ reads a geographic CRS's
+  `AUTHORITY` with the registered axis order, so a generated `EPSG:4326`
+  reads back latitude first, as the catalogue's does.
 - `to_persistable_reference()` refuses a bound CRS whose transformation does
   not start from its base CRS's geodetic CRS, with a `BindingError` naming
   both, instead of writing a payload that cannot be read back. Reading such a

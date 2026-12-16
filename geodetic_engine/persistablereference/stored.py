@@ -22,6 +22,10 @@ An object is named the way the rest of the package names one:
 * or by a :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem` or
   :class:`pyproj.CRS`, by the id or code it was resolved from.
 
+A bound CRS record is also found by the CRS and the transformation it binds,
+with :func:`bound_persistable_reference_from_catalog`, and
+:func:`bound_pair` gives that pair for a bound record named by id or code.
+
 When there is no reference, lookups return None and
 :func:`missing_reference_reason` says why: the database records none at all,
 no catalogue record names the object, or the record names it but states none,
@@ -50,7 +54,7 @@ import csv
 import json
 import re
 import sqlite3
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Literal, Protocol, runtime_checkable
@@ -60,9 +64,12 @@ from pyproj import CRS
 from geodetic_engine._referencing.database import (
     CRS_OBJECT_TABLES,
     OPERATION_OBJECT_TABLES,
+    BoundBinding,
     BoundRecord,
     DatabaseFile,
     StoredReferenceRow,
+    bound_binding,
+    bound_bindings,
     bound_records,
     database_file,
     forget_bound_lookups,
@@ -71,6 +78,7 @@ from geodetic_engine._referencing.database import (
     recorded_object,
     required_database_file,
     restated_bound_records,
+    stored_bound_definition,
     stored_code,
     stored_reference_rows,
     unidentified_bound_records,
@@ -102,9 +110,11 @@ from geodetic_engine.persistablereference.reference import (
 )
 
 __all__ = [
+    "BoundPair",
     "CatalogPersistableReference",
     "Entity",
     "ExportFormat",
+    "bound_pair",
     "bound_persistable_reference_from_catalog",
     "export_persistable_references_from_catalog",
     "missing_reference_reason",
@@ -460,11 +470,36 @@ class _BoundLookup:
         base: The authority and code of the CRS named, or None for an OSDU id
             the database records no object for.
         operation: The same of the transformation named.
+        definition: The ``BOUNDCRS`` WKT the database stores for the record
+            of ``reference``, or None when there is no such record or the
+            database stores none for it.
     """
 
     reference: CatalogPersistableReference | None
     base: tuple[str, str] | None
     operation: tuple[str, str] | None
+    definition: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _BoundRecords:
+    """The catalogue's bound records of a pair, as one database holds them.
+
+    Attributes:
+        base: The authority and code of the CRS named, or None for an OSDU id
+            the database records no object for.
+        operation: The same of the transformation named.
+        active: The bound records binding the pair: the active ones, or every
+            one when none is active. Empty when the catalogue publishes none.
+        definitions: The ``BOUNDCRS`` WKT the database stores for each
+            record's bound CRS, by the record's id; None for one it stores
+            none for.
+    """
+
+    base: tuple[str, str] | None
+    operation: tuple[str, str] | None
+    active: tuple[BoundRecord, ...]
+    definitions: Mapping[str, str | None]
 
 
 # How often a lookup starts over when the database is replaced under it.
@@ -472,14 +507,56 @@ _SNAPSHOT_ATTEMPTS = 3
 
 
 def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _BoundLookup:
+    """The catalogue's reference of a pair, as one database records it.
+
+    It raises what :func:`bound_persistable_reference_from_catalog` documents:
+    those of :func:`_bound_records_of`, and a refusal for a bound record
+    binding the pair without a usable early bound reference.
+    """
+    where = "the active proj.db" if database is None else str(database)
+    found = _bound_records_of(crs, transformation, database)
+    for record in found.active:
+        if (problem := _unusable(record, database)) is not None:
+            raise CatalogDatabaseError(
+                f"{where} records {record.identifier!r} as the catalogue's bound "
+                f"record of {crs} and {transformation}, but {problem}. A "
+                "generated reference is not substituted for the catalogue's"
+            )
+    reference = _single(
+        [record.reference for record in found.active if record.reference is not None],
+        f"the bound CRS of {crs} and {transformation}",
+    )
+    return _BoundLookup(
+        reference=reference,
+        base=found.base,
+        operation=found.operation,
+        definition=(
+            None if reference is None else found.definitions.get(reference.identifier)
+        ),
+    )
+
+
+def _bound_records_of(
+    crs: str, transformation: str, database: Path | None
+) -> _BoundRecords:
     """Look a pair up in one database, the same one from the first read to the last.
 
     What the ids name, whether every bound record has its pair, and the pair
     itself are separate reads. A build replacing the database between them
     would have the pair looked up in a database whose completeness was never
     checked. So the file is identified before the reads and again after them,
-    and the lookup starts over when it is no longer the same file. It raises
-    what :func:`bound_persistable_reference_from_catalog` documents.
+    and the lookup starts over when it is no longer the same file.
+
+    Whether the records publish a usable reference is not asked here: a
+    caller after the bound CRS of the pair needs none.
+
+    Raises:
+        CatalogDatabaseError: If the database cannot say whether a bound
+            record binds the pair, as
+            :func:`bound_persistable_reference_from_catalog` documents.
+        FileNotFoundError: If there is no such database.
+        ValueError: If either is not an identifier, or is the OSDU id of the
+            other kind of record.
     """
     where = "the active proj.db" if database is None else str(database)
     for _ in range(_SNAPSHOT_ATTEMPTS):
@@ -507,6 +584,13 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
                 if asked is None or restated
                 else bound_records(SCHEME, found, **asked)
             )
+            # Read with the records, so that both are of one database.
+            definitions = {
+                record.identifier: stored_bound_definition(
+                    found, record.table_name, record.auth_name, record.code
+                )
+                for record in records
+            }
         except sqlite3.Error as error:
             if database_file(database) == found:
                 raise _unreadable(where, error) from error
@@ -558,20 +642,11 @@ def _bound_lookup(crs: str, transformation: str, database: Path | None) -> _Boun
     # The active records speak for the pair; an inactive one is not preferred
     # to an active one for publishing a reference the active one does not.
     active = [record for record in records if not record.deprecated] or list(records)
-    for record in active:
-        if (problem := _unusable(record, database)) is not None:
-            raise CatalogDatabaseError(
-                f"{where} records {record.identifier!r} as the catalogue's bound "
-                f"record of {crs} and {transformation}, but {problem}. A "
-                "generated reference is not substituted for the catalogue's"
-            )
-    return _BoundLookup(
-        reference=_single(
-            [record.reference for record in active if record.reference is not None],
-            f"the bound CRS of {crs} and {transformation}",
-        ),
+    return _BoundRecords(
         base=base,
         operation=operation,
+        active=tuple(active),
+        definitions=definitions,
     )
 
 
@@ -599,6 +674,175 @@ def _unreadable(where: str, error: Exception) -> CatalogDatabaseError:
         f"{where} cannot be read, so what the catalogue it was built from "
         f"publishes cannot be told: {error}"
     )
+
+
+@dataclass(frozen=True, slots=True)
+class BoundPair:
+    """The CRS and the transformation a bound CRS record binds.
+
+    Attributes:
+        crs: ``"AUTH:CODE"`` of the CRS bound, as the record states it.
+        transformation: ``"AUTH:CODE"`` of the transformation it is bound to,
+            as the record states it: a concatenated transformation by its own
+            code, where the bound CRS carries the one step it collapsed into,
+            which has none.
+    """
+
+    crs: str
+    transformation: str
+
+
+def bound_pair(crs: str, *, database: Path | None = None) -> BoundPair | None:
+    """The CRS and the transformation a catalogue's bound CRS record binds.
+
+    The other way round from :func:`bound_persistable_reference_from_catalog`:
+    that finds the bound record by its pair, this gives the pair of a bound
+    record. It is read from what a build recorded of the record, never from
+    the spelling of its id nor from the ``BOUNDCRS`` proj.db stores, whose
+    transformation has lost its code where a chain was collapsed.
+
+    Args:
+        crs: The bound CRS, as ``"AUTH:CODE"`` or the OSDU id of the record
+            publishing it, with or without its data partition or a version
+            separator, or its bare ``data.ID``. The authority is matched
+            without case, and the code as proj.db stores one.
+        database: The proj.db to read; the first on PROJ's data path by
+            default. An OSDU id is resolved against it too.
+
+    Returns:
+        The pair, or None when no bound record publishes the CRS: it is not
+        bound, is a bound CRS of another source than an OSDU catalogue, or
+        the database records no such id or code.
+
+    Raises:
+        FileNotFoundError: If ``database`` is given and is not a file, or none
+            is given and no proj.db is on PROJ's data path.
+        CatalogDatabaseError: If the database cannot answer: it cannot be
+            read, or is replaced every time it is read; it records the bound
+            record without its pair, being built before pairs were recorded
+            (import the catalogue again with ``geodetic-osdudb``); or the code
+            names a bound CRS of the catalogue with a bound record under no
+            recorded OSDU id, so that its pair is recorded nowhere.
+        AmbiguousCatalogReferenceError: If ``"AUTH:CODE"`` names a bound CRS
+            more than one active bound record publishes, binding different
+            pairs. Name the record by its OSDU id instead.
+        ValueError: If ``crs`` is neither an OSDU id nor ``"AUTH:CODE"``, or
+            is the OSDU id of a transformation record.
+
+    Example:
+        >>> bound_pair("OSDU:23032015")  # doctest: +SKIP
+        BoundPair(crs='EPSG:23032', transformation='EPSG:8047')
+        >>> bound_pair("EPSG:23032") is None  # doctest: +SKIP
+        True
+    """
+    where = "the active proj.db" if database is None else str(database)
+    for _ in range(_SNAPSHOT_ATTEMPTS):
+        found = required_database_file(database)
+        try:
+            bindings, unidentified = _bindings(crs, found)
+        except sqlite3.Error as error:
+            if database_file(database) == found:
+                raise _unreadable(where, error) from error
+        else:
+            if database_file(database) == found:
+                break
+        # Replaced while it was read: what was read may be of either file.
+        forget_bound_lookups()
+    else:
+        raise CatalogDatabaseError(
+            f"{where} was replaced each of the {_SNAPSHOT_ATTEMPTS} times it was "
+            f"read, so the pair {crs} binds cannot be told. Ask again once it is "
+            "no longer being written"
+        )
+    if unidentified is not None:
+        raise CatalogDatabaseError(
+            f"{where} holds {crs} as a bound CRS of the catalogue it was built "
+            f"from with a bound record under no recorded OSDU id ({unidentified}), "
+            "so the CRS and transformation it binds are not recorded. Import the "
+            "catalogue again with geodetic-osdudb, once each record has an id "
+            "and a code of its own"
+        )
+    # As for a reference: the active records speak for the bound CRS.
+    active = [binding for binding in bindings if not binding.deprecated] or list(
+        bindings
+    )
+    if not active:
+        return None
+    for binding in active:
+        if binding.pair is None:
+            raise CatalogDatabaseError(
+                f"{where} records {binding.identifier!r} as a bound CRS record "
+                "without the CRS and transformation it binds: it was built before "
+                "those were recorded, perhaps since appended to, or the record "
+                "does not state them. Import the catalogue again with "
+                "geodetic-osdudb"
+            )
+    pairs = {binding.pair for binding in active if binding.pair is not None}
+    if len(pairs) > 1:
+        records = ", ".join(repr(binding.identifier) for binding in active)
+        raise AmbiguousCatalogReferenceError(
+            f"{crs} is published by {len(active)} bound records binding "
+            f"different pairs ({records}); name the record by its OSDU id"
+        )
+    base_auth_name, base_code, operation_auth_name, operation_code = pairs.pop()
+    return BoundPair(
+        crs=f"{base_auth_name}:{base_code}",
+        transformation=f"{operation_auth_name}:{operation_code}",
+    )
+
+
+def _bindings(
+    value: object, found: DatabaseFile
+) -> tuple[tuple[BoundBinding, ...], str | None]:
+    """The bound records a caller named a bound CRS by, in one database.
+
+    Returns:
+        The records: the one an OSDU id names, or every one naming a code.
+        Then, for a code alone, why a bound record of it has its pair
+        recorded nowhere, when one has: an id another record of the code has
+        does not say which of them the bound CRS under the code was written
+        from.
+
+    Raises:
+        ValueError: If the value is not an identifier, or is the OSDU id of a
+            transformation record.
+        sqlite3.Error: If the database cannot be read.
+    """
+    if not isinstance(value, str):
+        raise ValueError(
+            "give the bound CRS as an OSDU record id or AUTH:CODE, not "
+            f"{type(value).__name__}"
+        )
+    target = _target(value, "crs")
+    if target is None:
+        return (), None
+    if target.osdu is None:
+        auth_name, code = str(target.auth_name), stored_code(str(target.code))
+        gap = next(
+            (
+                reason
+                for held, reason in unidentified_bound_records(SCHEME, found)
+                if _same_code(held, auth_name, code)
+            ),
+            None,
+        )
+        return bound_bindings(SCHEME, found, auth_name=auth_name, code=code), gap
+    if not _entity_matches(target.osdu, target.tables):
+        raise ValueError(
+            f"{value!r} is the OSDU id of a {target.osdu.described}, not of a CRS"
+        )
+    for identifier in target.osdu.candidates():
+        # The id as given first, as every lookup by id takes it.
+        if recorded_object(SCHEME, (identifier,), found) is not None:
+            binding = bound_binding(SCHEME, identifier, found)
+            return (() if binding is None else (binding,)), None
+    return (), None
+
+
+def _same_code(authority_code: str, auth_name: str, code: str) -> bool:
+    """Whether ``"AUTH:CODE"`` is an authority, in any case, and a code."""
+    held_auth_name, _, held_code = authority_code.partition(":")
+    return held_auth_name.casefold() == auth_name.casefold() and held_code == code
 
 
 def persistable_references_from_catalog(

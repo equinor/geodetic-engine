@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -27,6 +29,11 @@ from tests.persistablereference.conftest import MOLODENSKY_BADEKAS, cases
 READABLE = [case for case in cases() if not case.startswith("refused_")]
 # Read into a PROJ-based step, which has no EPSG method and so no ESRI name.
 WRITABLE = [case for case in READABLE if case != "st_reversible_polynomial"]
+
+CATALOGUE = (
+    Path(__file__).resolve().parents[2]
+    / "catalogs/osdu/CRS_CT_osdu_official_crs_catalog.json"
+)
 
 # Somewhere inside the domain of every fixture CRS is not a thing that exists,
 # so round trips are compared where the projections are well behaved rather
@@ -192,6 +199,76 @@ def test_no_authority_is_claimed_unless_one_is_given() -> None:
     assert str(stamped.authority_code) == "OSDU:1"
 
 
+@pytest.fixture(scope="module")
+def published() -> dict[str, dict[str, Any]]:
+    """The official catalogue's persistable references, by record ``data.ID``."""
+    document = json.loads(CATALOGUE.read_text(encoding="utf-8"))
+    return {
+        record["data"]["ID"]: json.loads(record["data"]["PersistableReference"])
+        for record in document["ReferenceData"]
+        if record["data"].get("PersistableReference")
+    }
+
+
+def test_a_crs_states_its_code_in_its_esri_wkt_as_the_catalogue_does(
+    published: dict[str, dict[str, Any]],
+) -> None:
+    """The WKT states what the definition is; it needs no authority= for that."""
+    written = json.loads(to_persistable_reference(CRS.from_epsg(23031)))
+    assert written["wkt"] == published["Projected:EPSG::23031"]["wkt"]
+    assert written["wkt"].endswith(',AUTHORITY["EPSG",23031]]')
+    assert "authCode" not in written
+
+
+def test_each_step_of_a_chain_states_its_own_code_as_the_catalogue_does(
+    published: dict[str, dict[str, Any]],
+) -> None:
+    written = json.loads(
+        to_persistable_reference(CoordinateOperation.from_authority("EPSG", 8517))
+    )
+    steps = [step["authCode"] for step in written["cts"]]
+    assert steps == [step["authCode"] for step in published["EPSG::8517"]["cts"]]
+    assert steps == [
+        {"auth": "EPSG", "code": "1528"},
+        {"auth": "EPSG", "code": "1527"},
+    ]
+    for step in written["cts"]:
+        assert esriwkt.read(step["wkt"]).node("AUTHORITY").children == (
+            "EPSG",
+            int(step["authCode"]["code"]),
+        )
+    assert "authCode" not in written
+
+
+def test_a_crs_with_no_id_states_no_code_and_reads_back_as_before() -> None:
+    registered = CRS.from_epsg(27398)
+    unidentified = CRS.from_wkt(registered.to_wkt("WKT1_ESRI"))
+    written = to_persistable_reference(unidentified)
+    assert json.loads(written)["wkt"] == registered.to_wkt("WKT1_ESRI")
+    assert parse_persistable_reference(written).to_crs().equals(unidentified)
+
+
+def test_members_are_written_in_the_catalogues_alphabetical_order() -> None:
+    def sorted_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [key for key, _ in pairs]
+        assert keys == sorted(keys)
+        return dict(pairs)
+
+    bound = BoundCRS(
+        CRS.from_epsg(23032),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", "1612"),
+    )
+    for value in (CRS.from_epsg(27398), CoordinateOperation.from_epsg(8517), bound):
+        written = to_persistable_reference(
+            value, authority=AuthorityCode("EPSG", "27398"), version="PE_10_9_1"
+        )
+        json.loads(written, object_pairs_hook=sorted_members)
+    assert to_persistable_reference(
+        CRS.from_epsg(27398), authority=AuthorityCode("EPSG", "27398")
+    ).startswith('{"authCode":')
+
+
 def test_a_bound_projected_crs_is_written_through_its_geographic_parts() -> None:
     """A GEOGTRAN goes between geographic CRSs even when the CRS bound is projected."""
     bound = BoundCRS(
@@ -199,9 +276,15 @@ def test_a_bound_projected_crs_is_written_through_its_geographic_parts() -> None
         CRS.from_epsg(4326),
         CoordinateOperation.from_authority("EPSG", "1612"),
     )
-    written = parse_persistable_reference(to_persistable_reference(bound))
+    payload = to_persistable_reference(bound)
+    written = parse_persistable_reference(payload)
     assert written.kind is Kind.EARLY_BOUND_CRS
     assert written.to_crs().is_bound
+    # Each part states its own code; the bound CRS, which has none, states none.
+    stated = json.loads(payload)
+    assert "authCode" not in stated
+    assert stated["lateBoundCRS"]["authCode"] == {"auth": "EPSG", "code": "23032"}
+    assert stated["singleCT"]["authCode"] == {"auth": "EPSG", "code": "1612"}
 
 
 def test_a_bound_crs_on_another_datum_than_its_transformation_is_refused() -> None:

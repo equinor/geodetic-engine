@@ -30,11 +30,15 @@ from pyproj.enums import TransformDirection
 from pyproj.exceptions import CRSError, ProjError
 
 from geodetic_engine._referencing.database import (
+    OPERATION_OBJECT_TABLES,
     DatabaseIdentity,
     IdentifiedObject,
     database_identity,
+    described_objects,
+    objects_named,
     recorded_identifiers,
     registered_authority,
+    stored_code,
 )
 from geodetic_engine._referencing.osdu_id import (
     SCHEME,
@@ -46,9 +50,16 @@ from geodetic_engine._referencing.osdu_id import (
 from geodetic_engine._referencing.projjson import (
     has_inverted_step as has_inverted_step,
 )
-from geodetic_engine._referencing.projjson import operation_nodes
+from geodetic_engine._referencing.projjson import (
+    operation_nodes,
+    stated_authority_code,
+)
 from geodetic_engine.geodesy import _datum, _pipeline_opt
-from geodetic_engine.geodesy.errors import OperationNotAvailableError
+from geodetic_engine.geodesy.errors import (
+    NotAnOperationError,
+    OperationNotAvailableError,
+    OperationNotFoundError,
+)
 from geodetic_engine.persistablereference import (
     CatalogPersistableReference,
     PersistableReferenceError,
@@ -956,8 +967,12 @@ def _written_sides(text: str) -> tuple[tuple[str, ...], ...] | None:
     return tuple(sides)
 
 
-def _stated_operation(payload: str) -> CoordinateOperation:
+def _stated_operation(payload: str) -> tuple[CoordinateOperation, str | None]:
     """Build the operation an OSDU persistableReference payload states.
+
+    Returns:
+        The operation, and the ``authCode`` the payload states, None when it
+        states none.
 
     Raises:
         ValueError: If the payload cannot be read, or states something that is
@@ -971,11 +986,21 @@ def _stated_operation(payload: str) -> CoordinateOperation:
                 f"the persistableReference given states a {stated}, not a "
                 "coordinate operation"
             )
-        return reference.to_operation()
+        return reference.to_operation(), _provenance(reference)
     except PersistableReferenceError as error:
         raise ValueError(
             f"could not read the persistableReference given as an operation: {error}"
         ) from error
+
+
+def _provenance(reference: object) -> str | None:
+    """The authority code a stated operation carries beside its definition.
+
+    A persistableReference read into an object keeps its ``authCode`` as
+    ``authority_code``. Anything else stating an operation has none.
+    """
+    code = getattr(reference, "authority_code", None)
+    return None if code is None else str(code)
 
 
 def _looks_like_payload(text: str) -> bool:
@@ -1012,8 +1037,9 @@ def _osdu_operation(osdu: OsduId, text: str) -> IdentifiedObject:
 
     Raises:
         ValueError: If the id names a CRS record rather than a transformation.
-        OperationNotAvailableError: If the active proj.db records no such id,
-            or records it against something that is not an operation.
+        OperationNotFoundError: If the active proj.db records no such id.
+        NotAnOperationError: If it records the id against something that is
+            not an operation.
     """
     if not osdu.is_transformation:
         raise ValueError(
@@ -1022,11 +1048,11 @@ def _osdu_operation(osdu: OsduId, text: str) -> IdentifiedObject:
         )
     found = resolve_osdu_id(osdu)
     if found is None:
-        raise OperationNotAvailableError(
+        raise OperationNotFoundError(
             f"{text!r} names no coordinate operation: {unresolved_reason(osdu)}"
         )
     if not found.is_operation:
-        raise OperationNotAvailableError(
+        raise NotAnOperationError(
             f"{text!r} is recorded against {found.table_name} "
             f"{found.authority_code}, which is not a coordinate operation"
         )
@@ -1105,14 +1131,28 @@ class OperationRequest:
                 which expands it. Or if a payload states no usable operation,
                 or an OSDU id names a CRS record rather than a transformation.
             OperationNotAvailableError: If an OSDU transformation id names
-                nothing in the active proj.db, or an integer is too long to be
-                an EPSG code.
+                nothing in the active proj.db (an
+                :class:`~geodetic_engine.geodesy.OperationNotFoundError`), or
+                an integer is too long to be an EPSG code.
 
         Example:
             >>> OperationRequest.parse("EPSG:15670").code
             '15670'
             >>> OperationRequest.parse("ITRF2014 to ETRF2014 (1)").name
             'ITRF2014 to ETRF2014 (1)'
+        """
+        return cls._read(reference)[0]
+
+    @classmethod
+    def _read(
+        cls, reference: str | int | OperationReference | StatedOperation
+    ) -> tuple[OperationRequest, str | None]:
+        """Parse a reference, keeping the code a stated operation is given with.
+
+        A request records no code for an operation stated outright, so that
+        nothing looks one up. The ``authCode`` of a persistableReference is
+        still what the payload says the operation is, and is returned beside
+        the request; None for every other reference.
         """
         if isinstance(reference, OperationCandidate):
             references = reference.references
@@ -1124,7 +1164,7 @@ class OperationRequest:
                 )
             reference = references[0]
         if isinstance(reference, StatedOperation):
-            return cls.stated(reference.to_operation())
+            return cls.stated(reference.to_operation()), _provenance(reference)
         if isinstance(reference, int):
             try:
                 text = f"EPSG:{reference}"
@@ -1133,11 +1173,14 @@ class OperationRequest:
                 raise OperationNotAvailableError(
                     "cannot name an operation by an integer too long to be an EPSG code"
                 ) from None
-            return cls(
-                text=text,
-                auth_name="EPSG",
-                code=text.removeprefix("EPSG:"),
-                name=None,
+            return (
+                cls(
+                    text=text,
+                    auth_name="EPSG",
+                    code=text.removeprefix("EPSG:"),
+                    name=None,
+                ),
+                None,
             )
 
         text = reference.strip()
@@ -1155,25 +1198,32 @@ class OperationRequest:
             # and before the AUTH:CODE split below, which would read the data
             # partition as an authority.
             found = _osdu_operation(osdu, text)
-            return cls(text=text, auth_name=found.auth_name, code=found.code, name=None)
+            return (
+                cls(text=text, auth_name=found.auth_name, code=found.code, name=None),
+                None,
+            )
         if _looks_like_payload(text):
-            return cls.stated(_stated_operation(text))
+            stated, provenance = _stated_operation(text)
+            return cls.stated(stated), provenance
         if _looks_like_esri_transformation(text):
-            return cls.stated(_esri_operation(text))
+            return cls.stated(_esri_operation(text)), None
         candidate = text
         if candidate.lower().startswith(_URN_PREFIX):
             candidate = candidate[len(_URN_PREFIX) :].replace("::", ":")
         if candidate.isdigit():
-            return cls(text=text, auth_name="EPSG", code=candidate, name=None)
+            return cls(text=text, auth_name="EPSG", code=candidate, name=None), None
         authority, separator, code = candidate.partition(":")
         if separator and code and authority and " " not in authority:
-            return cls(
-                text=text,
-                auth_name=registered_authority(authority, database_identity()),
-                code=code,
-                name=None,
+            return (
+                cls(
+                    text=text,
+                    auth_name=registered_authority(authority, database_identity()),
+                    code=code,
+                    name=None,
+                ),
+                None,
             )
-        return cls(text=text, auth_name=None, code=None, name=text)
+        return cls(text=text, auth_name=None, code=None, name=text), None
 
     @property
     def urn(self) -> str | None:
@@ -1252,6 +1302,130 @@ class OperationRequest:
 
     def __str__(self) -> str:
         return self.text
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedOperation:
+    """A coordinate operation read from a reference, with the code it was given by.
+
+    Attributes:
+        operation: The operation: as PROJ registers it for a reference by
+            code or OSDU id, so a concatenated operation is the chain; as
+            stated for a persistableReference, an ESRI ``GEOGTRAN`` or an
+            operation object.
+        stated_authority_code: ``"AUTH:CODE"`` the operation was looked up
+            by, as the database spells it, or that its definition states:
+            the ``authCode`` of a persistableReference, or the ``ID`` an
+            operation object carries. None when it states none. Never found
+            by comparing the definition with the registered ones.
+    """
+
+    operation: CoordinateOperation = field(hash=False)
+    stated_authority_code: str | None
+
+
+def resolve_operation(
+    reference: str | int | OperationReference | StatedOperation | CoordinateOperation,
+) -> ResolvedOperation:
+    """Read one operation reference into the operation it names or states.
+
+    A reference is read as :class:`~geodetic_engine.geodesy.Transformation`
+    reads its ``operation``, by :meth:`OperationRequest.parse`, and refused
+    where that refuses it. What is added is the operation itself, without a
+    CRS pair to apply it to: to export a transformation named by identifier,
+    for instance, with the code to read it back by.
+
+    An operation given by name, or as a PROJ pipeline, is not read. A name
+    picks an operation only among those PROJ offers between two CRSs, which
+    is how a transformation resolves one.
+
+    Args:
+        reference: ``"EPSG:1612"``, a bare EPSG code such as ``1612``, an OGC
+            URN, the id of an OSDU ``CoordinateTransformation`` record, an
+            :class:`OperationCandidate` with a code of its own, or an
+            operation stated outright: an OSDU persistableReference payload,
+            an ESRI ``GEOGTRAN``, a :class:`StatedOperation` or a
+            :class:`pyproj.crs.CoordinateOperation`.
+
+    Returns:
+        The operation and its stated authority code.
+
+    Raises:
+        OperationNotFoundError: If an authority code or an OSDU
+            transformation id names nothing in the active proj.db.
+        NotAnOperationError: If it names another kind of object, such as a
+            CRS.
+        OperationNotAvailableError: If PROJ cannot build an operation the
+            database holds, or an integer is too long to be an EPSG code.
+        ValueError: If the reference names an operation by name or as a PROJ
+            pipeline, names more than one operation, is the OSDU id of a CRS
+            record, or is a payload stating no usable operation.
+        TypeError: If the reference is of a type that names no operation.
+
+    Example:
+        >>> found = resolve_operation("urn:ogc:def:coordinateOperation:EPSG::8517")
+        >>> found.stated_authority_code, found.operation.type_name
+        ('EPSG:8517', 'Concatenated Operation')
+    """
+    if isinstance(reference, CoordinateOperation):
+        return ResolvedOperation(
+            reference, stated_authority_code(reference.to_json_dict())
+        )
+    if isinstance(reference, bool) or not isinstance(
+        reference, str | int | OperationCandidate | StatedOperation
+    ):
+        raise TypeError(
+            "an operation is read from an authority code, an OSDU record id, a "
+            "persistableReference, an ESRI GEOGTRAN, an OperationCandidate, a "
+            "stated operation or a pyproj CoordinateOperation; got "
+            f"{type(reference).__name__}"
+        )
+    request, provenance = OperationRequest._read(reference)
+    if request.definition is not None:
+        return ResolvedOperation(
+            request.definition,
+            provenance or stated_authority_code(request.definition.to_json_dict()),
+        )
+    if request.auth_name is None or request.code is None:
+        raise ValueError(
+            f"{request.text!r} names an operation by name or states a PROJ "
+            "pipeline, which picks one only between two CRSs; give an authority "
+            "code, an OSDU record id, a persistableReference or an ESRI GEOGTRAN"
+        )
+    try:
+        operation = CoordinateOperation.from_authority(request.auth_name, request.code)
+    except CRSError as error:
+        raise _unresolved_operation(request, error) from error
+    return ResolvedOperation(
+        operation,
+        stated_authority_code(operation.to_json_dict())
+        or f"{request.auth_name}:{stored_code(request.code)}",
+    )
+
+
+def _unresolved_operation(
+    request: OperationRequest, error: CRSError
+) -> OperationNotAvailableError:
+    """The error for a code PROJ built no coordinate operation from.
+
+    PROJ says the same of a code that names a CRS as of one that names
+    nothing, so the database is asked what the code names.
+    """
+    objects = objects_named(str(request.auth_name), str(request.code))
+    if objects is None or any(table in OPERATION_OBJECT_TABLES for table, _ in objects):
+        # A database that cannot say, or an operation that is there and PROJ
+        # could not build.
+        return OperationNotAvailableError(
+            f"{request} could not be built as a coordinate operation: {error}"
+        )
+    if not objects:
+        return OperationNotFoundError(
+            f"{request} names no coordinate operation: the active proj.db holds "
+            f"no object under {request.auth_name}:{request.code}"
+        )
+    return NotAnOperationError(
+        f"{request} names {described_objects(objects)}, not a coordinate operation"
+    )
 
 
 def parse_operations(

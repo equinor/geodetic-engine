@@ -30,11 +30,17 @@ from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.axes import value_axis_order
 from geodetic_engine._referencing.database import (
+    CRS_OBJECT_TABLES,
     DatabaseIdentity,
+    bound_code_by_name,
     bound_definition,
     bound_definition_by_name,
     database_identity,
+    described_objects,
+    objects_named,
+    registered_authority,
     skip_reason,
+    stored_code,
 )
 from geodetic_engine._referencing.osdu_id import (
     CRS_ENTITY,
@@ -43,7 +49,10 @@ from geodetic_engine._referencing.osdu_id import (
     resolve_osdu_id,
     unresolved_reason,
 )
+from geodetic_engine._referencing.projjson import stated_authority_code
 from geodetic_engine.geodesy.errors import (
+    CRSNotFoundError,
+    NotACRSError,
     UnembeddableOperationError,
     UnresolvableCRSError,
 )
@@ -55,6 +64,10 @@ from geodetic_engine.persistablereference import (
     parse_persistable_reference,
     persistable_reference_from_catalog,
 )
+
+# The pair is found and checked where its persistable reference is, so that
+# the two never disagree; only the reference is not written.
+from geodetic_engine.persistablereference.bound import _bound_crs as _pair_crs
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +81,10 @@ _DYNAMIC_MARKER = "frame_reference_epoch"
 # for proj_create, which would otherwise parse trailing text as a PROJ string.
 _AUTHORITY = re.compile(r"[A-Za-z][\w.-]*\Z", re.ASCII)
 _CODE = re.compile(r"[\w.-]+\Z", re.ASCII)
+
+# An authority code written as such, AUTH:CODE, and nothing else: what PROJ
+# looks up in its database rather than reads as a definition.
+_AUTHORITY_CODE = re.compile(r"(?P<auth>[A-Za-z][\w.-]*):(?P<code>[\w.-]+)", re.ASCII)
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +130,7 @@ class CoordinateReferenceSystem:
         are still ordered ``(lon, lat)`` everywhere in this package.
     """
 
-    __slots__ = ("_axes", "_crs", "_definition")
+    __slots__ = ("_axes", "_crs", "_definition", "_stated", "_stated_known")
 
     def __init__(self, crs: CRS, definition: str) -> None:
         """Wrap an already-resolved :class:`pyproj.CRS`.
@@ -128,6 +145,10 @@ class CoordinateReferenceSystem:
         """
         self._crs = crs
         self._definition = definition
+        # Read from the definition when first asked for, unless the CRS was
+        # looked up by a code, which is then recorded.
+        self._stated: str | None = None
+        self._stated_known = False
         self._axes = tuple(
             AxisSpec(
                 name=axis.name,
@@ -157,6 +178,11 @@ class CoordinateReferenceSystem:
 
         Raises:
             UnresolvableCRSError: If PROJ cannot construct a CRS from the input.
+                For an authority code or an OSDU record id it is a
+                :class:`~geodetic_engine.geodesy.CRSNotFoundError` when the
+                identifier names nothing in the active proj.db, and a
+                :class:`~geodetic_engine.geodesy.NotACRSError` when it names
+                another kind of object, such as a transformation.
 
         Example:
             >>> CoordinateReferenceSystem.from_user_input(4326).authority_code
@@ -165,7 +191,8 @@ class CoordinateReferenceSystem:
         if isinstance(value, cls):
             return value
         if isinstance(value, CRS):
-            return cls(_rebound(value), value.srs)
+            crs, restored = _rebound(value)
+            return cls(crs, value.srs)._looked_up_by(restored)
         return _cached(_normalize(value), database_identity())
 
     @classmethod
@@ -225,7 +252,11 @@ class CoordinateReferenceSystem:
 
         Raises:
             UnresolvableCRSError: If ``value`` is not an OSDU CRS record id, or
-                the active proj.db records no such id.
+                the active proj.db records no such id: a
+                :class:`~geodetic_engine.geodesy.CRSNotFoundError` for an id
+                it does not record, and a
+                :class:`~geodetic_engine.geodesy.NotACRSError` for the id of
+                a transformation record.
 
         Example:
             >>> CoordinateReferenceSystem.from_osdu_id(
@@ -263,7 +294,11 @@ class CoordinateReferenceSystem:
 
         Raises:
             UnresolvableCRSError: If either token is malformed or PROJ cannot
-                resolve the authority and code as a CRS.
+                resolve the authority and code as a CRS: a
+                :class:`~geodetic_engine.geodesy.CRSNotFoundError` for a code
+                that names nothing, and a
+                :class:`~geodetic_engine.geodesy.NotACRSError` for one that
+                names another kind of object.
 
         Example:
             >>> CoordinateReferenceSystem.from_authority("EPSG", 4326).authority_code
@@ -343,9 +378,72 @@ class CoordinateReferenceSystem:
 
     @property
     def authority_code(self) -> str | None:
-        """``"AUTH:CODE"`` if the CRS is identified in an authority, else None."""
+        """``"AUTH:CODE"`` PROJ identifies the CRS as, else None.
+
+        An identification, not a statement: PROJ compares the definition with
+        the registered ones and gives the code of the closest, at 70 %
+        confidence. That is the code of the CRS for one looked up by a code
+        PROJ still reports, and a label for a CRS that states none. It is not
+        a code to store and read the CRS back by:
+
+        * The CRS identified can differ from this one. ESRI WKT of NGO 1948
+          (Oslo) / NGO zone VIII is identified as ``EPSG:27398``, which has
+          northing first where the ESRI definition has easting first.
+        * A bound CRS has no code here, although it was looked up by one.
+
+        :attr:`stated_authority_code` is the code that was asked for or
+        stated, and is never identified.
+        """
         authority = self._crs.to_authority()
         return None if authority is None else f"{authority[0]}:{authority[1]}"
+
+    @property
+    def stated_authority_code(self) -> str | None:
+        """``"AUTH:CODE"`` the CRS was looked up by, or that its definition states.
+
+        The code to store beside a definition, so that reading the code back
+        gives this CRS again. In order:
+
+        1. The code of the proj.db object the CRS was looked up as, spelled as
+           the database spells it: ``"OSDU:23031023"`` for
+           ``"osdu:023031023"``, and for the OSDU id of the record that
+           publishes that CRS. A bound CRS has its own code here, not that of
+           the CRS it wraps.
+        2. Else the code its definition states: the ``authCode`` of an OSDU
+           persistableReference, or the ``ID`` of the CRS PROJ built, which is
+           the one WKT or PROJJSON states at its top level, or the registered
+           CRS PROJ took the definition for by its name, as it does a name, a
+           URN and ESRI WKT it recognises.
+        3. Else None.
+
+        Unlike :attr:`authority_code`, the definition is never compared with
+        the registered ones to find a code for it. A persistableReference
+        states its ``authCode`` as provenance, so the code can name a
+        registered CRS that differs from the definition beside it.
+
+        Example:
+            >>> crs = CoordinateReferenceSystem.from_user_input("epsg:04326")
+            >>> crs.stated_authority_code
+            'EPSG:4326'
+            >>> CoordinateReferenceSystem.from_user_input(
+            ...     "+proj=utm +zone=31 +ellps=intl"
+            ... ).stated_authority_code is None
+            True
+        """
+        if not self._stated_known:
+            self._stated = stated_authority_code(self._crs.to_json_dict())
+            self._stated_known = True
+        return self._stated
+
+    def _looked_up_by(self, code: str | None) -> CoordinateReferenceSystem:
+        """Record the code this CRS was looked up by, or states beside its definition.
+
+        None leaves the code to be read from the definition.
+        """
+        if code is not None:
+            self._stated = code
+            self._stated_known = True
+        return self
 
     def persistable_reference_from_catalog(
         self, *, database: Path | None = None
@@ -440,6 +538,74 @@ class CoordinateReferenceSystem:
         return f"CoordinateReferenceSystem({self.authority_code or self.name!r})"
 
 
+def bound_crs(crs: str, transformation: str) -> CoordinateReferenceSystem:
+    """The CRS bound to a transformation, both named by identifier.
+
+    A bound CRS settles the datum shift that would otherwise be a choice. This
+    gives the bound CRS itself, to export as WKT or PROJJSON or to transform
+    with:
+
+    * When the OSDU catalogue the active proj.db was built from publishes a
+      bound record for the pair, the result is the bound CRS of that record,
+      as :meth:`CoordinateReferenceSystem.from_osdu_id` gives it for the
+      record's id.
+    * Otherwise the pair is checked and bound from PROJ's definitions: the
+      transformation has to start from the CRS's geodetic CRS, and a
+      concatenated transformation is collapsed into the one step a bound CRS
+      carries, or refused.
+
+    The pair is found and checked as
+    :func:`~geodetic_engine.persistablereference.bound_persistable_reference`
+    finds and checks it, so the two agree on its bound CRS. That one also
+    writes the pair as an OSDU persistableReference, and refuses a pair ESRI
+    WKT cannot state, such as NTF bound by EPSG:9327, whose method ESRI has no
+    equivalent for. This does not: WKT 2 states it.
+
+    Args:
+        crs: The CRS to bind, as ``"AUTH:CODE"`` or the OSDU id of the record
+            publishing it, with or without its data partition or a version
+            separator. A bound CRS is refused: it already carries a
+            transformation. A geographic or projected CRS is bound.
+        transformation: The transformation, named the same ways.
+
+    Returns:
+        The bound CRS. Its :attr:`~CoordinateReferenceSystem.definition` is
+        the id of the catalogue's bound record when there is one, and its
+        :attr:`~CoordinateReferenceSystem.stated_authority_code` that
+        record's code. One bound from PROJ's definitions has its WKT for a
+        definition and states no code of its own; its WKT keeps the codes of
+        the CRS and the transformation it binds.
+
+    Raises:
+        BindingError: If the pair cannot be bound: the CRS is already bound or
+            is neither geographic nor projected, the operation is not a
+            transformation, does not start from the CRS's geodetic CRS, or is
+            a chain that does not collapse into one step.
+        CatalogDatabaseError: If the active proj.db cannot say whether the
+            catalogue publishes a bound record for the pair, or stores no
+            readable bound CRS for the one that does.
+        AmbiguousCatalogReferenceError: If active bound records binding the
+            pair publish different bound CRSs.
+        FileNotFoundError: If no proj.db is on PROJ's data path.
+        ValueError: If either is not an identifier, names no object, or names
+            the other kind of object.
+
+    Example:
+        >>> bound = bound_crs("EPSG:23029", "EPSG:1612")
+        >>> bound.crs.is_bound, bound.stated_authority_code
+        (True, None)
+        >>> 'ID["EPSG",1612]' in bound.crs.to_wkt()
+        True
+    """
+    bound = _pair_crs(crs, transformation)
+    if bound.identifier is None:
+        # Its WKT 2 reads back as the same bound CRS, codes and all.
+        return CoordinateReferenceSystem(bound.crs, str(bound.crs.to_wkt()))
+    return CoordinateReferenceSystem(bound.crs, bound.identifier)._looked_up_by(
+        bound.authority_code
+    )
+
+
 def _normalize(value: Any) -> str:
     """Render user input as the cache key string PROJ will be given."""
     if isinstance(value, int):
@@ -465,19 +631,16 @@ def _cached(definition: str, identity: DatabaseIdentity) -> CoordinateReferenceS
         # Resolved here, never by PROJ: PROJ would match an unknown id against
         # names approximately, and a near miss is a different object. Checked
         # before payloads, which a {{NAMESPACE}} placeholder would resemble.
-        return CoordinateReferenceSystem(_osdu_crs(osdu, definition), definition)
+        crs, code = _osdu_crs(osdu, definition)
+        return CoordinateReferenceSystem(crs, definition)._looked_up_by(code)
     if looks_like_reference(definition):
         return _cached_reference(definition, identity)
     try:
         crs = CRS.from_user_input(definition)
     except CRSError as error:
-        # A CRS the build deliberately left out is not an unknown name, and
-        # PROJ cannot tell the difference.
-        detail = skip_reason(definition) or str(error)
-        raise UnresolvableCRSError(
-            f"could not resolve {definition!r} as a CRS: {detail}"
-        ) from error
-    return CoordinateReferenceSystem(_rebound(crs), definition)
+        raise _unresolved(definition, error) from error
+    crs, restored = _rebound(crs)
+    return CoordinateReferenceSystem(crs, definition)._looked_up_by(restored)
 
 
 @lru_cache(maxsize=256)
@@ -485,7 +648,8 @@ def _cached_reference(
     definition: str, identity: DatabaseIdentity
 ) -> CoordinateReferenceSystem:
     """Resolve only persistableReferences, shared by both public constructors."""
-    return CoordinateReferenceSystem(_reference(definition), definition)
+    crs, stated = _reference(definition)
+    return CoordinateReferenceSystem(crs, definition)._looked_up_by(stated)
 
 
 @lru_cache(maxsize=256)
@@ -497,32 +661,60 @@ def _cached_authority(
     try:
         crs = CRS.from_authority(auth_name, code)
     except CRSError as error:
-        detail = skip_reason(definition) or str(error)
-        raise UnresolvableCRSError(
-            f"could not resolve {definition!r} as a CRS: {detail}"
-        ) from error
-    return CoordinateReferenceSystem(_rebound(crs, known=(auth_name, code)), definition)
+        raise _unresolved(definition, error) from error
+    # The code as the database spells it, which PROJ's object states. A bound
+    # CRS is restored from its own row, and so has that row's code.
+    stated = stated_authority_code(crs.to_json_dict()) or (
+        f"{registered_authority(auth_name, identity)}:{stored_code(code)}"
+    )
+    crs, restored = _rebound(crs, known=(auth_name, code))
+    return CoordinateReferenceSystem(crs, definition)._looked_up_by(restored or stated)
 
 
-def _osdu_crs(osdu: OsduId, definition: str) -> CRS:
+def _unresolved(definition: str, error: CRSError) -> UnresolvableCRSError:
+    """The error for an input PROJ built no CRS from.
+
+    PROJ says the same of a code that names a transformation as of one that
+    names nothing, so the database is asked what an authority code names.
+    Anything else PROJ cannot read is not told further.
+    """
+    # A CRS the build deliberately left out is not an unknown name, and PROJ
+    # cannot tell the difference.
+    detail = skip_reason(definition) or str(error)
+    message = f"could not resolve {definition!r} as a CRS: {detail}"
+    named = _AUTHORITY_CODE.fullmatch(definition)
+    objects = None if named is None else objects_named(named["auth"], named["code"])
+    if objects is None or any(table in CRS_OBJECT_TABLES for table, _ in objects):
+        # Not an identifier, a database that cannot say, or a CRS that is
+        # there and PROJ could not build.
+        return UnresolvableCRSError(message)
+    if not objects:
+        return CRSNotFoundError(message)
+    return NotACRSError(f"{definition!r} names {described_objects(objects)}, not a CRS")
+
+
+def _osdu_crs(osdu: OsduId, definition: str) -> tuple[CRS, str]:
     """Resolve an OSDU record id through the identifiers proj.db records.
 
+    Returns:
+        The CRS, and the ``"AUTH:CODE"`` the id is recorded against.
+
     Raises:
-        UnresolvableCRSError: If the id names a transformation rather than a
-            CRS, or names nothing in the active database, or names a CRS PROJ
-            cannot construct.
+        NotACRSError: If the id names a transformation rather than a CRS.
+        CRSNotFoundError: If it names nothing in the active database.
+        UnresolvableCRSError: If it names a CRS PROJ cannot construct.
     """
     if not osdu.is_crs:
-        raise UnresolvableCRSError(
+        raise NotACRSError(
             f"{definition!r} is the OSDU id of a {osdu.described}, not of a CRS"
         )
     found = resolve_osdu_id(osdu)
     if found is None:
-        raise UnresolvableCRSError(
+        raise CRSNotFoundError(
             f"could not resolve {definition!r} as a CRS: {unresolved_reason(osdu)}"
         )
     if not found.is_crs:
-        raise UnresolvableCRSError(
+        raise NotACRSError(
             f"{definition!r} is recorded against {found.table_name} "
             f"{found.authority_code}, which is not a CRS"
         )
@@ -533,11 +725,16 @@ def _osdu_crs(osdu: OsduId, definition: str) -> CRS:
             f"{definition!r} names {found.authority_code}, which PROJ could not "
             f"construct: {error}"
         ) from error
-    return _rebound(crs, known=(found.auth_name, found.code))
+    crs, _ = _rebound(crs, known=(found.auth_name, found.code))
+    return crs, found.authority_code
 
 
-def _reference(definition: str) -> CRS:
+def _reference(definition: str) -> tuple[CRS, str | None]:
     """Read an OSDU persistableReference payload as a CRS.
+
+    Returns:
+        The CRS, and the ``authCode`` the payload states, None when it states
+        none.
 
     Raises:
         UnresolvableCRSError: If the payload cannot be read, or states
@@ -552,14 +749,17 @@ def _reference(definition: str) -> CRS:
             raise UnresolvableCRSError(
                 f"the persistableReference given states a {stated}, not a CRS"
             )
-        return reference.to_crs()
+        code = reference.authority_code
+        return reference.to_crs(), None if code is None else str(code)
     except (PersistableReferenceError, UnembeddableOperationError) as error:
         raise UnresolvableCRSError(
             f"could not resolve a persistableReference as a CRS: {error}"
         ) from error
 
 
-def _rebound(crs: CRS, *, known: tuple[str, str] | None = None) -> CRS:
+def _rebound(
+    crs: CRS, *, known: tuple[str, str] | None = None
+) -> tuple[CRS, str | None]:
     """Restore the bound CRS the database defines, which PROJ unwraps.
 
     PROJ discards the ``BOUNDCRS`` wrapper when it builds a CRS from a code,
@@ -572,18 +772,30 @@ def _rebound(crs: CRS, *, known: tuple[str, str] | None = None) -> CRS:
     be recovered from it, and the name is the only thing that survives the
     unwrapping. A caller that looked the CRS up by code already knows it, and
     passes it as ``known``.
+
+    Returns:
+        The CRS, restored where the database defines it bound, and then the
+        ``"AUTH:CODE"`` of the definition it was restored from, as the
+        database spells it: the CRS is that object. None for a CRS that was
+        not restored, and for one restored by a name two codes share.
     """
     if crs.is_bound:
-        return crs
+        return crs, None
     # An exact identification only: a fuzzy match could rebind a CRS onto a
     # different authority's bound definition.
     authority = known or crs.to_authority(min_confidence=100)
     definition = bound_definition(*authority) if authority else None
     described = f"{authority[0]}:{authority[1]}" if authority else crs.name
+    code = (
+        (registered_authority(authority[0], database_identity()), str(authority[1]))
+        if definition is not None and authority
+        else None
+    )
     if definition is None and crs.name:
         definition = bound_definition_by_name(crs.name)
+        code = bound_code_by_name(crs.name)
     if definition is None:
-        return crs
+        return crs, None
     try:
         rebound = CRS.from_wkt(definition)
     except CRSError as error:
@@ -592,8 +804,10 @@ def _rebound(crs: CRS, *, known: tuple[str, str] | None = None) -> CRS:
             described,
             error,
         )
-        return crs
-    return rebound if rebound.is_bound else crs
+        return crs, None
+    if not rebound.is_bound:
+        return crs, None
+    return rebound, None if code is None else f"{code[0]}:{code[1]}"
 
 
 def _has_dynamic_frame(definition: object) -> bool:

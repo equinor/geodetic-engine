@@ -8,8 +8,12 @@ Public entry points:
   offers between two CRSs, to choose an operation from.
 * :func:`combined` -- give a horizontal and a vertical operation together
   where they are not codes to join with ``+``.
+* :func:`resolve_operation` -- read an operation reference into the operation
+  it names or states, with the code it was given by.
 * :class:`CoordinateReferenceSystem` -- resolve a CRS and read the axis roles
   and units the EPSG dataset declares for it.
+* :func:`bound_crs` -- the CRS bound to a transformation, both named by
+  identifier and checked to belong together.
 * :class:`TransformationResult` -- coordinates with the provenance that
   produced them.
 * :func:`projection_factors` -- grid convergence and point scale factor of a
@@ -46,18 +50,26 @@ from typing import TYPE_CHECKING, Any
 # Loaded with the package, as before they moved to _referencing.
 from geodetic_engine.geodesy import database as database
 from geodetic_engine.geodesy import osdu_id as osdu_id
-from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
+from geodetic_engine.geodesy.crs import (
+    AxisSpec,
+    CoordinateReferenceSystem,
+    bound_crs,
+)
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
     BallparkTransformationError,
     CoordinateOutOfRangeError,
+    CRSNotFoundError,
     GeodesyError,
     GeometryError,
     GeometryValidityWarning,
     MissingCoordinateEpochError,
     MissingGridError,
+    NotACRSError,
+    NotAnOperationError,
     NotCollapsibleError,
     OperationNotAvailableError,
+    OperationNotFoundError,
     TransformationFailedError,
     UnembeddableOperationError,
     UnresolvableCRSError,
@@ -73,8 +85,10 @@ from geodetic_engine.geodesy.operation import (
     OperationRequest,
     OperationRoute,
     OperationStep,
+    ResolvedOperation,
     StatedOperation,
     combined,
+    resolve_operation,
 )
 from geodetic_engine.geodesy.result import (
     ArrayTransformationResult,
@@ -107,6 +121,7 @@ __all__ = [
     "ArrayTransformationResult",
     "AxisSpec",
     "BallparkTransformationError",
+    "CRSNotFoundError",
     "CombinedOperation",
     "CoordinateOutOfRangeError",
     "CoordinateReferenceSystem",
@@ -117,13 +132,17 @@ __all__ = [
     "GridUsage",
     "MissingCoordinateEpochError",
     "MissingGridError",
+    "NotACRSError",
+    "NotAnOperationError",
     "NotCollapsibleError",
     "OperationCandidate",
     "OperationNotAvailableError",
+    "OperationNotFoundError",
     "OperationRequest",
     "OperationRoute",
     "OperationStep",
     "ProjectionFactors",
+    "ResolvedOperation",
     "StatedOperation",
     "Transformation",
     "TransformationFailedError",
@@ -132,8 +151,10 @@ __all__ = [
     "UnresolvableCRSError",
     "UnsupportedCRSError",
     "available_operations",
+    "bound_crs",
     "combined",
     "cut_antimeridian",
     "projection_factors",
+    "resolve_operation",
     "transform",
 ]

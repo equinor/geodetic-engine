@@ -27,9 +27,13 @@ flowchart LR
     GE --> GR[GeorepositoryError]
     GE --> PB[ProjDbBuildError]
     GD --> U[UnresolvableCRSError]
+    U --> CN[CRSNotFoundError]
+    U --> NC2[NotACRSError]
     GD --> UC[UnsupportedCRSError]
     GD --> A[AmbiguousOperationError]
     GD --> N[OperationNotAvailableError]
+    N --> ON[OperationNotFoundError]
+    N --> NO[NotAnOperationError]
     GD --> B[BallparkTransformationError]
     GD --> G[MissingGridError]
     GD --> E[MissingCoordinateEpochError]
@@ -59,6 +63,24 @@ from geodetic_engine.geodesy import Transformation
 
 Transformation("EPSG:not-a-crs", "EPSG:4326")
 ```
+
+#### `CRSNotFoundError` and `NotACRSError`
+
+An authority code or an OSDU record id that does not resolve is told further,
+where PROJ says "crs not found" of both.
+{class}`~geodetic_engine.geodesy.CRSNotFoundError`, above, is for an identifier
+that names nothing in the active database.
+{class}`~geodetic_engine.geodesy.NotACRSError` is for one that names another
+kind of object:
+
+```{code-cell} python
+:tags: [raises-exception]
+
+Transformation("EPSG:1612", "EPSG:4326")  # EPSG:1612 is a transformation
+```
+
+Both are `UnresolvableCRSError`s. Any other input PROJ cannot read, such as
+malformed WKT or an unknown name, raises `UnresolvableCRSError` itself.
 
 ### `UnsupportedCRSError`
 
@@ -103,6 +125,29 @@ Transformation("EPSG:4326", "EPSG:3395", operation="EPSG:1133")
 :tags: [raises-exception]
 
 Transformation("EPSG:4326", "EPSG:3395", operation="EPSG:99999999")
+```
+
+#### `OperationNotFoundError` and `NotAnOperationError`
+
+{func}`~geodetic_engine.geodesy.resolve_operation` reads an operation
+reference without a CRS pair to apply it to, and tells an identifier that
+names nothing from one that names another kind of object. Both are
+`OperationNotAvailableError`s. The id of an OSDU transformation record the
+database does not record is an `OperationNotFoundError` wherever an operation
+is named, in `operation=` too.
+
+```{code-cell} python
+:tags: [raises-exception]
+
+from geodetic_engine.geodesy import resolve_operation
+
+resolve_operation("EPSG:99999999")
+```
+
+```{code-cell} python
+:tags: [raises-exception]
+
+resolve_operation("EPSG:23031")  # a projected CRS
 ```
 
 ### `BallparkTransformationError`

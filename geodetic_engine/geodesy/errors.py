@@ -25,7 +25,31 @@ from geodetic_engine._referencing.errors import (
 
 
 class UnresolvableCRSError(GeodesyError):
-    """A CRS could not be constructed from the given input."""
+    """A CRS could not be constructed from the given input.
+
+    An identifier, ``"AUTH:CODE"`` or an OSDU record id, is told further:
+    :class:`CRSNotFoundError` for one that names nothing and
+    :class:`NotACRSError` for one that names another kind of object.
+    """
+
+
+class CRSNotFoundError(UnresolvableCRSError):
+    """An identifier given as a CRS names nothing in the active database.
+
+    Raised for an authority code no object goes by, and for an OSDU record id
+    the database does not record. An identifier that names another kind of
+    object is :class:`NotACRSError` instead, so that a service can answer one
+    with "not found" and the other with "bad request".
+    """
+
+
+class NotACRSError(UnresolvableCRSError):
+    """An identifier given as a CRS names another kind of object.
+
+    ``EPSG:1612`` names a transformation, as the id of an OSDU
+    ``CoordinateTransformation`` record does. The message says what the
+    identifier names.
+    """
 
 
 class UnsupportedCRSError(GeodesyError):
@@ -51,6 +75,22 @@ class OperationNotAvailableError(GeodesyError):
     Raised instead of falling back to whichever operation PROJ would have
     chosen. Silently substituting an operation is how a caller ends up with
     coordinates that look right and are metres out.
+    """
+
+
+class OperationNotFoundError(OperationNotAvailableError):
+    """An identifier given as a coordinate operation names nothing.
+
+    Raised for an authority code no object in the active database goes by,
+    and for an OSDU transformation record id it does not record. An identifier
+    that names another kind of object is :class:`NotAnOperationError` instead.
+    """
+
+
+class NotAnOperationError(OperationNotAvailableError):
+    """An identifier given as a coordinate operation names another kind of object.
+
+    ``EPSG:23031`` names a CRS. The message says what the identifier names.
     """
 
 

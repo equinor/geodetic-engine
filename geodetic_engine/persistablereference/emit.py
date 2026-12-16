@@ -21,6 +21,14 @@ this and is read back by
 :func:`~geodetic_engine.persistablereference.parse_persistable_reference`
 describes the same transformation; one that would not is an error rather than a
 payload that looks right.
+
+A payload identifies its parts where an OSDU catalogue's do: the ESRI WKT of a
+CRS ends with the ``AUTHORITY`` of the CRS's own id, as a ``GEOGTRAN`` ends with
+that of the transformation's, and each step of a chain and each part of an
+early bound CRS states its own id as its ``authCode``. Those state what the
+definition says it is. Only the ``authCode`` of the payload as a whole is a
+claim about a register, which the caller makes. Members are written in
+alphabetical order, as the catalogue writes them.
 """
 
 from __future__ import annotations
@@ -62,18 +70,29 @@ def to_persistable_reference(
 ) -> str:
     """Write a CRS or transformation as a persistableReference payload.
 
+    The parts of the payload state the codes of the definition, as an OSDU
+    catalogue's do: the ESRI WKT of a CRS ends with ``AUTHORITY`` from the CRS's
+    own id, as a ``GEOGTRAN`` does from the transformation's, and each step of
+    a concatenated transformation, and the CRS and the transformation of a
+    bound CRS, states its own id as its ``authCode``. A part with no id, such
+    as a chain collapsed into one step or a CRS read from WKT stating no
+    ``ID``, states none. A compound CRS's ESRI WKT, which is two elements,
+    states none either.
+
     Args:
         value: The CRS to write, bound or not, or the transformation to write.
         name: Name to state, defaulting to the object's own.
-        authority: Authority code to stamp on the payload. Omitted by default:
-            a code is a claim about a register, and this package will not make
-            one on the caller's behalf.
+        authority: Authority code to stamp on the payload as a whole. Omitted
+            by default: the code of what a payload is published as is a claim
+            about a register, and this package will not make one on the
+            caller's behalf. The codes the definition states are written
+            either way.
         version: Producer version to state. Omitted by default, because the
             ``PE_`` versions these payloads usually carry name a vendor's
             projection engine release that this package is not.
 
     Returns:
-        The payload, as compact JSON.
+        The payload, as compact JSON, its members in alphabetical order.
 
     Raises:
         UnsupportedMethodError: If a transformation states a method or
@@ -92,16 +111,18 @@ def to_persistable_reference(
         >>> crs = parse_persistable_reference(payload).to_crs()
         >>> crs.equals(CRS.from_epsg(23032), ignore_axis_order=True)
         True
+        >>> json.loads(payload)["wkt"].endswith(',AUTHORITY["EPSG",23032]]')
+        True
     """
     if isinstance(value, CRS):
         body = _crs_payload(value, name)
     else:
-        body = _operation_payload(value, name)
+        body = _operation_payload(value, name, stated=False)
     if authority is not None:
         body["authCode"] = {"auth": authority.authority, "code": authority.code}
     if version:
         body["ver"] = version
-    return json.dumps(body, separators=(",", ":"))
+    return json.dumps(body, separators=(",", ":"), sort_keys=True)
 
 
 def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
@@ -163,17 +184,21 @@ def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
 
 
 def _crs_payload(crs: CRS, name: str) -> JsonObject:
-    """State a CRS as an ``LBC``, or as an ``EBC`` when it is bound."""
+    """State a CRS as an ``LBC``, or as an ``EBC`` when it is bound.
+
+    The parts of an ``EBC`` state their own codes; the ``EBC`` none, since no
+    register has a code for a CRS and a transformation together.
+    """
     if not crs.is_bound:
-        return _late_bound(crs, name)
+        return _late_bound(crs, name, stated=False)
     base, operation = crs.source_crs, crs.coordinate_operation
     if base is None or operation is None:
         raise MalformedReferenceError(
             f"{_described(crs.name)} is a bound CRS PROJ states neither a base "
             f"CRS nor a transformation for"
         )
-    late_bound = _late_bound(base, "")
-    single = _operation_payload(operation, "")
+    late_bound = _late_bound(base, "", stated=True)
+    single = _operation_payload(operation, "", stated=True)
     # Last, so a part ESRI cannot state is refused for that first. A payload
     # binding a transformation from another datum would not read back.
     if (mismatch := binding_mismatch(base, operation)) is not None:
@@ -189,17 +214,59 @@ def _crs_payload(crs: CRS, name: str) -> JsonObject:
     }
 
 
-def _late_bound(crs: CRS, name: str) -> JsonObject:
-    """State a CRS on its own, as an ``LBC``."""
-    return {
+def _late_bound(crs: CRS, name: str, *, stated: bool) -> JsonObject:
+    """State a CRS on its own, as an ``LBC``.
+
+    Args:
+        crs: The CRS.
+        name: Name to state, defaulting to the CRS's own.
+        stated: Also state the CRS's own id as the ``authCode``, as a part of
+            another payload does.
+    """
+    definition = crs.to_json_dict()
+    identifier = None if crs.is_compound else _identifier(definition)
+    body: JsonObject = {
         "type": Kind.LATE_BOUND_CRS.value,
         "name": name or crs.name,
-        "wkt": _esri_wkt(crs),
+        "wkt": _identified(_esri_wkt(crs), identifier),
     }
+    return _with_code(body, identifier) if stated else body
 
 
-def _operation_payload(operation: CoordinateOperation, name: str) -> JsonObject:
-    """State a transformation as an ``ST``, or a chain as a ``CT``."""
+def _identified(wkt: str, identifier: Node | None) -> str:
+    """End a CRS's ESRI WKT with its ``AUTHORITY``, as the catalogue writes one.
+
+    Inserted as text before the last bracket, so that every number stays
+    spelled as PROJ wrote it. The CRS keeps an ``AUTHORITY`` PROJ wrote itself.
+    """
+    if identifier is None:
+        return wkt
+    written = wkt.rstrip()
+    stated = esriwkt.read(written).children
+    if stated and isinstance(stated[-1], Node) and stated[-1].keyword == "AUTHORITY":
+        return wkt
+    return f"{written[:-1]},{esriwkt.write(identifier)}]"
+
+
+def _with_code(body: JsonObject, identifier: Node | None) -> JsonObject:
+    """A part of a payload with its own id stated as its ``authCode``."""
+    if identifier is None:
+        return body
+    authority, code = identifier.children
+    return {**body, "authCode": {"auth": str(authority), "code": str(code)}}
+
+
+def _operation_payload(
+    operation: CoordinateOperation, name: str, *, stated: bool
+) -> JsonObject:
+    """State a transformation as an ``ST``, or a chain as a ``CT``.
+
+    Args:
+        operation: The transformation.
+        name: Name to state, defaulting to the operation's own.
+        stated: Also state the operation's own id as the ``authCode``, as a
+            part of another payload does. The steps of a chain always do.
+    """
     definition = operation.to_json_dict()
     if has_inverted_step(definition):
         # PROJJSON keeps the forward parameters (OSGeo/PROJ#4866).
@@ -208,22 +275,27 @@ def _operation_payload(operation: CoordinateOperation, name: str) -> JsonObject:
             "inverted, which PROJJSON states with its forward parameters, so "
             "writing it would state the transformation the wrong way round"
         )
+    identifier = _identifier(definition)
     if definition.get("type") != "ConcatenatedOperation":
-        return {
+        single: JsonObject = {
             "type": Kind.TRANSFORMATION.value,
             "name": name or operation.name,
             "wkt": esriwkt.write(geogtran(operation, name)),
         }
+        return _with_code(single, identifier) if stated else single
     steps = definition.get("steps") or ()
-    return {
+    chain: JsonObject = {
         "type": Kind.CONCATENATED_TRANSFORMATION.value,
         "name": name or operation.name,
         "policy": "Concatenated",
         "cts": [
-            _operation_payload(CoordinateOperation.from_json_dict(step), "")
+            _operation_payload(
+                CoordinateOperation.from_json_dict(step), "", stated=True
+            )
             for step in steps
         ],
     }
+    return _with_code(chain, identifier) if stated else chain
 
 
 def _offsets(definition: JsonObject, method: str, described: str) -> list[Node]:
@@ -365,7 +437,7 @@ def _method_code(definition: JsonObject, operation: CoordinateOperation) -> int:
 
 
 def _identifier(definition: JsonObject) -> Node | None:
-    """State an operation's own authority code, when it has one."""
+    """State an object's own authority code, when it has one."""
     identifier = definition.get("id")
     if not isinstance(identifier, dict):
         return None

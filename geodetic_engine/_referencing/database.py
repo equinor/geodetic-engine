@@ -315,12 +315,30 @@ def bound_definition_by_name(name: str) -> str | None:
     return _definitions(database_identity()).by_name.get(name.strip().casefold())
 
 
+def bound_code_by_name(name: str) -> tuple[str, str] | None:
+    """The authority and code of the bound CRS going by a name.
+
+    The code of the row :func:`bound_definition_by_name` reads, for a caller
+    that has to say which CRS it restored.
+
+    Args:
+        name: The CRS name, compared case insensitively.
+
+    Returns:
+        ``(auth_name, code)`` as the database stores them, or None when no
+        single bound CRS goes by that name: two codes sharing one name are
+        not told apart, even where they share a definition.
+    """
+    return _definitions(database_identity()).code_by_name.get(name.strip().casefold())
+
+
 @dataclass(frozen=True, slots=True)
 class _BoundDefinitions:
     """Bound CRS definitions, reachable by code and by name."""
 
     by_code: Mapping[tuple[str, str], str]
     by_name: Mapping[str, str]
+    code_by_name: Mapping[str, tuple[str, str]]
 
 
 @lru_cache(maxsize=8)
@@ -333,12 +351,13 @@ def _definitions(identity: DatabaseIdentity) -> _BoundDefinitions:
     """
     found: dict[tuple[str, str], str] = {}
     names: dict[str, str] = {}
+    codes: dict[str, tuple[str, str]] = {}
     for path, *_ in identity:
         database = Path(path)
         if not database.is_file():
             continue
         try:
-            _read_into(found, names, database)
+            _read_into(found, names, codes, database)
         except sqlite3.Error as error:
             # A database that cannot be read tells us nothing about bound CRSs;
             # it must not stop an ordinary CRS from resolving.
@@ -346,7 +365,7 @@ def _definitions(identity: DatabaseIdentity) -> _BoundDefinitions:
         break
     if found:
         logger.debug("%d bound CRS definitions available", len(found))
-    return _BoundDefinitions(by_code=found, by_name=names)
+    return _BoundDefinitions(by_code=found, by_name=names, code_by_name=codes)
 
 
 def skip_reason(definition: str) -> str | None:
@@ -412,6 +431,81 @@ def _read_skips_into(found: dict[str, str], database: Path) -> None:
                 for key in (entry.get("name"), identifier, entry.get("identifier")):
                     if key:
                         found[str(key).strip().casefold()] = explanation
+
+
+def objects_named(auth_name: str, code: str) -> tuple[tuple[str, str], ...] | None:
+    """Every object the active database holds under one authority code.
+
+    A code is unique within a kind of object, not across kinds: EPSG:1612 is a
+    transformation and an extent. Asked for a CRS by a code that names
+    something else, PROJ says only that there is no such CRS, which is what
+    it says of a code that names nothing. This tells the two apart.
+
+    Args:
+        auth_name: The authority, in any case.
+        code: The code, in any spelling PROJ takes for it, ``"01612"`` for
+            ``"1612"``.
+
+    Returns:
+        ``(table_name, name)`` of each object, the table in the vocabulary of
+        PROJ's ``object_view``, CRSs and coordinate operations first; empty
+        when the code names nothing; None when no database could be read, so
+        that it cannot be told.
+
+    Example:
+        >>> objects_named("EPSG", "1612")  # doctest: +SKIP
+        (('helmert_transformation', 'ED50 to WGS 84 (23)'), ('extent', ...))
+    """
+    identity = database_identity()
+    return _objects_named(
+        identity, registered_authority(auth_name, identity), stored_code(str(code))
+    )
+
+
+def described_objects(objects: tuple[tuple[str, str], ...]) -> str:
+    """What :func:`objects_named` found, in words for an error message.
+
+    Example:
+        >>> described_objects((("helmert_transformation", "ED50 to WGS 84 (23)"),))
+        "the helmert transformation 'ED50 to WGS 84 (23)'"
+    """
+    return " and ".join(
+        f"the {table.replace('_', ' ')} {name!r}" for table, name in objects
+    )
+
+
+@lru_cache(maxsize=1024)
+def _objects_named(
+    identity: DatabaseIdentity, auth_name: str, code: str
+) -> tuple[tuple[str, str], ...] | None:
+    """Read what one code names from the first database PROJ reads."""
+    for path, *_ in identity:
+        database = Path(path)
+        if not database.is_file():
+            continue
+        try:
+            with closing(read_only(database)) as connection:
+                rows = connection.execute(
+                    "SELECT table_name, name FROM object_view "
+                    "WHERE auth_name = ? AND code = ?",
+                    (auth_name, code),
+                ).fetchall()
+        except sqlite3.Error as error:
+            logger.debug("could not read the objects of %s: %s", database, error)
+            return None
+        named = {
+            (str(table), "" if name is None else str(name)) for table, name in rows
+        }
+        return tuple(
+            sorted(
+                named,
+                key=lambda found: (
+                    found[0] not in CRS_OBJECT_TABLES | OPERATION_OBJECT_TABLES,
+                    found,
+                ),
+            )
+        )
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,11 +958,18 @@ class BoundRecord:
         deprecated: Whether the identifying scheme marks the record inactive.
         reference: The persistable reference recorded for the record, or None
             when the database records none for it.
+        table_name: The table of the bound CRS the id names, in the
+            vocabulary of PROJ's ``object_view``.
+        auth_name: Its authority, as the database stores it.
+        code: Its code.
     """
 
     identifier: str
     deprecated: bool
     reference: StoredReferenceRow | None
+    table_name: str = ""
+    auth_name: str = ""
+    code: str = ""
 
 
 def required_database_file(database: Path | None = None) -> DatabaseFile:
@@ -1066,6 +1167,98 @@ def bound_records(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class BoundBinding:
+    """A bound CRS record, with the pair a build recorded for it.
+
+    Attributes:
+        identifier: The id of the bound CRS record, without the data partition.
+        deprecated: Whether the identifying scheme marks the record inactive.
+        auth_name: The authority of the bound CRS the id names.
+        code: Its code.
+        pair: The authority and code of the CRS the record binds, then those of
+            the transformation, as the record states them; None when no pair
+            is recorded for the record.
+    """
+
+    identifier: str
+    deprecated: bool
+    auth_name: str
+    code: str
+    pair: tuple[str, str, str, str] | None
+
+
+def bound_binding(
+    scheme: str, identifier: str, found: DatabaseFile
+) -> BoundBinding | None:
+    """The bound CRS record an identifier names in a database, with its pair.
+
+    Args:
+        scheme: The identifying scheme, for example ``"OSDU"``.
+        identifier: The identifier, matched exactly.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+
+    Returns:
+        The record, or None when the database records no such identifier or
+        records it for an object that is not stored as a ``BOUNDCRS``.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return next(iter(_bound_bindings(found, scheme, "identifier", identifier)), None)
+
+
+def bound_bindings(
+    scheme: str, found: DatabaseFile, *, auth_name: str, code: str
+) -> tuple[BoundBinding, ...]:
+    """The bound CRS records naming one bound CRS, with their pairs.
+
+    Args:
+        scheme: The identifying scheme, for example ``"OSDU"``.
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+        auth_name: The authority of the bound CRS, in any case, as Unicode
+            folds case.
+        code: Its code, spelled as :func:`stored_code` spells it.
+
+    Returns:
+        The records, ordered by id; empty when no recorded id names a
+        ``BOUNDCRS`` under that code.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    folded = auth_name.casefold()
+    return tuple(
+        binding
+        for binding in _bound_bindings(found, scheme, "code", str(code))
+        if binding.auth_name.casefold() == folded
+    )
+
+
+def stored_bound_definition(
+    found: DatabaseFile, table_name: str, auth_name: str, code: str
+) -> str | None:
+    """The ``BOUNDCRS`` WKT one database file stores for an object.
+
+    Like :func:`bound_definition`, but for any database file, not only the
+    one PROJ reads, and without taking a database that cannot be read for one
+    that stores no such definition.
+
+    Args:
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+        table_name: The object's table, in ``object_view`` vocabulary.
+        auth_name: The object's authority, as the database stores it.
+        code: Its code.
+
+    Returns:
+        The WKT, or None when the object is not stored as a ``BOUNDCRS``.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return _stored_bound_definition(found, table_name, auth_name, str(code))
+
+
 def forget_bound_lookups() -> None:
     """Drop what the readers above keep for the files they were given.
 
@@ -1077,6 +1270,8 @@ def forget_bound_lookups() -> None:
         _bound_gaps,
         _recorded_object,
         _bound_records,
+        _bound_bindings,
+        _stored_bound_definition,
     ):
         kept.cache_clear()
 
@@ -1687,10 +1882,85 @@ def _bound_records(
             deprecated=bool(row[4]),
             # The digest is never NULL in a reference row, so NULL is no row.
             reference=None if row[10] is None else _stored_reference(row[:13]),
+            table_name=str(row[1]),
+            auth_name=str(row[2]),
+            code=str(row[3]),
         )
         for row in rows
         if (str(row[13]).casefold(), str(row[14]).casefold()) == authorities
     )
+
+
+@lru_cache(maxsize=256)
+def _bound_bindings(
+    found: DatabaseFile, scheme: str, column: str, value: str
+) -> tuple[BoundBinding, ...]:
+    """The bound CRS ids of one database file matching on one identifier column.
+
+    The pair is joined from the left, so a record without one is still found,
+    and the former identifier table is read too: a database built before
+    pairs were recorded has the ids of its bound records and no pair for any.
+    A failed read is raised, not cached and not answered with none.
+    """
+    with closing(_read_only(found)) as connection:
+        table = _identifier_table(connection)
+        if table is None:
+            return ()
+        paired = _has_table(connection, _BOUND_CRS_TABLE)
+        pair = (
+            "b.base_crs_auth_name, b.base_crs_code, b.transformation_auth_name, "
+            "b.transformation_code"
+            if paired
+            else "NULL, NULL, NULL, NULL"
+        )
+        joined = (
+            f"LEFT JOIN {_BOUND_CRS_TABLE} b "
+            "ON b.scheme = i.scheme AND b.identifier = i.identifier "
+            if paired
+            else ""
+        )
+        rows = connection.execute(
+            f"SELECT i.identifier, i.deprecated, i.auth_name, i.code, {pair} "
+            f"FROM {table} i {joined}WHERE i.scheme = ? AND i.{column} = ? "
+            f"AND ({names_bound_crs('i')}) ORDER BY i.identifier",
+            (scheme, value),
+        ).fetchall()
+    return tuple(
+        BoundBinding(
+            identifier=str(identifier),
+            deprecated=bool(deprecated),
+            auth_name=str(auth_name),
+            code=str(code),
+            # The four are NOT NULL in a pair row, so one NULL is no row.
+            pair=None
+            if pair[0] is None
+            else (str(pair[0]), str(pair[1]), str(pair[2]), str(pair[3])),
+        )
+        for identifier, deprecated, auth_name, code, *pair in rows
+    )
+
+
+@lru_cache(maxsize=256)
+def _stored_bound_definition(
+    found: DatabaseFile, table_name: str, auth_name: str, code: str
+) -> str | None:
+    """Read the ``BOUNDCRS`` WKT of one row of one database file.
+
+    A failed read is raised, not cached and not answered with none.
+    """
+    if table_name not in _BOUND_TABLES:
+        return None
+    with closing(_read_only(found)) as connection:
+        if not _has_text_definition(connection, table_name):
+            return None
+        row = connection.execute(
+            f"SELECT text_definition FROM {table_name} "
+            "WHERE auth_name = ? AND code = ?",
+            (auth_name, code),
+        ).fetchone()
+    if row is None or not bound_crs_row(table_name, row[0]):
+        return None
+    return str(row[0])
 
 
 @lru_cache(maxsize=256)
@@ -1817,10 +2087,14 @@ def _optional(value: object) -> str | None:
 
 
 def _read_into(
-    found: dict[tuple[str, str], str], names: dict[str, str], database: Path
+    found: dict[tuple[str, str], str],
+    names: dict[str, str],
+    codes: dict[str, tuple[str, str]],
+    database: Path,
 ) -> None:
-    """Collect the bound CRS rows of one database into ``found`` and ``names``."""
+    """Collect the bound CRS rows of one database, by code and by name."""
     ambiguous: set[str] = set()
+    shared: set[str] = set()
     with closing(read_only(database)) as connection:
         for table in _CRS_TABLES:
             if not _has_text_definition(connection, table):
@@ -1839,8 +2113,15 @@ def _read_into(
                 if key in names and names[key] != str(text):
                     ambiguous.add(key)
                 names.setdefault(key, str(text))
+                if codes.setdefault(key, (str(auth_name), str(code))) != (
+                    str(auth_name),
+                    str(code),
+                ):
+                    shared.add(key)
     for key in ambiguous:
         del names[key]
+    for key in ambiguous | shared:
+        del codes[key]
 
 
 def _has_text_definition(connection: sqlite3.Connection, table: str) -> bool:
