@@ -32,6 +32,7 @@ committed release as it was.
 
 from __future__ import annotations
 
+import filecmp
 import hashlib
 import json
 import logging
@@ -392,16 +393,22 @@ def _write_provenance(
 
 
 def _same_release(target: Path, staged: Path) -> bool:
-    """Whether a release directory already holds what was downloaded."""
-    if not (target / PROVENANCE_FILE).is_file():
+    """Whether a release directory already holds what was downloaded, byte for byte.
+
+    Every file is compared, not only ``source.json``: a list altered in place
+    beside an unchanged record is what downloading again has to repair.
+    """
+    if not target.is_dir():
+        return False
+    names = sorted(path.name for path in staged.iterdir())
+    if names != sorted(path.name for path in target.iterdir()):
         return False
     try:
-        before = json.loads((target / PROVENANCE_FILE).read_text(encoding="utf-8"))
-        after = json.loads((staged / PROVENANCE_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return all(
+            filecmp.cmp(target / name, staged / name, shallow=False) for name in names
+        )
+    except OSError:
         return False
-    names = {path.name for path in target.iterdir()}
-    return before == after and names == {path.name for path in staged.iterdir()}
 
 
 def _publish(staged: Path, target: Path) -> None:

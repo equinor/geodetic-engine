@@ -838,7 +838,7 @@ class StatedOperation(Protocol):
 
 # Everything that can name or state one operation to apply.
 type AnyOperationReference = (
-    str | int | OperationReference | StatedOperation | CoordinateOperation
+    str | int | OperationReference | StatedOperation | CoordinateOperation | Operation
 )
 
 
@@ -1320,7 +1320,8 @@ class Operation:
     :meth:`from_persistable_reference`, to inspect it or export it with
     :meth:`to_wkt`. It is not applied here: give it to
     :class:`~geodetic_engine.geodesy.Transformation` as its ``operation``,
-    with the CRSs to apply it between.
+    with the CRSs to apply it between. One read from a code or an OSDU id is
+    applied as that code would be; one stated outright, as its definition.
 
     Attributes:
         operation: The :class:`pyproj.crs.CoordinateOperation`: as PROJ
@@ -1336,6 +1337,9 @@ class Operation:
 
     operation: CoordinateOperation = field(hash=False)
     stated_authority_code: str | None
+    # The code the operation was looked up by, when it is the registered one:
+    # what Transformation(operation=...) is given in its place.
+    _looked_up_by: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def from_user_input(
@@ -1425,6 +1429,7 @@ class Operation:
             operation,
             stated_authority_code(operation.to_json_dict())
             or f"{request.auth_name}:{stored_code(request.code)}",
+            f"{request.auth_name}:{request.code}",
         )
 
     @classmethod
@@ -1717,7 +1722,8 @@ def _combination(
 def _parsed(items: Iterable[AnyOperationReference | CombinedOperation]) -> _Parsed:
     """Parse each reference, expanding a chain written as ``[...]``."""
     parsed: _Parsed = []
-    for item in items:
+    for given in items:
+        item = _applied_as(given) if isinstance(given, Operation) else given
         if isinstance(item, CombinedOperation) or (
             isinstance(item, str) and len(_written_sides(item) or ()) > 1
         ):
@@ -1972,6 +1978,8 @@ def operation_references(
         TypeError: If ``reference`` is neither a single reference nor an
             iterable of them, or an iterable holding anything else.
     """
+    if isinstance(reference, Operation):
+        return (_applied_as(reference),)
     if isinstance(reference, _REFERENCE_TYPES):
         return (reference,)
     # Bytes iterate as integers, which would each read as an EPSG code.
@@ -1982,9 +1990,23 @@ def operation_references(
     except TypeError:
         raise _not_a_reference(reference) from None
     for item in references:
-        if not isinstance(item, _REFERENCE_TYPES):
+        if not isinstance(item, (*_REFERENCE_TYPES, Operation)):
             raise _not_a_reference(item)
-    return references
+    return tuple(
+        _applied_as(item) if isinstance(item, Operation) else item
+        for item in references
+    )
+
+
+def _applied_as(operation: Operation) -> str | CoordinateOperation:
+    """What an :class:`Operation` names to apply.
+
+    The code it was looked up by, so that it is applied as that code is, the
+    way PROJ chooses to; or the definition it states, run as stated.
+    """
+    if operation._looked_up_by is not None:
+        return operation._looked_up_by
+    return operation.operation
 
 
 def states_an_operation(reference: object) -> bool:
@@ -2002,7 +2024,8 @@ def _not_a_reference(value: object) -> TypeError:
     """The error for something passed as an operation that names none."""
     return TypeError(
         "operation must be an authority code, a name, an OperationCandidate, "
-        "a stated operation or a pyproj CoordinateOperation, or a sequence "
+        "an Operation, a stated operation or a pyproj CoordinateOperation, or "
+        "a sequence "
         f"of those, or a combination of them; got {type(value).__name__}"
     )
 

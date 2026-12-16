@@ -79,7 +79,9 @@ change: "Migrating from 0.5".
   one stated. An operation given by name or as a PROJ pipeline is refused.
   `from_authority`, `from_osdu_id` and `from_persistable_reference` read only
   that kind of reference, as the `CoordinateReferenceSystem` constructors of
-  those names do (#83).
+  those names do. An `Operation` is accepted as `operation=` wherever one is
+  named: read from a code or an OSDU id, it is applied as that code is;
+  stated outright, as its definition (#83).
 - `CRSNotFoundError` and `NotACRSError` tell an authority code or OSDU record
   id that names nothing from one that names another kind of object, where
   both raised `UnresolvableCRSError` with PROJ's "crs not found".

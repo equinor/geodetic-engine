@@ -160,6 +160,18 @@ def test_a_release_already_there_is_left_untouched(tmp_path: Path) -> None:
     )
 
 
+def test_a_release_altered_in_place_is_downloaded_again(tmp_path: Path) -> None:
+    """Downloading again is what a build's checksum error recommends."""
+    first = download_esri_release(tmp_path, transport=_github())
+    altered = first.path / "pe_list_geogcs.json"
+    altered.write_bytes(b'{"GeographicCoordinateSystems": [{}]}')
+
+    again = download_esri_release(tmp_path, transport=_github())
+
+    assert again.changed is True
+    assert altered.read_bytes() == FILES["json/pe_list_geogcs.json"]
+
+
 @pytest.mark.parametrize(
     ("github", "message"),
     [

@@ -17,7 +17,9 @@ from geodetic_engine.geodesy import (
     Operation,
     OperationNotAvailableError,
     OperationNotFoundError,
+    Transformation,
     available_operations,
+    transform,
 )
 from geodetic_engine.persistablereference import parse_persistable_reference
 
@@ -165,3 +167,40 @@ def test_an_osdu_id_alone_is_looked_up_as_a_transformation_record() -> None:
         Operation.from_osdu_id("EPSG:1133")
     with pytest.raises(ValueError, match="is not an OSDU record id"):
         Operation.from_osdu_id(1133)  # type: ignore[arg-type]
+
+
+def test_an_operation_read_from_a_code_is_applied_as_that_code() -> None:
+    """PROJ chooses how to apply it, as it does for the code itself."""
+    by_code = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1133")
+    read = Operation.from_user_input("EPSG:1133")
+    for operation in (read, [read]):
+        given = Transformation("EPSG:23031", "EPSG:4326", operation=operation)
+        point = (500000.0, 6500000.0)
+        assert given.transform(point).operation == by_code.transform(point).operation
+        assert (
+            given.transform(point).coordinates == by_code.transform(point).coordinates
+        )
+
+
+def test_an_operation_stated_outright_is_applied_as_stated() -> None:
+    stated = Operation.from_persistable_reference(payload())
+    given = Transformation("EPSG:4230", "EPSG:4326", operation=stated)
+    as_payload = Transformation("EPSG:4230", "EPSG:4326", operation=payload())
+    assert given.transform((3.0, 60.0)).coordinates == (
+        as_payload.transform((3.0, 60.0)).coordinates
+    )
+    assert given.transform((3.0, 60.0)).operation.route == "chained"
+
+
+def test_one_call_keeps_operations_apart() -> None:
+    """transform() caches by the operation, so two must not share an entry."""
+    first, second = (
+        transform(
+            "EPSG:4230",
+            "EPSG:4326",
+            [(3.0, 63.0)],
+            operation=Operation.from_user_input(code),
+        ).coordinates[0]
+        for code in ("EPSG:1612", "EPSG:1613")
+    )
+    assert first != second

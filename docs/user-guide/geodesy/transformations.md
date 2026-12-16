@@ -411,6 +411,9 @@ print(found.operation.to_wkt()[:60])
   chain, not a collapsed step.
 - A `persistableReference` payload, an ESRI `GEOGTRAN` or a
   {class}`pyproj.crs.CoordinateOperation` gives the operation as stated.
+- An `Operation` can be given back as `operation=`: one read from a code or
+  an OSDU id is applied as that code is, one stated outright as its
+  definition.
 - `stated_authority_code` is the code looked up, as the database spells it;
   else the `authCode` of a payload or the `ID` an operation object carries;
   else `None`. Like a CRS's
