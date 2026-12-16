@@ -388,15 +388,20 @@ which runs it against a small database built on the spot.
 
 ### Reading an operation without applying it
 
-{func}`~geodetic_engine.geodesy.resolve_operation` reads one operation
+{class}`~geodetic_engine.geodesy.Operation` is to an operation what
+{class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` is to a CRS.
+{meth}`Operation.from_user_input
+<geodetic_engine.geodesy.Operation.from_user_input>` reads one operation
 reference the way `operation=` reads it, and gives the operation itself
-without a CRS pair to apply it to. That is what exporting a transformation
-named by identifier needs: the definition, and the code to read it back by.
+without a CRS pair to apply it to; `from_authority`, `from_osdu_id` and
+`from_persistable_reference` read only that kind of reference. That is what
+exporting a transformation named by identifier needs: the definition, and the
+code to read it back by.
 
 ```{code-cell} python
-from geodetic_engine.geodesy import resolve_operation
+from geodetic_engine.geodesy import Operation
 
-found = resolve_operation("urn:ogc:def:coordinateOperation:EPSG::8517")
+found = Operation.from_user_input("urn:ogc:def:coordinateOperation:EPSG::8517")
 print(found.stated_authority_code, "|", found.operation.type_name)
 print(found.operation.to_wkt()[:60])
 ```
@@ -419,7 +424,7 @@ two CRSs. An identifier that names nothing raises
 another kind of object, such as a CRS,
 {class}`~geodetic_engine.geodesy.NotAnOperationError`.
 
-{meth}`~geodetic_engine.geodesy.ResolvedOperation.to_wkt` exports the
+{meth}`~geodetic_engine.geodesy.Operation.to_wkt` exports the
 operation in any WKT version: PROJ's WKT 2, an ESRI `GEOGTRAN` assembled from
 PROJ's definition (`"WKT1_ESRI"`), which PROJ does not write, or the one
 ArcGIS states for the code, from Esri's own data (`"WKT1_ESRI_PE"`); see

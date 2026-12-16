@@ -99,7 +99,7 @@ class EsriDefinitionError(GeodesyError):
 
     Raised by ``to_wkt()`` of a
     :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem` or a
-    :class:`~geodetic_engine.geodesy.ResolvedOperation` in an ESRI version, as
+    :class:`~geodetic_engine.geodesy.Operation` in an ESRI version, as
     one of the three below, so that a service can answer each its own way.
     """
 

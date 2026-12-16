@@ -3,38 +3,41 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## 0.6.0 - 2026-12-16
+
+### Breaking changes
+
+The public API only grows, but what some released functions return changes:
+
+- **Generated persistable references are written differently.**
+  `to_persistable_reference()`, and `bound_persistable_reference()` for a pair
+  no catalogue record publishes, write the members in alphabetical order
+  (`authCode` first), end the ESRI WKT of a CRS with its `AUTHORITY`, state an
+  `authCode` on each part of a `CT` or `EBC`, and state a `version=` on every
+  part. A string compared with one written by 0.5 differs, though as JSON it
+  states the same definition apart from the added codes.
+- **A transformation is written in Esri's words where the database records
+  Esri's data**, as the bundled database and `build/proj.db` now do: Esri's
+  `GEOGTRAN`, name and `OPERATIONACCURACY`, `ED_1950_To_WGS_1984_23` rather
+  than `ED50 to WGS 84 (23)`, wherever Esri's definition reads back as the same
+  transformation. `name=` still sets the name.
+- **A geographic CRS read back from a generated payload declares the
+  registered axis order**: PROJ reads the `AUTHORITY` now stated, so
+  `EPSG:4326` declares latitude first, as the catalogue's own string does.
+  Coordinate values through this package stay `xy`; a caller handing the CRS
+  to pyproj directly sees the declared order.
+- **`geodetic-osdudb build --official` records Esri's data**, and refuses a
+  base proj.db whose `ESRI.VERSION` no bundled Esri release documents, as one
+  of another PROJ release than the pinned one would be.
+- `BoundPersistableReference` has two more fields, `crs` and
+  `transformation`, so code constructing one has to give them; it is returned,
+  not usually built.
+
+The persistable reference guide, under "Writing payloads", says what to
+change: "Migrating from 0.5".
 
 ### Added
 
-- `bound_persistable_reference(crs, transformation)` gives the early bound
-  persistable reference of a CRS bound to a transformation, both named by
-  `AUTH:CODE` or OSDU record id, the authority in any case and the code as
-  proj.db stores one. It returns the catalogue's bound record
-  verbatim when the OSDU catalogue publishes one for the pair. Otherwise it
-  generates an `EBC`, but only for a pair that can be bound: the
-  transformation must start from the CRS's geodetic CRS, one stated from the
-  hub to the CRS is refused, and a concatenated transformation is collapsed
-  into one step or refused. `BindingError` names both geodetic CRSs. A
-  generated reference is kept per pair and database, so a repeated request
-  costs under a millisecond (#78).
-- `bound_persistable_reference_from_catalog(crs, transformation)` finds the
-  catalogue's bound record by the CRS and transformation it binds, rather than
-  by its own id or code (#78).
-- A database built by `geodetic-osdudb` records the CRS and transformation
-  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
-  catalogue again to look bound records up by their pair. A reference is
-  generated only once the database can tell the catalogue publishes no bound
-  record for the pair. One that lacks the pair of any bound record, holds a
-  bound CRS of the catalogue with a bound record under no recorded OSDU id
-  (including one built before ids were recorded), cannot be read, or has no
-  early bound reference for the record binding the pair raises
-  `CatalogDatabaseError` instead, as does a pair a bound record restating a
-  recorded id binds when the build could not record it. An OSDU id whose
-  bound records bind more than one pair is recorded for none of them, as one
-  published for more than one object is. A build's `overrides` list the pair
-  an id loses by moving or being removed, and state each moved id's objects
-  as `previous_object` and `now_object` (#78).
 - `bound_persistable_reference()` returns the bound CRS and the transformation
   with the string, as pyproj objects: `BoundPersistableReference.crs` and
   `.transformation`. For a catalogue record, `crs` is the `BOUNDCRS` the
@@ -67,17 +70,21 @@ All notable changes to this project are documented here. The format follows
   `authority_code` is documented as PROJ's identification, which can give the
   code of a CRS that differs from the one it is asked of, for example in axis
   order (#83).
-- `resolve_operation(reference)` reads one operation reference, as
-  `Transformation(operation=...)` reads it, into the operation and its stated
-  authority code, without a CRS pair: a code, an OGC URN or an OSDU
-  transformation id gives the operation as registered, and a persistable
-  reference, an ESRI `GEOGTRAN` or a `CoordinateOperation` the one stated. An
-  operation given by name or as a PROJ pipeline is refused (#83).
+- `Operation`, the counterpart of `CoordinateReferenceSystem` for a
+  coordinate operation on its own: `Operation.from_user_input(value)` reads
+  one operation reference, as `Transformation(operation=...)` reads it, into
+  the operation and its stated authority code, without a CRS pair. A code, an
+  OGC URN or an OSDU transformation id gives the operation as registered, and
+  a persistable reference, an ESRI `GEOGTRAN` or a `CoordinateOperation` the
+  one stated. An operation given by name or as a PROJ pipeline is refused.
+  `from_authority`, `from_osdu_id` and `from_persistable_reference` read only
+  that kind of reference, as the `CoordinateReferenceSystem` constructors of
+  those names do (#83).
 - `CRSNotFoundError` and `NotACRSError` tell an authority code or OSDU record
   id that names nothing from one that names another kind of object, where
   both raised `UnresolvableCRSError` with PROJ's "crs not found".
   `OperationNotFoundError` and `NotAnOperationError` do the same for
-  `resolve_operation()`, and an OSDU transformation id the database does not
+  `Operation`, and an OSDU transformation id the database does not
   record raises `OperationNotFoundError` wherever an operation is named. Each
   is a subclass of the error raised before (#83).
 - ESRI WKT 1 from Esri's own data, for exporting a CRS or transformation as
@@ -97,7 +104,7 @@ All notable changes to this project are documented here. The format follows
   another ArcGIS Pro version than the database's is refused. The build report
   lists the entries left out, and `inspect` counts the definitions.
 - `CoordinateReferenceSystem.to_wkt(version=...)` and
-  `ResolvedOperation.to_wkt(version=...)` export in every WKT version
+  `Operation.to_wkt(version=...)` export in every WKT version
   pyproj writes, `WKT2_2019` by default, and in two more, typed by
   `WktVersionName`: `WKT1_ESRI_PE` and `WKT2_ESRI_PE`, the ESRI WKT 1 and
   WKT 2 Esri's Projection Engine states for the code the object was resolved
@@ -110,10 +117,6 @@ All notable changes to this project are documented here. The format follows
   `UnsupportedEsriObjectError`, an object Esri does not list
   `NoEsriDefinitionError`, and a database without Esri's data
   `EsriDataUnavailableError`.
-  It refuses a bound CRS, an engineering CRS, a conversion and other objects
-  with `UnsupportedEsriObjectError`, an object Esri does not list with
-  `NoEsriDefinitionError`, and a database without Esri's data with
-  `EsriDataUnavailableError`.
 
 ### Changed
 
@@ -125,7 +128,6 @@ All notable changes to this project are documented here. The format follows
   transformation strings are then generated byte for byte; elsewhere the
   `GEOGTRAN` is assembled from PROJ's definition, as before. A `version=` is
   stated on every part, as the catalogue states it.
-
 - `to_persistable_reference()` identifies the parts of a payload where an OSDU
   catalogue does. The ESRI WKT of a CRS ends with `AUTHORITY` from the CRS's
   own id, as a `GEOGTRAN` already did from the transformation's, so the WKT of
@@ -143,6 +145,42 @@ All notable changes to this project are documented here. The format follows
   the catalogue's strings have them. PROJ reads a geographic CRS's
   `AUTHORITY` with the registered axis order, so a generated `EPSG:4326`
   reads back latitude first, as the catalogue's does.
+
+## 0.5.3 - 2026-12-16
+
+### Added
+
+- `bound_persistable_reference(crs, transformation)` gives the early bound
+  persistable reference of a CRS bound to a transformation, both named by
+  `AUTH:CODE` or OSDU record id, the authority in any case and the code as
+  proj.db stores one. It returns the catalogue's bound record
+  verbatim when the OSDU catalogue publishes one for the pair. Otherwise it
+  generates an `EBC`, but only for a pair that can be bound: the
+  transformation must start from the CRS's geodetic CRS, one stated from the
+  hub to the CRS is refused, and a concatenated transformation is collapsed
+  into one step or refused. `BindingError` names both geodetic CRSs. A
+  generated reference is kept per pair and database, so a repeated request
+  costs under a millisecond (#78).
+- `bound_persistable_reference_from_catalog(crs, transformation)` finds the
+  catalogue's bound record by the CRS and transformation it binds, rather than
+  by its own id or code (#78).
+- A database built by `geodetic-osdudb` records the CRS and transformation
+  each bound CRS record binds, in `geodetic_engine_osdu_bound_crs`. Import the
+  catalogue again to look bound records up by their pair. A reference is
+  generated only once the database can tell the catalogue publishes no bound
+  record for the pair. One that lacks the pair of any bound record, holds a
+  bound CRS of the catalogue with a bound record under no recorded OSDU id
+  (including one built before ids were recorded), cannot be read, or has no
+  early bound reference for the record binding the pair raises
+  `CatalogDatabaseError` instead, as does a pair a bound record restating a
+  recorded id binds when the build could not record it. An OSDU id whose
+  bound records bind more than one pair is recorded for none of them, as one
+  published for more than one object is. A build's `overrides` list the pair
+  an id loses by moving or being removed, and state each moved id's objects
+  as `previous_object` and `now_object` (#78).
+
+### Changed
+
 - `to_persistable_reference()` refuses a bound CRS whose transformation does
   not start from its base CRS's geodetic CRS, with a `BindingError` naming
   both, instead of writing a payload that cannot be read back. Reading such a

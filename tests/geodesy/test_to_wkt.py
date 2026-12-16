@@ -18,10 +18,9 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     EsriDataUnavailableError,
     NoEsriDefinitionError,
-    ResolvedOperation,
+    Operation,
     UnsupportedCRSError,
     UnsupportedEsriObjectError,
-    resolve_operation,
 )
 from geodetic_engine.osdudb.build import build
 from geodetic_engine.persistablereference import esriwkt, geogtran
@@ -109,7 +108,7 @@ def test_a_crs_gives_esri_s_text_for_the_code_it_was_resolved_from(
 def test_an_operation_gives_esri_s_text_for_the_code_it_was_resolved_by(
     database: Path, value: str, version: str, key: str
 ) -> None:
-    written = _in(database, lambda: resolve_operation(value).to_wkt(version))  # type: ignore[arg-type]
+    written = _in(database, lambda: Operation.from_user_input(value).to_wkt(version))  # type: ignore[arg-type]
 
     assert written == SHIFT[key]
 
@@ -120,14 +119,14 @@ def test_proj_s_versions_are_proj_s_rendering() -> None:
     assert utm.to_wkt(WktVersion.WKT1_ESRI, pretty=True) == utm.crs.to_wkt(
         "WKT1_ESRI", pretty=True
     )
-    shift = resolve_operation("EPSG:1612")
+    shift = Operation.from_user_input("EPSG:1612")
     assert shift.to_wkt("WKT2_2015") == shift.operation.to_wkt("WKT2_2015")
 
 
 def test_wkt1_esri_of_a_transformation_is_assembled_from_proj_s_definition(
     database: Path,
 ) -> None:
-    shift = resolve_operation("EPSG:1612")
+    shift = Operation.from_user_input("EPSG:1612")
     assembled = esriwkt.write(geogtran(shift.operation))
     assert assembled.endswith(',AUTHORITY["EPSG",1612]]')
     # Without AUTHORITY, as PROJ writes a CRS and Esri either.
@@ -139,7 +138,7 @@ def test_wkt1_esri_of_a_transformation_is_assembled_from_proj_s_definition(
         'GEOGTRAN["ED50 to WGS 84 (23)",'
     )
     # OSDU's own transformations have no Esri text, but can be written so.
-    osdu = _in(database, lambda: resolve_operation(HELMERT_ID))
+    osdu = _in(database, lambda: Operation.from_user_input(HELMERT_ID))
     assert _in(database, lambda: osdu.to_wkt("WKT1_ESRI")).startswith("GEOGTRAN[")
     with pytest.raises(NoEsriDefinitionError, match="defines no"):
         _in(database, lambda: osdu.to_wkt("WKT1_ESRI_PE"))
@@ -152,9 +151,9 @@ def test_esri_s_text_can_be_laid_out_for_reading(database: Path) -> None:
     assert "".join(line.strip() for line in laid_out.splitlines()) == UTM31["wkt2"]
 
 
-def _altered() -> ResolvedOperation:
+def _altered() -> Operation:
     definition = CoordinateOperation.from_epsg(1612).to_json_dict()
-    return resolve_operation(
+    return Operation.from_user_input(
         CoordinateOperation.from_json_dict(definition | {"parameters": []})
     )
 
@@ -202,12 +201,12 @@ def _altered() -> ResolvedOperation:
             "PROJ cannot write",
         ),
         (
-            lambda: resolve_operation("EPSG:16031").to_wkt("WKT1_ESRI_PE"),
+            lambda: Operation.from_user_input("EPSG:16031").to_wkt("WKT1_ESRI_PE"),
             UnsupportedEsriObjectError,
             "is a conversion",
         ),
         (
-            lambda: resolve_operation("EPSG:8517").to_wkt("WKT1_ESRI"),
+            lambda: Operation.from_user_input("EPSG:8517").to_wkt("WKT1_ESRI"),
             UnsupportedEsriObjectError,
             "cannot be written as ESRI WKT 1",
         ),
@@ -217,7 +216,7 @@ def _altered() -> ResolvedOperation:
             "not the operation registered as EPSG:1612",
         ),
         (
-            lambda: resolve_operation("EPSG:1612").to_wkt("WKT1_GDAL"),
+            lambda: Operation.from_user_input("EPSG:1612").to_wkt("WKT1_GDAL"),
             ValueError,
             "cannot state a coordinate operation",
         ),

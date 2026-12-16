@@ -136,9 +136,9 @@ Transformation("EPSG:4326", "EPSG:3395", operation="EPSG:99999999")
 
 #### `OperationNotFoundError` and `NotAnOperationError`
 
-{func}`~geodetic_engine.geodesy.resolve_operation` reads an operation
-reference without a CRS pair to apply it to, and tells an identifier that
-names nothing from one that names another kind of object. Both are
+{class}`~geodetic_engine.geodesy.Operation` reads an operation reference
+without a CRS pair to apply it to, and tells an identifier that names nothing
+from one that names another kind of object. Both are
 `OperationNotAvailableError`s. The id of an OSDU transformation record the
 database does not record is an `OperationNotFoundError` wherever an operation
 is named, in `operation=` too.
@@ -146,15 +146,15 @@ is named, in `operation=` too.
 ```{code-cell} python
 :tags: [raises-exception]
 
-from geodetic_engine.geodesy import resolve_operation
+from geodetic_engine.geodesy import Operation
 
-resolve_operation("EPSG:99999999")
+Operation.from_user_input("EPSG:99999999")
 ```
 
 ```{code-cell} python
 :tags: [raises-exception]
 
-resolve_operation("EPSG:23031")  # a projected CRS
+Operation.from_user_input("EPSG:23031")  # a projected CRS
 ```
 
 ### `BallparkTransformationError`

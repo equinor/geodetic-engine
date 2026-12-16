@@ -42,6 +42,7 @@ from geodetic_engine._referencing.database import (
 )
 from geodetic_engine._referencing.osdu_id import (
     SCHEME,
+    TRANSFORMATION_ENTITY,
     OsduId,
     parse_osdu_id,
     resolve_osdu_id,
@@ -810,6 +811,10 @@ class OperationCandidate:
 # to pass, not one alias quietly standing in for all of them.
 type OperationReference = OperationCandidate
 
+# The tokens of an authority code, as Operation.from_authority checks them.
+_AUTHORITY_TOKEN = re.compile(r"[A-Za-z][\w.-]*", re.ASCII)
+_CODE_TOKEN = re.compile(r"[\w.-]+", re.ASCII)
+
 
 @runtime_checkable
 class StatedOperation(Protocol):
@@ -1306,14 +1311,22 @@ class OperationRequest:
 
 
 @dataclass(frozen=True, slots=True)
-class ResolvedOperation:
-    """A coordinate operation read from a reference, with the code it was given by.
+class Operation:
+    """A coordinate operation on its own, with the code it was given by.
+
+    What :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem` is for a
+    CRS: read one from a reference with :meth:`from_user_input`, or strictly
+    with :meth:`from_authority`, :meth:`from_osdu_id` or
+    :meth:`from_persistable_reference`, to inspect it or export it with
+    :meth:`to_wkt`. It is not applied here: give it to
+    :class:`~geodetic_engine.geodesy.Transformation` as its ``operation``,
+    with the CRSs to apply it between.
 
     Attributes:
-        operation: The operation: as PROJ registers it for a reference by
-            code or OSDU id, so a concatenated operation is the chain; as
-            stated for a persistableReference, an ESRI ``GEOGTRAN`` or an
-            operation object.
+        operation: The :class:`pyproj.crs.CoordinateOperation`: as PROJ
+            registers it for a reference by code or OSDU id, so a
+            concatenated operation is the chain; as stated for a
+            persistableReference, an ESRI ``GEOGTRAN`` or an operation object.
         stated_authority_code: ``"AUTH:CODE"`` the operation was looked up
             by, as the database spells it, or that its definition states:
             the ``authCode`` of a persistableReference, or the ``ID`` an
@@ -1323,6 +1336,202 @@ class ResolvedOperation:
 
     operation: CoordinateOperation = field(hash=False)
     stated_authority_code: str | None
+
+    @classmethod
+    def from_user_input(
+        cls,
+        value: str
+        | int
+        | Operation
+        | OperationReference
+        | StatedOperation
+        | CoordinateOperation,
+    ) -> Operation:
+        """Read an operation from a code, an OSDU id, a payload or an object.
+
+        A reference is read as :class:`~geodetic_engine.geodesy.Transformation`
+        reads its ``operation``, by :meth:`OperationRequest.parse`, and refused
+        where that refuses it, without a CRS pair to apply it to.
+
+        Unlike :meth:`pyproj.crs.CoordinateOperation.from_user_input`, an
+        operation given by name, or as a PROJ pipeline, is not read. A name
+        picks an operation only among those PROJ offers between two CRSs,
+        which is how a transformation reads one, and a pipeline states no code
+        to read the operation back by.
+
+        Args:
+            value: ``"EPSG:1612"``, a bare EPSG code such as ``1612``, an OGC
+                URN, the id of an OSDU ``CoordinateTransformation`` record, an
+                :class:`OperationCandidate` with a code of its own, or an
+                operation stated outright: an OSDU persistableReference
+                payload, an ESRI ``GEOGTRAN``, a :class:`StatedOperation` or a
+                :class:`pyproj.crs.CoordinateOperation`. An :class:`Operation`
+                is returned as it is.
+
+        Returns:
+            The operation and its stated authority code.
+
+        Raises:
+            OperationNotFoundError: If an authority code or an OSDU
+                transformation id names nothing in the active proj.db.
+            NotAnOperationError: If it names another kind of object, such as a
+                CRS.
+            OperationNotAvailableError: If PROJ cannot build an operation the
+                database holds, or an integer is too long to be an EPSG code.
+            ValueError: If the value names an operation by name or as a PROJ
+                pipeline, names more than one operation, is the OSDU id of a
+                CRS record, or is a payload stating no usable operation.
+            TypeError: If the value is of a type that names no operation.
+
+        Example:
+            >>> found = Operation.from_user_input(
+            ...     "urn:ogc:def:coordinateOperation:EPSG::8517"
+            ... )
+            >>> found.stated_authority_code, found.operation.type_name
+            ('EPSG:8517', 'Concatenated Operation')
+        """
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, CoordinateOperation):
+            return cls(value, stated_authority_code(value.to_json_dict()))
+        if isinstance(value, bool) or not isinstance(
+            value, str | int | OperationCandidate | StatedOperation
+        ):
+            raise TypeError(
+                "an operation is read from an authority code, an OSDU record id, a "
+                "persistableReference, an ESRI GEOGTRAN, an OperationCandidate, a "
+                "stated operation or a pyproj CoordinateOperation; got "
+                f"{type(value).__name__}"
+            )
+        request, provenance = OperationRequest._read(value)
+        if request.definition is not None:
+            return cls(
+                request.definition,
+                provenance or stated_authority_code(request.definition.to_json_dict()),
+            )
+        if request.auth_name is None or request.code is None:
+            raise ValueError(
+                f"{request.text!r} names an operation by name or states a PROJ "
+                "pipeline, which picks one only between two CRSs; give an authority "
+                "code, an OSDU record id, a persistableReference or an ESRI GEOGTRAN"
+            )
+        try:
+            operation = CoordinateOperation.from_authority(
+                request.auth_name, request.code
+            )
+        except CRSError as error:
+            raise _unresolved_operation(request, error) from error
+        return cls(
+            operation,
+            stated_authority_code(operation.to_json_dict())
+            or f"{request.auth_name}:{stored_code(request.code)}",
+        )
+
+    @classmethod
+    def from_authority(cls, auth_name: str, code: str | int) -> Operation:
+        """Read an operation strictly by authority name and code.
+
+        Unlike :meth:`from_user_input`, this never accepts a payload, an OSDU
+        id or WKT: both tokens are checked before PROJ sees them.
+
+        Args:
+            auth_name: Authority name, for example ``"EPSG"``.
+            code: Code within that authority, for example ``1612``.
+
+        Returns:
+            The operation as registered.
+
+        Raises:
+            OperationNotFoundError: If the code names nothing.
+            NotAnOperationError: If it names another kind of object.
+            OperationNotAvailableError: If PROJ cannot build the operation.
+            ValueError: If either token is malformed.
+            TypeError: If the authority is not a string, or the code neither a
+                string nor an integer.
+
+        Example:
+            >>> Operation.from_authority("EPSG", 1612).operation.name
+            'ED50 to WGS 84 (23)'
+        """
+        if not isinstance(auth_name, str):
+            raise TypeError(f"an authority is a name, not {type(auth_name).__name__}")
+        if isinstance(code, bool) or not isinstance(code, str | int):
+            raise TypeError(
+                f"a code is a string or an integer, not {type(code).__name__}"
+            )
+        authority, code_text = auth_name.strip(), str(code).strip()
+        if not _AUTHORITY_TOKEN.fullmatch(authority):
+            raise ValueError(f"{auth_name!r} is not an authority name")
+        if not _CODE_TOKEN.fullmatch(code_text):
+            raise ValueError(f"{code!r} is not a code")
+        return cls.from_user_input(f"{authority}:{code_text}")
+
+    @classmethod
+    def from_osdu_id(cls, value: str) -> Operation:
+        """Read an operation from the id of the OSDU record that publishes it.
+
+        The data partition and any version separator are dropped, and what
+        remains is looked up exactly in the identifiers the active proj.db
+        records, as :meth:`CoordinateReferenceSystem.from_osdu_id
+        <geodetic_engine.geodesy.CoordinateReferenceSystem.from_osdu_id>` looks
+        up a CRS. This also accepts a record's bare ``data.ID``, such as
+        ``"EPSG::1612"``, since it can only mean a transformation here.
+
+        Args:
+            value: The id of a ``CoordinateTransformation`` record, with or
+                without its partition, or the record's ``data.ID``.
+
+        Returns:
+            The operation the record's id names.
+
+        Raises:
+            OperationNotFoundError: If the active proj.db records no such id.
+            NotAnOperationError: If it records the id against something that
+                is not an operation.
+            ValueError: If ``value`` is not an OSDU record id, or is the id of
+                a CRS record.
+
+        Example:
+            >>> Operation.from_osdu_id(
+            ...     "reference-data--CoordinateTransformation:EPSG::1612"
+            ... ).stated_authority_code  # doctest: +SKIP
+            'EPSG:1612'
+        """
+        osdu = (
+            parse_osdu_id(value, entity=TRANSFORMATION_ENTITY)
+            if isinstance(value, str)
+            else None
+        )
+        if osdu is None:
+            raise ValueError(f"{value!r} is not an OSDU record id")
+        return cls.from_user_input(
+            value.strip() if parse_osdu_id(value) else osdu.identifier
+        )
+
+    @classmethod
+    def from_persistable_reference(cls, payload: str) -> Operation:
+        """Read the operation an OSDU ``persistableReference`` payload states.
+
+        The payload carries its own definition, an ``ST`` or a ``CT``, so the
+        operation is built from the ESRI WKT it states rather than looked up
+        by the ``authCode`` beside it. :meth:`from_user_input` accepts these
+        too; this is for when a caller wants the input read as a reference and
+        nothing else.
+
+        Args:
+            payload: The payload, plain or URL-encoded JSON, in the current
+                format or the legacy one.
+
+        Returns:
+            The operation stated, with the ``authCode`` as its stated code.
+
+        Raises:
+            ValueError: If the text is not a persistableReference, or states
+                no usable operation.
+        """
+        if not isinstance(payload, str) or not looks_like_reference(payload):
+            raise ValueError(f"{payload!r} is not a persistableReference payload"[:200])
+        return cls.from_user_input(payload)
 
     def to_wkt(
         self,
@@ -1372,7 +1581,7 @@ class ResolvedOperation:
                 which states no coordinate operation.
 
         Example:
-            >>> found = resolve_operation("EPSG:1612")
+            >>> found = Operation.from_user_input("EPSG:1612")
             >>> found.to_wkt("WKT1_ESRI")[:31]
             'GEOGTRAN["ED50 to WGS 84 (23)",'
             >>> found.to_wkt("WKT1_ESRI_PE")[:34]  # doctest: +SKIP
@@ -1381,85 +1590,6 @@ class ResolvedOperation:
         return operation_wkt(
             self.operation, self.stated_authority_code, version, pretty=pretty
         )
-
-
-def resolve_operation(
-    reference: str | int | OperationReference | StatedOperation | CoordinateOperation,
-) -> ResolvedOperation:
-    """Read one operation reference into the operation it names or states.
-
-    A reference is read as :class:`~geodetic_engine.geodesy.Transformation`
-    reads its ``operation``, by :meth:`OperationRequest.parse`, and refused
-    where that refuses it. What is added is the operation itself, without a
-    CRS pair to apply it to: to export a transformation named by identifier,
-    for instance, with the code to read it back by.
-
-    An operation given by name, or as a PROJ pipeline, is not read. A name
-    picks an operation only among those PROJ offers between two CRSs, which
-    is how a transformation resolves one.
-
-    Args:
-        reference: ``"EPSG:1612"``, a bare EPSG code such as ``1612``, an OGC
-            URN, the id of an OSDU ``CoordinateTransformation`` record, an
-            :class:`OperationCandidate` with a code of its own, or an
-            operation stated outright: an OSDU persistableReference payload,
-            an ESRI ``GEOGTRAN``, a :class:`StatedOperation` or a
-            :class:`pyproj.crs.CoordinateOperation`.
-
-    Returns:
-        The operation and its stated authority code.
-
-    Raises:
-        OperationNotFoundError: If an authority code or an OSDU
-            transformation id names nothing in the active proj.db.
-        NotAnOperationError: If it names another kind of object, such as a
-            CRS.
-        OperationNotAvailableError: If PROJ cannot build an operation the
-            database holds, or an integer is too long to be an EPSG code.
-        ValueError: If the reference names an operation by name or as a PROJ
-            pipeline, names more than one operation, is the OSDU id of a CRS
-            record, or is a payload stating no usable operation.
-        TypeError: If the reference is of a type that names no operation.
-
-    Example:
-        >>> found = resolve_operation("urn:ogc:def:coordinateOperation:EPSG::8517")
-        >>> found.stated_authority_code, found.operation.type_name
-        ('EPSG:8517', 'Concatenated Operation')
-    """
-    if isinstance(reference, CoordinateOperation):
-        return ResolvedOperation(
-            reference, stated_authority_code(reference.to_json_dict())
-        )
-    if isinstance(reference, bool) or not isinstance(
-        reference, str | int | OperationCandidate | StatedOperation
-    ):
-        raise TypeError(
-            "an operation is read from an authority code, an OSDU record id, a "
-            "persistableReference, an ESRI GEOGTRAN, an OperationCandidate, a "
-            "stated operation or a pyproj CoordinateOperation; got "
-            f"{type(reference).__name__}"
-        )
-    request, provenance = OperationRequest._read(reference)
-    if request.definition is not None:
-        return ResolvedOperation(
-            request.definition,
-            provenance or stated_authority_code(request.definition.to_json_dict()),
-        )
-    if request.auth_name is None or request.code is None:
-        raise ValueError(
-            f"{request.text!r} names an operation by name or states a PROJ "
-            "pipeline, which picks one only between two CRSs; give an authority "
-            "code, an OSDU record id, a persistableReference or an ESRI GEOGTRAN"
-        )
-    try:
-        operation = CoordinateOperation.from_authority(request.auth_name, request.code)
-    except CRSError as error:
-        raise _unresolved_operation(request, error) from error
-    return ResolvedOperation(
-        operation,
-        stated_authority_code(operation.to_json_dict())
-        or f"{request.auth_name}:{stored_code(request.code)}",
-    )
 
 
 def _unresolved_operation(

@@ -380,6 +380,33 @@ from geodetic_engine.persistablereference.esriwkt import write
 print(write(geogtran(CoordinateOperation.from_epsg(1612)))[:200], "...")
 ```
 
+(migrating-to-0.6)=
+### Migrating from 0.5
+
+0.6 writes generated payloads the way the OSDU catalogue writes its own, so a
+payload written by 0.5 and one written now differ as strings:
+
+- Members are in alphabetical order. Compare payloads as JSON, not as text.
+- The ESRI WKT of a CRS ends with its `AUTHORITY`, and each part of a `CT` or
+  `EBC` states its own `authCode`. Code that reads the parts gains the codes.
+- Where the database records Esri's projection engine data, as the database
+  the package ships does, a transformation is written as Esri states it: its
+  name, `GEOGTRAN` and accuracy are Esri's. Pass `name=` to state another
+  name. With a database that records none, such as PROJ's own, the
+  `GEOGTRAN` is assembled from PROJ's definition as before.
+- A geographic CRS read back from a generated payload declares the
+  registered axis order, latitude first for `EPSG:4326`. This package keeps
+  coordinate values `xy`; when handing the CRS to pyproj directly, transform
+  with `always_xy=True` or read its axis order.
+- `version=` is stated on every part, not only on the payload.
+
+```{code-cell} python
+payload = json.loads(
+    to_persistable_reference(CoordinateOperation.from_epsg(1612), version="PE_10_9_1")
+)
+print(list(payload), payload["name"])
+```
+
 ## Supported and refused methods
 
 A payload is translated exactly, or refused. Several ESRI methods differ from

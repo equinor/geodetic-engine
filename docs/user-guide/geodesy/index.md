@@ -20,7 +20,7 @@ refuses to do that. See {doc}`/background/guarantees`.
 | Transform many batches with one operation | {class}`~geodetic_engine.geodesy.Transformation` |
 | See every operation PROJ offers between two CRSs | {func}`~geodetic_engine.geodesy.available_operations` |
 | Inspect a CRS's axes, units, dimension, dynamism | {class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` |
-| Export a CRS or transformation as WKT 2, ESRI WKT, or the WKT Esri states for it | {meth}`CoordinateReferenceSystem.to_wkt <geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>`, {meth}`ResolvedOperation.to_wkt <geodetic_engine.geodesy.ResolvedOperation.to_wkt>`; see {ref}`esri-wkt` |
+| Export a CRS or transformation as WKT 2, ESRI WKT, or the WKT Esri states for it | {meth}`CoordinateReferenceSystem.to_wkt <geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>`, {meth}`Operation.to_wkt <geodetic_engine.geodesy.Operation.to_wkt>`; see {ref}`esri-wkt` |
 | Read coordinates and provenance from a result | {class}`~geodetic_engine.geodesy.TransformationResult` |
 | Transform geometries as WKT, WKB, EWKB, GeoJSON or Esri JSON | {meth}`Transformation.transform_geometry <geodetic_engine.geodesy.Transformation.transform_geometry>` |
 | Read, write, round or batch-transform geometries without a CRS change | {mod}`geodetic_engine.geodesy.geometry` |

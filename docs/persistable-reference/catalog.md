@@ -407,7 +407,8 @@ The pair is what the build recorded of the record, in
 which is a convention and no guarantee, nor from the `BOUNDCRS` the database
 stores: there `EPSG:8047`, a chain, is one collapsed step with no code. So this
 is how to name the transformation of a bound CRS, and to give it as registered:
-{func}`~geodetic_engine.geodesy.resolve_operation` reads the code into the
+{meth}`Operation.from_user_input
+<geodetic_engine.geodesy.Operation.from_user_input>` reads the code into the
 operation.
 
 `None` means no bound record publishes the CRS: it is not bound, is a bound CRS

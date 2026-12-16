@@ -1,4 +1,4 @@
-"""An operation reference read into the operation it names or states.
+"""An operation read on its own into the operation it names or states.
 
 What a transformation resolves between two CRSs, a caller exporting an
 operation needs without the pair: the operation as registered or as stated,
@@ -14,10 +14,10 @@ from pyproj.crs import CoordinateOperation
 
 from geodetic_engine.geodesy import (
     NotAnOperationError,
+    Operation,
     OperationNotAvailableError,
     OperationNotFoundError,
     available_operations,
-    resolve_operation,
 )
 from geodetic_engine.persistablereference import parse_persistable_reference
 
@@ -58,7 +58,7 @@ def payload(*, stated: bool = True) -> str:
 )
 def test_a_code_gives_the_operation_as_registered(reference: str | int) -> None:
     """A chain stays the chain, where a bound CRS carries one collapsed step."""
-    found = resolve_operation(reference)
+    found = Operation.from_user_input(reference)
     assert found.stated_authority_code == "EPSG:8517"
     assert found.operation == CoordinateOperation.from_epsg(8517)
     assert found.operation.to_json_dict()["type"] == "ConcatenatedOperation"
@@ -70,41 +70,43 @@ def test_a_candidate_with_a_code_is_read_by_it() -> None:
         for candidate in available_operations("EPSG:4230", "EPSG:4326")
         if candidate.authority_code == "EPSG:1133"
     )
-    assert resolve_operation(candidate) == resolve_operation("EPSG:1133")
+    assert Operation.from_user_input(candidate) == Operation.from_user_input(
+        "EPSG:1133"
+    )
 
 
 def test_a_stated_operation_is_given_as_stated_with_the_code_it_states() -> None:
     """Its parameters are the definition, and its authCode is all that names it."""
-    stated = resolve_operation(payload())
+    stated = Operation.from_user_input(payload())
     assert stated.stated_authority_code == "EPSG:1133"
     assert stated.operation.name == "ED_1950_To_WGS_1984_1"
     assert stated.operation.to_json_dict().get("id") is None
-    as_object = resolve_operation(parse_persistable_reference(payload()))
+    as_object = Operation.from_user_input(parse_persistable_reference(payload()))
     assert as_object.stated_authority_code == "EPSG:1133"
     # The same operation, which nothing names: no code is worked out for it.
     for unstated in (payload(stated=False), GEOGTRAN):
-        found = resolve_operation(unstated)
+        found = Operation.from_user_input(unstated)
         assert found.stated_authority_code is None
         assert found.operation == stated.operation
 
 
 def test_an_operation_object_states_the_id_it_carries() -> None:
     registered = CoordinateOperation.from_epsg(1133)
-    found = resolve_operation(registered)
+    found = Operation.from_user_input(registered)
     assert found.operation is registered
     assert found.stated_authority_code == "EPSG:1133"
     without = registered.to_json_dict()
     del without["id"]
-    unstated = resolve_operation(CoordinateOperation.from_json_dict(without))
+    unstated = Operation.from_user_input(CoordinateOperation.from_json_dict(without))
     assert unstated.stated_authority_code is None
 
 
 def test_a_code_that_names_nothing_is_told_from_one_that_names_something_else() -> None:
     with pytest.raises(NotAnOperationError, match="projected crs 'ED50 / UTM zone"):
-        resolve_operation("EPSG:23031")
+        Operation.from_user_input("EPSG:23031")
     for unknown in ("EPSG:99999999", 99999999, "NOAUTHORITY:1"):
         with pytest.raises(OperationNotFoundError, match="names no coordinate"):
-            resolve_operation(unknown)
+            Operation.from_user_input(unknown)
 
 
 @pytest.mark.parametrize(
@@ -120,11 +122,46 @@ def test_what_names_no_single_operation_by_identifier_is_not_read(
 ) -> None:
     """A name picks an operation only among those PROJ offers between two CRSs."""
     with pytest.raises(ValueError, match=r"by name or|names 2 operations") as refused:
-        resolve_operation(reference)
+        Operation.from_user_input(reference)
     assert not isinstance(refused.value, OperationNotAvailableError)
 
 
 @pytest.mark.parametrize("reference", [["EPSG:1133"], True, None, b"EPSG:1133"])
 def test_what_is_no_reference_is_a_type_error(reference: object) -> None:
     with pytest.raises(TypeError, match="an operation is read from"):
-        resolve_operation(reference)  # type: ignore[arg-type]
+        Operation.from_user_input(reference)  # type: ignore[arg-type]
+
+
+def test_an_operation_is_read_as_it_is() -> None:
+    found = Operation.from_user_input("EPSG:1133")
+    assert Operation.from_user_input(found) is found
+
+
+def test_a_code_alone_is_read_by_authority_and_code() -> None:
+    assert Operation.from_authority("EPSG", 8517) == Operation.from_user_input(
+        "EPSG:8517"
+    )
+    assert Operation.from_authority(" epsg ", "08517").stated_authority_code == (
+        "EPSG:8517"
+    )
+    with pytest.raises(ValueError, match="is not a code"):
+        Operation.from_authority("EPSG", "1133 +proj=noop")
+    with pytest.raises(ValueError, match="is not an authority name"):
+        Operation.from_authority("urn:ogc", 1133)
+    with pytest.raises(TypeError, match="a code is a string or an integer"):
+        Operation.from_authority("EPSG", True)  # type: ignore[arg-type]
+
+
+def test_a_payload_alone_is_read_as_a_persistable_reference() -> None:
+    stated = Operation.from_persistable_reference(payload())
+    assert stated == Operation.from_user_input(payload())
+    with pytest.raises(ValueError, match="is not a persistableReference payload"):
+        Operation.from_persistable_reference("EPSG:1133")
+
+
+def test_an_osdu_id_alone_is_looked_up_as_a_transformation_record() -> None:
+    """Any text is a record's data.ID here, as it is for a CRS's id."""
+    with pytest.raises(OperationNotFoundError, match="records no OSDU id"):
+        Operation.from_osdu_id("EPSG:1133")
+    with pytest.raises(ValueError, match="is not an OSDU record id"):
+        Operation.from_osdu_id(1133)  # type: ignore[arg-type]

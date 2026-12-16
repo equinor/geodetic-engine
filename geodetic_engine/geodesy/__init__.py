@@ -8,8 +8,8 @@ Public entry points:
   offers between two CRSs, to choose an operation from.
 * :func:`combined` -- give a horizontal and a vertical operation together
   where they are not codes to join with ``+``.
-* :func:`resolve_operation` -- read an operation reference into the operation
-  it names or states, with the code it was given by.
+* :class:`Operation` -- a coordinate operation on its own, read from a code,
+  an OSDU record id or a stated definition, to inspect or export as WKT.
 * :class:`CoordinateReferenceSystem` -- resolve a CRS and read the axis roles
   and units the EPSG dataset declares for it.
 * :func:`bound_crs` -- the CRS bound to a transformation, both named by
@@ -86,14 +86,13 @@ from geodetic_engine.geodesy.operation import (
     AreaOfUse,
     CombinedOperation,
     GridUsage,
+    Operation,
     OperationCandidate,
     OperationRequest,
     OperationRoute,
     OperationStep,
-    ResolvedOperation,
     StatedOperation,
     combined,
-    resolve_operation,
 )
 from geodetic_engine.geodesy.result import (
     ArrayTransformationResult,
@@ -143,6 +142,7 @@ __all__ = [
     "NotACRSError",
     "NotAnOperationError",
     "NotCollapsibleError",
+    "Operation",
     "OperationCandidate",
     "OperationNotAvailableError",
     "OperationNotFoundError",
@@ -150,7 +150,6 @@ __all__ = [
     "OperationRoute",
     "OperationStep",
     "ProjectionFactors",
-    "ResolvedOperation",
     "StatedOperation",
     "Transformation",
     "TransformationFailedError",
@@ -165,6 +164,5 @@ __all__ = [
     "combined",
     "cut_antimeridian",
     "projection_factors",
-    "resolve_operation",
     "transform",
 ]

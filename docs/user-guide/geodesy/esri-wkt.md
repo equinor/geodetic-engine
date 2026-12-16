@@ -29,8 +29,8 @@ Every other version, `"WKT2_2019"` by default, is PROJ's, as
 {meth}`pyproj.crs.CRS.to_wkt` writes it. The methods are
 {meth}`CoordinateReferenceSystem.to_wkt
 <geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>` and
-{meth}`ResolvedOperation.to_wkt
-<geodetic_engine.geodesy.ResolvedOperation.to_wkt>`, and
+{meth}`Operation.to_wkt
+<geodetic_engine.geodesy.Operation.to_wkt>`, and
 {data}`~geodetic_engine.geodesy.WktVersionName` names every version.
 
 ## Where Esri's text comes from
@@ -78,13 +78,13 @@ A CRS or operation gives Esri's text for the code it was resolved from: an
 authority code, an OSDU record id, or WKT PROJ is certain is a registered CRS.
 
 ```{code-cell} python
-from geodetic_engine.geodesy import CoordinateReferenceSystem, resolve_operation
+from geodetic_engine.geodesy import CoordinateReferenceSystem, Operation
 
 crs = CoordinateReferenceSystem.from_user_input("EPSG:23031")
 print(crs.to_wkt("WKT1_ESRI_PE"))
 print(crs.to_wkt("WKT1_ESRI"))
 
-shift = resolve_operation("reference-data--CoordinateTransformation:EPSG::1612")
+shift = Operation.from_osdu_id("reference-data--CoordinateTransformation:EPSG::1612")
 print(shift.to_wkt("WKT1_ESRI_PE", pretty=True))
 ```
 
@@ -155,8 +155,8 @@ for export in (
     lambda: CoordinateReferenceSystem.from_osdu_id(
         "reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612"
     ).to_wkt("WKT1_ESRI"),
-    lambda: resolve_operation("EPSG:16031").to_wkt("WKT1_ESRI_PE"),
-    lambda: resolve_operation("EPSG:8517").to_wkt("WKT1_ESRI"),
+    lambda: Operation.from_user_input("EPSG:16031").to_wkt("WKT1_ESRI_PE"),
+    lambda: Operation.from_user_input("EPSG:8517").to_wkt("WKT1_ESRI"),
 ):
     try:
         export()
@@ -181,7 +181,7 @@ that is what was asked for. Compare it with PROJ's where it matters:
 from geodetic_engine.persistablereference import operation_from_geogtran
 
 for code in ("EPSG:1612", "EPSG:1640"):
-    found = resolve_operation(code)
+    found = Operation.from_user_input(code)
     esri = operation_from_geogtran(found.to_wkt("WKT1_ESRI_PE"))
     print(code, found.operation.name, "| Esri's reads back the same:",
           esri == found.operation)

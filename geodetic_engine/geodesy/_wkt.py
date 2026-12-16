@@ -157,7 +157,7 @@ def operation_wkt(
     *,
     pretty: bool,
 ) -> str:
-    """An operation as WKT; see ``ResolvedOperation.to_wkt``."""
+    """An operation as WKT; see ``Operation.to_wkt``."""
     name = version_name(version)
     if name in _ESRI_PE:
         found = _database()

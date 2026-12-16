@@ -25,11 +25,11 @@ from geodetic_engine.geodesy import (
     CoordinateReferenceSystem,
     CRSNotFoundError,
     NotACRSError,
+    Operation,
     OperationNotFoundError,
     OperationRequest,
     Transformation,
     UnresolvableCRSError,
-    resolve_operation,
 )
 from geodetic_engine.geodesy.database import (
     grid_dataset,
@@ -381,15 +381,19 @@ def test_a_transformation_id_is_read_into_the_operation_as_registered(
     osdu_database: Path,
 ) -> None:
     """A chain as the chain it is, with the code its record is recorded against."""
-    for reference in (CHAIN, f"{NAMESPACE}:{CHAIN}:"):
-        found = resolve_operation(reference)
+    for found in (
+        Operation.from_user_input(CHAIN),
+        Operation.from_user_input(f"{NAMESPACE}:{CHAIN}:"),
+        Operation.from_osdu_id(f"{NAMESPACE}:{CHAIN}"),
+        Operation.from_osdu_id("EPSG::8517"),  # the record's bare data.ID
+    ):
         assert found.stated_authority_code == "EPSG:8517"
         assert found.operation == CoordinateOperation.from_epsg(8517)
         assert found.operation.to_json_dict()["type"] == "ConcatenatedOperation"
     with pytest.raises(ValueError, match="not of a coordinate transformation"):
-        resolve_operation(f"{NAMESPACE}:{PROJECTED}")
+        Operation.from_user_input(f"{NAMESPACE}:{PROJECTED}")
     with pytest.raises(OperationNotFoundError, match="records no OSDU id"):
-        resolve_operation(f"{NAMESPACE}:{TRANSFORMATION_ENTITY}:EPSG::161")
+        Operation.from_user_input(f"{NAMESPACE}:{TRANSFORMATION_ENTITY}:EPSG::161")
 
 
 def test_an_object_can_be_asked_for_its_ids(osdu_database: Path) -> None:
