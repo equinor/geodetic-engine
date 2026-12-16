@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from pyproj import CRS
+from pyproj.enums import WktVersion
 from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.axes import value_axis_order
@@ -50,6 +51,7 @@ from geodetic_engine._referencing.osdu_id import (
     unresolved_reason,
 )
 from geodetic_engine._referencing.projjson import stated_authority_code
+from geodetic_engine.geodesy._wkt import WktVersionName, crs_wkt
 from geodetic_engine.geodesy.errors import (
     CRSNotFoundError,
     NotACRSError,
@@ -434,6 +436,59 @@ class CoordinateReferenceSystem:
             self._stated = stated_authority_code(self._crs.to_json_dict())
             self._stated_known = True
         return self._stated
+
+    def to_wkt(
+        self,
+        version: WktVersionName | WktVersion = "WKT2_2019",
+        *,
+        pretty: bool = False,
+    ) -> str:
+        """Export the CRS as WKT.
+
+        Every version of PROJ's is PROJ's rendering of the CRS's definition,
+        as :meth:`pyproj.crs.CRS.to_wkt` writes it; ``WKT1_ESRI`` among them,
+        with names PROJ maps to Esri's. Two versions are Esri's own text:
+
+        * ``WKT1_ESRI_PE``: the ESRI WKT 1 Esri's Projection Engine states for
+          the code the CRS was resolved from, verbatim, as ArcGIS writes it.
+        * ``WKT2_ESRI_PE``: Esri's WKT 2 of it, with Esri's method and
+          parameter names, which PROJ does not read as the registered method
+          of a projected CRS.
+
+        Both are read from the database PROJ reads, which records them when
+        it was built with Esri's projection engine data, as the database the
+        package ships was. Esri's definition of a code is not always EPSG's.
+
+        Args:
+            version: The version: a name, case aside, or a
+                :class:`pyproj.enums.WktVersion`.
+            pretty: Lay the WKT out over indented lines.
+
+        Returns:
+            The WKT.
+
+        Raises:
+            UnsupportedEsriObjectError: If an ESRI version is asked of a CRS
+                bound to a transformation, which ESRI WKT cannot state, and
+                of which PROJ would write the base CRS alone; or Esri's text
+                of a CRS that was resolved from no code, or of a kind Esri
+                defines none for, such as an engineering CRS.
+            NoEsriDefinitionError: If Esri's data defines no such CRS, as for
+                OSDU's own, or states no WKT 2 of it.
+            EsriDataUnavailableError: If Esri's text is asked of a database
+                that records no Esri data.
+            UnsupportedCRSError: If PROJ cannot write the CRS in that version,
+                as it writes no geocentric CRS as ESRI WKT.
+            ValueError: If ``version`` is not a WKT version.
+
+        Example:
+            >>> crs = CoordinateReferenceSystem.from_user_input("EPSG:23031")
+            >>> crs.to_wkt()[:31]
+            'PROJCRS["ED50 / UTM zone 31N",'
+            >>> crs.to_wkt("WKT1_ESRI_PE")[:31]  # doctest: +SKIP
+            'PROJCS["ED_1950_UTM_Zone_31N",'
+        """
+        return crs_wkt(self, version, pretty=pretty)
 
     def _looked_up_by(self, code: str | None) -> CoordinateReferenceSystem:
         """Record the code this CRS was looked up by, or states beside its definition.

@@ -748,7 +748,7 @@ reference recorded, and for a database that cannot be read; see
 A build given a release of Esri's projection engine data, `--esri DIR`, the
 `esri_release` key or `GEODETIC_ENGINE_ESRI_RELEASE`, records the ESRI WKT 1
 Esri states for each CRS and transformation the database holds, so that
-{func}`~geodetic_engine.geodesy.esri_definition` can give it back and generated
+`to_wkt("WKT1_ESRI_PE")` and `to_wkt("WKT2_ESRI_PE")` can give it back and generated
 persistable references can use it; see {ref}`esri-wkt`, which also credits
 Esri's data and its licence. `--official` uses the release committed in
 `catalogs/esri/`, as `scripts/install-osdu-projdb.sh` does. `DIR` is a

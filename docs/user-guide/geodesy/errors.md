@@ -47,8 +47,8 @@ flowchart LR
     ED --> DU[EsriDataUnavailableError]
 ```
 
-The three Esri errors are raised by
-{func}`~geodetic_engine.geodesy.esri_definition`; {ref}`esri-wkt` says when.
+The three Esri errors are raised by `to_wkt()` in an ESRI version;
+{ref}`esri-wkt` says when.
 
 Everything the package raises on purpose derives from
 {class}`~geodetic_engine.errors.GeodeticEngineError`. The exceptions are

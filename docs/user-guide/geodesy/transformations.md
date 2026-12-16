@@ -419,9 +419,11 @@ two CRSs. An identifier that names nothing raises
 another kind of object, such as a CRS,
 {class}`~geodetic_engine.geodesy.NotAnOperationError`.
 
-PROJ writes no transformation as ESRI WKT. For the `GEOGTRAN` ArcGIS states
-for one, from Esri's own data, use
-{func}`~geodetic_engine.geodesy.esri_definition`; see {ref}`esri-wkt`.
+{meth}`~geodetic_engine.geodesy.ResolvedOperation.to_wkt` exports the
+operation in any WKT version: PROJ's WKT 2, an ESRI `GEOGTRAN` assembled from
+PROJ's definition (`"WKT1_ESRI"`), which PROJ does not write, or the one
+ArcGIS states for the code, from Esri's own data (`"WKT1_ESRI_PE"`); see
+{ref}`esri-wkt`.
 
 ## Choosing between `transform` and `Transformation`
 

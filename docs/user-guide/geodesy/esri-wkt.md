@@ -16,21 +16,33 @@ kernelspec:
 
 ESRI WKT 1 is the WKT dialect ArcGIS reads and writes: `GEOGCS`, `PROJCS`,
 `VERTCS` and `HVCOORDSYS` for CRSs, `GEOGTRAN` and `VERTTRAN` for
-transformations. PROJ writes a CRS in this dialect from its own definition,
-mapping the names to Esri's as best it can, and writes no transformation in it
-at all. For the ESRI WKT ArcGIS itself states for a code, this package uses
-Esri's own data.
+transformations. A CRS or an operation exports it like any other version of
+WKT, with `to_wkt(version=...)`, from two sources:
 
-## Where it comes from
+| `version` | What is written | From |
+|---|---|---|
+| `"WKT1_ESRI"` | ESRI WKT 1, names mapped to Esri's | PROJ's definition: PROJ writes a CRS, this package a transformation's `GEOGTRAN` |
+| `"WKT1_ESRI_PE"` | The ESRI WKT 1 ArcGIS states for the code, verbatim | Esri's Projection Engine data |
+| `"WKT2_ESRI_PE"` | Esri's WKT 2 of it, verbatim | Esri's Projection Engine data |
+
+Every other version, `"WKT2_2019"` by default, is PROJ's, as
+{meth}`pyproj.crs.CRS.to_wkt` writes it. The methods are
+{meth}`CoordinateReferenceSystem.to_wkt
+<geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>` and
+{meth}`ResolvedOperation.to_wkt
+<geodetic_engine.geodesy.ResolvedOperation.to_wkt>`, and
+{data}`~geodetic_engine.geodesy.WktVersionName` names every version.
+
+## Where Esri's text comes from
 
 Esri documents every CRS and transformation its Projection Engine defines in
 [Esri/projection-engine-db-doc](https://github.com/Esri/projection-engine-db-doc),
 one tagged release per ArcGIS Pro release, licensed under the
 [Apache License 2.0](https://github.com/Esri/projection-engine-db-doc/blob/master/license.txt),
 © Esri. Each `json/pe_list_<type>.json` lists Esri's code (`wkid`), the code it
-lists the definition under now (`latestWkid`), its name and its ESRI WKT 1. All
-ESRI WKT this page describes is Esri's, as Esri publishes it; this package
-only stores it against the object of the same code and gives it back.
+lists the definition under now (`latestWkid`), its name, its ESRI WKT 1 and its
+WKT 2. All text the `_PE` versions give is Esri's, as Esri publishes it; this
+package only stores it against the object of the same code and gives it back.
 
 The release used is not the newest Esri publishes but the one PROJ took its
 ESRI objects from: the `ESRI.VERSION` PROJ's `data/sql/esri.sql` states, which
@@ -41,59 +53,64 @@ versions, and the SHA-256 of every file, and ships in the wheel with Esri's
 licence:
 
 ```{code-cell} python
+import sqlite3
+from contextlib import closing
+
 import pyproj
 
-from geodetic_engine.geodesy import esri_definition
+from geodetic_engine import database
 
 print("PROJ", pyproj.proj_version_str, "took its ESRI objects from",
       pyproj.database.get_database_metadata("ESRI.VERSION"))
-found = esri_definition("EPSG:23031")
-print("release", found.release, "from", found.source)
+with closing(sqlite3.connect(f"file:{database.info().path}?mode=ro", uri=True)) as db:
+    print(db.execute(
+        "SELECT release, source, count(*) FROM geodetic_engine_esri_definition"
+    ).fetchone())
 ```
 
 Esri's EPSG entries come from the EPSG version that ArcGIS release was built
 on, older than proj.db's, so Esri's definition of a code is not always EPSG's;
 see {ref}`esri-differs`.
 
-## Looking a definition up
+## Exporting
 
-{func}`~geodetic_engine.geodesy.esri_definition` takes `"AUTH:CODE"`, an OSDU
-record id, a {class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` or
-pyproj CRS, or a {class}`~geodetic_engine.geodesy.ResolvedOperation` or
-pyproj `CoordinateOperation`, and gives an
-{class}`~geodetic_engine.geodesy.EsriDefinition`:
+A CRS or operation gives Esri's text for the code it was resolved from: an
+authority code, an OSDU record id, or WKT PROJ is certain is a registered CRS.
 
 ```{code-cell} python
-from geodetic_engine.geodesy import resolve_operation
+from geodetic_engine.geodesy import CoordinateReferenceSystem, resolve_operation
 
-crs = esri_definition("EPSG:23031")
-print(crs.name, "|", crs.esri_type, "|", crs.to_wkt()[:60], "...")
+crs = CoordinateReferenceSystem.from_user_input("EPSG:23031")
+print(crs.to_wkt("WKT1_ESRI_PE"))
+print(crs.to_wkt("WKT1_ESRI"))
 
-# A transformation, by OSDU record id or resolved first; entity= keeps a code
-# naming a CRS and a transformation apart.
-shift = esri_definition("reference-data--CoordinateTransformation:EPSG::1612")
-print(shift.name, "|", shift.authority_code)
-print(esri_definition(resolve_operation("EPSG:1612"), entity="operation").name)
+shift = resolve_operation("reference-data--CoordinateTransformation:EPSG::1612")
+print(shift.to_wkt("WKT1_ESRI_PE", pretty=True))
 ```
 
-{meth}`~geodetic_engine.geodesy.EsriDefinition.to_wkt` gives Esri's text
-verbatim. `authority=True` ends it with the object's `AUTHORITY`, as the OSDU
-catalogue writes it in a `persistableReference`; `pretty=True` lays it out for
-reading:
+PROJ maps the names it can, `ED_1950_UTM_Zone_31N` here, but not every name:
+of Esri's projected CRSs, PROJ's rendering is Esri's text for about half.
+`WKT1_ESRI` of a transformation is assembled from PROJ's definition, with the
+EPSG name, and works for a transformation Esri does not list, such as one of
+OSDU's own. Neither ESRI version states the `AUTHORITY`: ArcGIS writes none.
+The OSDU catalogue adds it inside a `persistableReference`; see below.
+
+A code Esri has moved to another, as it moved `ESRI:102100` to `EPSG:3857`, is
+answered with the definition Esri lists under both:
 
 ```{code-cell} python
-print("...", shift.to_wkt(authority=True)[-46:])
-print(shift.to_wkt(pretty=True))
+moved = CoordinateReferenceSystem.from_user_input("ESRI:102100")
+mercator = CoordinateReferenceSystem.from_user_input("EPSG:3857")
+print(moved.to_wkt("WKT1_ESRI_PE") == mercator.to_wkt("WKT1_ESRI_PE"))
 ```
 
 ### Esri's WKT 2
 
-Esri also states each definition as WKT 2, which the database keeps beside the
-ESRI WKT 1. {meth}`~geodetic_engine.geodesy.EsriDefinition.to_wkt2` gives it
-verbatim, with the object's `ID`:
+`"WKT2_ESRI_PE"` gives the WKT 2 Esri states beside the ESRI WKT 1, verbatim,
+with the object's `ID`:
 
 ```{code-cell} python
-print(crs.to_wkt2(pretty=True))
+print(crs.to_wkt("WKT2_ESRI_PE", pretty=True))
 ```
 
 It is Esri's dialect of WKT 2: methods and parameters keep Esri's names and
@@ -101,79 +118,73 @@ units, `METHOD["Transverse_Mercator"]` and `X_Axis_Rotation` in arc-seconds,
 where WKT 2 uses EPSG's. PROJ reads a geographic CRS stated so as the
 registered one, but a projected CRS or a transformation with a method it does
 not know, so it is for software that reads Esri's WKT 2. For WKT 2 any reader
-applies, export PROJ's definition with `to_wkt()`; see {doc}`crs`.
+applies, use PROJ's, `to_wkt()`.
 
 ```{code-cell} python
 from pyproj import CRS
 
-read = CRS.from_wkt(crs.to_wkt2())
+read = CRS.from_wkt(crs.to_wkt("WKT2_ESRI_PE"))
 print("PROJ reads the method as", repr(read.coordinate_operation.method_name),
-      "| the registered one is", repr(CRS.from_epsg(23031).coordinate_operation.method_name))
+      "| the registered one is", repr(crs.crs.coordinate_operation.method_name))
 ```
 
-A database built before WKT 2 was recorded gives the ESRI WKT 1 as before, and
-`to_wkt2()` raises {class}`~geodetic_engine.geodesy.NoEsriDefinitionError`
-until it is built again.
+A database built before WKT 2 was recorded gives `"WKT1_ESRI_PE"` as before,
+and raises {class}`~geodetic_engine.geodesy.NoEsriDefinitionError` for
+`"WKT2_ESRI_PE"` until it is built again.
 
-A code Esri has moved to another, as it moved `ESRI:102100` to `EPSG:3857`, is
-answered with the definition Esri lists under both, and says where it went:
+## What it does not write
 
-```{code-cell} python
-moved = esri_definition("ESRI:102100")
-print(moved.superseded, moved.deprecated, "->", moved.latest_authority_code)
-```
-
-## What it does not answer
-
-Esri's data defines geographic, geocentric, projected, vertical and compound
-CRSs and transformations. Anything else is refused, with an error a service
-can map to a status of its own:
+ESRI WKT states geographic, geocentric, projected, vertical and compound CRSs
+and transformations. Anything else is refused, with an error a service can
+map to a status of its own:
 
 | Error | Raised for | A service answers |
 |---|---|---|
-| {class}`~geodetic_engine.geodesy.NoEsriDefinitionError` | An identifier naming nothing, or a CRS or transformation Esri's release does not list: OSDU's own objects, and objects PROJ has from elsewhere | Not found |
-| {class}`~geodetic_engine.geodesy.UnsupportedEsriObjectError` | A CRS bound to a transformation, an engineering CRS, a conversion, a datum; an object of the other kind than `entity`; a definition stated outright that is not the registered object | Bad request |
-| {class}`~geodetic_engine.geodesy.EsriDataUnavailableError` | A database built without Esri's data, such as PROJ's own | Server error |
+| {class}`~geodetic_engine.geodesy.NoEsriDefinitionError` | A CRS or transformation Esri's release does not list: OSDU's own objects, and objects PROJ has from elsewhere | Not found |
+| {class}`~geodetic_engine.geodesy.UnsupportedEsriObjectError` | A CRS bound to a transformation, of which PROJ's `WKT1_ESRI` would state the base CRS alone; an engineering CRS, a conversion; a chain or a method `WKT1_ESRI` cannot state; a CRS resolved from no code, or an operation that is not the one registered under its code | Bad request |
+| {class}`~geodetic_engine.geodesy.EsriDataUnavailableError` | A `_PE` version asked of a database built without Esri's data, such as PROJ's own | Server error |
 
-All three are {class}`~geodetic_engine.geodesy.EsriDefinitionError`.
+All three are {class}`~geodetic_engine.geodesy.EsriDefinitionError`. A CRS
+PROJ cannot write as `WKT1_ESRI`, such as a geocentric one, raises
+{class}`~geodetic_engine.geodesy.UnsupportedCRSError`.
 
 ```{code-cell} python
 from geodetic_engine.geodesy import EsriDefinitionError
 
-for value in (
-    "EPSG:99999",
-    "EPSG:16031",
-    "reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612",
+for export in (
+    lambda: CoordinateReferenceSystem.from_osdu_id(
+        "reference-data--CoordinateReferenceSystem:BoundProjected:EPSG::23031_EPSG::1612"
+    ).to_wkt("WKT1_ESRI"),
+    lambda: resolve_operation("EPSG:16031").to_wkt("WKT1_ESRI_PE"),
+    lambda: resolve_operation("EPSG:8517").to_wkt("WKT1_ESRI"),
 ):
     try:
-        esri_definition(value)
+        export()
     except EsriDefinitionError as error:
         print(f"{type(error).__name__}: {error}")
 ```
 
-A bound CRS has no ESRI WKT 1 of its own: ask for the CRS and the
-transformation each, or for the `persistableReference`, which states the pair;
-see {ref}`bound-persistable-reference`.
+A bound CRS has no ESRI WKT of its own: export the CRS and the transformation
+each, or the `persistableReference`, which states the pair; see
+{ref}`bound-persistable-reference`.
 
 (esri-differs)=
 ## When Esri's definition is not EPSG's
 
-The WKT is what ArcGIS applies for the code, which is not always what EPSG
-defines and PROJ applies. Esri's definitions of some transformations state
-other parameters, or another method; some of its CRSs use another ellipsoid
-for the same datum name. An export by code gives Esri's definition, because
+The `_PE` text is what ArcGIS applies for the code, which is not always what
+EPSG defines and PROJ applies. Esri's definitions of some transformations
+state other parameters, or another method; some state another ellipsoid for
+the same datum name. An export of Esri's text gives Esri's definition, because
 that is what was asked for. Compare it with PROJ's where it matters:
 
 ```{code-cell} python
-from pyproj.crs import CoordinateOperation
-
 from geodetic_engine.persistablereference import operation_from_geogtran
 
-for code in ("1612", "1640"):
-    registered = CoordinateOperation.from_authority("EPSG", code)
-    esri = operation_from_geogtran(esri_definition(f"EPSG:{code}").to_wkt())
-    print(f"EPSG:{code}", registered.name, "| Esri's reads back the same:",
-          esri == registered)
+for code in ("EPSG:1612", "EPSG:1640"):
+    found = resolve_operation(code)
+    esri = operation_from_geogtran(found.to_wkt("WKT1_ESRI_PE"))
+    print(code, found.operation.name, "| Esri's reads back the same:",
+          esri == found.operation)
 ```
 
 ## In generated persistable references

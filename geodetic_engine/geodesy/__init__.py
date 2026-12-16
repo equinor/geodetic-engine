@@ -14,8 +14,6 @@ Public entry points:
   and units the EPSG dataset declares for it.
 * :func:`bound_crs` -- the CRS bound to a transformation, both named by
   identifier and checked to belong together.
-* :func:`esri_definition` -- the ESRI WKT 1 Esri's projection engine data
-  states for a CRS or transformation, as the database records it.
 * :class:`TransformationResult` -- coordinates with the provenance that
   produced them.
 * :func:`projection_factors` -- grid convergence and point scale factor of a
@@ -52,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 # Loaded with the package, as before they moved to _referencing.
 from geodetic_engine.geodesy import database as database
 from geodetic_engine.geodesy import osdu_id as osdu_id
+from geodetic_engine.geodesy._wkt import WktVersionName
 from geodetic_engine.geodesy.crs import (
     AxisSpec,
     CoordinateReferenceSystem,
@@ -81,7 +80,6 @@ from geodetic_engine.geodesy.errors import (
     UnsupportedCRSError,
     UnsupportedEsriObjectError,
 )
-from geodetic_engine.geodesy.esri_wkt import EsriDefinition, esri_definition
 from geodetic_engine.geodesy.factors import ProjectionFactors, projection_factors
 from geodetic_engine.geodesy.operation import (
     AppliedOperation,
@@ -134,7 +132,6 @@ __all__ = [
     "CoordinateReferenceSystem",
     "Coordinates",
     "EsriDataUnavailableError",
-    "EsriDefinition",
     "EsriDefinitionError",
     "GeodesyError",
     "GeometryError",
@@ -162,11 +159,11 @@ __all__ = [
     "UnresolvableCRSError",
     "UnsupportedCRSError",
     "UnsupportedEsriObjectError",
+    "WktVersionName",
     "available_operations",
     "bound_crs",
     "combined",
     "cut_antimeridian",
-    "esri_definition",
     "projection_factors",
     "resolve_operation",
     "transform",

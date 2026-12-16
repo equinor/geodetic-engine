@@ -97,8 +97,10 @@ class NotAnOperationError(OperationNotAvailableError):
 class EsriDefinitionError(GeodesyError):
     """No ESRI WKT from Esri's projection engine data can be given.
 
-    Raised by :func:`~geodetic_engine.geodesy.esri_definition`, as one of the
-    three below, so that a service can answer each its own way.
+    Raised by ``to_wkt()`` of a
+    :class:`~geodetic_engine.geodesy.CoordinateReferenceSystem` or a
+    :class:`~geodetic_engine.geodesy.ResolvedOperation` in an ESRI version, as
+    one of the three below, so that a service can answer each its own way.
     """
 
 
@@ -113,22 +115,24 @@ class NoEsriDefinitionError(EsriDefinitionError):
 
 
 class UnsupportedEsriObjectError(EsriDefinitionError):
-    """The object is of a kind Esri's data defines no ESRI WKT for.
+    """The object is one ESRI WKT cannot state, or Esri's data defines none for.
 
     A CRS bound to a transformation, an engineering CRS, a conversion, a datum
     or anything else that is not a geographic, geocentric, projected, vertical
-    or compound CRS, or a transformation; or an object of the other kind than
-    the one asked for; or a definition stated outright rather than the
-    registered object. A service answers it with "bad request".
+    or compound CRS, or a transformation; a chain or a method ``WKT1_ESRI``
+    cannot state; or, for Esri's own text, a CRS resolved from no code or an
+    operation that is not the one registered under its code. A service answers
+    it with "bad request".
     """
 
 
 class EsriDataUnavailableError(EsriDefinitionError):
     """The database records no Esri data, or cannot be read.
 
-    Raised for a proj.db no build of this package recorded Esri's projection
-    engine data in, such as PROJ's own. Nothing about the object asked for is
-    known then.
+    Raised when Esri's own text, ``WKT1_ESRI_PE`` or ``WKT2_ESRI_PE``, is asked
+    of a proj.db no build of this package recorded Esri's projection engine
+    data in, such as PROJ's own. Nothing about the object asked for is known
+    then.
     """
 
 

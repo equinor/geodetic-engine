@@ -96,12 +96,20 @@ All notable changes to this project are documented here. The format follows
   `scripts/install-osdu-projdb.sh` use the committed release. A release for
   another ArcGIS Pro version than the database's is refused. The build report
   lists the entries left out, and `inspect` counts the definitions.
-- `geodesy.esri_definition(value)` gives Esri's ESRI WKT of a CRS or
-  transformation named by code or OSDU id, or given resolved, as an
-  `EsriDefinition`, verbatim or with `AUTHORITY` (`to_wkt(authority=True)`),
-  and Esri's WKT 2 of it, `to_wkt2()`, which keeps Esri's method and
+- `CoordinateReferenceSystem.to_wkt(version=...)` and
+  `ResolvedOperation.to_wkt(version=...)` export in every WKT version
+  pyproj writes, `WKT2_2019` by default, and in two more, typed by
+  `WktVersionName`: `WKT1_ESRI_PE` and `WKT2_ESRI_PE`, the ESRI WKT 1 and
+  WKT 2 Esri's Projection Engine states for the code the object was resolved
+  from, verbatim from the database. Esri's WKT 2 keeps Esri's method and
   parameter names, so PROJ reads a projected CRS or a transformation stated
-  in it with a method it does not know.
+  in it with a method it does not know. `WKT1_ESRI` of a transformation, which
+  PROJ does not write, is this package's `GEOGTRAN`; of a bound CRS, of which
+  PROJ writes the base CRS alone, it is refused. A bound CRS, an engineering
+  CRS, a conversion and other objects ESRI WKT cannot state raise
+  `UnsupportedEsriObjectError`, an object Esri does not list
+  `NoEsriDefinitionError`, and a database without Esri's data
+  `EsriDataUnavailableError`.
   It refuses a bound CRS, an engineering CRS, a conversion and other objects
   with `UnsupportedEsriObjectError`, an object Esri does not list with
   `NoEsriDefinitionError`, and a database without Esri's data with

@@ -122,6 +122,7 @@ PRIVATE_HOMES = {
     "geodetic_engine._referencing.helmert": "geodetic_engine.geodesy.utils",
     "geodetic_engine.geodesy._esri": "geodetic_engine.geodesy.geometry",
     "geodetic_engine.geodesy._segments": "geodetic_engine.geodesy.geometry",
+    "geodetic_engine.geodesy._wkt": "geodetic_engine.geodesy",
 }
 
 _GROUPS = (

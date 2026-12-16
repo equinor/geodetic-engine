@@ -26,7 +26,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 from pyproj.crs import CoordinateOperation
-from pyproj.enums import TransformDirection
+from pyproj.enums import TransformDirection, WktVersion
 from pyproj.exceptions import CRSError, ProjError
 
 from geodetic_engine._referencing.database import (
@@ -55,6 +55,7 @@ from geodetic_engine._referencing.projjson import (
     stated_authority_code,
 )
 from geodetic_engine.geodesy import _datum, _pipeline_opt
+from geodetic_engine.geodesy._wkt import WktVersionName, operation_wkt
 from geodetic_engine.geodesy.errors import (
     NotAnOperationError,
     OperationNotAvailableError,
@@ -1322,6 +1323,64 @@ class ResolvedOperation:
 
     operation: CoordinateOperation = field(hash=False)
     stated_authority_code: str | None
+
+    def to_wkt(
+        self,
+        version: WktVersionName | WktVersion = "WKT2_2019",
+        *,
+        pretty: bool = False,
+    ) -> str:
+        """Export the operation as WKT.
+
+        WKT 2 is PROJ's rendering of the operation, as
+        :meth:`pyproj.crs.CoordinateOperation.to_wkt` writes it. The ESRI
+        versions are:
+
+        * ``WKT1_ESRI``: the ESRI ``GEOGTRAN`` of a single transformation,
+          assembled from PROJ's definition with Esri's method and parameter
+          names, as a persistableReference states it but without
+          ``AUTHORITY``, for any transformation ESRI WKT can state, OSDU's
+          own included. PROJ writes none.
+        * ``WKT1_ESRI_PE``: the ESRI WKT 1 Esri's Projection Engine states for
+          the code the operation was resolved by, verbatim, as ArcGIS writes
+          it, from the database PROJ reads; see
+          :meth:`CoordinateReferenceSystem.to_wkt
+          <geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>`. Esri's
+          definition of a code is not always EPSG's.
+        * ``WKT2_ESRI_PE``: Esri's WKT 2 of it, with Esri's method and
+          parameter names, which PROJ reads as a method it does not know.
+
+        Args:
+            version: The version: a name, case aside, or a
+                :class:`pyproj.enums.WktVersion`.
+            pretty: Lay the WKT out over indented lines.
+
+        Returns:
+            The WKT.
+
+        Raises:
+            UnsupportedEsriObjectError: If ``WKT1_ESRI`` is asked of an
+                operation it cannot state, such as a concatenated operation, a
+                conversion or a method ESRI has no equivalent for; or Esri's
+                text of an operation that states no code or is not the one
+                registered under it, or of a kind Esri defines none for.
+            NoEsriDefinitionError: If Esri's data defines no such operation,
+                as for OSDU's own, or states no WKT 2 of it.
+            EsriDataUnavailableError: If Esri's text is asked of a database
+                that records no Esri data.
+            ValueError: If ``version`` is not a WKT version, or is WKT 1 GDAL,
+                which states no coordinate operation.
+
+        Example:
+            >>> found = resolve_operation("EPSG:1612")
+            >>> found.to_wkt("WKT1_ESRI")[:31]
+            'GEOGTRAN["ED50 to WGS 84 (23)",'
+            >>> found.to_wkt("WKT1_ESRI_PE")[:34]  # doctest: +SKIP
+            'GEOGTRAN["ED_1950_To_WGS_1984_23",'
+        """
+        return operation_wkt(
+            self.operation, self.stated_authority_code, version, pretty=pretty
+        )
 
 
 def resolve_operation(
