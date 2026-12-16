@@ -483,7 +483,7 @@ class CoordinateReferenceSystem:
 
         Example:
             >>> crs = CoordinateReferenceSystem.from_user_input("EPSG:23031")
-            >>> crs.to_wkt()[:31]
+            >>> crs.to_wkt()[:30]
             'PROJCRS["ED50 / UTM zone 31N",'
             >>> crs.to_wkt("WKT1_ESRI_PE")[:31]  # doctest: +SKIP
             'PROJCS["ED_1950_UTM_Zone_31N",'
