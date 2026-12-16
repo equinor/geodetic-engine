@@ -1034,8 +1034,62 @@ def test_moving_an_id_takes_its_bound_crs_pair_away_with_it(
     )
     with ProjDbWriter(overwriting) as writer:
         writer.write_identifiers([_identifier(code="23032")])
+        overrides = writer.overrides()
         writer.commit()
     assert _pairs(config.output_db) == []
+    assert overrides["bound_crs_pairs_removed"] == [_identifier()["identifier"]]
+    (moved,) = overrides["identifiers"]
+    assert (moved["previous_object"], moved["now_object"]) == (
+        {"table_name": "projected_crs", "auth_name": "EPSG", "code": "23031"},
+        {"table_name": "projected_crs", "auth_name": "EPSG", "code": "23032"},
+    )
+
+
+@pytest.mark.parametrize("transformation_code", ["1612", "1613"])
+def test_a_moved_id_given_a_pair_again_reports_it_only_when_it_changed(
+    config: ProjDbBuildConfig, transformation_code: str
+) -> None:
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_bound_crs_pairs([_pair()])
+        writer.commit()
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
+    )
+    with ProjDbWriter(overwriting) as writer:
+        writer.write_identifiers([_identifier(code="23032")])
+        writer.write_bound_crs_pairs([_pair(transformation_code)])
+        overrides = writer.overrides()
+        writer.commit()
+    assert overrides["bound_crs_pairs_removed"] == []
+    replaced = [
+        (item["previous"], item["now"]) for item in overrides["bound_crs_pairs"]
+    ]
+    assert replaced == (
+        []
+        if transformation_code == "1612"
+        else [("EPSG:23031 to EPSG:1612", "EPSG:23031 to EPSG:1613")]
+    )
+
+
+def test_removing_an_id_reports_its_bound_crs_pair_removed(
+    config: ProjDbBuildConfig,
+) -> None:
+    with ProjDbWriter(config) as writer:
+        writer.write_identifiers([_identifier()])
+        writer.write_bound_crs_pairs([_pair()])
+        writer.commit()
+    overwriting = make_config(
+        config.base_proj_db, config.output_db, append=True, overwrite_rows=True
+    )
+    identifier = _identifier()["identifier"]
+    with ProjDbWriter(overwriting) as writer:
+        writer.remove_identifiers([("OSDU", identifier, "it is ambiguous")])
+        overrides = writer.overrides()
+        writer.commit()
+    assert overrides["bound_crs_pairs_removed"] == [identifier]
+    (removed,) = overrides["identifiers"]
+    assert removed["now_object"] is None
 
 
 def test_a_changed_pair_takes_the_reference_stating_the_old_one_with_it(

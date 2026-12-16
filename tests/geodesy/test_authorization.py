@@ -103,7 +103,7 @@ def test_unreadable_optional_chain_metadata(tmp_path: Path) -> None:
 
     database = tmp_path / "proj.db"
     database.write_bytes(b"not a SQLite database")
-    assert registered_chains(((str(database), 0, 0, 0, 0, 0),)) == {}
+    assert registered_chains(((str(database), 0, 0, 0, 0, 0, 0, 0),)) == {}
 
 
 def test_conflicting_id_cannot_be_satisfied_by_name() -> None:

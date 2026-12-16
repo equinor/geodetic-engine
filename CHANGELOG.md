@@ -32,7 +32,9 @@ All notable changes to this project are documented here. The format follows
   `CatalogDatabaseError` instead, as does a pair a bound record restating a
   recorded id binds when the build could not record it. An OSDU id whose
   bound records bind more than one pair is recorded for none of them, as one
-  published for more than one object is (#78).
+  published for more than one object is. A build's `overrides` list the pair
+  an id loses by moving or being removed, and state each moved id's objects
+  as `previous_object` and `now_object` (#78).
 
 ### Changed
 
@@ -51,8 +53,8 @@ All notable changes to this project are documented here. The format follows
   returned. A result's `database_fingerprints` and those of
   `database.info()` are of the contents, such a change included (#78).
 - Where a catalogue publishes one object both active and inactive,
-  `geodetic-osdudb` writes the active record's definition even when the
-  inactive one is listed first. A bound CRS written from the inactive record
+  `geodetic-osdudb` writes the active record's definition, and assembles a
+  bound CRS from it, even when the inactive one is listed first. A bound CRS written from the inactive record
   left the active record's id and pair unrecorded, and lookups by pair were
   refused (#78).
 

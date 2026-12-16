@@ -113,7 +113,7 @@ class ProjDbWriter:
         self._replaced: list[dict[str, Any]] = []
         self._unchanged = 0
         self._dependents: dict[tuple[str, str, str], list[tuple[Any, ...]]] = {}
-        self._moved_identifiers: list[dict[str, str]] = []
+        self._moved_identifiers: list[dict[str, Any]] = []
         self._replaced_references: list[dict[str, str]] = []
         self._removed_references: list[str] = []
         # The digest of each reference removed with an identifier that moved
@@ -121,6 +121,9 @@ class ProjDbWriter:
         self._displaced_references: dict[tuple[str, str], str] = {}
         self._replaced_pairs: list[dict[str, str]] = []
         self._removed_pairs: list[str] = []
+        # The pair of each id that moved to another object, removed with it,
+        # until this build records one for the id again.
+        self._displaced_pairs: dict[tuple[str, str], tuple[str, str, str, str]] = {}
         # Objects this build stated exactly as an earlier build wrote them, and
         # the bound CRSs it changed, before or after, as an identifier names
         # an object.
@@ -465,12 +468,15 @@ class ProjDbWriter:
             (or ``axes``, ``steps``) that did; ``unchanged``, how many objects
             this build stated exactly as they already were; ``identifiers``,
             each id that now names a different object or nothing, or changed
-            its inactive flag;
+            its inactive flag, the objects as text in ``previous`` and
+            ``now`` and as ``table_name``, ``auth_name`` and ``code`` in
+            ``previous_object`` and ``now_object``, None for nothing;
             ``persistable_references`` and ``persistable_references_removed``,
             each record id whose reference was replaced or removed; and
             ``bound_crs_pairs`` and ``bound_crs_pairs_removed``, each bound
             CRS record whose pair was replaced, or removed because its id no
-            longer names a bound CRS.
+            longer names a bound CRS, was removed, or moved to another object
+            without a pair being recorded for it again.
         """
         self.settle_changed_bound_crs()
         objects = {
@@ -507,7 +513,10 @@ class ProjDbWriter:
             "persistable_references": list(self._replaced_references),
             "persistable_references_removed": list(self._removed_references),
             "bound_crs_pairs": list(self._replaced_pairs),
-            "bound_crs_pairs_removed": list(self._removed_pairs),
+            "bound_crs_pairs_removed": [
+                *self._removed_pairs,
+                *(identifier for _, identifier in self._displaced_pairs),
+            ],
         }
 
     def write_identifiers(
@@ -584,7 +593,13 @@ class ProjDbWriter:
                             f"identifier resolves to.{_OVERWRITE_HINT}"
                         )
                     self._moved_identifiers.append(
-                        {"identifier": identifier, "previous": was, "now": now}
+                        {
+                            "identifier": identifier,
+                            "previous": was,
+                            "now": now,
+                            "previous_object": _stated_object(previous),
+                            "now_object": _stated_object(target),
+                        }
                     )
                     if previous == target:
                         # Only the inactive flag changed. Deleting the row would
@@ -606,6 +621,10 @@ class ProjDbWriter:
                     if digest is not None:
                         self._displaced_references[(scheme, identifier)] = digest
                         self._removed_references.append(identifier)
+                    # So does its pair: reported as replaced once this build
+                    # records another for the id, else as removed.
+                    if (pair := self.recorded_pair(scheme, identifier)) is not None:
+                        self._displaced_pairs[(scheme, identifier)] = pair
                     self.connection.execute(
                         f"DELETE FROM {IDENTIFIER_TABLE} "
                         "WHERE scheme = ? AND identifier = ?",
@@ -673,6 +692,8 @@ class ProjDbWriter:
                 )
             if self.persistable_reference_recorded(scheme, identifier):
                 self._removed_references.append(identifier)
+            if self.recorded_pair(scheme, identifier) is not None:
+                self._removed_pairs.append(identifier)
             self.connection.execute(
                 f"DELETE FROM {IDENTIFIER_TABLE} WHERE scheme = ? AND identifier = ?",
                 (scheme, identifier),
@@ -683,7 +704,13 @@ class ProjDbWriter:
                 (*previous, identifier, identifier_alias_source(scheme)),
             )
             self._moved_identifiers.append(
-                {"identifier": identifier, "previous": was, "now": f"nothing: {why}"}
+                {
+                    "identifier": identifier,
+                    "previous": was,
+                    "now": f"nothing: {why}",
+                    "previous_object": _stated_object(previous),
+                    "now_object": None,
+                }
             )
             removed += 1
         return removed
@@ -906,6 +933,19 @@ class ProjDbWriter:
                     (scheme, identifier),
                 )
                 self._displace_reference(scheme, identifier)
+            elif (
+                displaced := self._displaced_pairs.pop((scheme, identifier), None)
+            ) is not None:
+                # Removed earlier in this build with an id that moved, and now
+                # recorded again: a replacement, unless it is the same pair.
+                if not _same_pair(displaced, stated):
+                    self._replaced_pairs.append(
+                        {
+                            "identifier": identifier,
+                            "previous": _binding_text(displaced),
+                            "now": binding,
+                        }
+                    )
             elif self._reference_binding_untold(scheme, identifier):
                 if self._config.overwrite_rows:
                     self._displace_reference(scheme, identifier)
@@ -1353,6 +1393,17 @@ def _object_key(table: str, auth: str, code: str) -> tuple[str, str, str]:
     back.
     """
     return OBJECT_TABLE_NAME.get(table, table), auth, stored_code(str(code))
+
+
+def _stated_object(named: tuple[str, str, str]) -> dict[str, str]:
+    """An object an identifier names, as a report states it."""
+    table_name, auth_name, code = named
+    return {"table_name": table_name, "auth_name": auth_name, "code": code}
+
+
+def _binding_text(pair: Sequence[Any]) -> str:
+    """A pair as a report states it: ``"<auth>:<code> to <auth>:<code>"``."""
+    return f"{pair[0]}:{pair[1]} to {pair[2]}:{pair[3]}"
 
 
 def _pair(values: Sequence[Any]) -> tuple[str, str, str, str]:

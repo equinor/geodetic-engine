@@ -96,7 +96,7 @@ record that states none, or one that could not be used. See
 
 And it holds `geodetic_engine_osdu_bound_crs`, the CRS and the transformation
 each bound CRS record states it binds, keyed and tied to the identifier table
-the same way. Validation checks each belongs to an id naming a CRS.
+the same way. Validation checks each belongs to an id naming a bound CRS.
 
 ## Caching and the search path
 

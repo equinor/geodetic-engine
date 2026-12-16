@@ -681,7 +681,9 @@ recorded yet.
 
 A removed reference is reported as removed, as replaced once the build records
 another for the id, or not at all when that is the same reference again.
-Replaced and removed pairs are listed under the report's `overrides`.
+Replaced and removed pairs are listed under the report's `overrides`, a pair
+an id loses by moving or being removed included. Each moved id there states
+the objects it named and names in `previous_object` and `now_object`.
 Validation checks each pair belongs to an id naming a bound CRS. The report's
 `identifiers` section counts them under `bound_crs_pairs`, and
 `geodetic-osdudb inspect` counts them by scheme.
@@ -713,14 +715,18 @@ published for two objects leaves, is no record's and is not counted.
 
 The same holds for a bound record that restates a recorded id with another
 pair, when the build cannot write the bound CRS it states, as in the third row
-of the table above, except that its pair is known: the id keeps its earlier
+of the table above or under a code the database does not hold, except that
+its pair is known: the id keeps its earlier
 pair, which lookups still find, and asking for the bound record of the pair
 the record now states raises the same error rather than generating one,
 whatever the record's code holds now, an unbound CRS included. Its
 warning in `identifiers.warnings` states the record's `type`, `auth_name`,
 `code` and `pair`, and how its id stays `recorded`, and it counts until a
 later build changes what is recorded for the id, as importing it with
-`--overwrite-rows` does.
+`--overwrite-rows` does, or a later catalogue states the id again with the
+object and pair recorded for it, which that build lists under
+`identifiers.restatements_settled`. It is kept by its id: another object a
+later build writes at the code the record states does not change that.
 
 Whose a bound CRS is, is read from the build history, the latest word winning:
 the build that last wrote it, or a catalogue build that later states a bound

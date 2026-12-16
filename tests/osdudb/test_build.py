@@ -512,6 +512,34 @@ class TestUsageAndProvenance:
             "4100",
         ) == [("Example 2020", 0)]
 
+    def test_a_bound_crs_embeds_the_active_transformation_of_its_code(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """The one written for the code, though an inactive one is listed first."""
+        shifted = CUSTOM_TRANSFORMATION_WKT.replace(
+            '"X-axis translation",1.5', '"X-axis translation",9.5'
+        )
+        run(
+            geographic(),
+            helmert(InactiveIndicator=True, OGCWellKnownText2=shifted),
+            helmert(),
+            bound(),
+        )
+        ((tx,),) = rows(
+            output_db,
+            "SELECT tx FROM helmert_transformation_table "
+            "WHERE auth_name = ? AND code = '9100'",
+            AUTHORITY,
+        )
+        ((stored,),) = rows(
+            output_db,
+            "SELECT text_definition FROM geodetic_crs "
+            "WHERE auth_name = ? AND code = '4100001'",
+            AUTHORITY,
+        )
+        assert tx == 1.5
+        assert '"X-axis translation",1.5' in stored
+
     def test_the_report_records_where_the_definitions_came_from(
         self, run: Build, catalog_path: Path, base_proj_db: Path
     ) -> None:
@@ -1809,6 +1837,71 @@ class TestOsduIds:
         assert found is not None
         assert found.identifier == BOUND_ID
 
+    def restate_under_an_absent_code(self, run: Build) -> BuildReport:
+        """Restate BOUND_ID at OSDU:4100002, binding OSDU:9101, but not write it.
+
+        The build does not import OSDU, so the code is in no table.
+        """
+        run(*referenced_catalogue(), second_transformation())
+        geographic_entry, helmert_entry, _, *others = referenced_catalogue()
+        restated = bound(Code="4100002", Transformation=authority_code(AUTHORITY, 9101))
+        return run(
+            geographic_entry,
+            helmert_entry,
+            second_transformation(),
+            referenced(with_id(restated, BOUND_ID), OTHER_REFERENCE),
+            *others,
+            append=True,
+            authorities=frozenset({"ANOTHER"}),
+        )
+
+    def test_a_restated_record_under_a_code_not_in_the_database_counts(
+        self, run: Build, output_db: Path
+    ) -> None:
+        """Its id is kept as it was, which the report says, rather than naming nothing."""
+        report = self.restate_under_an_absent_code(run)
+        assert BOUND_ID not in {
+            item["identifier"] for item in report.identifiers["unmapped"]
+        }
+        (warning,) = [
+            item
+            for item in report.identifiers["warnings"]
+            if item["identifier"] == BOUND_ID
+        ]
+        assert (warning["code"], warning["pair"]) == (
+            "4100002",
+            ["OSDU", "4100", "OSDU", "9101"],
+        )
+        assert warning["recorded"]["code"] == "4100001"
+        with pytest.raises(CatalogDatabaseError, match="could not record that"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+
+    def test_a_restated_record_counts_until_its_id_is_stated_as_recorded(
+        self, run: Build, base_proj_db: Path, output_db: Path
+    ) -> None:
+        """An object written later at the code it states is no word on the id."""
+        self.restate_under_an_absent_code(run)
+        unrelated = geodetic_crs_row(output_db, "4100") | {
+            "code": "4100002",
+            "name": "Example 2020 of a register",
+        }
+        overwrite_as_register(base_proj_db, output_db, unrelated)
+        with pytest.raises(CatalogDatabaseError, match="could not record that"):
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+        # The catalogue states the id again with the pair recorded for it.
+        report = run(*referenced_catalogue(), second_transformation(), append=True)
+        assert report.identifiers["restatements_settled"] == [BOUND_ID]
+        assert (
+            bound_persistable_reference_from_catalog(
+                "OSDU:4100", "OSDU:9101", database=output_db
+            )
+            is None
+        )
+
     def test_a_restated_record_counts_whatever_its_code_holds_now(
         self, run: Build, base_proj_db: Path, output_db: Path
     ) -> None:
@@ -1863,10 +1956,16 @@ class TestOsduIds:
                 "OSDU:4100", "OSDU:9101", database=output_db
             )
 
+    @pytest.mark.parametrize(
+        "reported", ["structured", "as-text"], ids=["structured", "as-text"]
+    )
     def test_a_bound_crs_its_id_was_removed_from_is_no_records(
-        self, run: Build, output_db: Path
+        self, run: Build, output_db: Path, reported: str
     ) -> None:
-        """The id now published for two other objects, no record states the binding."""
+        """The id now published for two other objects, no record states the binding.
+
+        A build before this version reported the move as text only.
+        """
         run(*referenced_catalogue())
         geographic_entry, helmert_entry, _, *others = referenced_catalogue()
         report = run(
@@ -1882,6 +1981,20 @@ class TestOsduIds:
         assert removed["identifier"] == BOUND_ID
         assert removed["previous"] == "geodetic_crs OSDU:4100001"
         assert removed["now"].startswith("nothing: ")
+        if reported == "as-text":
+            with closing(sqlite3.connect(output_db)) as connection, connection:
+                for sequence, text in connection.execute(
+                    "SELECT sequence, report FROM geodetic_engine_build_history"
+                ).fetchall():
+                    stated = json.loads(text)
+                    for item in stated["overrides"].get("identifiers", []):
+                        item.pop("previous_object", None)
+                        item.pop("now_object", None)
+                    connection.execute(
+                        "UPDATE geodetic_engine_build_history SET report = ? "
+                        "WHERE sequence = ?",
+                        (json.dumps(stated), sequence),
+                    )
         assert (
             bound_persistable_reference_from_catalog(
                 "OSDU:4100", "OSDU:9100", database=output_db
@@ -2019,6 +2132,16 @@ class TestOsduIds:
                 "identifier": BOUND_ID,
                 "previous": "geodetic_crs OSDU:4100001",
                 "now": "geodetic_crs OSDU:4100002",
+                "previous_object": {
+                    "table_name": "geodetic_crs",
+                    "auth_name": AUTHORITY,
+                    "code": "4100001",
+                },
+                "now_object": {
+                    "table_name": "geodetic_crs",
+                    "auth_name": AUTHORITY,
+                    "code": "4100002",
+                },
             }
         ]
         found = bound_persistable_reference_from_catalog(

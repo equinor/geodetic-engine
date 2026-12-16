@@ -109,7 +109,15 @@ class OsduCatalog:
         self._operations: dict[tuple[str, str], Record] = {}
         for record in self._records:
             index = self._operations if record.is_operation else self._crs
-            index.setdefault((record.auth_name, record.code), record)
+            key = (record.auth_name, record.code)
+            # The first record of a code, but an active one over an inactive
+            # one: the build writes the active record's definition, so a bound
+            # CRS resolving the code must read that one too.
+            found = index.get(key)
+            if found is None or (
+                tr.is_deprecated(found.data) and not tr.is_deprecated(record.data)
+            ):
+                index[key] = record
 
     @classmethod
     def from_file(cls, path: Path) -> OsduCatalog:
@@ -182,6 +190,8 @@ class OsduCatalog:
     def crs(self, auth_name: str | None, code: str | None) -> Record | None:
         """Return the CRS with an authority and code, if the catalogue has it.
 
+        Of several records of the code, the first active one, else the first.
+
         Args:
             auth_name: Authority, for example ``"OSDU"``.
             code: Code within that authority.
@@ -193,6 +203,8 @@ class OsduCatalog:
 
     def operation(self, auth_name: str | None, code: str | None) -> Record | None:
         """Return the operation with an authority and code, if it is present.
+
+        Of several records of the code, the first active one, else the first.
 
         Args:
             auth_name: Authority, for example ``"EPSG"``.

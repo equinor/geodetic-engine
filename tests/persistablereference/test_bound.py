@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
 import pytest
 from pyproj.crs import CoordinateOperation
@@ -518,9 +519,42 @@ def test_a_generated_chain_is_collapsed_and_verified_once(
         calls.append(operation.name)
         return collapse_concatenated(operation)
 
-    bound_module._generated.cache_clear()
+    bound_module._forget_generated()
     monkeypatch.setattr(bound_module, "collapse_concatenated", counted)
     first = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=stock)
     again = bound_persistable_reference("EPSG:4160", "EPSG:8517", database=stock)
+    # Kept as PROJ spells the pair, not as the caller did.
+    respelled = bound_persistable_reference("epsg:4160", "Epsg:8517", database=stock)
     assert again.persistable_reference == first.persistable_reference
+    assert respelled.persistable_reference == first.persistable_reference
     assert calls == ["Chos Malal 1914 to WGS 84 (1)"]
+
+
+def test_a_reference_generated_while_the_database_changed_is_not_kept(
+    stock: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Worked out from either database, it is not kept under the one read before."""
+    bound_module._forget_generated()
+    actual = bound_module._read
+    seen = iter([("before",), ("after",)])
+
+    def read(database: Path | None) -> tuple[Any, Any]:
+        return next(seen, ("after",)), actual(database)[1]
+
+    monkeypatch.setattr(bound_module, "_read", read)
+    reference = bound_persistable_reference("EPSG:23029", "EPSG:1612", database=stock)
+    assert reference.is_generated
+    assert [key[-1] for key in bound_module._KEPT._kept] == [("after",)]
+
+
+def test_a_step_with_no_target_crs_is_refused(
+    stock: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Stateless:
+        def to_json_dict(self) -> dict[str, Any]:
+            return {"type": "Transformation"}
+
+    bound_module._forget_generated()
+    monkeypatch.setattr(bound_module, "_single_step", lambda *_: Stateless())
+    with pytest.raises(BindingError, match="states no target CRS"):
+        bound_persistable_reference("EPSG:23029", "EPSG:1612", database=stock)

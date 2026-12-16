@@ -224,7 +224,8 @@ codes = {}
 for record in records:
     data = record.get("data") or {}
     ids = set()
-    if isinstance(data.get("ID"), str):
+    # data.ID repeats the id after the entity type of the record's own kind.
+    if isinstance(data.get("ID"), str) and f"{entity}:" in str(record.get("kind") or ""):
         ids.add(f"{entity}:{data['ID']}")
     raw = record.get("id")
     if isinstance(raw, str) and f"{entity}:" in raw:
@@ -287,6 +288,21 @@ print(paired + unrecorded, len(rows) - paired, ", ".join(others))
 EOF
 }
 
+# What bound_pair_gaps printed for a database and catalogue, kept until a
+# build changes the database (forget_pair_gaps), as reading the catalogue
+# takes a while.
+pair_gaps_of=""
+pair_gaps=""
+read_pair_gaps() {
+    if [[ "$pair_gaps_of" != "$1|$2" ]]; then
+        pair_gaps="$(bound_pair_gaps "$1" "$2")"
+        pair_gaps_of="$1|$2"
+    fi
+}
+forget_pair_gaps() {
+    pair_gaps_of=""
+}
+
 # Whether a database records the pair of each bound CRS record the given
 # catalogue states. One built before pairs were recorded holds the catalogue
 # but cannot find a bound record by its pair, and appending another catalogue
@@ -294,14 +310,16 @@ EOF
 # Records only other catalogues state are not counted: importing this one
 # again would not pair them. See note_unpaired_elsewhere.
 records_bound_pairs() {
-    [[ "$(bound_pair_gaps "$1" "$2" | cut -d' ' -f1)" == 0 ]]
+    read_pair_gaps "$1" "$2"
+    [[ "$(cut -d' ' -f1 <<<"$pair_gaps")" == 0 ]]
 }
 
 # Say which other catalogues left bound CRS records without their pair: ones
 # appended by hand, which this script does not import again.
 note_unpaired_elsewhere() {
     local others sources
-    read -r _ others sources <<<"$(bound_pair_gaps "$1" "$2")"
+    read_pair_gaps "$1" "$2"
+    read -r _ others sources <<<"$pair_gaps"
     [[ -n "$others" && "$others" != 0 ]] || return 0
     echo "note: build/proj.db holds ${others} bound CRS record(s) of other" \
         "catalogues (${sources}) without the pair they bind, so no bound record" \
@@ -575,6 +593,7 @@ else
             bash "${REPO_ROOT}/scripts/build-projdb.sh" "${build[@]}"; then
             failure="Building the OSDU catalogue into build/proj.db failed; see the log above and build/proj.db.log."
         fi
+        forget_pair_gaps
     fi
 fi
 
@@ -601,6 +620,7 @@ for custom in ${customs[@]+"${customs[@]}"}; do
         ${authorities[@]+"${authorities[@]}"}; then
         unapplied+=("$shown")
     fi
+    forget_pair_gaps
 done
 
 link_active || true

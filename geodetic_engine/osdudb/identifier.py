@@ -39,7 +39,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from geodetic_engine._referencing.database import stored_code
+from geodetic_engine._referencing.database import open_restatements, stored_code
 from geodetic_engine._referencing.osdu_id import SCHEME
 from geodetic_engine.osdudb import translate as tr
 from geodetic_engine.osdudb.catalog import (
@@ -116,6 +116,8 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
 
     rows: list[dict[str, Any]] = []
     ambiguous: list[tuple[str, str, str]] = []
+    # The bound records whose id this build records, with the object it names.
+    stated_bound: dict[str, tuple[tuple[str, str, str], Record]] = {}
     for identifier, records in by_identifier.items():
         # Before asking whether the object is here: an id published for two
         # objects is ambiguous even when only one of them was imported. The
@@ -154,7 +156,20 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         record = speaking[0]
         table = _table(context, record)
         if table is None:
-            unmapped.append(_entry(record, _missing(context, record, skipped)))
+            missing = _missing(context, record, skipped)
+            # A bound record restating a recorded id under a code this build
+            # did not write: the id keeps what it named, as when the bound CRS
+            # there is not the one assembled, and so is not reported as
+            # naming nothing.
+            kept = (
+                context.writer.recorded_identifier(SCHEME, identifier)
+                if record.type == BOUND_CRS
+                else None
+            )
+            if kept:
+                warnings.append(_kept_as_it_was(context, record, kept, missing))
+            else:
+                unmapped.append(_entry(record, missing))
             continue
         target = (OBJECT_TABLE_NAME[table], record.auth_name, record.code)
         # The bound CRS there is not what this build assembled for the record,
@@ -169,20 +184,7 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
                 context, record, table, identifier, left_out, imported
             )
             if recorded := context.writer.recorded_identifier(SCHEME, identifier):
-                warnings.append(
-                    {
-                        "identifier": identifier,
-                        "warning": (
-                            f"{unassembled}, so what an earlier build recorded "
-                            "for the id is kept as it was: the bound CRS it "
-                            "names, and the pair and persistableReference "
-                            "recorded for it, if any. The record now states "
-                            "another bound CRS or pair, or no pair is recorded "
-                            "to compare with"
-                        ),
-                    }
-                    | _unrecorded_binding(context, record, recorded, unassembled)
-                )
+                warnings.append(_kept_as_it_was(context, record, recorded, unassembled))
             else:
                 unmapped.append(
                     _entry(
@@ -207,6 +209,8 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         if assembled:
             # Only then are a pair and a reference recorded for the id.
             context.recorded_identifiers[identifier] = record
+        if record.type == BOUND_CRS:
+            stated_bound[identifier] = (target, record)
         warnings.extend(_drift(context, record, table))
 
     retired = _retired(context, excluded, by_identifier, source)
@@ -225,6 +229,7 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
     # Once the objects are final: a record restated as an unbound CRS keeps
     # its id, so the pair recorded for it would otherwise outlive the binding.
     context.writer.remove_stale_bound_crs_pairs(SCHEME)
+    settled = _settled_restatements(context, stated_bound)
     logger.info(
         "%s ids: %d recorded (%d written by this build, %d aliases), %d naming "
         "nothing in this database, %d bound CRS pairs (%d written)",
@@ -250,7 +255,33 @@ def collect_identifiers(context: OsduBuildContext) -> dict[str, Any]:
         "bound_crs_pairs_written": pairs_written,
         "unmapped": unmapped,
         "warnings": warnings,
+        "restatements_settled": settled,
     }
+
+
+def _settled_restatements(
+    context: OsduBuildContext,
+    stated_bound: dict[str, tuple[tuple[str, str, str], Record]],
+) -> list[str]:
+    """The ids an earlier build restated that this build states as recorded.
+
+    A bound record an earlier build could not record restates its id with
+    another pair, and lookups by that pair are refused while the id keeps the
+    one recorded before. Once a later catalogue states the id again with the
+    object and pair recorded for it, that restatement is no longer the
+    catalogue's latest word, and the build history is told so.
+    """
+    restated = open_restatements(context.writer.connection, SCHEME)
+    return sorted(
+        identifier
+        for identifier in restated & stated_bound.keys()
+        if context.writer.records_binding(
+            SCHEME,
+            identifier,
+            stated_bound[identifier][0],
+            _stated_pair(stated_bound[identifier][1]),
+        )
+    )
 
 
 def _bound_pairs(
@@ -368,6 +399,25 @@ def _stated_pair(
         *tr.authority_code(record.data.get("SourceCRS")),
         *tr.authority_code(record.data.get("Transformation")),
     )
+
+
+def _kept_as_it_was(
+    context: OsduBuildContext,
+    record: Record,
+    recorded: tuple[str, str, str, bool],
+    reason: str,
+) -> dict[str, Any]:
+    """The warning for a bound record whose recorded id this build leaves alone."""
+    return {
+        "identifier": str(record.osdu_id),
+        "warning": (
+            f"{reason}, so what an earlier build recorded for the id is kept "
+            "as it was: the bound CRS it names, and the pair and "
+            "persistableReference recorded for it, if any. The record now "
+            "states another bound CRS or pair, or no pair is recorded to "
+            "compare with"
+        ),
+    } | _unrecorded_binding(context, record, recorded, reason)
 
 
 def _unrecorded_binding(

@@ -204,7 +204,7 @@ def test_a_fingerprint_follows_a_change_held_in_the_write_ahead_log(
 def test_no_proj_db_on_the_search_path_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    missing = ((str(tmp_path / "proj.db"), 0, 0, 0, 0, 0),)
+    missing = ((str(tmp_path / "proj.db"), 0, 0, 0, 0, 0, 0, 0),)
     monkeypatch.setattr(database, "database_identity", lambda: missing)
     with pytest.raises(DatabaseError, match=r"no proj\.db") as raised:
         database.info()

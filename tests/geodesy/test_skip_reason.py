@@ -52,7 +52,7 @@ def identity(tmp_path: Path) -> database.DatabaseIdentity:
     )
     database._skips.cache_clear()
     stat = path.stat()
-    return ((str(path), stat.st_dev, stat.st_ino, stat.st_size, 0, 0),)
+    return ((str(path), stat.st_dev, stat.st_ino, stat.st_size, 0, 0, 0, 0),)
 
 
 def test_a_skipped_crs_is_explained_by_name(

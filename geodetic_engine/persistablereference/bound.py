@@ -26,8 +26,9 @@ Example:
 
 from __future__ import annotations
 
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
-from functools import lru_cache
 from pathlib import Path
 
 from pyproj import CRS
@@ -42,6 +43,7 @@ from geodetic_engine._referencing.database import (
     database_file,
     database_identity,
     registered_authority,
+    stored_code,
 )
 from geodetic_engine._referencing.errors import UnembeddableOperationError
 from geodetic_engine._referencing.helmert import collapse_concatenated
@@ -178,6 +180,11 @@ def bound_persistable_reference(
             method or a parameter.
         UnsupportedReferenceError: If ESRI WKT cannot state the CRS or the
             transformation otherwise.
+        MalformedReferenceError: If the generated reference, read back before
+            it is returned, does not read as PROJ reads it.
+        UnresolvableGridError: If the transformation is grid-based and the
+            grid the generated reference names resolves, read back, to no PROJ
+            grid or to more than one.
         CatalogDatabaseError: If the database cannot say whether the
             catalogue publishes a bound record for the pair, or has no early
             bound reference for the one it does, rather than generate where
@@ -220,10 +227,13 @@ def bound_persistable_reference(
                 # that has replaced it since: that is no refusal of the pair.
                 if _read(database) == read:
                     raise
+                _forget_generated()
                 continue
             answer = BoundPersistableReference(generated, None)
         if _read(database) == read:
             return answer
+        # What was kept while it was read may be of either database.
+        _forget_generated()
     where = "the active proj.db" if database is None else f"{database} or PROJ's"
     raise CatalogDatabaseError(
         f"{where} was replaced each of the {_SNAPSHOT_ATTEMPTS} times the pair was "
@@ -242,7 +252,46 @@ def _read(database: Path | None) -> tuple[DatabaseIdentity, DatabaseFile | None]
     return database_identity(), None if database is None else database_file(database)
 
 
-@lru_cache(maxsize=256)
+class _Kept:
+    """Generated references kept per pair and database, the most recent first."""
+
+    def __init__(self, size: int) -> None:
+        self._size = size
+        self._kept: OrderedDict[tuple[object, ...], str] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple[object, ...]) -> str | None:
+        with self._lock:
+            found = self._kept.get(key)
+            if found is not None:
+                self._kept.move_to_end(key)
+            return found
+
+    def put(self, key: tuple[object, ...], value: str) -> None:
+        with self._lock:
+            self._kept[key] = value
+            self._kept.move_to_end(key)
+            while len(self._kept) > self._size:
+                self._kept.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._kept.clear()
+
+
+_KEPT = _Kept(256)
+
+
+def _forget_generated() -> None:
+    """Drop what generating keeps, for a call that found PROJ's database changed.
+
+    What was worked out while it changed may be of either database, kept under
+    the identity read before.
+    """
+    _KEPT.clear()
+    registered_authority.cache_clear()
+
+
 def _generated(
     crs: str,
     transformation: str,
@@ -250,20 +299,50 @@ def _generated(
     operation_code: tuple[str, str],
     identity: DatabaseIdentity,
 ) -> str:
-    """Generate, check and read back the persistable reference of a pair.
+    """The generated persistable reference of a pair, worked out once.
 
     Kept per pair and per database PROJ reads definitions from (``identity``):
     collapsing a chain verifies it against PROJ's own rendering of the chain,
-    hundreds of transformations each time. A refusal is raised again on every
-    call, since an exception is not kept.
+    hundreds of transformations each time. A pair is kept as PROJ spells it,
+    so ``"epsg:023031"`` and ``"EPSG:23031"`` are one. A refusal is raised
+    again on every call, naming the pair as the caller did, since an exception
+    is not kept.
     """
+    key = (
+        registered_authority(base_code[0], identity),
+        stored_code(base_code[1]),
+        registered_authority(operation_code[0], identity),
+        stored_code(operation_code[1]),
+        identity,
+    )
+    if (kept := _KEPT.get(key)) is not None:
+        return kept
+    generated = _generate(crs, transformation, base_code, operation_code, identity)
+    _KEPT.put(key, generated)
+    return generated
+
+
+def _generate(
+    crs: str,
+    transformation: str,
+    base_code: tuple[str, str],
+    operation_code: tuple[str, str],
+    identity: DatabaseIdentity,
+) -> str:
+    """Generate, check and read back the persistable reference of a pair."""
     base = _crs(crs, base_code, identity)
     operation = _operation(transformation, operation_code, identity)
     if (mismatch := binding_mismatch(base, operation)) is not None:
         raise BindingError(f"cannot bind {transformation} to {crs}: {mismatch}")
     single = _single_step(operation, crs)
-    hub = CRS.from_json_dict(single.to_json_dict()["target_crs"])
+    target = single.to_json_dict().get("target_crs")
+    if not isinstance(target, dict):
+        raise BindingError(
+            f"cannot bind {operation_label(operation)} to {base.name}: PROJ states "
+            "no target CRS for it"
+        )
     try:
+        hub = CRS.from_json_dict(target)
         bound = CRS(BoundCRS(base, hub, single).to_json_dict())
     except CRSError as error:
         raise BindingError(
