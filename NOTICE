@@ -14,6 +14,20 @@ Licensed under the Apache License, Version 2.0.
 - catalogs/osdu/CRS_CT_osdu_official_crs_catalog.json
   (installed under geodetic_engine/osdudb/_data)
 
+This product includes Esri's documentation of the contents of its Projection
+Engine factory database, unmodified, committed in catalogs/esri, one directory
+per release, and included in the installed Python package under
+geodetic_engine/osdudb/_data/esri. The ESRI WKT it lists for coordinate
+reference systems and coordinate transformations can be built into proj.db.
+
+Esri projection-engine-db-doc
+https://github.com/Esri/projection-engine-db-doc
+Copyright 2010-2025 Esri
+At the tag and commit recorded in each release's source.json.
+Licensed under the Apache License, Version 2.0; see license.txt beside it.
+- catalogs/esri/<release>/pe_list_*.json, README.md and license.txt
+  (installed under geodetic_engine/osdudb/_data/esri)
+
 This product includes third-party material in its test suite, tests/bingrid,
 where it serves as test references only. The geodetic_engine.bingrid package
 is an independent implementation and contains none of it.

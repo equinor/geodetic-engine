@@ -580,6 +580,74 @@ BOUND_CRS_DDL: Final[tuple[str, ...]] = (
 )
 
 
+# Written by this package, not by PROJ: the ESRI WKT 1 Esri's projection engine
+# states for a CRS or coordinate transformation proj.db holds, verbatim from a
+# release of Esri's projection-engine-db-doc (catalogs/esri/<release>/), the
+# release PROJ took its ESRI objects from. Keyed by the object, in object_view's
+# vocabulary like the identifier table, so it joins with crs_view and
+# coordinate_operation_view: one Esri definition per object. wkid is the code
+# Esri lists the definition under, latest_auth_name and latest_code the object
+# Esri has since moved it to when Esri superseded the code, and the same object
+# otherwise. A build importing a release replaces every row, so the table only
+# ever holds one release, the one recorded in each row.
+ESRI_DEFINITION_TABLE: Final = "geodetic_engine_esri_definition"
+
+ESRI_DEFINITION_COLUMNS: Final[tuple[str, ...]] = (
+    "table_name",
+    "auth_name",
+    "code",
+    "esri_type",
+    "wkid",
+    "latest_auth_name",
+    "latest_code",
+    "name",
+    "wkt",
+    "esri_version",
+    "deprecated",
+    "release",
+    "source",
+)
+
+# The pe_list_<type>.json lists of a release that are imported: those of CRSs
+# and coordinate transformations.
+ESRI_DEFINITION_TYPES: Final[tuple[str, ...]] = (
+    "geogcs",
+    "projcs",
+    "vertcs",
+    "hvcoordsys",
+    "gxyzcs",
+    "geogtran",
+    "verttran",
+)
+
+ESRI_DEFINITION_DDL: Final[tuple[str, ...]] = (
+    f"""CREATE TABLE IF NOT EXISTS {ESRI_DEFINITION_TABLE}(
+    table_name TEXT NOT NULL CHECK (length(table_name) >= 1),
+    auth_name TEXT NOT NULL CHECK (length(auth_name) >= 1),
+    code INTEGER_OR_TEXT NOT NULL CHECK (length(code) >= 1),
+    esri_type TEXT NOT NULL CHECK (esri_type IN ({", ".join(f"'{kind}'" for kind in ESRI_DEFINITION_TYPES)})),
+    wkid INTEGER NOT NULL,
+    latest_auth_name TEXT NOT NULL CHECK (length(latest_auth_name) >= 1),
+    latest_code TEXT NOT NULL CHECK (length(latest_code) >= 1),
+    name TEXT NOT NULL CHECK (length(name) >= 1),
+    wkt TEXT NOT NULL CHECK (length(wkt) >= 2),
+    esri_version TEXT,
+    deprecated BOOLEAN NOT NULL CHECK (deprecated IN (0, 1)),
+    release TEXT NOT NULL CHECK (length(release) >= 1),
+    source TEXT,
+    CONSTRAINT pk_{ESRI_DEFINITION_TABLE} PRIMARY KEY (table_name, auth_name, code)
+)""",  # noqa: E501
+    f"CREATE INDEX IF NOT EXISTS idx_{ESRI_DEFINITION_TABLE}_code "
+    f"ON {ESRI_DEFINITION_TABLE}(auth_name, code)",
+    f"""CREATE TRIGGER IF NOT EXISTS {ESRI_DEFINITION_TABLE}_insert_trigger
+BEFORE INSERT ON {ESRI_DEFINITION_TABLE}
+FOR EACH ROW BEGIN
+    SELECT RAISE(ABORT, 'insert on {ESRI_DEFINITION_TABLE} violates constraint: new entry refers to unexisting code')
+        WHERE NOT EXISTS (SELECT 1 FROM object_view o WHERE o.table_name = NEW.table_name AND o.auth_name = NEW.auth_name AND o.code = NEW.code);
+END""",  # noqa: E501
+)
+
+
 def identifier_alias_source(scheme: str) -> str:
     """The ``alias_name.source`` an identifier scheme's aliases are written under.
 

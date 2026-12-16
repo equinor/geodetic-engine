@@ -248,6 +248,31 @@ def test_a_crs_with_no_id_states_no_code_and_reads_back_as_before() -> None:
     assert parse_persistable_reference(written).to_crs().equals(unidentified)
 
 
+@pytest.mark.parametrize("code", [9895, 5972], ids=["projected-3d", "compound"])
+def test_esri_wkt_of_two_elements_states_no_authority(code: int) -> None:
+    """PROJ writes these as PROJCS[...],VERTCS[...]; one AUTHORITY cannot end both."""
+    crs = CRS.from_epsg(code)
+    written = to_persistable_reference(crs)
+    assert json.loads(written)["wkt"] == crs.to_wkt("WKT1_ESRI")
+    parse_persistable_reference(written).to_crs()
+
+
+def test_an_authority_that_would_change_the_crs_read_back_is_not_written() -> None:
+    """With it, PROJ reads S-JTSK [JTSK03] / Krovak with its axes swapped."""
+    crs = CRS.from_epsg(8352)
+    written = json.loads(to_persistable_reference(crs))["wkt"]
+    assert "AUTHORITY" not in written
+    read = parse_persistable_reference(json.dumps({"type": "LBC", "wkt": written}))
+    point = (15.0, 49.8)
+    expected = Transformer.from_crs(crs.geodetic_crs, crs, always_xy=True)
+    actual = Transformer.from_crs(
+        read.to_crs().geodetic_crs, read.to_crs(), always_xy=True
+    )
+    assert actual.transform(*point) == pytest.approx(
+        expected.transform(*point), abs=1e-6
+    )
+
+
 def test_members_are_written_in_the_catalogues_alphabetical_order() -> None:
     def sorted_members(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         keys = [key for key, _ in pairs]
@@ -367,3 +392,120 @@ def test_operation_identifiers_can_be_alphanumeric(code: str, payload: Any) -> N
     assert [parameter.value for parameter in written.to_operation().params] == [
         parameter.value for parameter in original.params
     ]
+
+
+@pytest.fixture(scope="module")
+def esri_database(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A built proj.db recording a few of Esri's transformations."""
+    from geodetic_engine.osdudb.build import build
+    from tests.osdudb.conftest import make_config, write_catalog
+    from tests.osdudb.test_cli import geographic
+    from tests.support import (
+        committed_esri_entries,
+        installed_proj_db,
+        write_esri_release,
+    )
+
+    root = tmp_path_factory.mktemp("esri")
+    release = write_esri_release(
+        root / "esri" / "3.6.0",
+        {"geogtran": committed_esri_entries("geogtran", 1612, 1640, 1528, 1527)},
+    )
+    catalog = write_catalog(root / "CRS_CT.json", geographic())
+    output = root / "db" / "proj.db"
+    build(make_config(installed_proj_db(), output, catalog, esri_release=release))
+    return output
+
+
+def _with_esri(database: Path, write: Any) -> Any:
+    from tests.support import reading_proj_data
+
+    return reading_proj_data(database.parent, write)
+
+
+def test_a_transformation_esri_defines_is_written_as_the_catalogue_publishes_it(
+    esri_database: Path, published: dict[str, dict[str, Any]]
+) -> None:
+    written = _with_esri(
+        esri_database,
+        lambda: to_persistable_reference(
+            CoordinateOperation.from_authority("EPSG", "1612"),
+            authority=AuthorityCode("EPSG", "1612"),
+            version="PE_10_9_1",
+        ),
+    )
+
+    assert written == json.dumps(
+        published["EPSG::1612"], separators=(",", ":"), sort_keys=True
+    )
+
+
+def test_esri_s_definition_is_not_taken_where_it_is_not_this_transformation(
+    esri_database: Path,
+) -> None:
+    operation = CoordinateOperation.from_authority("EPSG", "1640")
+
+    written = json.loads(
+        _with_esri(esri_database, lambda: to_persistable_reference(operation))
+    )
+
+    assert written["wkt"] == esriwkt.write(geogtran(operation))
+    assert written["name"] == operation.name
+
+
+def test_a_name_given_replaces_esri_s_name_and_nothing_else(
+    esri_database: Path,
+) -> None:
+    operation = CoordinateOperation.from_authority("EPSG", "1612")
+    esri = json.loads(
+        _with_esri(esri_database, lambda: to_persistable_reference(operation))
+    )
+
+    named = json.loads(
+        _with_esri(
+            esri_database, lambda: to_persistable_reference(operation, name="Mine")
+        )
+    )
+
+    assert named["name"] == "Mine"
+    assert named["wkt"] == esri["wkt"].replace(
+        'GEOGTRAN["ED_1950_To_WGS_1984_23",', 'GEOGTRAN["Mine",', 1
+    )
+
+
+def test_the_steps_of_a_chain_and_the_shift_of_a_bound_crs_are_esri_s_too(
+    esri_database: Path, published: dict[str, dict[str, Any]]
+) -> None:
+    chain = json.loads(
+        _with_esri(
+            esri_database,
+            lambda: to_persistable_reference(
+                CoordinateOperation.from_authority("EPSG", 8517), version="PE_10_9_1"
+            ),
+        )
+    )
+    assert chain["cts"] == published["EPSG::8517"]["cts"]
+
+    bound = BoundCRS(
+        CRS.from_epsg(23031),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", "1612"),
+    )
+    early = json.loads(
+        _with_esri(esri_database, lambda: to_persistable_reference(bound))
+    )
+    expected = {
+        key: value for key, value in published["EPSG::1612"].items() if key != "ver"
+    }
+    assert early["singleCT"] == expected
+
+
+def test_a_version_given_is_stated_on_every_part_as_the_catalogue_states_it() -> None:
+    written = json.loads(
+        to_persistable_reference(
+            CoordinateOperation.from_authority("EPSG", 8517), version="PE_10_9_1"
+        )
+    )
+
+    assert written["ver"] == "PE_10_9_1"
+    assert [step["ver"] for step in written["cts"]] == ["PE_10_9_1", "PE_10_9_1"]

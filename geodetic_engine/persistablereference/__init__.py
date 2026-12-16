@@ -66,6 +66,7 @@ from geodetic_engine.persistablereference.bound import (
     bound_persistable_reference,
 )
 from geodetic_engine.persistablereference.emit import (
+    esri_geogtran,
     geogtran,
     to_persistable_reference,
 )
@@ -131,6 +132,7 @@ __all__ = [
     "bound_pair",
     "bound_persistable_reference",
     "bound_persistable_reference_from_catalog",
+    "esri_geogtran",
     "export_persistable_references_from_catalog",
     "geogtran",
     "looks_like_reference",

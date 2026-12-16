@@ -201,6 +201,9 @@ print(result.operation.route, result.operation.authority_code)
   ESRI has no equivalent for. `bound_crs()` binds that pair, since WKT 2 states
   it, and it takes a catalogue record whose persistable reference is missing.
 
+For the ESRI WKT ArcGIS states for a CRS, rather than PROJ's rendering of its
+own definition, see {ref}`esri-wkt`.
+
 ## Declared axes versus value order
 
 EPSG declares `EPSG:4326` latitude-first. This package passes values

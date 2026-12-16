@@ -41,7 +41,14 @@ flowchart LR
     T --> R[CoordinateOutOfRangeError]
     GD --> UE[UnembeddableOperationError]
     UE --> NC[NotCollapsibleError]
+    GD --> ED[EsriDefinitionError]
+    ED --> NE[NoEsriDefinitionError]
+    ED --> UO[UnsupportedEsriObjectError]
+    ED --> DU[EsriDataUnavailableError]
 ```
+
+The three Esri errors are raised by
+{func}`~geodetic_engine.geodesy.esri_definition`; {ref}`esri-wkt` says when.
 
 Everything the package raises on purpose derives from
 {class}`~geodetic_engine.errors.GeodeticEngineError`. The exceptions are

@@ -61,6 +61,12 @@ class BuildReport:
             every one not recorded because it could not be used and why
             (``invalid``), and every one recorded or kept despite a
             disagreement (``warnings``). Empty for a source that has none.
+        esri_definitions: The ESRI WKT this build recorded from a release of
+            Esri's projection engine data: whether recording was enabled, the
+            release and where it came from, how many definitions were recorded
+            and how many an earlier build had recorded were removed, the
+            counts by Esri list, and the entries left out and why
+            (``left_out``). Empty for a source that records none.
         overrides: What this build replaced that an earlier build had
             written, which only an appending build with ``overwrite_rows``
             does: every object whose definition changed and the columns that
@@ -99,6 +105,7 @@ class BuildReport:
     authority_preferences: list[dict[str, str]] = field(default_factory=list)
     identifiers: dict[str, Any] = field(default_factory=dict)
     persistable_references: dict[str, Any] = field(default_factory=dict)
+    esri_definitions: dict[str, Any] = field(default_factory=dict)
     overrides: dict[str, Any] = field(default_factory=dict)
     validation: dict[str, Any] = field(default_factory=dict)
 
@@ -149,6 +156,9 @@ class BuildReport:
                 ),
                 "persistable_references_invalid": len(
                     self.persistable_references.get("invalid", [])
+                ),
+                "esri_definitions_recorded": int(
+                    self.esri_definitions.get("recorded", 0)
                 ),
                 "objects_replaced": len(self.overrides.get("objects", [])),
                 "identifiers_moved": len(self.overrides.get("identifiers", [])),
@@ -265,6 +275,7 @@ def log_summary(report: BuildReport) -> None:
 
     if references := report.persistable_references:
         _log_persistable_references(references)
+    _log_esri_definitions(report.esri_definitions)
 
     if error := report.validation.get("error"):
         logger.error("VALIDATION FAILED: %s", error)
@@ -408,4 +419,29 @@ def _log_persistable_references(references: dict[str, Any]) -> None:
         references.get("kept", 0),
         references.get("removed", 0),
         references.get("unlinked", 0),
+    )
+
+
+def _log_esri_definitions(definitions: dict[str, Any]) -> None:
+    """Log the ESRI WKT recorded from Esri's data, and how much was left out.
+
+    Esri lists objects PROJ does not import, most of its vertical
+    transformations among them, so entries left out are expected; they are
+    counted at INFO and listed in the report.
+    """
+    if not definitions.get("enabled"):
+        return
+    left_out = sum(
+        int(tally.get("left_out", 0))
+        for tally in definitions.get("by_type", {}).values()
+    )
+    logger.info(
+        "%d ESRI definition(s) recorded from Esri's projection engine data %s "
+        "(%s, %s), %d removed, %d Esri entries left out (listed in the report)",
+        definitions.get("recorded", 0),
+        definitions.get("release"),
+        definitions.get("source"),
+        definitions.get("license"),
+        definitions.get("removed", 0),
+        left_out,
     )

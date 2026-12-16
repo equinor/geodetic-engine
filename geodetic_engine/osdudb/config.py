@@ -69,6 +69,7 @@ _FILE_KEYS: Final = frozenset(
         "catalog_version",
         "osdu_id_aliases",
         "osdu_persistable_references",
+        "esri_release",
     }
 )
 
@@ -133,6 +134,15 @@ class OsduBuildConfig:
             it replaces or removes, or whose bound CRS it changes: that stated
             the earlier object or binding, so it goes with it and the build
             reports it removed.
+        esri_release: A release of Esri's projection engine data, as
+            ``geodetic-osdudb download-esri`` writes one, or a directory of
+            releases such as ``catalogs/esri``, of which the one PROJ took its
+            ESRI objects from is used. The ESRI WKT 1 it states for each CRS
+            and coordinate transformation proj.db holds is recorded in
+            ``geodetic_engine_esri_definition``, replacing what an earlier
+            build recorded there. None, the default, records nothing and leaves
+            that table as it was. ``geodetic-osdudb build --official`` uses the
+            release committed with the catalogue.
         source_file: The config file the settings were read from, if any.
     """
 
@@ -151,6 +161,7 @@ class OsduBuildConfig:
     catalog_version: str | None = None
     osdu_id_aliases: bool = True
     osdu_persistable_references: bool = True
+    esri_release: Path | None = None
     source_file: Path | None = None
 
     def __post_init__(self) -> None:
@@ -243,6 +254,7 @@ def load_config(
 
     base_proj_db = value("base_proj_db", "BASE_PROJ_DB")
     output_db = value("output_db", "OUTPUT_DB")
+    esri_release = value("esri_release", "ESRI_RELEASE")
     return OsduBuildConfig(
         catalog=Path(catalog),
         authorities=as_set(value("authorities", "AUTHORITIES"))
@@ -275,5 +287,6 @@ def load_config(
             value("osdu_persistable_references", "OSDU_PERSISTABLE_REFERENCES"),
             default=True,
         ),
+        esri_release=Path(esri_release) if esri_release else None,
         source_file=resolved_file,
     )

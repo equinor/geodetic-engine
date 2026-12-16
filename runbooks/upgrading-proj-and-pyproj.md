@@ -216,6 +216,23 @@ built again with `scripts/build-projdb.sh`.
 Outside the devcontainer, follow the by-hand steps in
 `docs/getting-started/installation.md`; `install-proj.sh` reads the same pins.
 
+### Esri's projection engine data
+
+A build records the ESRI WKT of the release of Esri's projection engine data
+that PROJ took its ESRI objects from: the `ESRI.VERSION` in PROJ's
+`data/sql/esri.sql`, such as `ArcGIS Pro 3.6`. When the new PROJ names another
+release, add it, review the files and commit them:
+
+```bash
+uv run --no-sync geodetic-osdudb download-esri   # reads PROJ_VERSION from pins.env
+git status catalogs/esri
+```
+
+It writes `catalogs/esri/<release>/` beside the releases already there.
+`tests/osdudb/test_esri.py` fails until the release is committed, and
+`scripts/install-osdu-projdb.sh` then builds it into `build/proj.db`. Remove a
+release no pinned PROJ names any longer, so the wheel does not ship it.
+
 ## 5. Run everything, and explain every change
 
 ```bash
@@ -359,6 +376,7 @@ pinning the wheels it was released with.
 - [ ] `python scripts/sync_pins.py` run, `--check` clean, diff reviewed, `uv.lock` updated if pyproj moved
 - [ ] pyproj only: the wheel build patches apply to the new release, and the libtiff it builds is the one pinned
 - [ ] Container rebuilt, pyproj rebuilt from a clean cache, `tests/test_environment.py` green
+- [ ] The Esri release the new PROJ names is in `catalogs/esri/` (`geodetic-osdudb download-esri`), and none it no longer names
 - [ ] Full suite, dataset sweep, fresh property examples, lint, mypy and docs build green
 - [ ] Every changed expectation explained by a release note
 - [ ] Workarounds and grid patches re-checked

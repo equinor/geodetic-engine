@@ -13,6 +13,7 @@ from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.report import BuildReport, log_summary
 from geodetic_engine.projdb.schema import (
     BOUND_CRS_TABLE,
+    ESRI_DEFINITION_TABLE,
     IDENTIFIER_TABLE,
     PERSISTABLE_REFERENCE_TABLE,
 )
@@ -30,8 +31,9 @@ def inspect_database(database: Path) -> dict[str, object]:
 
     The identifiers another scheme gives its objects, OSDU record ids for
     example, are counted by scheme, the persistable references recorded
-    against them by kind, and the bound CRS records whose pair is recorded by
-    scheme, when the database records any.
+    against them by kind, the bound CRS records whose pair is recorded by
+    scheme, and the ESRI WKT recorded from Esri's projection engine data by
+    release, when the database records any.
     """
     with closing(read_only(database)) as connection:
         metadata = dict(connection.execute("SELECT key, value FROM metadata"))
@@ -60,6 +62,12 @@ def inspect_database(database: Path) -> dict[str, object]:
             f"SELECT scheme, COUNT(*) FROM {BOUND_CRS_TABLE} "
             "GROUP BY scheme ORDER BY scheme",
         )
+        esri = _counts(
+            connection,
+            ESRI_DEFINITION_TABLE,
+            f"SELECT release, COUNT(*) FROM {ESRI_DEFINITION_TABLE} "
+            "GROUP BY release ORDER BY release",
+        )
     return {
         "database": str(database),
         "proj_version": metadata.get("PROJ.VERSION"),
@@ -68,6 +76,7 @@ def inspect_database(database: Path) -> dict[str, object]:
         "identifiers_by_scheme": identifiers,
         "persistable_references_by_kind": references,
         "bound_crs_pairs_by_scheme": pairs,
+        "esri_definitions_by_release": esri,
     }
 
 

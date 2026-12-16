@@ -30,15 +30,20 @@ from pathlib import Path
 from typing import Any
 
 try:
-    from check_package_dist import check_database, stock_proj_db
+    from check_package_dist import check_database, esri_releases, stock_proj_db
     from sync_pins import read_pins
 except ImportError:  # imported as scripts.build_bundled_osdudb, by the tests
-    from scripts.check_package_dist import check_database, stock_proj_db
+    from scripts.check_package_dist import (
+        check_database,
+        esri_releases,
+        stock_proj_db,
+    )
     from scripts.sync_pins import read_pins
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DESTINATION = REPO_ROOT / "geodetic_engine/osdudb/_data/proj_data/proj.db"
 CATALOG = REPO_ROOT / "catalogs/osdu/CRS_CT_osdu_official_crs_catalog.json"
+ESRI = REPO_ROOT / "catalogs/esri"
 PROVENANCE = CATALOG.with_suffix(".source.json")
 # Left behind only when a run is interrupted while publishing.
 _PARTIAL = ".proj.db.partial"
@@ -256,6 +261,7 @@ def main() -> None:
             provenance=provenance,
             proj_version=pins.proj_version,
             reference=reference,
+            esri=esri_releases(ESRI),
         )
         publish(database)
     counts = summary["osdu_counts"]

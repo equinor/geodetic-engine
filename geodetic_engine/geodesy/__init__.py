@@ -14,6 +14,8 @@ Public entry points:
   and units the EPSG dataset declares for it.
 * :func:`bound_crs` -- the CRS bound to a transformation, both named by
   identifier and checked to belong together.
+* :func:`esri_definition` -- the ESRI WKT 1 Esri's projection engine data
+  states for a CRS or transformation, as the database records it.
 * :class:`TransformationResult` -- coordinates with the provenance that
   produced them.
 * :func:`projection_factors` -- grid convergence and point scale factor of a
@@ -60,11 +62,14 @@ from geodetic_engine.geodesy.errors import (
     BallparkTransformationError,
     CoordinateOutOfRangeError,
     CRSNotFoundError,
+    EsriDataUnavailableError,
+    EsriDefinitionError,
     GeodesyError,
     GeometryError,
     GeometryValidityWarning,
     MissingCoordinateEpochError,
     MissingGridError,
+    NoEsriDefinitionError,
     NotACRSError,
     NotAnOperationError,
     NotCollapsibleError,
@@ -74,7 +79,9 @@ from geodetic_engine.geodesy.errors import (
     UnembeddableOperationError,
     UnresolvableCRSError,
     UnsupportedCRSError,
+    UnsupportedEsriObjectError,
 )
+from geodetic_engine.geodesy.esri_wkt import EsriDefinition, esri_definition
 from geodetic_engine.geodesy.factors import ProjectionFactors, projection_factors
 from geodetic_engine.geodesy.operation import (
     AppliedOperation,
@@ -126,12 +133,16 @@ __all__ = [
     "CoordinateOutOfRangeError",
     "CoordinateReferenceSystem",
     "Coordinates",
+    "EsriDataUnavailableError",
+    "EsriDefinition",
+    "EsriDefinitionError",
     "GeodesyError",
     "GeometryError",
     "GeometryValidityWarning",
     "GridUsage",
     "MissingCoordinateEpochError",
     "MissingGridError",
+    "NoEsriDefinitionError",
     "NotACRSError",
     "NotAnOperationError",
     "NotCollapsibleError",
@@ -150,10 +161,12 @@ __all__ = [
     "UnembeddableOperationError",
     "UnresolvableCRSError",
     "UnsupportedCRSError",
+    "UnsupportedEsriObjectError",
     "available_operations",
     "bound_crs",
     "combined",
     "cut_antimeridian",
+    "esri_definition",
     "projection_factors",
     "resolve_operation",
     "transform",

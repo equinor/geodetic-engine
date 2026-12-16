@@ -13,6 +13,12 @@ to the newest OSDU publishes, for the change to be reviewed and committed, with:
 
     geodetic-osdudb download
 
+Esri's projection engine data, whose ESRI WKT a build records, is committed in
+``catalogs/esri/<release>/``; the release PROJ's ESRI objects come from, for
+the pinned PROJ release, is added with::
+
+    geodetic-osdudb download-esri
+
 Everything else has a default or lives in an optional ``geodetic-osdudb.toml``.
 The persistable references a built database records are looked up or exported
 with::
@@ -38,7 +44,11 @@ from geodetic_engine.osdudb.download import (
     LATEST,
     download_official_catalog,
 )
-from geodetic_engine.osdudb.official import official_catalog
+from geodetic_engine.osdudb.esri_download import (
+    DEFAULT_ESRI_DESTINATION,
+    download_esri_release,
+)
+from geodetic_engine.osdudb.official import official_catalog, official_esri_releases
 from geodetic_engine.persistablereference import (
     Kind,
     export_persistable_references_from_catalog,
@@ -141,6 +151,17 @@ def _parser() -> argparse.ArgumentParser:
         help=("do not record the PersistableReference each catalogue record publishes"),
     )
     build_cmd.add_argument(
+        "--esri",
+        type=Path,
+        metavar="DIR",
+        dest="esri_release",
+        help=(
+            "record the ESRI WKT of a release of Esri's projection engine data, "
+            "a directory geodetic-osdudb download-esri wrote, or a directory of "
+            "them such as catalogs/esri; --official uses the committed one"
+        ),
+    )
+    build_cmd.add_argument(
         "--dry-run",
         action="store_true",
         help=(
@@ -176,6 +197,40 @@ def _parser() -> argparse.ArgumentParser:
         type=float,
         default=120.0,
         help="seconds to wait for the server; 120 by default",
+    )
+
+    esri_cmd = sub.add_parser(
+        "download-esri",
+        help="add the release of Esri's projection engine data PROJ is built from",
+        description=(
+            "Download the release of Esri's projection-engine-db-doc repository "
+            "on GitHub that the pinned PROJ release took its ESRI objects from, "
+            "the ESRI.VERSION its data/sql/esri.sql states: its "
+            "json/pe_list_*.json files, licence and README, each verified "
+            "against the git blob GitHub lists, into OUTPUT/<release>/ with a "
+            "source.json recording where they came from. Review and commit the "
+            "change. Set GITHUB_TOKEN if GitHub limits the requests. Prints "
+            "what was downloaded as JSON."
+        ),
+    )
+    esri_cmd.add_argument(
+        "--output",
+        type=Path,
+        default=DEFAULT_ESRI_DESTINATION,
+        help=f"the directory of releases; {DEFAULT_ESRI_DESTINATION} by default",
+    )
+    esri_cmd.add_argument(
+        "--proj-version",
+        help=(
+            "the PROJ release whose esri.sql names the Esri release to fetch; "
+            "the one pinned in .devcontainer/pins.env by default"
+        ),
+    )
+    esri_cmd.add_argument(
+        "--timeout",
+        type=float,
+        default=120.0,
+        help="seconds to wait for GitHub; 120 by default",
     )
 
     validate_cmd = sub.add_parser("validate", help="validate an existing proj.db")
@@ -295,6 +350,8 @@ def main(argv: list[str] | None = None) -> int:
             return _build(args)
         if args.command == "download":
             return _download(args)
+        if args.command == "download-esri":
+            return _download_esri(args)
         if args.command == "validate":
             print(
                 json.dumps(
@@ -338,6 +395,8 @@ def _overrides(args: argparse.Namespace) -> dict[str, Any]:
         overrides["osdu_id_aliases"] = False
     if getattr(args, "no_persistable_references", False):
         overrides["osdu_persistable_references"] = False
+    if getattr(args, "esri_release", None) is not None:
+        overrides["esri_release"] = args.esri_release
     return overrides
 
 
@@ -349,8 +408,11 @@ def _build(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-        with official_catalog() as (catalog, version):
-            return _run_build(args, {"catalog": catalog, "catalog_version": version})
+        with official_catalog() as (catalog, version), official_esri_releases() as esri:
+            extra: dict[str, Any] = {"catalog": catalog, "catalog_version": version}
+            if args.esri_release is None:
+                extra["esri_release"] = esri
+            return _run_build(args, extra)
     return _run_build(args, {})
 
 
@@ -378,6 +440,28 @@ def _download(args: argparse.Namespace) -> int:
                 "sha256": result.sha256,
                 "changed": result.changed,
                 "url": result.url,
+            },
+            indent=2,
+        )
+    )
+    return 0
+
+
+def _download_esri(args: argparse.Namespace) -> int:
+    """Download a release of Esri's projection engine data and print it."""
+    result = download_esri_release(
+        args.output, proj_version=args.proj_version, timeout=args.timeout
+    )
+    print(
+        json.dumps(
+            {
+                "path": str(result.path),
+                "release": result.release,
+                "ref": result.ref,
+                "commit": result.commit,
+                "proj_version": result.proj_version,
+                "esri_version": result.esri_version,
+                "changed": result.changed,
             },
             indent=2,
         )
@@ -456,6 +540,7 @@ def _show_config(args: argparse.Namespace) -> dict[str, Any]:
         "overwrite_rows": resolved.overwrite_rows,
         "osdu_id_aliases": resolved.osdu_id_aliases,
         "osdu_persistable_references": resolved.osdu_persistable_references,
+        "esri_release": str(resolved.esri_release) if resolved.esri_release else None,
     }
 
 

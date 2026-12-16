@@ -92,6 +92,10 @@ _PERSISTABLE_REFERENCE_TABLE = "geodetic_engine_osdu_persistable_reference"
 # against the record's id. Spelled here for the same reason again.
 _BOUND_CRS_TABLE = "geodetic_engine_osdu_bound_crs"
 
+# Where a build records the ESRI WKT Esri's projection engine data states for
+# an object. Spelled here for the same reason again.
+_ESRI_DEFINITION_TABLE = "geodetic_engine_esri_definition"
+
 # The object_view vocabulary an identifier can point into, split by what kind
 # of object a caller asked for.
 CRS_OBJECT_TABLES = frozenset(
@@ -1274,6 +1278,148 @@ def forget_bound_lookups() -> None:
         _stored_bound_definition,
     ):
         kept.cache_clear()
+
+
+@dataclass(frozen=True, slots=True)
+class EsriDefinitionRow:
+    """The ESRI WKT a build recorded for one object from Esri's data.
+
+    Attributes:
+        table_name: The object's table, in ``object_view`` vocabulary.
+        auth_name: The object's authority.
+        code: The object's code.
+        esri_type: The Esri list it is from: ``"projcs"``, ``"geogtran"``...
+        wkid: The code Esri lists the definition under.
+        latest_auth_name: The authority of the code Esri lists the
+            definition under now, this object's unless Esri superseded it.
+        latest_code: That code.
+        name: Esri's name for it.
+        wkt: Esri's ESRI WKT 1, verbatim.
+        esri_version: The Projection Engine version Esri added it in.
+        deprecated: Whether Esri marks it deprecated or superseded.
+        release: The release of Esri's data it is from, such as ``"3.6.0"``.
+        source: The project and commit that release was read at.
+    """
+
+    table_name: str
+    auth_name: str
+    code: str
+    esri_type: str
+    wkid: int
+    latest_auth_name: str
+    latest_code: str
+    name: str
+    wkt: str
+    esri_version: str | None
+    deprecated: bool
+    release: str
+    source: str | None
+
+
+def esri_definitions_recorded(found: DatabaseFile) -> bool:
+    """Whether a database file records Esri definitions at all.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return _esri_definitions_recorded(found)
+
+
+def esri_definition_rows(
+    found: DatabaseFile, auth_name: str, code: str
+) -> tuple[EsriDefinitionRow, ...]:
+    """The Esri definitions a database file records under one code.
+
+    Args:
+        found: The proj.db to read, as :func:`required_database_file` gives it.
+        auth_name: The authority, in any ASCII case.
+        code: The code, spelled as :func:`stored_code` spells it.
+
+    Returns:
+        The rows, one per object of that code, ordered by table; empty when
+        none is recorded or the database records no Esri definitions.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return _esri_definition_rows(found, auth_name, str(code))
+
+
+def object_tables(found: DatabaseFile, auth_name: str, code: str) -> tuple[str, ...]:
+    """The ``object_view`` tables one code names objects in, in a database file.
+
+    Like :func:`objects_named`, but for any database file, and raising on a
+    database that cannot be read rather than answering that it cannot say.
+
+    Raises:
+        sqlite3.Error: If the database cannot be read.
+    """
+    return _object_tables(found, auth_name, str(code))
+
+
+@lru_cache(maxsize=8)
+def _esri_definitions_recorded(found: DatabaseFile) -> bool:
+    with closing(_read_only(found)) as connection:
+        return _has_table(connection, _ESRI_DEFINITION_TABLE)
+
+
+@lru_cache(maxsize=1024)
+def _esri_definition_rows(
+    found: DatabaseFile, auth_name: str, code: str
+) -> tuple[EsriDefinitionRow, ...]:
+    if not _esri_definitions_recorded(found):
+        return ()
+    with closing(_read_only(found)) as connection:
+        rows = connection.execute(
+            "SELECT table_name, auth_name, code, esri_type, wkid, latest_auth_name, "
+            "latest_code, name, wkt, esri_version, deprecated, release, source "
+            f"FROM {_ESRI_DEFINITION_TABLE} "
+            "WHERE auth_name = ? COLLATE NOCASE AND code = ? ORDER BY table_name",
+            (auth_name, code),
+        ).fetchall()
+    return tuple(
+        EsriDefinitionRow(
+            str(table),
+            str(auth),
+            str(stored),
+            str(esri_type),
+            int(wkid),
+            str(latest_auth),
+            str(latest_code),
+            str(name),
+            str(wkt),
+            _optional(esri_version),
+            bool(deprecated),
+            str(release),
+            _optional(source),
+        )
+        for (
+            table,
+            auth,
+            stored,
+            esri_type,
+            wkid,
+            latest_auth,
+            latest_code,
+            name,
+            wkt,
+            esri_version,
+            deprecated,
+            release,
+            source,
+        ) in rows
+    )
+
+
+@lru_cache(maxsize=1024)
+def _object_tables(found: DatabaseFile, auth_name: str, code: str) -> tuple[str, ...]:
+    with closing(_read_only(found)) as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT table_name FROM object_view "
+            "WHERE auth_name = ? COLLATE NOCASE AND code = ? ORDER BY table_name",
+            (auth_name, code),
+        ).fetchall()
+    return tuple(str(table) for (table,) in rows)
 
 
 _STORED_COLUMNS = (

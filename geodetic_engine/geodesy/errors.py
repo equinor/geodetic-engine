@@ -94,6 +94,44 @@ class NotAnOperationError(OperationNotAvailableError):
     """
 
 
+class EsriDefinitionError(GeodesyError):
+    """No ESRI WKT from Esri's projection engine data can be given.
+
+    Raised by :func:`~geodetic_engine.geodesy.esri_definition`, as one of the
+    three below, so that a service can answer each its own way.
+    """
+
+
+class NoEsriDefinitionError(EsriDefinitionError):
+    """Esri's data, as the database records it, defines nothing for this object.
+
+    The identifier names nothing in the database, or a CRS or transformation
+    Esri's release does not list: one of OSDU's own, or one PROJ has and the
+    Esri release it took its objects from does not. A service answers it with
+    "not found".
+    """
+
+
+class UnsupportedEsriObjectError(EsriDefinitionError):
+    """The object is of a kind Esri's data defines no ESRI WKT for.
+
+    A CRS bound to a transformation, an engineering CRS, a conversion, a datum
+    or anything else that is not a geographic, geocentric, projected, vertical
+    or compound CRS, or a transformation; or an object of the other kind than
+    the one asked for; or a definition stated outright rather than the
+    registered object. A service answers it with "bad request".
+    """
+
+
+class EsriDataUnavailableError(EsriDefinitionError):
+    """The database records no Esri data, or cannot be read.
+
+    Raised for a proj.db no build of this package recorded Esri's projection
+    engine data in, such as PROJ's own. Nothing about the object asked for is
+    known then.
+    """
+
+
 class AmbiguousOperationError(GeodesyError):
     """No operation was requested and more than one defensible choice exists.
 

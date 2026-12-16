@@ -87,6 +87,12 @@ catalog = "local/osdu/CRS_CT.json"
 # them out.
 # osdu_persistable_references = true
 
+# A release of Esri's projection engine data, or a directory of releases of
+# which the one PROJ took its ESRI objects from is used, whose ESRI WKT is
+# recorded for each CRS and transformation the database holds. Unset records
+# none. geodetic-osdudb build --official uses the committed catalogs/esri.
+# esri_release = "catalogs/esri"
+
 # --- Operation selection ----------------------------------------------------
 
 # How the imported operations enter PROJ's choice of transformation. This

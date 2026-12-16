@@ -278,8 +278,12 @@ temperature, raises
 {func}`~geodetic_engine.persistablereference.to_persistable_reference` writes a
 CRS (bound or not) or a transformation as a payload, in the current format.
 PROJ writes ESRI WKT for CRSs only. For a bound CRS it silently drops the
-transformation. So the `GEOGTRAN` is assembled by this package from PROJ's
-definition, with ESRI's method names and each parameter in ESRI's units:
+transformation. So a transformation's `GEOGTRAN` is Esri's own, where the
+database records Esri's projection engine data ({ref}`esri-wkt`) and Esri's
+definition reads back as the same transformation, and is otherwise assembled
+by this package from PROJ's definition, with ESRI's method names and each
+parameter in ESRI's units. Either way the payload describes the transformation
+PROJ applies; Esri's text adds Esri's names, as the OSDU catalogue states them:
 
 ```{code-cell} python
 from pyproj import CRS
@@ -310,8 +314,9 @@ latitude first, as the catalogue's own string does. Coordinate values are in
 `xy` order either way.
 
 The `authCode` of the payload as a whole, and its version, are written only
-when you supply them. The code a payload is published under is a claim about a
-register, and the package will not make it for you:
+when you supply them; a version is stated on every part, as the catalogue
+states it. The code a payload is published under is a claim about a register,
+and the package will not make it for you:
 
 ```{code-cell} python
 payload = to_persistable_reference(
@@ -350,8 +355,10 @@ checks and the catalogue's own string first, use
 :class: tip
 
 A generated payload describes the same CRS as the one an OSDU catalogue
-publishes for it, but it is not the same string: names, version and
-`authCode` differ. To write the catalogue's own string into an OSDU record,
+publishes for it, but it is not always the same string: a CRS's names and the
+`authCode` and version, unless you supply them, differ. A transformation
+written in Esri's words, with its `authCode` and version supplied, is often
+the catalogue's string byte for byte. To write the catalogue's own string into an OSDU record,
 look it up in a `proj.db` built from that catalogue with
 {func}`~geodetic_engine.persistablereference.persistable_reference_from_catalog`, or
 {meth}`CoordinateReferenceSystem.persistable_reference_from_catalog()
@@ -361,8 +368,10 @@ lays any payload out for reading. See {doc}`catalog`.
 ```
 
 {func}`~geodetic_engine.persistablereference.geogtran` builds just the
-`GEOGTRAN` element as a tree, and
-{func}`~geodetic_engine.persistablereference.esriwkt.write` serialises it:
+`GEOGTRAN` element as a tree, from PROJ's definition, and
+{func}`~geodetic_engine.persistablereference.esriwkt.write` serialises it;
+{func}`~geodetic_engine.persistablereference.esri_geogtran` gives Esri's, where
+the payload would use it:
 
 ```{code-cell} python
 from geodetic_engine.persistablereference import geogtran

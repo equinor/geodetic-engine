@@ -22,6 +22,13 @@ this and is read back by
 describes the same transformation; one that would not is an error rather than a
 payload that looks right.
 
+A transformation that the database records Esri's own ``GEOGTRAN`` for, from
+Esri's projection engine data (see :mod:`geodetic_engine.osdudb.esri`), is
+written in Esri's words instead: Esri's text and name, as the OSDU catalogue
+publishes them, provided Esri's definition reads back as the same
+transformation. Esri's definition of a code is not always EPSG's; where it is
+not, or the database records none, the ``GEOGTRAN`` is assembled as above.
+
 A payload identifies its parts where an OSDU catalogue's do: the ESRI WKT of a
 CRS ends with the ``AUTHORITY`` of the CRS's own id, as a ``GEOGTRAN`` ends with
 that of the transformation's, and each step of a chain and each part of an
@@ -34,6 +41,9 @@ alphabetical order, as the catalogue writes them.
 from __future__ import annotations
 
 import json
+import logging
+import sqlite3
+from functools import lru_cache
 from math import isclose, isfinite, nan
 
 from pyproj import CRS
@@ -41,6 +51,14 @@ from pyproj.crs import CoordinateOperation
 from pyproj.enums import WktVersion
 from pyproj.exceptions import CRSError
 
+from geodetic_engine._referencing.database import (
+    DatabaseIdentity,
+    database_file,
+    database_identity,
+    esri_definition_rows,
+    esri_definitions_recorded,
+    stored_code,
+)
 from geodetic_engine._referencing.projjson import has_inverted_step
 from geodetic_engine.persistablereference import esriwkt, methods
 from geodetic_engine.persistablereference._binding import binding_mismatch
@@ -52,12 +70,21 @@ from geodetic_engine.persistablereference.envelope import (
 from geodetic_engine.persistablereference.errors import (
     BindingError,
     MalformedReferenceError,
+    PersistableReferenceError,
     UnsupportedMethodError,
     UnsupportedReferenceError,
 )
 from geodetic_engine.persistablereference.esriwkt import Node
+from geodetic_engine.persistablereference.reference import operation_from_geogtran
+
+logger = logging.getLogger(__name__)
 
 _TRANSFORMATION_KEYWORD = "GEOGTRAN"
+# The tables of a single transformation, which one GEOGTRAN states; Esri
+# states some concatenated operations as one, which is not the chain.
+_SINGLE_TRANSFORMATION_TABLES = frozenset(
+    {"helmert_transformation", "grid_transformation", "other_transformation"}
+)
 _OFFSET_METHODS = frozenset({"Longitude_Rotation", "Geographic_2D_Offset"})
 
 
@@ -70,14 +97,21 @@ def to_persistable_reference(
 ) -> str:
     """Write a CRS or transformation as a persistableReference payload.
 
+    A transformation, or a step of one, or the transformation of a bound CRS,
+    that the active database records Esri's ``GEOGTRAN`` for is written in
+    Esri's words, its text and its name, when Esri's definition reads back as
+    the same transformation; see :func:`esri_geogtran`.
+
     The parts of the payload state the codes of the definition, as an OSDU
     catalogue's do: the ESRI WKT of a CRS ends with ``AUTHORITY`` from the CRS's
     own id, as a ``GEOGTRAN`` does from the transformation's, and each step of
     a concatenated transformation, and the CRS and the transformation of a
     bound CRS, states its own id as its ``authCode``. A part with no id, such
     as a chain collapsed into one step or a CRS read from WKT stating no
-    ``ID``, states none. A compound CRS's ESRI WKT, which is two elements,
-    states none either.
+    ``ID``, states none. Nor does ESRI WKT PROJ writes as two elements, as it
+    writes a compound CRS or a projected 3D one: ``AUTHORITY`` would end only
+    the second. Nor does a CRS PROJ would read back as another CRS with its
+    ``AUTHORITY``, such as EPSG:8352, whose coordinates it would then swap.
 
     Args:
         value: The CRS to write, bound or not, or the transformation to write.
@@ -87,8 +121,9 @@ def to_persistable_reference(
             about a register, and this package will not make one on the
             caller's behalf. The codes the definition states are written
             either way.
-        version: Producer version to state. Omitted by default, because the
-            ``PE_`` versions these payloads usually carry name a vendor's
+        version: Producer version to state, on the payload and on each of its
+            parts, as the catalogue states one. Omitted by default, because
+            the ``PE_`` versions these payloads usually carry name a vendor's
             projection engine release that this package is not.
 
     Returns:
@@ -121,8 +156,22 @@ def to_persistable_reference(
     if authority is not None:
         body["authCode"] = {"auth": authority.authority, "code": authority.code}
     if version:
-        body["ver"] = version
+        body = _versioned(body, version)
     return json.dumps(body, separators=(",", ":"), sort_keys=True)
+
+
+def _versioned(body: JsonObject, version: str) -> JsonObject:
+    """A payload with a producer version on it and on every part of it."""
+    versioned: JsonObject = {**body, "ver": version}
+    for member in ("lateBoundCRS", "singleCT"):
+        if isinstance(part := body.get(member), dict):
+            versioned[member] = _versioned(part, version)
+    if isinstance(steps := body.get("cts"), list):
+        versioned["cts"] = [
+            _versioned(step, version) if isinstance(step, dict) else step
+            for step in steps
+        ]
+    return versioned
 
 
 def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
@@ -183,6 +232,80 @@ def geogtran(operation: CoordinateOperation, name: str = "") -> Node:
     return Node(_TRANSFORMATION_KEYWORD, tuple(children))
 
 
+def esri_geogtran(
+    operation: CoordinateOperation, name: str = ""
+) -> tuple[str, str] | None:
+    """Esri's own ``GEOGTRAN`` of a transformation, as the database records it.
+
+    A proj.db built with Esri's projection engine data records the ESRI WKT
+    Esri states for each transformation it defines. That is taken for a
+    transformation with an id when Esri's definition of the id reads back, by
+    :func:`~geodetic_engine.persistablereference.operation_from_geogtran`, as
+    a transformation PROJ holds equivalent to this one: same method, same
+    parameters, between the same CRSs. Esri's names, its accuracy and its
+    spelling of the numbers are kept, and ``AUTHORITY`` of the id is added at
+    the end, as the OSDU catalogue writes it.
+
+    Args:
+        operation: A single step transformation.
+        name: Name to state in place of Esri's.
+
+    Returns:
+        Esri's ``GEOGTRAN`` and Esri's name for it; None when the operation
+        has no id, the active database records no Esri definition for it, or
+        Esri's definition is not this transformation, as Esri's EPSG:1640 is
+        not EPSG's.
+
+    Example:
+        >>> operation = CoordinateOperation.from_authority("EPSG", "1612")
+        >>> esri_geogtran(operation)[1]  # doctest: +SKIP
+        'ED_1950_To_WGS_1984_23'
+    """
+    identifier = _identifier(operation.to_json_dict())
+    found = database_file()
+    if identifier is None or found is None:
+        return None
+    auth_name, code = (str(child) for child in identifier.children)
+    try:
+        rows = (
+            esri_definition_rows(found, auth_name, stored_code(code))
+            if esri_definitions_recorded(found)
+            else ()
+        )
+    except sqlite3.Error as error:
+        logger.debug("could not read Esri's definitions from %s: %s", found[0], error)
+        return None
+    row = next(
+        (row for row in rows if row.table_name in _SINGLE_TRANSFORMATION_TABLES), None
+    )
+    if row is None or not _states_same(row.wkt, operation.to_json(), found):
+        return None
+    text = row.wkt.rstrip()
+    if name:
+        # Esri's text starts GEOGTRAN["<its name>", and only the name changes.
+        opening = esriwkt.write(Node(_TRANSFORMATION_KEYWORD, (row.name,)))[:-1] + ","
+        if not text.startswith(opening):
+            return None
+        renamed = esriwkt.write(Node(_TRANSFORMATION_KEYWORD, (name,)))[:-1]
+        text = f"{renamed},{text[len(opening) :]}"
+    return f"{text[:-1]},{esriwkt.write(identifier)}]", row.name
+
+
+@lru_cache(maxsize=1024)
+def _states_same(wkt: str, projjson: str, found: object) -> bool:
+    """Whether Esri's ``GEOGTRAN`` reads back as this transformation.
+
+    Reading one costs PROJ some milliseconds, so the answer is kept per
+    database file.
+    """
+    try:
+        return bool(
+            operation_from_geogtran(wkt) == CoordinateOperation.from_json(projjson)
+        )
+    except (CRSError, PersistableReferenceError, ValueError):
+        return False
+
+
 def _crs_payload(crs: CRS, name: str) -> JsonObject:
     """State a CRS as an ``LBC``, or as an ``EBC`` when it is bound.
 
@@ -223,8 +346,7 @@ def _late_bound(crs: CRS, name: str, *, stated: bool) -> JsonObject:
         stated: Also state the CRS's own id as the ``authCode``, as a part of
             another payload does.
     """
-    definition = crs.to_json_dict()
-    identifier = None if crs.is_compound else _identifier(definition)
+    identifier = _identifier(crs.to_json_dict())
     body: JsonObject = {
         "type": Kind.LATE_BOUND_CRS.value,
         "name": name or crs.name,
@@ -238,14 +360,41 @@ def _identified(wkt: str, identifier: Node | None) -> str:
 
     Inserted as text before the last bracket, so that every number stays
     spelled as PROJ wrote it. The CRS keeps an ``AUTHORITY`` PROJ wrote itself.
+    WKT of more than one element is left as it is, and so is WKT that PROJ
+    reads back as another CRS once it has the ``AUTHORITY``.
     """
     if identifier is None:
         return wkt
     written = wkt.rstrip()
-    stated = esriwkt.read(written).children
+    try:
+        stated = esriwkt.read(written).children
+    except MalformedReferenceError:
+        # PROJ writes a compound or projected 3D CRS as PROJCS[...],VERTCS[...].
+        return wkt
     if stated and isinstance(stated[-1], Node) and stated[-1].keyword == "AUTHORITY":
         return wkt
-    return f"{written[:-1]},{esriwkt.write(identifier)}]"
+    identified = f"{written[:-1]},{esriwkt.write(identifier)}]"
+    return identified if _reads_alike(identified, written, database_identity()) else wkt
+
+
+@lru_cache(maxsize=1024)
+def _reads_alike(identified: str, written: str, identity: DatabaseIdentity) -> bool:
+    """Whether PROJ reads a CRS's ESRI WKT the same with its ``AUTHORITY``.
+
+    PROJ reads the ``AUTHORITY`` as the CRS's id, and on a few CRSs also takes
+    the registered coordinate system, so that EPSG:8352 reads back with its
+    coordinates swapped. Only the axis order of a geographic CRS may change.
+    Reading ESRI WKT costs milliseconds, as PROJ resolves ESRI's names in its
+    database, so the answer is kept per database PROJ reads.
+    """
+    try:
+        return bool(
+            CRS.from_wkt(identified).equals(
+                CRS.from_wkt(written), ignore_axis_order=True
+            )
+        )
+    except CRSError:
+        return False
 
 
 def _with_code(body: JsonObject, identifier: Node | None) -> JsonObject:
@@ -277,11 +426,18 @@ def _operation_payload(
         )
     identifier = _identifier(definition)
     if definition.get("type") != "ConcatenatedOperation":
-        single: JsonObject = {
-            "type": Kind.TRANSFORMATION.value,
-            "name": name or operation.name,
-            "wkt": esriwkt.write(geogtran(operation, name)),
-        }
+        if (esri := esri_geogtran(operation, name)) is not None:
+            single: JsonObject = {
+                "type": Kind.TRANSFORMATION.value,
+                "name": name or esri[1],
+                "wkt": esri[0],
+            }
+        else:
+            single = {
+                "type": Kind.TRANSFORMATION.value,
+                "name": name or operation.name,
+                "wkt": esriwkt.write(geogtran(operation, name)),
+            }
         return _with_code(single, identifier) if stated else single
     steps = definition.get("steps") or ()
     chain: JsonObject = {
