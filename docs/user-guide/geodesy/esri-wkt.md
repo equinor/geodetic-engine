@@ -86,6 +86,35 @@ print("...", shift.to_wkt(authority=True)[-46:])
 print(shift.to_wkt(pretty=True))
 ```
 
+### Esri's WKT 2
+
+Esri also states each definition as WKT 2, which the database keeps beside the
+ESRI WKT 1. {meth}`~geodetic_engine.geodesy.EsriDefinition.to_wkt2` gives it
+verbatim, with the object's `ID`:
+
+```{code-cell} python
+print(crs.to_wkt2(pretty=True))
+```
+
+It is Esri's dialect of WKT 2: methods and parameters keep Esri's names and
+units, `METHOD["Transverse_Mercator"]` and `X_Axis_Rotation` in arc-seconds,
+where WKT 2 uses EPSG's. PROJ reads a geographic CRS stated so as the
+registered one, but a projected CRS or a transformation with a method it does
+not know, so it is for software that reads Esri's WKT 2. For WKT 2 any reader
+applies, export PROJ's definition with `to_wkt()`; see {doc}`crs`.
+
+```{code-cell} python
+from pyproj import CRS
+
+read = CRS.from_wkt(crs.to_wkt2())
+print("PROJ reads the method as", repr(read.coordinate_operation.method_name),
+      "| the registered one is", repr(CRS.from_epsg(23031).coordinate_operation.method_name))
+```
+
+A database built before WKT 2 was recorded gives the ESRI WKT 1 as before, and
+`to_wkt2()` raises {class}`~geodetic_engine.geodesy.NoEsriDefinitionError`
+until it is built again.
+
 A code Esri has moved to another, as it moved `ESRI:102100` to `EPSG:3857`, is
 answered with the definition Esri lists under both, and says where it went:
 

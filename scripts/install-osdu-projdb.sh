@@ -377,9 +377,11 @@ for provenance in sorted(Path(sys.argv[1]).glob("*/source.json")):
 EOF
 }
 
-# Whether a database records the ESRI WKT of one Esri release, and no other.
+# Whether a database records the ESRI WKT of one Esri release, and no other,
+# with its WKT 2, which a database built before it was recorded lacks.
 holds_esri_release() {
-    [[ "$(query "$1" "SELECT group_concat(DISTINCT source) FROM geodetic_engine_esri_definition")" == "$2" ]]
+    [[ "$(query "$1" "SELECT count(*) FROM pragma_table_info('geodetic_engine_esri_definition') WHERE name = 'wkt2'")" == 1 ]] \
+        && [[ "$(query "$1" "SELECT group_concat(DISTINCT source) FROM geodetic_engine_esri_definition")" == "$2" ]]
 }
 
 # The code spaces a catalogue publishes its own records under, one per line:

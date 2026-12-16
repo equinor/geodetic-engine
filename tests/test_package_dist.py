@@ -88,6 +88,7 @@ def _database(path: Path, **changes: Any) -> bytes:
         "reference_table": True,
         "bound_crs_table": True,
         "esri": ("3.6.0", f"Esri/projection-engine-db-doc@{ESRI_COMMIT}"),
+        "esri_columns": "release TEXT, source TEXT, wkt2 TEXT",
         "builds": 1,
         "journal": "delete",
         "report": {
@@ -120,11 +121,12 @@ def _database(path: Path, **changes: Any) -> bytes:
             connection.execute(f"CREATE TABLE {table} (scheme TEXT)")
             connection.execute(f"INSERT INTO {table} VALUES ('OSDU')")
         connection.execute(
-            "CREATE TABLE geodetic_engine_esri_definition (release TEXT, source TEXT)"
+            f"CREATE TABLE geodetic_engine_esri_definition ({settings['esri_columns']})"
         )
         if settings["esri"]:
             connection.execute(
-                "INSERT INTO geodetic_engine_esri_definition VALUES (?, ?)",
+                "INSERT INTO geodetic_engine_esri_definition (release, source) "
+                "VALUES (?, ?)",
                 settings["esri"],
             )
         connection.execute(
@@ -348,6 +350,7 @@ def test_release_wheel_keeps_the_database_alone_in_its_directory(
             "pinned pyproj wheel's own proj.db",
         ),
         ({"esri": None}, "records the ESRI WKT of none"),
+        ({"esri_columns": "release TEXT, source TEXT"}, "records no WKT 2"),
         (
             {"esri": ("3.5.0", "Esri/projection-engine-db-doc@0000")},
             "not of Esri's release 3.6.0",

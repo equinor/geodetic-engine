@@ -11,7 +11,11 @@ took its ESRI objects from, against the object of the same code; see
 
 The WKT is Esri's, as Esri publishes it: Esri's names, Esri's parameters, and
 Esri's definition, which for some codes is not EPSG's. It is what ArcGIS
-applies for the code, and it reads back in PROJ as what Esri states.
+applies for the code, and it reads back in PROJ as what Esri states. Esri also
+states each definition as WKT 2, which is kept beside it. That names methods
+and parameters as Esri does, ``METHOD["Transverse_Mercator"]``, so PROJ reads a
+projected CRS or a transformation stated in it with a method it does not
+know: it is for software that reads Esri's WKT 2, not a WKT 2 PROJ applies.
 """
 
 from __future__ import annotations
@@ -113,6 +117,9 @@ class EsriDefinition:
             moved ``ESRI:102100`` to ``EPSG:3857``.
         name: Esri's name for it.
         wkt: Esri's ESRI WKT 1, verbatim; see :meth:`to_wkt`.
+        wkt2: Esri's WKT 2, verbatim, ``ID`` included; None where Esri states
+            none, or the database was built before it was recorded. See
+            :meth:`to_wkt2`.
         esri_version: The Projection Engine version Esri added it in, as Esri
             writes it: ``"6.7(3.0.1)"``.
         deprecated: Whether Esri marks it deprecated, or superseded by
@@ -128,6 +135,7 @@ class EsriDefinition:
     latest_authority_code: str
     name: str
     wkt: str = field(repr=False)
+    wkt2: str | None = field(repr=False)
     esri_version: str | None
     deprecated: bool
     release: str
@@ -167,6 +175,40 @@ class EsriDefinition:
             stated = code if code.isdigit() else f'"{code}"'
             text = f'{text[:-1]},AUTHORITY["{auth_name}",{stated}]]'
         return esriwkt.pretty(text, indent=indent) if pretty else text
+
+    def to_wkt2(self, *, pretty: bool = False, indent: int = 4) -> str:
+        """Esri's WKT 2 of the object.
+
+        Esri writes WKT 2 with its own method and parameter names and units,
+        ``METHOD["Transverse_Mercator"]`` and ``X_Axis_Rotation`` in
+        arc-seconds, and with the ``ID`` of the object. PROJ reads a
+        geographic CRS stated so as the registered one, but a projected CRS
+        or a transformation with a method it does not know. For WKT 2 that
+        any reader applies, export PROJ's definition with ``to_wkt()``.
+
+        Args:
+            pretty: Lay it out over indented lines, for reading. Only
+                whitespace outside quoted strings changes.
+            indent: Spaces per level of nesting, when ``pretty``.
+
+        Returns:
+            The WKT 2.
+
+        Raises:
+            NoEsriDefinitionError: If Esri states none, or the database was
+                built before WKT 2 was recorded.
+
+        Example:
+            >>> esri_definition("EPSG:23031").to_wkt2()[:24]  # doctest: +SKIP
+            'PROJCRS["ED_1950_UTM_Zon'
+        """
+        if self.wkt2 is None:
+            raise NoEsriDefinitionError(
+                f"Esri's data recorded in the database states no WKT 2 for "
+                f"{self.authority_code}; a database built before WKT 2 was "
+                "recorded has none, and is built again with geodetic-osdudb build"
+            )
+        return esriwkt.pretty(self.wkt2, indent=indent) if pretty else self.wkt2
 
 
 def esri_definition(
@@ -396,6 +438,7 @@ def _public(row: EsriDefinitionRow) -> EsriDefinition:
         latest_authority_code=f"{row.latest_auth_name}:{row.latest_code}",
         name=row.name,
         wkt=row.wkt,
+        wkt2=row.wkt2,
         esri_version=row.esri_version,
         deprecated=row.deprecated,
         release=row.release,

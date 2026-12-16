@@ -90,14 +90,18 @@ All notable changes to this project are documented here. The format follows
   in `source.json`.
 - `geodetic-osdudb build --esri DIR` (`esri_release`,
   `GEODETIC_ENGINE_ESRI_RELEASE`) records Esri's WKT against the proj.db
-  object of each code, in `geodetic_engine_esri_definition`, with the code
+  object of each code, with Esri's WKT 2 beside it, in
+  `geodetic_engine_esri_definition`, with the code
   Esri moved a superseded one to; `--official`, the bundled database and
   `scripts/install-osdu-projdb.sh` use the committed release. A release for
   another ArcGIS Pro version than the database's is refused. The build report
   lists the entries left out, and `inspect` counts the definitions.
 - `geodesy.esri_definition(value)` gives Esri's ESRI WKT of a CRS or
   transformation named by code or OSDU id, or given resolved, as an
-  `EsriDefinition`, verbatim or with `AUTHORITY` (`to_wkt(authority=True)`).
+  `EsriDefinition`, verbatim or with `AUTHORITY` (`to_wkt(authority=True)`),
+  and Esri's WKT 2 of it, `to_wkt2()`, which keeps Esri's method and
+  parameter names, so PROJ reads a projected CRS or a transformation stated
+  in it with a method it does not know.
   It refuses a bound CRS, an engineering CRS, a conversion and other objects
   with `UnsupportedEsriObjectError`, an object Esri does not list with
   `NoEsriDefinitionError`, and a database without Esri's data with

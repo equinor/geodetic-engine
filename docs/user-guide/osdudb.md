@@ -767,6 +767,7 @@ CREATE TABLE geodetic_engine_esri_definition(
     latest_code TEXT NOT NULL,        --   this object's, unless Esri moved it
     name TEXT NOT NULL,               -- Esri's name
     wkt TEXT NOT NULL,                -- Esri's ESRI WKT 1, verbatim
+    wkt2 TEXT,                        -- Esri's WKT 2, verbatim; NULL for none
     esri_version TEXT,                -- the PE version Esri added it in
     deprecated BOOLEAN NOT NULL,      -- Esri marks it deprecated or superseded
     release TEXT NOT NULL,            -- e.g. 3.6.0
@@ -784,8 +785,9 @@ CREATE TABLE geodetic_engine_esri_definition(
   of. An entry Esri superseded names the object of its old code, where proj.db
   still has one.
 - **One release.** A build that records a release replaces every row of the
-  table; one that records none, such as a custom catalogue built on top with
-  `--append`, leaves it as it was.
+  table, and a table of an earlier layout, such as one without `wkt2`; one
+  that records none, such as a custom catalogue built on top with `--append`,
+  leaves it as it was.
 - **Reported.** The build report's `esri_definitions` gives the release, the
   counts by Esri list, and every entry left out and why: most are Esri's
   vertical transformations, which PROJ does not import.

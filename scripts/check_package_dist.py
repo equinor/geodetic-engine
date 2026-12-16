@@ -263,6 +263,12 @@ def _check_contents(
             f"the bundled proj.db records the ESRI WKT of {recorded_esri or 'none'}, "
             f"not of Esri's release {expected_esri[0]} ({expected_esri[1]})"
         )
+    esri_columns = {
+        str(column[1])
+        for column in connection.execute(f"PRAGMA table_info({_ESRI_TABLE})")
+    }
+    if "wkt2" not in esri_columns:
+        raise ValueError(f"the bundled proj.db's {_ESRI_TABLE} records no WKT 2")
     counts[_ESRI_TABLE] = connection.execute(
         f"SELECT count(*) FROM {_ESRI_TABLE}"
     ).fetchone()[0]

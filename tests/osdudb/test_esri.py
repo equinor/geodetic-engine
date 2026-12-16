@@ -54,11 +54,13 @@ def _entries() -> dict[str, list[dict[str, Any]]]:
             utm31,
             mercator,
             # Esri moved ESRI:102100 to EPSG:3857; proj.db keeps ESRI:102100.
+            # Stated here without WKT 2.
             {
                 **mercator,
                 "wkid": 102100,
                 "authority": "Esri",
                 "deprecated": "codechange",
+                "wkt2": "",
             },
         ],
         "geogtran": [
@@ -105,8 +107,9 @@ def test_a_build_records_esri_wkt_against_the_objects_proj_db_holds(
         ("projected_crs", "ESRI", "102100", "projcs", 102100, "EPSG", "3857",
          "WGS_1984_Web_Mercator_Auxiliary_Sphere", 1, "3.6.0"),
     ]  # fmt: skip
-    (wkt,) = _rows(output_db, "wkt")[0]
-    assert wkt == committed_esri_entries("geogtran", 1612)[0]["wkt"]
+    (shift,) = committed_esri_entries("geogtran", 1612)
+    assert _rows(output_db, "wkt, wkt2")[0] == (shift["wkt"], shift["wkt2"])
+    assert _rows(output_db, "wkt2")[-1] == (None,)
     section = report.esri_definitions
     assert {
         key: section[key] for key in ("enabled", "release", "recorded", "removed")
@@ -212,6 +215,28 @@ def test_an_append_keeps_the_definitions_unless_it_records_another_release(
     assert _rows(output_db, "CAST(code AS TEXT), source") == [
         ("1612", f"Esri/projection-engine-db-doc@{'f' * 40}")
     ]
+
+
+def test_a_table_of_an_earlier_layout_is_made_again_with_wkt2(
+    tmp_path: Path, base_proj_db: Path, output_db: Path
+) -> None:
+    release = write_esri_release(tmp_path / "esri" / "3.6.0", _entries())
+    _build(tmp_path, base_proj_db, output_db, esri_release=release)
+    with closing(sqlite3.connect(output_db)) as connection, connection:
+        connection.execute(
+            "ALTER TABLE geodetic_engine_esri_definition DROP COLUMN wkt2"
+        )
+
+    report = _build(
+        tmp_path, base_proj_db, output_db, append=True, esri_release=release
+    )
+
+    assert (
+        report.esri_definitions["recorded"],
+        report.esri_definitions["removed"],
+    ) == (5, 5)
+    (shift,) = committed_esri_entries("geogtran", 1612)
+    assert _rows(output_db, "wkt2")[0] == (shift["wkt2"],)
 
 
 def test_the_release_is_read_from_the_environment_and_the_command_line(

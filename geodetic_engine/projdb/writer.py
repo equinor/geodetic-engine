@@ -983,6 +983,9 @@ class ProjDbWriter:
         apply; the table's trigger refuses one for an object proj.db does not
         hold.
 
+        A table of an earlier layout, such as one without ``wkt2``, is
+        replaced by one of the current layout.
+
         Args:
             rows: Mappings with every column of ``ESRI_DEFINITION_COLUMNS``.
 
@@ -994,9 +997,22 @@ class ProjDbWriter:
             MissingReferencedObjectError: If a row names an object the database
                 does not hold.
         """
+        removed = 0
+        laid_out = tuple(
+            str(column[1])
+            for column in self.connection.execute(
+                f"PRAGMA table_info({ESRI_DEFINITION_TABLE})"
+            )
+        )
+        if laid_out and laid_out != ESRI_DEFINITION_COLUMNS:
+            # Every row is replaced anyway, so the table is made again.
+            (removed,) = self.connection.execute(
+                f"SELECT count(*) FROM {ESRI_DEFINITION_TABLE}"
+            ).fetchone()
+            self.connection.execute(f"DROP TABLE {ESRI_DEFINITION_TABLE}")
         for statement in ESRI_DEFINITION_DDL:
             self.connection.execute(statement)
-        removed = self.connection.execute(
+        removed += self.connection.execute(
             f"DELETE FROM {ESRI_DEFINITION_TABLE}"
         ).rowcount
         columns = ", ".join(ESRI_DEFINITION_COLUMNS)

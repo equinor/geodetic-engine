@@ -1295,6 +1295,8 @@ class EsriDefinitionRow:
         latest_code: That code.
         name: Esri's name for it.
         wkt: Esri's ESRI WKT 1, verbatim.
+        wkt2: Esri's WKT 2, verbatim; None where Esri states none, or the
+            database was built before it was recorded.
         esri_version: The Projection Engine version Esri added it in.
         deprecated: Whether Esri marks it deprecated or superseded.
         release: The release of Esri's data it is from, such as ``"3.6.0"``.
@@ -1310,6 +1312,7 @@ class EsriDefinitionRow:
     latest_code: str
     name: str
     wkt: str
+    wkt2: str | None
     esri_version: str | None
     deprecated: bool
     release: str
@@ -1370,10 +1373,19 @@ def _esri_definition_rows(
     if not _esri_definitions_recorded(found):
         return ()
     with closing(_read_only(found)) as connection:
+        # A database built before WKT 2 was recorded has no wkt2 column.
+        wkt2 = (
+            "wkt2"
+            if connection.execute(
+                f"SELECT 1 FROM pragma_table_info('{_ESRI_DEFINITION_TABLE}') "
+                "WHERE name = 'wkt2'"
+            ).fetchone()
+            else "NULL"
+        )
         rows = connection.execute(
             "SELECT table_name, auth_name, code, esri_type, wkid, latest_auth_name, "
-            "latest_code, name, wkt, esri_version, deprecated, release, source "
-            f"FROM {_ESRI_DEFINITION_TABLE} "
+            f"latest_code, name, wkt, {wkt2}, esri_version, deprecated, release, "
+            f"source FROM {_ESRI_DEFINITION_TABLE} "
             "WHERE auth_name = ? COLLATE NOCASE AND code = ? ORDER BY table_name",
             (auth_name, code),
         ).fetchall()
@@ -1388,6 +1400,7 @@ def _esri_definition_rows(
             str(latest_code),
             str(name),
             str(wkt),
+            _optional(wkt2_text),
             _optional(esri_version),
             bool(deprecated),
             str(release),
@@ -1403,6 +1416,7 @@ def _esri_definition_rows(
             latest_code,
             name,
             wkt,
+            wkt2_text,
             esri_version,
             deprecated,
             release,

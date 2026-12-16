@@ -5,8 +5,8 @@ A release of Esri's `projection-engine-db-doc
 ``catalogs/esri/<release>/`` by :mod:`geodetic_engine.osdudb.esri_download`,
 lists the ESRI WKT 1 Esri's Projection Engine states for every CRS and
 coordinate transformation it defines. A build configured with one records
-that WKT, verbatim, against the object proj.db holds under the same code, in
-``geodetic_engine_esri_definition``:
+that WKT, and the WKT 2 Esri states beside it, verbatim, against the object
+proj.db holds under the same code, in ``geodetic_engine_esri_definition``:
 
 * An entry Esri lists under its current code, ``wkid == latestWkid``, is the
   object of that code: EPSG's when Esri's ``authority`` is EPSG, ESRI's
@@ -279,6 +279,7 @@ def esri_definition_rows(
                                 "latest_code": str(latest),
                                 "name": str(entry["name"]),
                                 "wkt": wkt,
+                                "wkt2": _text(entry.get("wkt2")),
                                 "esri_version": entry.get("version"),
                                 "deprecated": int(
                                     entry.get("deprecated", "no") != "no"
@@ -358,6 +359,11 @@ def collect_esri_definitions(context: Any) -> dict[str, Any]:
         "removed": removed,
         **summary,
     }
+
+
+def _text(value: object) -> str | None:
+    """A WKT Esri states, or None for none."""
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _authority(entry: dict[str, Any]) -> str:

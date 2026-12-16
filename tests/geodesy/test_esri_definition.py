@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import shutil
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -80,6 +83,7 @@ def test_a_code_gives_esri_s_definition_with_where_it_came_from(
         latest_authority_code="EPSG:23031",
         name="ED_1950_UTM_Zone_31N",
         wkt=UTM31["wkt"],
+        wkt2=UTM31["wkt2"],
         esri_version=UTM31["version"],
         deprecated=False,
         release="3.6.0",
@@ -123,6 +127,34 @@ def test_ids_resolved_crss_and_registered_operations_are_looked_up_by_their_code
     found = esri_definition(value, entity=entity, database=database)
 
     assert found.authority_code == expected
+
+
+def test_esri_s_wkt2_is_given_verbatim_or_laid_out(database: Path) -> None:
+    found = esri_definition("EPSG:23031", database=database)
+
+    assert found.to_wkt2() == UTM31["wkt2"]
+    assert found.to_wkt2().startswith('PROJCRS["ED_1950_UTM_Zone_31N",')
+    assert found.to_wkt2().endswith('ID["EPSG","23031"]]')
+    laid_out = found.to_wkt2(pretty=True)
+    assert laid_out.splitlines()[1] == '    BASEGEOGCRS["GCS_European_1950",'
+    assert "".join(line.strip() for line in laid_out.splitlines()) == UTM31["wkt2"]
+
+
+def test_a_database_built_before_wkt2_was_recorded_still_gives_esri_wkt(
+    database: Path, tmp_path: Path
+) -> None:
+    older = tmp_path / "proj.db"
+    shutil.copyfile(database, older)
+    with closing(sqlite3.connect(older)) as connection, connection:
+        connection.execute(
+            "ALTER TABLE geodetic_engine_esri_definition DROP COLUMN wkt2"
+        )
+
+    found = esri_definition("EPSG:23031", database=older)
+
+    assert (found.wkt, found.wkt2) == (UTM31["wkt"], None)
+    with pytest.raises(NoEsriDefinitionError, match="states no WKT 2 for EPSG:23031"):
+        found.to_wkt2()
 
 
 def test_the_wkt_can_state_its_authority_and_be_laid_out_for_reading(

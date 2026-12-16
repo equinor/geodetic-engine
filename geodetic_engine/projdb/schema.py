@@ -585,7 +585,9 @@ BOUND_CRS_DDL: Final[tuple[str, ...]] = (
 # release of Esri's projection-engine-db-doc (catalogs/esri/<release>/), the
 # release PROJ took its ESRI objects from. Keyed by the object, in object_view's
 # vocabulary like the identifier table, so it joins with crs_view and
-# coordinate_operation_view: one Esri definition per object. wkid is the code
+# coordinate_operation_view: one Esri definition per object. wkt is Esri's ESRI
+# WKT 1 and wkt2 its WKT 2, which names methods and parameters as Esri does,
+# both verbatim; wkt2 is NULL where Esri states none. wkid is the code
 # Esri lists the definition under, latest_auth_name and latest_code the object
 # Esri has since moved it to when Esri superseded the code, and the same object
 # otherwise. A build importing a release replaces every row, so the table only
@@ -602,6 +604,7 @@ ESRI_DEFINITION_COLUMNS: Final[tuple[str, ...]] = (
     "latest_code",
     "name",
     "wkt",
+    "wkt2",
     "esri_version",
     "deprecated",
     "release",
@@ -631,6 +634,7 @@ ESRI_DEFINITION_DDL: Final[tuple[str, ...]] = (
     latest_code TEXT NOT NULL CHECK (length(latest_code) >= 1),
     name TEXT NOT NULL CHECK (length(name) >= 1),
     wkt TEXT NOT NULL CHECK (length(wkt) >= 2),
+    wkt2 TEXT CHECK (wkt2 IS NULL OR length(wkt2) >= 2),
     esri_version TEXT,
     deprecated BOOLEAN NOT NULL CHECK (deprecated IN (0, 1)),
     release TEXT NOT NULL CHECK (length(release) >= 1),
