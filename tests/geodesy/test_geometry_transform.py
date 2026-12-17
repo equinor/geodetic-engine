@@ -2212,6 +2212,72 @@ def test_an_srid_must_be_the_source_crs(ed50_to_utm: Transformation) -> None:
     assert ed50_to_utm.transform_geometry("SRID=0;POINT (2 60)").geometry is not None
 
 
+def test_vectorized_point_batch_matches_single_geometry_encodings(
+    ed50_to_utm: Transformation,
+) -> None:
+    items: list[Any] = [
+        {"type": "Point", "coordinates": [2.5, 63.5]},
+        {"type": "Point", "coordinates": [2.5, 63.5, 10.0]},
+        {"type": "Point", "coordinates": []},
+        {"x": 2.5, "y": 63.5, "spatialReference": {"wkid": 4230}},
+        {"x": 2.5, "y": 63.5, "z": 12.5, "spatialReference": {"wkid": 4230}},
+        {"x": None, "spatialReference": {"wkid": 4230}},
+        "POINT M (2.5 63.5 7.5)",
+        "POINT ZM (2.5 63.5 10 7.5)",
+        "POINT Z EMPTY",
+        None,
+    ]
+    batch = ed50_to_utm.transform_geometries(items)
+    singles = [ed50_to_utm.transform_geometry(item) for item in items]
+    for fmt in ("wkt", "ewkt", "esrijson"):
+        assert getattr(batch, fmt)(decimals=2) == [
+            getattr(single, fmt)(decimals=2) for single in singles
+        ]
+
+    # GeoJSON has no M values; test all non-M items against single encoding.
+    no_m = [item for item in items if not isinstance(item, str) or "M" not in item]
+    batch_gj = ed50_to_utm.transform_geometries(no_m)
+    singles_gj = [ed50_to_utm.transform_geometry(item) for item in no_m]
+    assert batch_gj.geojson(decimals=2) == [
+        single.geojson(decimals=2) for single in singles_gj
+    ]
+
+    # Mismatched SRID/spatialReference still names the first failing geometry.
+    with pytest.raises(GeometryError, match="geometry 2"):
+        ed50_to_utm.transform_geometries(
+            [
+                {"x": 2.5, "y": 63.5, "spatialReference": {"wkid": 4230}},
+                {"x": 2.6, "y": 63.6, "spatialReference": {"wkid": 4230}},
+                {"x": 2.7, "y": 63.7, "spatialReference": {"wkid": 4326}},
+            ]
+        )
+    with pytest.raises(GeometryError, match="geometry 1"):
+        ed50_to_utm.transform_geometries(
+            [
+                shapely.to_wkb(
+                    shapely.set_srid(shapely.Point(2.5, 63.5), 4230),
+                    flavor="extended",
+                    include_srid=True,
+                ),
+                shapely.to_wkb(
+                    shapely.set_srid(shapely.Point(2.6, 63.6), 4326),
+                    flavor="extended",
+                    include_srid=True,
+                ),
+            ]
+        )
+
+    # axis_order="crs" on a point batch matches single-geometry encoding.
+    to_geog = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1612")
+    pts = ["POINT (500000 6650000)", "POINT Z (500000 6650000 25)"]
+    batch_crs = to_geog.transform_geometries(pts, axis_order="crs")
+    singles_crs = [to_geog.transform_geometry(p, axis_order="crs") for p in pts]
+    for fmt in ("wkt", "ewkt", "geojson", "esrijson"):
+        assert getattr(batch_crs, fmt)(decimals=4) == [
+            getattr(single, fmt)(decimals=4) for single in singles_crs
+        ]
+
+
 def test_unbound_srid_and_wkid_match_early_bound_source_crs() -> None:
     bound_1612 = BoundCRS(
         CRS.from_epsg(23031),

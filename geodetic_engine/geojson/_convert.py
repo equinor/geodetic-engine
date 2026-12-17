@@ -984,6 +984,9 @@ class _Converter:
         ).target_crs
         if self._orient is not None:
             rows = _wound(rows, *self._rings(group, group.cuts), self._orient)
+        if self._place and len(rows):
+            rows = rows[:, axis_permutation(crs, rows.shape[1], to_values=False)]
+        all_lists = rows.tolist() if rows.size else []
         for position, index in enumerate(group.members):
             geometry = self._document.geometries[index]
             if index in group.cuts:
@@ -994,13 +997,9 @@ class _Converter:
                 self._written_cuts[index] = shape
                 continue
             start = int(group.starts[position])
-            values = rows[start : start + geometry.count]
-            if self._place:
-                values = values[
-                    :, axis_permutation(crs, values.shape[1], to_values=False)
-                ]
-            self._written[index] = values
-            geometry.write(values.tolist())
+            end = start + geometry.count
+            self._written[index] = rows[start:end]
+            geometry.write(all_lists[start:end])
 
     def _place_features(self, fallbacks: dict[int, Any]) -> None:
         """Put each feature's converted geometry where the output flavour wants it."""

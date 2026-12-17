@@ -26,6 +26,11 @@ All notable changes to this project are documented here. The format follows
 - Esri JSON `spatialReference.wkt` and `wkt2` are parsed strictly as WKT with
   `pyproj.CRS.from_wkt`, raising `UnresolvableCRSError` on PROJ strings,
   authority codes, and other non-WKT inputs (#90).
+- Point-per-feature layer batches avoid per-feature `database_identity()`
+  filesystem checks, per-geometry Shapely `Point` construction/extraction,
+  redundant SRID validation loops, and per-feature `axis_permutation()` calls
+  in `read_esri_batch`, `transform_geometries`, geometry encoders (`wkt`,
+  `ewkt`, `geojson`, `esrijson`), and `convert_geojson` (#90).
 
 ## 0.6.1 - 2026-12-17
 

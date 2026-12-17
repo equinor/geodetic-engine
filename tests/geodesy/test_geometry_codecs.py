@@ -353,6 +353,35 @@ def test_read_preserves_caller_bound_crs_when_geometry_states_base_crs() -> None
         read_esri_batch(mixed_items)
 
 
+def test_esri_batch_resolves_database_identity_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import geodetic_engine.geodesy._esri as esri_module
+
+    calls = 0
+    real_identity = esri_module.database_identity
+
+    def counting_identity() -> Any:
+        nonlocal calls
+        calls += 1
+        return real_identity()
+
+    monkeypatch.setattr(esri_module, "database_identity", counting_identity)
+    items = [
+        {"x": 2.0 + i * 0.01, "y": 60.0, "spatialReference": {"wkid": 4230}}
+        for i in range(50)
+    ]
+    batch = read_esri_batch(items)
+    assert batch.feature_count == 50
+    assert calls == 1
+
+    calls = 0
+    tfm = Transformation("EPSG:4230", "EPSG:32631", operation="EPSG:1612")
+    moved = tfm.transform_geometries(items)
+    assert len(moved) == 50
+    assert calls == 1
+
+
 def test_esri_json_geometries_are_read() -> None:
     point, crs = read_geometry(
         {

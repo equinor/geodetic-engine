@@ -132,11 +132,17 @@ class _LegacyWebMercator(CoordinateReferenceSystem):
         self.vertical_wkid = vertical
 
 
-def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
-    """The CRS an Esri ``spatialReference`` names, by WKT or by WKID."""
+def _parse_spatial_reference(
+    value: object,
+) -> tuple[str | None, int | None, int | None] | None:
+    """Validate an Esri ``spatialReference`` object into ``(wkt, wkid, vertical)``."""
     if value is None:
         return None
-    if not isinstance(value, Mapping):
+    if type(value) is dict and len(value) == 1:
+        wkid = value.get("wkid")
+        if type(wkid) is int:
+            return (None, wkid, None)
+    if type(value) is not dict and not isinstance(value, Mapping):
         raise GeometryError(f"a spatialReference is a JSON object, not {value!r}")
     raw_wkt2 = value.get("wkt2")
     raw_wkt = value.get("wkt")
@@ -154,26 +160,69 @@ def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
     elif raw_wkt is not None and raw_wkt.strip():
         wkt = raw_wkt
     has_wkt = wkt is not None
-    wkid = None if has_wkt else value.get("latestWkid", value.get("wkid"))
-    if not has_wkt and wkid is None:
-        if raw_wkt2 is not None or raw_wkt is not None:
-            wkt = ""
-            has_wkt = True
-        else:
-            return None
-    vertical = value.get("latestVcsWkid", value.get("vcsWkid"))
+    wkid_val: int | None = None
     if not has_wkt:
-        _require_wkid_int(wkid)
-        if wkid == 3857 and value.get("wkid") == 102113:
-            wkid = 102113
-    if vertical is not None:
-        _require_wkid_int(vertical)
-    return _cached_spatial_reference(
-        wkt if has_wkt else None,
-        cast("int | None", wkid),
-        cast("int | None", vertical),
-        database_identity(),
-    )
+        raw_wkid = value.get("latestWkid", value.get("wkid"))
+        if raw_wkid is None:
+            if raw_wkt2 is not None or raw_wkt is not None:
+                wkt = ""
+                has_wkt = True
+            else:
+                return None
+        else:
+            wkid_val = (
+                raw_wkid if type(raw_wkid) is int else _require_wkid_int(raw_wkid)
+            )
+            if wkid_val == 3857 and value.get("wkid") == 102113:
+                wkid_val = 102113
+    raw_vertical = value.get("latestVcsWkid", value.get("vcsWkid"))
+    vertical_val: int | None = None
+    if raw_vertical is not None:
+        vertical_val = (
+            raw_vertical
+            if type(raw_vertical) is int
+            else _require_wkid_int(raw_vertical)
+        )
+    return (wkt if has_wkt else None, wkid_val, vertical_val)
+
+
+class _SpatialReferences:
+    """Batch cache for Esri ``spatialReference`` resolution.
+
+    Reads :func:`database_identity` at most once per batch instead of stat'ing
+    the active PROJ data files on every feature.
+    """
+
+    __slots__ = ("_by_key", "_identity")
+
+    def __init__(self) -> None:
+        self._identity: DatabaseIdentity | None = None
+        self._by_key: dict[
+            tuple[str | None, int | None, int | None], CoordinateReferenceSystem
+        ] = {}
+
+    def __call__(self, value: object) -> CoordinateReferenceSystem | None:
+        if value is None:
+            return None
+        parsed = _parse_spatial_reference(value)
+        if parsed is None:
+            return None
+        cached = self._by_key.get(parsed)
+        if cached is not None:
+            return cached
+        if self._identity is None:
+            self._identity = database_identity()
+        resolved = _cached_spatial_reference(*parsed, self._identity)
+        self._by_key[parsed] = resolved
+        return resolved
+
+
+def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
+    """The CRS an Esri ``spatialReference`` names, by WKT or by WKID."""
+    parsed = _parse_spatial_reference(value)
+    if parsed is None:
+        return None
+    return _cached_spatial_reference(*parsed, database_identity())
 
 
 def _require_wkid_int(wkid: object) -> int:
@@ -281,9 +330,11 @@ def from_esri(
     rings: EsriRings = "strict",
     axis_order: Literal["xy", "crs"] = "xy",
     order_crs: CoordinateReferenceSystem | None = None,
+    spatial_refs: _SpatialReferences | None = None,
 ) -> tuple[shapely.Geometry, CoordinateReferenceSystem | None]:
     """Parse one Esri JSON geometry directly into a Shapely geometry."""
-    stated = spatial_reference(data.get("spatialReference"))
+    sr = data.get("spatialReference")
+    stated = spatial_reference(sr) if spatial_refs is None else spatial_refs(sr)
     effective_crs = stated if stated is not None else crs
     perm_crs = order_crs if order_crs is not None else effective_crs
     if "curvePaths" in data or "curveRings" in data:
@@ -2030,6 +2081,104 @@ def to_esri(
             )
     if reference is not None:
         out["spatialReference"] = dict(reference)
+    return out
+
+
+def to_esri_points(
+    geometries: ObjectArray,
+    reference: dict[str, Any] | None,
+    *,
+    crs: CoordinateReferenceSystem | None = None,
+    axis_order: Literal["xy", "crs"] = "xy",
+) -> list[dict[str, Any] | None]:
+    """Vectorized :func:`to_esri` for batches containing only Points and None."""
+    count = len(geometries)
+    out: list[dict[str, Any] | None] = [None] * count
+    if not count:
+        return out
+    present = ~shapely.is_missing(geometries)
+    empty = shapely.is_empty(geometries)
+    has_z = shapely.has_z(geometries)
+    has_m = shapely.has_m(geometries)
+
+    empty_indices = np.flatnonzero(present & empty)
+    if len(empty_indices):
+        if reference is None:
+            for idx in empty_indices.tolist():
+                out[idx] = {"x": None}
+        else:
+            for idx in empty_indices.tolist():
+                out[idx] = {"x": None, "spatialReference": reference.copy()}
+
+    filled = present & ~empty
+    for z in (False, True):
+        for m in (False, True):
+            members = np.flatnonzero(filled & (has_z == z) & (has_m == m))
+            if not len(members):
+                continue
+            rows = shapely.get_coordinates(
+                geometries[members], include_z=z, include_m=m
+            )
+            _require_json_coordinates(rows)
+            if axis_order == "crs":
+                perm = _coord_permutation(crs, has_z=z, has_m=m, to_values=False)
+                if perm is not None:
+                    rows = rows[:, perm]
+            coords_list = rows.tolist()
+            indices = members.tolist()
+            if not z and not m:
+                if reference is None:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {"x": row[0], "y": row[1]}
+                else:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {
+                            "x": row[0],
+                            "y": row[1],
+                            "spatialReference": reference.copy(),
+                        }
+            elif z and not m:
+                if reference is None:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {"x": row[0], "y": row[1], "z": row[2]}
+                else:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {
+                            "x": row[0],
+                            "y": row[1],
+                            "z": row[2],
+                            "spatialReference": reference.copy(),
+                        }
+            elif not z and m:
+                if reference is None:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {"x": row[0], "y": row[1], "m": row[2]}
+                else:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {
+                            "x": row[0],
+                            "y": row[1],
+                            "m": row[2],
+                            "spatialReference": reference.copy(),
+                        }
+            else:
+                if reference is None:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {
+                            "x": row[0],
+                            "y": row[1],
+                            "z": row[2],
+                            "m": row[3],
+                        }
+                else:
+                    for idx, row in zip(indices, coords_list, strict=True):
+                        out[idx] = {
+                            "x": row[0],
+                            "y": row[1],
+                            "z": row[2],
+                            "m": row[3],
+                            "spatialReference": reference.copy(),
+                        }
     return out
 
 
@@ -4591,44 +4740,58 @@ def read_esri_batch(
     empty_z = False
     empty_m = False
     stated_crs: CoordinateReferenceSystem | None = None
+    spatial_refs = _SpatialReferences()
+    checked_crs: set[int] = set()
 
     for index, raw in enumerate(geometries):
         if raw is None:
             decoded.append(None)
             continue
-        if isinstance(raw, str | bytes | bytearray):
+        if type(raw) is dict:
+            item: Any = raw
+        elif isinstance(raw, str | bytes | bytearray):
             try:
                 item = json.loads(raw)
             except (json.JSONDecodeError, UnicodeDecodeError) as error:
                 raise GeometryError(f"geometry {index}: not JSON: {error}") from error
-        else:
+            if type(item) is not dict and not isinstance(item, Mapping):
+                raise GeometryError(
+                    f"geometry {index}: Esri JSON is a JSON object, not "
+                    f"{type(item).__name__}"
+                )
+        elif isinstance(raw, Mapping):
             item = raw
-        if not isinstance(item, Mapping):
+        else:
             raise GeometryError(
                 f"geometry {index}: Esri JSON is a JSON object, not "
-                f"{type(item).__name__}"
+                f"{type(raw).__name__}"
             )
         if "curvePaths" in item or "curveRings" in item:
             raise GeometryError(
                 f"geometry {index}: curved geometries are not supported"
             )
-        item_crs = spatial_reference(item.get("spatialReference"))
-        if item_crs is not None:
-            if given_crs is not None:
-                if not matches_source_crs(item_crs, given_crs):
-                    raise GeometryError(
-                        f"geometry {index} states {label(item_crs)}, not crs, "
-                        f"{label(given_crs)}"
-                    )
-                if stated_crs is None:
+        sr = item.get("spatialReference")
+        if sr is not None:
+            item_crs = spatial_refs(sr)
+            if item_crs is not None:
+                if given_crs is not None:
+                    crs_id = id(item_crs)
+                    if crs_id not in checked_crs:
+                        if not matches_source_crs(item_crs, given_crs):
+                            raise GeometryError(
+                                f"geometry {index} states {label(item_crs)}, not crs, "
+                                f"{label(given_crs)}"
+                            )
+                        checked_crs.add(crs_id)
+                    if stated_crs is None:
+                        stated_crs = item_crs
+                elif stated_crs is None:
                     stated_crs = item_crs
-            elif stated_crs is None:
-                stated_crs = item_crs
-            elif item_crs is not stated_crs and not same_crs(item_crs, stated_crs):
-                raise GeometryError(
-                    f"geometry {index} states {label(item_crs)}, not "
-                    f"{label(stated_crs)}"
-                )
+                elif item_crs is not stated_crs and not same_crs(item_crs, stated_crs):
+                    raise GeometryError(
+                        f"geometry {index} states {label(item_crs)}, not "
+                        f"{label(stated_crs)}"
+                    )
         item_kind = _esri_kind_of(item)
         if item_kind is None:
             if not item:
@@ -4644,7 +4807,13 @@ def read_esri_batch(
                 f"geometry {index} is {item_kind}, expected {detected_kind}"
             )
         if item_kind == "point":
-            empty = _is_empty_coord(item.get("x"))
+            x_val = item.get("x")
+            x_type = type(x_val)
+            empty = (
+                x_val != x_val
+                if x_type is float
+                else (False if x_type is int else _is_empty_coord(x_val))
+            )
             iz = item.get("z") is not None
             im = item.get("m") is not None
         else:
@@ -4797,20 +4966,42 @@ def _batch_points(
     count = 0
     f_offsets = np.empty(len(items) + 1, dtype=np.int64)
     f_offsets[0] = 0
+    isfinite = math.isfinite
     for index, item in enumerate(items):
         if item is not None:
-            x, y = item.get("x"), item.get("y")
-            if not _is_empty_coord(x):
-                try:
-                    coords[count, 0] = _number(x)
-                    coords[count, 1] = _number(y)
-                    if has_z:
-                        coords[count, 2] = _number(item["z"])
-                    if has_m:
-                        coords[count, -1] = _number(item["m"])
+            x: Any = item.get("x")
+            x_type = type(x)
+            if x_type is float:
+                is_empty = x != x
+            elif x_type is int:
+                is_empty = False
+            else:
+                is_empty = _is_empty_coord(x)
+            if not is_empty:
+                y: Any = item.get("y")
+                y_type = type(y)
+                if (
+                    not has_z
+                    and not has_m
+                    and (x_type is float or x_type is int)
+                    and (y_type is float or y_type is int)
+                    and isfinite(x)
+                    and isfinite(y)
+                ):
+                    coords[count, 0] = x
+                    coords[count, 1] = y
                     count += 1
-                except GeometryError as error:
-                    raise GeometryError(f"geometry {index}: {error}") from error
+                else:
+                    try:
+                        coords[count, 0] = _number(x)
+                        coords[count, 1] = _number(y)
+                        if has_z:
+                            coords[count, 2] = _number(item["z"])
+                        if has_m:
+                            coords[count, -1] = _number(item["m"])
+                        count += 1
+                    except GeometryError as error:
+                        raise GeometryError(f"geometry {index}: {error}") from error
         f_offsets[index + 1] = count
     if count < len(items):
         coords.resize((count, width))
