@@ -32,9 +32,11 @@ from geodetic_engine._referencing.database import (
     CRS_OBJECT_TABLES,
     OPERATION_OBJECT_TABLES,
     DatabaseFile,
+    database_identity,
     esri_definition_rows,
     esri_definitions_recorded,
     object_tables,
+    registered_authority,
     required_database_file,
     stored_bound_definition,
     stored_code,
@@ -271,8 +273,9 @@ def _refuse(
     if not named:
         raise NoEsriDefinitionError(f"{described} names nothing in the database")
     relevant = [name for name in named if name in allowed]
+    registered = registered_authority(auth_name, database_identity())
     for name in relevant:
-        if stored_bound_definition(found, name, auth_name, code) is not None:
+        if stored_bound_definition(found, name, registered, code) is not None:
             raise UnsupportedEsriObjectError(f"{described} {_BOUND_PE}")
     if any(name in _ESRI_TABLES for name in relevant):
         raise NoEsriDefinitionError(

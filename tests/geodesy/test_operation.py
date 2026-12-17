@@ -22,7 +22,7 @@ from geodetic_engine.geodesy import (
     available_operations,
     transform,
 )
-from geodetic_engine.geodesy.operation import states_an_operation
+from geodetic_engine.geodesy.operation import parse_operations, states_an_operation
 from geodetic_engine.persistablereference import parse_persistable_reference
 
 GEOGTRAN = (
@@ -153,6 +153,16 @@ def test_a_code_alone_is_read_by_authority_and_code() -> None:
     assert Operation.from_authority("PROJ", code) == Operation.from_user_input(
         f"PROJ:{code}"
     )
+    paired = parse_operations(f"PROJ:{code}+EPSG:5429")
+    assert [(request.auth_name, request.code) for request in paired] == [
+        ("PROJ", code),
+        ("EPSG", "5429"),
+    ]
+    chained = parse_operations(f"[PROJ:{code},EPSG:1149]")
+    assert [(request.auth_name, request.code) for request in chained] == [
+        ("PROJ", code),
+        ("EPSG", "1149"),
+    ]
     for refused in ("1133 +proj=noop", "1133,1134", "1133+5335", "EPSG:1133"):
         with pytest.raises(ValueError, match="is not a code"):
             Operation.from_authority("EPSG", refused)

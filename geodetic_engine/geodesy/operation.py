@@ -916,8 +916,10 @@ _REFERENCE_TYPES = (
     CombinedOperation,
 )
 
-# An authority code written as such, AUTH:CODE, with nothing a name has.
-_AUTHORITY_CODE = re.compile(r"^[A-Za-z][\w.-]*:[\w.-]+$")
+# An authority code written as such, AUTH:CODE, with nothing a name has. A
+# code may hold brackets and slashes, as PROJ's own operation codes do
+# (PROJ:ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]).
+_AUTHORITY_CODE = re.compile(r"^[A-Za-z][\w.-]*:[\w.\-\[\]/]+$", re.ASCII)
 
 _HORIZONTAL = "horizontal"
 _VERTICAL = "vertical"

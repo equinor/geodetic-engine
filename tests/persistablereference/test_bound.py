@@ -292,7 +292,7 @@ def test_the_bound_crs_of_a_pair_comes_as_the_packages_own_crs(official: Path) -
     assert 'ID["EPSG",1612]' in generated.definition
     assert CoordinateReferenceSystem.from_user_input(generated.definition) == generated
     with pytest.raises(BindingError, match="EPSG:1149 transforms from ETRS89"):
-        bound_crs("EPSG:23031", "EPSG:1149")
+        reading_proj_data(official.parent, lambda: bound_crs("EPSG:23031", "EPSG:1149"))
 
 
 def test_a_pair_esri_wkt_cannot_state_is_bound_without_its_reference(
@@ -424,14 +424,19 @@ def test_what_names_nothing_to_bind_is_a_value_error(
     [
         ("EPSG:99999999", "EPSG:1612", CRSNotFoundError),
         (f"{CRS_ENTITY}:Projected:EPSG::99999", "EPSG:1612", CRSNotFoundError),
+        ("Projected:EPSG::99999", "EPSG:1612", CRSNotFoundError),
         ("EPSG:1612", "EPSG:1612", NotACRSError),
         (f"{CT_ENTITY}:EPSG::1612", "EPSG:1612", NotACRSError),
         ("EPSG:23031", "EPSG:99999", OperationNotFoundError),
+        ("EPSG:23031", "EPSG::99999", OperationNotFoundError),
+        ("EPSG:23031", "PROJ:NO_SUCH[A/B]", OperationNotFoundError),
         ("EPSG:23031", "EPSG:23031", NotAnOperationError),
+        (23031, "EPSG:1612", ValueError),
+        ("EPSG:23031", 1612, ValueError),
     ],
 )
 def test_bound_crs_says_what_an_identifier_names_instead(
-    official: Path, crs: str, transformation: str, error: type[Exception]
+    official: Path, crs: Any, transformation: Any, error: type[Exception]
 ) -> None:
     """As CoordinateReferenceSystem and Operation do, not as a ValueError."""
     with pytest.raises(error):

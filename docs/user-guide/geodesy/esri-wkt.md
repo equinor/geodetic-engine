@@ -75,7 +75,8 @@ see {ref}`esri-differs`.
 ## Exporting
 
 A CRS or operation gives Esri's text for the code it was resolved from: an
-authority code, an OSDU record id, or WKT PROJ is certain is a registered CRS.
+authority code, an OSDU record id, or a definition that states a code and
+equals the registered object.
 
 ```{code-cell} python
 from geodetic_engine.geodesy import CoordinateReferenceSystem, Operation

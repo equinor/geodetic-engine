@@ -443,23 +443,28 @@ def _publish(staged: Path, target: Path) -> None:
     """
     staged.chmod(0o755)
     aside: Path | None = None
-    if target.exists():
-        aside = Path(
-            tempfile.mkdtemp(prefix=f".{target.name}.previous.", dir=target.parent)
-        )
-        os.replace(target, aside / target.name)
+    moved = False
     try:
+        if target.exists():
+            aside = Path(
+                tempfile.mkdtemp(prefix=f".{target.name}.previous.", dir=target.parent)
+            )
+            os.replace(target, aside / target.name)
+            moved = True
         os.replace(staged, target)
     except OSError as error:
         if aside is not None:
-            try:
-                os.replace(aside / target.name, target)
-            except OSError as restoring:
-                # The failure to publish is raised, not this one.
-                error.add_note(
-                    f"the release that was in {target} could not be put back, and "
-                    f"is in {aside / target.name}: {restoring}"
-                )
+            if moved:
+                try:
+                    os.replace(aside / target.name, target)
+                except OSError as restoring:
+                    # The failure to publish is raised, not this one.
+                    error.add_note(
+                        f"the release that was in {target} could not be put back, and "
+                        f"is in {aside / target.name}: {restoring}"
+                    )
+                else:
+                    shutil.rmtree(aside, ignore_errors=True)
             else:
                 shutil.rmtree(aside, ignore_errors=True)
         raise

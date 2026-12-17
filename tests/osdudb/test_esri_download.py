@@ -264,6 +264,24 @@ def test_a_release_that_cannot_be_put_in_place_says_where_the_old_one_is(
         assert str(tmp_path / aside / "3.6.0") in str(refused.value)
 
 
+def test_failing_to_move_the_old_release_aside_leaves_no_backup_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kept = download_esri_release(tmp_path, transport=_github()).path
+    (kept / "pe_list_geogcs.json").write_bytes(b"{}")
+
+    def failing(_source: Path, _destination: Path) -> None:
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(esri_download.os, "replace", failing)
+
+    with pytest.raises(CatalogDownloadError, match="permission denied"):
+        download_esri_release(tmp_path, transport=_github())
+
+    assert (kept / "pe_list_geogcs.json").read_bytes() == b"{}"
+    assert _leftovers(tmp_path) == []
+
+
 def test_the_command_downloads_for_the_proj_release_asked_for(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

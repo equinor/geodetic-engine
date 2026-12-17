@@ -45,6 +45,7 @@ from geodetic_engine._referencing.database import (
 )
 from geodetic_engine._referencing.osdu_id import (
     CRS_ENTITY,
+    TRANSFORMATION_ENTITY,
     OsduId,
     parse_osdu_id,
     resolve_osdu_id,
@@ -83,15 +84,20 @@ _DYNAMIC_MARKER = "frame_reference_epoch"
 # sees them because pyproj.CRS.from_authority concatenates them into a string
 # for proj_create, which would otherwise parse trailing text as a PROJ string.
 _AUTHORITY = re.compile(r"[A-Za-z][\w.-]*\Z", re.ASCII)
-_CODE = re.compile(r"[\w.-]+\Z", re.ASCII)
+_CODE = re.compile(r"[\w.\-\[\]/]+\Z", re.ASCII)
 
 # An authority code written as such, AUTH:CODE, and nothing else: what PROJ
-# looks up in its database rather than reads as a definition.
-_AUTHORITY_CODE = re.compile(r"(?P<auth>[A-Za-z][\w.-]*):(?P<code>[\w.-]+)", re.ASCII)
+# looks up in its database rather than reads as a definition. A code may hold
+# brackets and slashes, as PROJ's own operation codes do
+# (PROJ:ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]), so that one given as a CRS
+# is still told apart as not a CRS.
+_AUTHORITY_CODE = re.compile(
+    r"(?P<auth>[A-Za-z][\w.-]*):(?P<code>[\w.\-\[\]/]+)", re.ASCII
+)
 
 # The same code as an OGC URN, urn:ogc:def:crs:AUTH:[VERSION]:CODE.
 _CRS_URN = re.compile(
-    r"urn:ogc:def:crs:(?P<auth>[A-Za-z][\w.-]*):[\w.]*:(?P<code>[\w.-]+)",
+    r"urn:ogc:def:crs:(?P<auth>[A-Za-z][\w.-]*):[\w.]*:(?P<code>[\w.\-\[\]/]+)",
     re.ASCII | re.IGNORECASE,
 )
 
@@ -680,7 +686,7 @@ def bound_crs(crs: str, transformation: str) -> CoordinateReferenceSystem:
     )
 
 
-def _unbindable(crs: str, transformation: str) -> None:
+def _unbindable(crs: object, transformation: object) -> None:
     """Raise what an identifier of a pair that names nothing to bind names.
 
     The pair is looked up where its persistable reference is, which says only
@@ -690,12 +696,18 @@ def _unbindable(crs: str, transformation: str) -> None:
     :meth:`Operation.from_user_input` do. Returns when both are fine, or
     either is not an identifier, for the error already raised.
     """
-    if parse_osdu_id(crs) is not None or _AUTHORITY_CODE.fullmatch(crs.strip()):
-        CoordinateReferenceSystem.from_user_input(crs)
-    if parse_osdu_id(transformation) is not None or _AUTHORITY_CODE.fullmatch(
-        transformation.strip()
-    ):
-        Operation.from_user_input(transformation)
+    if isinstance(crs, str):
+        text = crs.strip()
+        if parse_osdu_id(text) is not None or _AUTHORITY_CODE.fullmatch(text):
+            CoordinateReferenceSystem.from_user_input(crs)
+        elif parse_osdu_id(text, entity=CRS_ENTITY) is not None:
+            CoordinateReferenceSystem.from_osdu_id(crs)
+    if isinstance(transformation, str):
+        text = transformation.strip()
+        if parse_osdu_id(text) is not None or _AUTHORITY_CODE.fullmatch(text):
+            Operation.from_user_input(transformation)
+        elif parse_osdu_id(text, entity=TRANSFORMATION_ENTITY) is not None:
+            Operation.from_osdu_id(transformation)
 
 
 def _normalize(value: Any) -> str:

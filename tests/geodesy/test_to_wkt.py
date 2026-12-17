@@ -337,6 +337,29 @@ def test_a_bound_crs_is_refused_in_every_esri_version_before_the_database(
                 _in(database_read, lambda b=bound, v=version: crs(b).to_wkt(v))
 
 
+def test_a_lowercase_bound_crs_code_is_still_refused_as_bound(database: Path) -> None:
+    """An unbound CRS stating a bound CRS's code in lowercase is still refused."""
+
+    def export() -> str:
+        bound = crs(BOUND_ID)
+        assert bound.stated_authority_code is not None
+        auth, _, code = bound.stated_authority_code.partition(":")
+        assert bound.crs.source_crs is not None
+        payload = json.dumps(
+            {
+                "type": "LBC",
+                "wkt": bound.crs.source_crs.to_wkt("WKT1_ESRI"),
+                "authCode": {"auth": auth.lower(), "code": code},
+            }
+        )
+        return CoordinateReferenceSystem.from_persistable_reference(payload).to_wkt(
+            "WKT1_ESRI_PE"
+        )
+
+    with pytest.raises(UnsupportedEsriObjectError, match="bound to a"):
+        _in(database, export)
+
+
 def test_proj_s_wkt_of_a_chain_applying_a_step_inverted_is_refused() -> None:
     """PROJ's WKT states the inverted step with its forward parameters."""
     chain = Operation.from_user_input("EPSG:4837")

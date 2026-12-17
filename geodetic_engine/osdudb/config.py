@@ -137,9 +137,9 @@ class OsduBuildConfig:
         esri_release: A release of Esri's projection engine data, as
             ``geodetic-osdudb download-esri`` writes one, or a directory of
             releases such as ``catalogs/esri``, of which the one PROJ took its
-            ESRI objects from is used. The ESRI WKT 1 it states for each CRS
-            and coordinate transformation proj.db holds is recorded in
-            ``geodetic_engine_esri_definition``, replacing what an earlier
+            ESRI objects from is used. The ESRI WKT 1 and WKT 2 it states for
+            each CRS and coordinate transformation proj.db holds are recorded
+            in ``geodetic_engine_esri_definition``, replacing what an earlier
             build recorded there. None, the default, records nothing and leaves
             that table as it was. ``geodetic-osdudb build --official`` uses the
             release committed with the catalogue when none is set.

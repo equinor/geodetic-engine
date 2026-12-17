@@ -509,3 +509,17 @@ def test_a_version_given_is_stated_on_every_part_as_the_catalogue_states_it() ->
 
     assert written["ver"] == "PE_10_9_1"
     assert [step["ver"] for step in written["cts"]] == ["PE_10_9_1", "PE_10_9_1"]
+
+
+def test_a_proj_wrapped_authority_is_not_written_as_a_code() -> None:
+    """DERIVED_FROM(EPSG) is PROJ's wrapper, not a registered authority."""
+    definition = CoordinateOperation.from_authority("EPSG", "1612").to_json_dict()
+    derived = CoordinateOperation.from_json_dict(
+        definition | {"id": {"authority": "DERIVED_FROM(EPSG)", "code": 1612}}
+    )
+    written = json.loads(to_persistable_reference(derived))
+    assert "DERIVED_FROM" not in written["wkt"]
+    bound = BoundCRS(CRS.from_epsg(23031), CRS.from_epsg(4326), derived)
+    early = json.loads(to_persistable_reference(bound))
+    assert "authCode" not in early["singleCT"]
+    assert "DERIVED_FROM" not in early["singleCT"]["wkt"]

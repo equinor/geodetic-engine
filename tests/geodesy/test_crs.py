@@ -105,6 +105,11 @@ def test_a_code_that_names_nothing_is_told_from_one_that_names_something_else() 
         CoordinateReferenceSystem.from_authority("epsg", 1612)
     with pytest.raises(NotACRSError):
         CoordinateReferenceSystem.from_user_input("urn:ogc:def:crs:EPSG::1612")
+    proj_code = "ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]"
+    with pytest.raises(NotACRSError, match="helmert transformation"):
+        CoordinateReferenceSystem.from_user_input(f"PROJ:{proj_code}")
+    with pytest.raises(NotACRSError, match="helmert transformation"):
+        CoordinateReferenceSystem.from_authority("PROJ", proj_code)
     for unknown in (
         "EPSG:99999999",
         99999999,

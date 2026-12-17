@@ -618,9 +618,12 @@ def _identifier(definition: JsonObject) -> Node | None:
     if not isinstance(identifier, dict):
         return None
     authority, code = identifier.get("authority"), identifier.get("code")
-    if not isinstance(authority, str) or code is None:
+    if not isinstance(authority, str) or "(" in authority or code is None:
         return None
-    return Node("AUTHORITY", (authority, code if isinstance(code, int) else str(code)))
+    written = (
+        code if isinstance(code, int) and not isinstance(code, bool) else str(code)
+    )
+    return Node("AUTHORITY", (authority, written))
 
 
 def _described(name: str) -> str:
