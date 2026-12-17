@@ -28,9 +28,10 @@ All notable changes to this project are documented here. The format follows
   authority codes, and other non-WKT inputs (#90).
 - Point-per-feature layer batches avoid per-feature `database_identity()`
   filesystem checks, per-geometry Shapely `Point` construction/extraction,
-  redundant SRID validation loops, and per-feature `axis_permutation()` calls
-  in `read_esri_batch`, `transform_geometries`, geometry encoders (`wkt`,
-  `ewkt`, `geojson`, `esrijson`), and `convert_geojson` (#90).
+  redundant SRID validation loops, and per-feature `copy.deepcopy`,
+  `np.array`, nested-collection walk, and `axis_permutation()` overhead in
+  `read_esri_batch`, `transform_geometries`, geometry encoders (`wkt`, `ewkt`,
+  `geojson`, `esrijson`), and `convert_geojson` (#90).
 
 ## 0.6.1 - 2026-12-17
 

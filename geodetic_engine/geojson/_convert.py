@@ -413,7 +413,10 @@ class _Converter:
         self._written_cuts: dict[int, shapely.Geometry] = {}
 
     def run(self) -> GeoJsonResult:
-        if self._target.flavour is Flavour.JSONFG:
+        if (
+            self._target.flavour is Flavour.JSONFG
+            and self._document.has_geometry_collection
+        ):
             _refuse_nested_collections(self._document.root, "$")
         self._densified()
         document = self._document
@@ -432,12 +435,17 @@ class _Converter:
         self._write_bounding_boxes()
         self._write_members()
         withdrawn = document.withdrawn
-        total = success = 0
-        for index in self._primary:
-            count = document.geometries[index].count
-            total += count
-            if index not in withdrawn:
-                success += count - len(self._failed.get(index, ()))
+        if not withdrawn and not self._failed:
+            total = success = sum(
+                document.geometries[index].count for index in self._primary
+            )
+        else:
+            total = success = 0
+            for index in self._primary:
+                count = document.geometries[index].count
+                total += count
+                if index not in withdrawn:
+                    success += count - len(self._failed.get(index, ()))
         return GeoJsonResult(
             document=document.root,
             success_count=success,
@@ -483,9 +491,13 @@ class _Converter:
             if len(rows) == geometry.count:
                 continue
             counts = np.bincount(dense_parts, minlength=len(sizes)).tolist()
+            reordered = rows[:, np.argsort(order)]
             geometries[index] = replace(
                 geometry,
-                positions=rows[:, np.argsort(order)],
+                _positions=reordered,
+                _point=None,
+                count=int(reordered.shape[0]),
+                dimension=int(reordered.shape[1]) if len(reordered) else 0,
                 shape=_resized(geometry.shape, iter(counts)),
             )
             self._origins[index] = (geometry, origins)
@@ -497,6 +509,10 @@ class _Converter:
         The others are written once converted. These are written first, as a
         place is copied for ``jsonfg-plus`` before it is.
         """
+        if sum(len(group.members) for group in groups) == len(
+            self._document.geometries
+        ):
+            return
         converted = {index for group in groups for index in group.members}
         for index, geometry in enumerate(self._document.geometries):
             if index not in converted:
@@ -528,11 +544,25 @@ class _Converter:
                 definitions[id(crs)] = crs.crs.to_wkt()
             return definitions[id(crs)]
 
-        for index in sorted(self._primary):
-            geometry = self._document.geometries[index]
+        geoms = self._document.geometries
+        sources = self._sources
+        indices: Sequence[int] = (
+            range(len(geoms))
+            if len(self._primary) == len(geoms)
+            else sorted(self._primary)
+        )
+        prev_source: Source | None = None
+        prev_dim = -1
+        prev_group: _Group | None = None
+        for index in indices:
+            geometry = geoms[index]
             if not geometry.count:
                 continue
-            source = self._sources[index]
+            source = sources[index]
+            dim = geometry.dimension
+            if source is prev_source and dim == prev_dim and prev_group is not None:
+                prev_group.members.append(index)
+                continue
             # Scopes stating the same CRS, order, epoch and unit are one batch.
             key = (
                 definition(source.crs),
@@ -540,18 +570,28 @@ class _Converter:
                 source.axis_order,
                 source.epoch,
                 source.z_unit,
-                geometry.dimension,
+                dim,
             )
-            if key not in groups:
-                crs = source.crs_for(geometry.dimension)
-                groups[key] = _Group(source, geometry.dimension, crs, [])
-            groups[key].members.append(index)
+            group = groups.get(key)
+            if group is None:
+                crs = source.crs_for(dim)
+                group = _Group(source, dim, crs, [])
+                groups[key] = group
+            group.members.append(index)
+            prev_source, prev_dim, prev_group = source, dim, group
         for group in groups.values():
-            geometries = [self._document.geometries[i] for i in group.members]
-            counts = np.array([g.count for g in geometries], dtype=np.intp)
-            group.rows = np.concatenate([g.positions for g in geometries])
-            group.starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.intp)
-            group.owners = np.repeat(np.arange(len(geometries)), counts)
+            geometries = [geoms[i] for i in group.members]
+            if all(g._point is not None for g in geometries):
+                group.rows = np.array([g._point for g in geometries], dtype=np.float64)
+                group.starts = np.arange(len(geometries), dtype=np.intp)
+                group.owners = group.starts
+            else:
+                counts = np.array([g.count for g in geometries], dtype=np.intp)
+                group.rows = np.concatenate([g.positions for g in geometries])
+                group.starts = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(
+                    np.intp
+                )
+                group.owners = np.repeat(np.arange(len(geometries)), counts)
         return list(groups.values())
 
     def _convert(self, group: _Group) -> FloatArray:
@@ -976,6 +1016,9 @@ class _Converter:
             _as_fallback(copied)
             _rebox(copied, _HALF_TURN if self._antimeridian == "split" else None)
             objects[feature] = copied
+        for index in self._fallback_cuts:
+            geometry = self._document.geometries[index]
+            geometry.target["type"] = geometry.kind.name_in(self._document.flavour)
         return objects
 
     def _write(self, group: _Group, rows: FloatArray) -> None:
@@ -986,23 +1029,40 @@ class _Converter:
             rows = _wound(rows, *self._rings(group, group.cuts), self._orient)
         if self._place and len(rows):
             rows = rows[:, axis_permutation(crs, rows.shape[1], to_values=False)]
-        all_lists = rows.tolist() if rows.size else []
+        all_lists = (
+            rows.tolist() if rows.size and len(group.cuts) < len(group.members) else []
+        )
+        need_written = bool(self._document.bounding_boxes)
+        cuts = group.cuts
+        geoms = self._document.geometries
+        starts = group.starts.tolist()
         for position, index in enumerate(group.members):
-            geometry = self._document.geometries[index]
-            if index in group.cuts:
-                shape = self._finished(group.cuts[index], crs if self._place else None)
+            geometry = geoms[index]
+            if cuts and index in cuts:
+                shape = self._finished(cuts[index], crs if self._place else None)
                 geometry.target["coordinates"] = geojson_object(shape)["coordinates"]
                 self._document.rekind(geometry.target, _kind(shape))
-                self._written[index] = _positions(shape)
+                if need_written:
+                    self._written[index] = _positions(shape)
                 self._written_cuts[index] = shape
                 continue
-            start = int(group.starts[position])
-            end = start + geometry.count
-            self._written[index] = rows[start:end]
-            geometry.write(all_lists[start:end])
+            start = starts[position]
+            count = geometry.count
+            if need_written:
+                self._written[index] = rows[start : start + count]
+            if geometry.shape is None and count == 1:
+                geometry.target["coordinates"] = all_lists[start]
+            else:
+                geometry.write(all_lists[start : start + count])
 
     def _place_features(self, fallbacks: dict[int, Any]) -> None:
         """Put each feature's converted geometry where the output flavour wants it."""
+        if not self._place and self._document.flavour is not Flavour.JSONFG:
+            for feature in self._document.features:
+                target = feature.target
+                if "geometry" not in target:
+                    target["geometry"] = None
+            return
         for number, feature in enumerate(self._document.features):
             target = feature.target
             place = target.get("place")
@@ -1029,6 +1089,8 @@ class _Converter:
 
     def _write_bounding_boxes(self) -> None:
         document = self._document
+        if not document.bounding_boxes:
+            return
         withdrawn = document.withdrawn
         # A feature's or collection's bbox; one inside a geometry object
         # bounds that object's own positions.
@@ -1145,9 +1207,10 @@ class _Converter:
             Flavour.ANYCRS if flavour is Flavour.ANYCRS else Flavour.GEOJSON
         )
         root.pop(LEGACY_CRS, None)
-        for target, _ in document.typed:
-            if target is not root:
-                target.pop(COORD_REF_SYS, None)
+        if document.flavour is Flavour.JSONFG:
+            for target, _ in document.typed:
+                if target is not root:
+                    target.pop(COORD_REF_SYS, None)
         if flavour is not Flavour.JSONFG:
             _drop_jsonfg_conformance(root)
             root.pop(COORD_REF_SYS, None)
