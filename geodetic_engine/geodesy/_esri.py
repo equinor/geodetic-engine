@@ -138,11 +138,29 @@ def spatial_reference(value: object) -> CoordinateReferenceSystem | None:
         return None
     if not isinstance(value, Mapping):
         raise GeometryError(f"a spatialReference is a JSON object, not {value!r}")
-    wkt = value.get("wkt2") or value.get("wkt")
-    has_wkt = isinstance(wkt, str)
+    raw_wkt2 = value.get("wkt2")
+    raw_wkt = value.get("wkt")
+    if raw_wkt2 is not None and not isinstance(raw_wkt2, str):
+        raise GeometryError(
+            f"a spatialReference wkt2 is text, not {type(raw_wkt2).__name__}"
+        )
+    if raw_wkt is not None and not isinstance(raw_wkt, str):
+        raise GeometryError(
+            f"a spatialReference wkt is text, not {type(raw_wkt).__name__}"
+        )
+    wkt: str | None = None
+    if raw_wkt2 is not None and raw_wkt2.strip():
+        wkt = raw_wkt2
+    elif raw_wkt is not None and raw_wkt.strip():
+        wkt = raw_wkt
+    has_wkt = wkt is not None
     wkid = None if has_wkt else value.get("latestWkid", value.get("wkid"))
     if not has_wkt and wkid is None:
-        return None
+        if raw_wkt2 is not None or raw_wkt is not None:
+            wkt = ""
+            has_wkt = True
+        else:
+            return None
     vertical = value.get("latestVcsWkid", value.get("vcsWkid"))
     if not has_wkt:
         _require_wkid_int(wkid)
@@ -4596,12 +4614,15 @@ def read_esri_batch(
             )
         item_crs = spatial_reference(item.get("spatialReference"))
         if item_crs is not None:
-            if given_crs is not None and not matches_source_crs(item_crs, given_crs):
-                raise GeometryError(
-                    f"geometry {index} states {label(item_crs)}, not crs, "
-                    f"{label(given_crs)}"
-                )
-            if stated_crs is None:
+            if given_crs is not None:
+                if not matches_source_crs(item_crs, given_crs):
+                    raise GeometryError(
+                        f"geometry {index} states {label(item_crs)}, not crs, "
+                        f"{label(given_crs)}"
+                    )
+                if stated_crs is None:
+                    stated_crs = item_crs
+            elif stated_crs is None:
                 stated_crs = item_crs
             elif item_crs is not stated_crs and not same_crs(item_crs, stated_crs):
                 raise GeometryError(

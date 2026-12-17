@@ -67,7 +67,8 @@ and its provenance, directly on the result (`operation`, `grids`,
 `coordinate_epoch`, `pipeline`) or serialised as a dict via `transformation`:
 
 ```{code-cell} python
-result.operation.name, result.operation.authority_code, result.pipeline
+print(result.operation.name, result.operation.authority_code)
+print(result.pipeline)
 ```
 
 An SRID or Esri `spatialReference` must name the transformation's source CRS;

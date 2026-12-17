@@ -303,6 +303,8 @@ def test_legacy_alias_keeps_vertical_crs_and_respects_wkt() -> None:
         {"wkt": '{"authCode":{"auth":"EPSG","code":"4326"},"wkt":"GEOGCS[...]"}'},
         {"wkt": ""},
         {"wkt": "   "},
+        {"wkt2": ""},
+        {"wkt2": "", "wkt": ""},
     ],
 )
 def test_esri_spatial_reference_wkt_rejects_non_wkt(
@@ -310,6 +312,15 @@ def test_esri_spatial_reference_wkt_rejects_non_wkt(
 ) -> None:
     with pytest.raises(UnresolvableCRSError):
         read_geometry({"x": 1, "y": 2, "spatialReference": reference})
+
+
+def test_esri_spatial_reference_wkt_type_and_empty_fallback() -> None:
+    for bad in ({"wkt2": 123, "wkt": "+proj=longlat"}, {"wkt": 123, "wkid": 4326}):
+        with pytest.raises(GeometryError, match="is text"):
+            read_geometry({"x": 1, "y": 2, "spatialReference": bad})
+    for fallback in ({"wkt": "", "wkid": 4326}, {"wkt2": "", "wkid": 4326}):
+        _, crs = read_geometry({"x": 1, "y": 2, "spatialReference": fallback})
+        assert crs is not None and crs.authority_code == "EPSG:4326"
 
 
 def test_read_preserves_caller_bound_crs_when_geometry_states_base_crs() -> None:
@@ -325,6 +336,21 @@ def test_read_preserves_caller_bound_crs_when_geometry_states_base_crs() -> None
         crs=bound,
     )
     assert batch.crs is not None and batch.crs.crs.is_bound
+
+    # Mixing items stating the bound CRS and its unbound base CRS succeeds when
+    # the caller supplies the bound CRS, and still fails when crs is omitted.
+    mixed_items = [
+        {
+            "x": 500000,
+            "y": 6650000,
+            "spatialReference": {"wkt2": bound.to_wkt("WKT2_2019")},
+        },
+        {"x": 500001, "y": 6650001, "spatialReference": {"wkid": 23031}},
+    ]
+    mixed_batch = read_esri_batch(mixed_items, crs=bound)
+    assert mixed_batch.crs is not None and mixed_batch.crs.crs.is_bound
+    with pytest.raises(GeometryError, match="EPSG:23031"):
+        read_esri_batch(mixed_items)
 
 
 def test_esri_json_geometries_are_read() -> None:

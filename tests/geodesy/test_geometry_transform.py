@@ -2242,6 +2242,23 @@ def test_unbound_srid_and_wkid_match_early_bound_source_crs() -> None:
     batch = read_esri_batch([esri])
     assert tuple(batch.transform(tfm).coordinates[0]) == expected
 
+    # A GeoSeries stating the unbound base CRS is also accepted.
+    class _FakeGeoSeries(pd.Series):
+        __module__ = "geopandas.geoseries"
+
+        def __init__(self, data: Any, *, crs: Any = None, **kwargs: Any) -> None:
+            super().__init__(data, **kwargs)
+            self.crs = crs
+
+    geo_series = _FakeGeoSeries([shapely.Point(500000.0, 6650000.0)], crs="EPSG:23031")
+    moved_series = tfm.transform_geometries(geo_series)
+    assert moved_series.geometries.iloc[0].coords[0] == expected
+    assert moved_series.geometries.crs == CRS.from_epsg(4326)
+    with pytest.raises(GeometryError, match="GeoSeries"):
+        tfm.transform_geometries(
+            _FakeGeoSeries([shapely.Point(500000.0, 6650000.0)], crs=bound_1133)
+        )
+
     # Wrong base CRS and differently bound stated CRSs are still refused.
     with pytest.raises(GeometryError, match="EPSG:23032"):
         tfm.transform_geometry("SRID=23032;POINT (500000 6650000)")
