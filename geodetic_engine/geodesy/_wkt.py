@@ -166,11 +166,16 @@ def operation_wkt(
     version: WktVersionName | WktVersion | str,
     *,
     pretty: bool,
+    registered: bool = False,
 ) -> str:
-    """An operation as WKT; see ``Operation.to_wkt``."""
+    """An operation as WKT; see ``Operation.to_wkt``.
+
+    ``registered`` says the operation was looked up by ``stated``, and so is
+    the operation registered under it.
+    """
     name = version_name(version)
     if name in _ESRI_PE:
-        named = _operation_named(operation, stated)
+        named = _operation_named(operation, stated, registered=registered)
         return _esri_pe(_database(), *named, name, pretty)
     if has_inverted_step(operation.to_json_dict()):
         # PROJJSON and WKT keep the forward parameters (OSGeo/PROJ#4866).
@@ -324,9 +329,18 @@ def _crs_named(
 
 
 def _operation_named(
-    operation: CoordinateOperation, stated: str | None
+    operation: CoordinateOperation, stated: str | None, *, registered: bool
 ) -> tuple[str, str, str, None, frozenset[str]]:
-    """The code an operation states, when it is that code's registered operation."""
+    """The code an operation states, when it is that code's registered operation.
+
+    One looked up by the code is that operation, and is not compared. One
+    stated outright is compared with it strictly, as pyproj's ``==`` cannot
+    be trusted to: it reads the other side back from its PROJJSON, and PROJ
+    reads an inverted step from PROJJSON as a step of its own, which it does
+    not take for the inverted one, so a chain with one is not ``==`` to
+    itself. That PROJJSON is the operation with the step reversed
+    (OSGeo/PROJ#4866), so it is rightly not the registered one.
+    """
     stated = stated or stated_authority_code(operation.to_json_dict())
     if stated is None:
         raise UnsupportedEsriObjectError(
@@ -334,13 +348,15 @@ def _operation_named(
             "is no registered operation Esri's data could define"
         )
     auth_name, _, code = stated.partition(":")
+    if registered:
+        return stated, auth_name, code, None, OPERATION_OBJECT_TABLES
     try:
-        registered: CoordinateOperation | None = CoordinateOperation.from_authority(
+        found: CoordinateOperation | None = CoordinateOperation.from_authority(
             auth_name, code
         )
     except CRSError:
-        registered = None
-    if registered is None or registered != operation:
+        found = None
+    if found is None or not (found.is_exact_same(operation) or found == operation):
         raise UnsupportedEsriObjectError(
             f"the operation {operation.name!r} states {stated}, but is not the "
             f"operation registered as {stated}"

@@ -3,6 +3,17 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- `Operation.to_wkt("WKT1_ESRI_PE")` and `"WKT2_ESRI_PE"` give Esri's text of
+  a registered concatenated operation that applies a step inverted, such as
+  `EPSG:7811`, and raise `NoEsriDefinitionError` for one Esri does not define,
+  such as `EPSG:4837`. Both raised `UnsupportedEsriObjectError`, saying the
+  operation was not the one registered under its own code: pyproj's `==` finds
+  such a chain unequal to itself (#88).
+
 ## 0.6.0 - 2026-12-17
 
 ### Breaking changes

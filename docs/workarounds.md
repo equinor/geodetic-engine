@@ -32,6 +32,7 @@ Each issue links to its full entry below.
 | [PROJ reads no ESRI `GEOGTRAN`, and writes none](#proj-reads-no-esri-geogtran-and-writes-none) | Parses and writes ESRI WKT itself |
 | [PROJ writes a bound CRS's ESRI WKT as its base CRS alone](#proj-writes-a-bound-crss-esri-wkt-as-its-base-crs-alone) | Refuses ESRI WKT for a bound CRS |
 | [An `AUTHORITY` can change the CRS PROJ reads from ESRI WKT](#an-authority-can-change-the-crs-proj-reads-from-esri-wkt) | Adds the `AUTHORITY` only when the CRS reads back the same |
+| [pyproj finds a chain with an inverted step unequal to itself](#pyproj-finds-a-chain-with-an-inverted-step-unequal-to-itself) | Compares operations with `is_exact_same`, or not at all when looked up by code |
 | [PROJJSON drops nested identifiers and unit codes](#projjson-drops-nested-identifiers-and-unit-codes) | Reads the codes from pyproj's sub-objects instead |
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
@@ -606,6 +607,46 @@ Remove when
 : `test_an_authority_that_would_change_the_crs_read_back_is_not_written` in
   `tests/persistablereference/test_emit.py` fails because the `AUTHORITY` is
   written. PROJ still reads `EPSG:8352` back east and north.
+
+### pyproj finds a chain with an inverted step unequal to itself
+
+Symptom
+: `CoordinateOperation.from_epsg(7811) == CoordinateOperation.from_epsg(7811)`
+  is `False`, and so is `chain == chain`, for 31 of EPSG's 286 concatenated
+  operations, such as `EPSG:4837`, and one of PROJ's: each applies a step
+  inverted.
+  {meth}`Operation.to_wkt <geodetic_engine.geodesy.Operation.to_wkt>`
+  compared the operation with the one registered under its code, so it
+  refused Esri's `GEOGTRAN` of `EPSG:7811` and gave "not the operation
+  registered" where Esri defines none (#88).
+
+Cause
+: pyproj's `==` reads the right-hand side back from its PROJJSON first, as
+  it does for a string. PROJ reads an inverted step from PROJJSON as a
+  transformation of its own, which it does not take for the inverted one:
+  the step's PROJJSON is equivalent to the step, but not the other way round.
+
+What the package does
+: An operation looked up by the code it states is the registered one, and is
+  not compared. One stated outright is compared with `is_exact_same`, PROJ's
+  strict comparison, which reads nothing back, or with `==`. A chain read back
+  from its PROJJSON is still refused, rightly: its step is applied forward
+  (see [Exporting an inverted datum step reverses it
+  silently](#exporting-an-inverted-datum-step-reverses-it-silently)).
+
+Code
+: `_operation_named` in `geodetic_engine/geodesy/_wkt.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: `test_a_chain_with_an_inverted_step_is_the_one_registered_under_its_code`
+  in `tests/geodesy/test_to_wkt.py` fails because `EPSG:7811` is `==` to
+  itself. It still is not, with pyproj 3.8.0 and PROJ 9.9.0. The other
+  comparison of operations, of projected CRSs' conversions in
+  `geodetic_engine/bingrid/conversion.py`, is not affected: none of the
+  12,019 projected CRSs' conversions is unequal to itself.
 
 ### PROJJSON drops nested identifiers and unit codes
 

@@ -1602,7 +1602,11 @@ class Operation:
             'GEOGTRAN["ED_1950_To_WGS_1984_23",'
         """
         return operation_wkt(
-            self.operation, self.stated_authority_code, version, pretty=pretty
+            self.operation,
+            self.stated_authority_code,
+            version,
+            pretty=pretty,
+            registered=self._looked_up_by is not None,
         )
 
 

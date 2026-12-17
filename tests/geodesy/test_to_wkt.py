@@ -46,7 +46,7 @@ from tests.support import (
     write_esri_release,
 )
 
-(SHIFT, VELOCITY) = committed_esri_entries("geogtran", 1612, 10708)
+(SHIFT, VELOCITY, NTF_CHAIN) = committed_esri_entries("geogtran", 1612, 10708, 7811)
 (UTM31, MERCATOR) = committed_esri_entries("projcs", 23031, 3857)
 (WGS84,) = committed_esri_entries("geogcs", 4326)
 
@@ -69,8 +69,8 @@ def database(tmp_path_factory: pytest.TempPathFactory) -> Path:
                     "deprecated": "codechange",
                 },
             ],
-            # Stated in WKT 2 alone.
-            "geogtran": [SHIFT, VELOCITY],
+            # Stated in WKT 2 alone; and a chain with an inverted step.
+            "geogtran": [SHIFT, VELOCITY, NTF_CHAIN],
         },
     )
     catalog = write_catalog(root / "CRS_CT.json", *identified_catalogue())
@@ -118,6 +118,38 @@ def test_an_operation_gives_esri_s_text_for_the_code_it_was_resolved_by(
     written = _in(database, lambda: Operation.from_user_input(value).to_wkt(version))  # type: ignore[arg-type]
 
     assert written == SHIFT[key]
+
+
+@pytest.mark.parametrize(
+    ("version", "key"), [("WKT1_ESRI_PE", "wkt"), ("WKT2_ESRI_PE", "wkt2")]
+)
+def test_a_chain_with_an_inverted_step_is_the_one_registered_under_its_code(
+    database: Path, version: str, key: str
+) -> None:
+    """pyproj's == reads the other side back from PROJJSON, so is false for it."""
+    registered = CoordinateOperation.from_epsg(7811)
+    assert registered != registered  # issue #88; this package does not use ==
+
+    for found in (
+        Operation.from_authority("EPSG", "7811"),
+        # The same object, stated outright.
+        Operation.from_user_input(registered),
+    ):
+        written = _in(database, lambda found=found: found.to_wkt(version))  # type: ignore[arg-type]
+        assert written == NTF_CHAIN[key]
+    # One Esri does not define is not found, rather than refused.
+    with pytest.raises(NoEsriDefinitionError, match="defines no EPSG:4837"):
+        _in(database, lambda: Operation.from_authority("EPSG", 4837).to_wkt(version))  # type: ignore[arg-type]
+    # Its PROJJSON reads the step back the other way (OSGeo/PROJ#4866), so it
+    # is not the operation registered under the code it states.
+    copy = Operation.from_user_input(
+        CoordinateOperation.from_json(registered.to_json())
+    )
+    assert copy.stated_authority_code == "EPSG:7811"
+    with pytest.raises(
+        UnsupportedEsriObjectError, match="not the operation registered"
+    ):
+        _in(database, lambda: copy.to_wkt(version))  # type: ignore[arg-type]
 
 
 def test_proj_s_versions_are_proj_s_rendering() -> None:
