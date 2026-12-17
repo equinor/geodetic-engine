@@ -310,8 +310,9 @@ What the package does
   at runtime.
 
 Code
-: `_rebound` in `geodetic_engine/geodesy/crs.py`; `bound_definition` and
-  `bound_definition_by_name` in `geodetic_engine/_referencing/database.py`.
+: `_rebound` in `geodetic_engine/geodesy/crs.py`; `CrsEntry._raw_crs` and
+  `_text_definition` in `geodetic_engine/catalog/_crs.py`; `bound_definition`
+  and `bound_definition_by_name` in `geodetic_engine/_referencing/database.py`.
 
 Upstream
 : None referenced.

@@ -510,8 +510,121 @@ def test_resolve_builds_the_crs_geodesy_would() -> None:
     assert resolved.authority_code == "EPSG:25832"
 
 
+def test_resolve_uses_from_authority_without_touching_user_input_cache() -> None:
+    from geodetic_engine.geodesy.crs import _cached, _cached_authority
+
+    entry = catalog.crs(authority="ESRI", limit=1).one()
+    _cached.cache_clear()
+    _cached_authority.cache_clear()
+
+    resolved = entry.resolve()
+
+    assert _cached.cache_info().misses == 0
+    assert _cached_authority.cache_info().misses == 1
+    assert entry.resolve() is resolved
+    assert entry.to_json_dict() == resolved.crs.to_json_dict()
+
+
 def test_to_json_dict_is_pyprojs_projjson(projjson_validator: Any) -> None:
     entry = catalog.crs(code="EPSG:25832").one()
     definition = entry.to_json_dict()
     assert definition == pyproj.CRS.from_epsg(25832).to_json_dict()
     projjson_validator.validate(definition)
+
+
+def test_to_json_dict_does_not_evict_conversion_crs_caches() -> None:
+    from geodetic_engine.geodesy.crs import _cached, _cached_authority
+
+    _cached.cache_clear()
+    _cached_authority.cache_clear()
+    CoordinateReferenceSystem.from_user_input("EPSG:25832")
+    CoordinateReferenceSystem.from_authority("EPSG", "25832")
+    before_user_input = _cached.cache_info()
+    before_authority = _cached_authority.cache_info()
+
+    document = catalog.crs(authority="EPSG", limit=300).to_json_dict(
+        include_definitions=True
+    )
+    assert document["count"] == 300
+    for auth in ("ESRI", "IGNF"):
+        entry = catalog.crs(authority=auth, limit=1).one()
+        assert entry.to_json_dict()["type"] == entry.projjson_type
+
+    assert _cached.cache_info() == before_user_input
+    assert _cached_authority.cache_info() == before_authority
+
+    CoordinateReferenceSystem.from_user_input("EPSG:25832")
+    CoordinateReferenceSystem.from_authority("EPSG", "25832")
+    assert _cached.cache_info().hits == before_user_input.hits + 1
+    assert _cached.cache_info().misses == before_user_input.misses
+    assert _cached_authority.cache_info().hits == before_authority.hits + 1
+    assert _cached_authority.cache_info().misses == before_authority.misses
+
+
+def test_bound_crs_export_and_resolve_use_known_code(tmp_path: Path) -> None:
+    from geodetic_engine.geodesy.crs import _cached, _cached_authority
+
+    database = tmp_path / "proj.db"
+    shutil.copyfile(installed_proj_db(), database)
+
+    def bound_wkt(source: int, hub: int, operation: int) -> str:
+        return BoundCRS(
+            pyproj.CRS.from_epsg(source),
+            pyproj.CRS.from_epsg(hub),
+            CoordinateOperation.from_epsg(operation),
+        ).to_wkt()
+
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO projected_crs (auth_name, code, name, text_definition, "
+            "deprecated) VALUES ('TEST', ?, ?, ?, 0)",
+            [
+                ("shared-1612", "Shared ED50 bound", bound_wkt(23032, 4326, 1612)),
+                ("shared-1626", "Shared ED50 bound", bound_wkt(23032, 4258, 1626)),
+                ("unique-bound", "Unique ED50 name", bound_wkt(23032, 4326, 1612)),
+            ],
+        )
+        connection.execute(
+            """
+            INSERT INTO projected_crs (
+                auth_name, code, name, coordinate_system_auth_name,
+                coordinate_system_code, geodetic_crs_auth_name, geodetic_crs_code,
+                conversion_auth_name, conversion_code, deprecated
+            )
+            SELECT 'TEST', 'unbound-same-name', 'Unique ED50 name',
+                coordinate_system_auth_name, coordinate_system_code,
+                geodetic_crs_auth_name, geodetic_crs_code,
+                conversion_auth_name, conversion_code, 0
+            FROM projected_crs WHERE auth_name = 'EPSG' AND code = 23032
+            """
+        )
+
+    def check() -> None:
+        _cached.cache_clear()
+        _cached_authority.cache_clear()
+        before_user_input = _cached.cache_info()
+        before_authority = _cached_authority.cache_info()
+
+        document = catalog.crs(authority="TEST").to_json_dict(include_definitions=True)
+        assert _cached.cache_info() == before_user_input
+        assert _cached_authority.cache_info() == before_authority
+
+        by_code = {item["id"]["code"]: item["definition"] for item in document["items"]}
+        assert by_code["shared-1612"]["type"] == "BoundCRS"
+        assert by_code["shared-1612"]["transformation"]["id"]["code"] == 1612
+        assert by_code["shared-1626"]["type"] == "BoundCRS"
+        assert by_code["shared-1626"]["transformation"]["id"]["code"] == 1626
+        assert by_code["unbound-same-name"]["type"] == "ProjectedCRS"
+
+        for code in ("shared-1612", "shared-1626", "unique-bound"):
+            entry = catalog.crs(code=f"TEST:{code}").one()
+            resolved = entry.resolve()
+            assert resolved.crs.is_bound
+            assert resolved.stated_authority_code == f"TEST:{code}"
+            assert resolved.crs.to_json_dict() == by_code[code]
+
+        unbound = catalog.crs(code="TEST:unbound-same-name").one().resolve()
+        assert not unbound.crs.is_bound
+        assert unbound.crs.to_json_dict() == by_code["unbound-same-name"]
+
+    reading_proj_data(tmp_path, check)

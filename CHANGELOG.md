@@ -3,6 +3,19 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- `CrsEntry.to_json_dict()` and `Listing.to_json_dict(include_definitions=True)`
+  build PROJJSON directly from `pyproj.CRS` (or the stored `BOUNDCRS` WKT for
+  bound CRSs) instead of routing through
+  `CoordinateReferenceSystem.from_user_input()`, avoiding the unqualified
+  identification scan and leaving the conversion CRS LRU caches untouched.
+  `CrsEntry.resolve()` now delegates to
+  `CoordinateReferenceSystem.from_authority()`, passing the known authority and
+  code directly (#76).
+
 ## 0.6.1 - 2026-12-17
 
 ### Fixed

@@ -768,11 +768,13 @@ def _cached_authority(
         raise _unresolved(definition, error) from error
     # The code as the database spells it, which PROJ's object states. A bound
     # CRS is restored from its own row, and so has that row's code.
-    stated = stated_authority_code(crs.to_json_dict()) or (
-        f"{registered_authority(auth_name, identity)}:{stored_code(code)}"
-    )
     crs, restored = _rebound(crs, known=(auth_name, code))
-    return CoordinateReferenceSystem(crs, definition)._looked_up_by(restored or stated)
+    stated = (
+        restored
+        or stated_authority_code(crs.to_json_dict())
+        or f"{registered_authority(auth_name, identity)}:{stored_code(code)}"
+    )
+    return CoordinateReferenceSystem(crs, definition)._looked_up_by(stated)
 
 
 def _unresolved(definition: str, error: CRSError) -> UnresolvableCRSError:
@@ -898,9 +900,9 @@ def _rebound(
         if definition is not None and authority
         else None
     )
-    if definition is None and crs.name:
+    if definition is None and known is None and crs.name:
         definition = bound_definition_by_name(crs.name)
-        code = bound_code_by_name(crs.name)
+        code = bound_code_by_name(crs.name) if definition is not None else None
     if definition is None:
         return crs, None
     try:
