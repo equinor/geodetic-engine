@@ -2,13 +2,15 @@
 
     python scripts/check_package_dist.py dist/*.whl [dist/*.tar.gz]
 
-The wheel must hold the catalogue with matching provenance, and the proj.db
-built from it, alone in its directory, built from the pinned pyproj wheel's
-own database. Its metadata (PROJ release, database layout, EPSG version) must
-be that database's, read from the pyproj installed here, which must link the
-PROJ release the wheel's own geodetic_engine/_pins.env pins; or from
---reference-proj-db. Nothing is pinned here. An sdist given as well must carry
-the same database.
+The wheel must hold the catalogue with matching provenance, each release of
+Esri's projection engine data with its licence and the files its source.json
+records, and the proj.db built from them, alone in its directory, built from
+the pinned pyproj wheel's own database, recording the ESRI WKT of the Esri
+release that database's ESRI objects come from. Its metadata (PROJ release,
+database layout, EPSG version) must be that database's, read from the pyproj
+installed here, which must link the PROJ release the wheel's own
+geodetic_engine/_pins.env pins; or from --reference-proj-db. Nothing is pinned
+here. An sdist given as well must carry the same database.
 """
 
 from __future__ import annotations
@@ -22,7 +24,7 @@ import sqlite3
 import tarfile
 import tempfile
 import zipfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -42,6 +44,9 @@ _DATA = "geodetic_engine/osdudb/_data/"
 _CATALOG = _DATA + "CRS_CT_osdu_official_crs_catalog.json"
 _PROVENANCE = _DATA + "CRS_CT_osdu_official_crs_catalog.source.json"
 _DATABASE_DIRECTORY = _DATA + "proj_data/"
+# One directory per release of Esri's projection engine data.
+_ESRI = _DATA + "esri/"
+_ESRI_RELEASE = re.compile(re.escape(_ESRI) + r"([^/]+)/source\.json")
 _DATABASE = _DATABASE_DIRECTORY + "proj.db"
 _PINS = "geodetic_engine/_pins.env"
 _REQUIRED = (
@@ -61,6 +66,8 @@ _HISTORY_TABLE = "geodetic_engine_build_history"
 _IDENTIFIER_TABLE = "geodetic_engine_osdu_object_identifier"
 _REFERENCE_TABLE = "geodetic_engine_osdu_persistable_reference"
 _BOUND_CRS_TABLE = "geodetic_engine_osdu_bound_crs"
+_ESRI_TABLE = "geodetic_engine_esri_definition"
+_ESRI_PROJECT = "Esri/projection-engine-db-doc"
 # Where the pinned pyproj wheel keeps its own database.
 _WHEEL_BASE = re.compile(r"pyproj[\\/]proj_dir[\\/]share[\\/]proj[\\/]proj\.db$")
 
@@ -107,8 +114,21 @@ def official_source_version(provenance: dict[str, Any]) -> str:
     return f"{_OFFICIAL_SOURCE}@{commit or 'sha256:' + str(provenance['sha256'])}"
 
 
+def esri_releases(directory: Path) -> list[dict[str, Any]]:
+    """The ``source.json`` of each release of Esri's data in a directory."""
+    return [
+        json.loads(path.read_text(encoding="utf-8"))
+        for path in sorted(directory.glob("*/source.json"))
+    ]
+
+
 def check_database(
-    database: Path, *, provenance: dict[str, Any], proj_version: str, reference: Path
+    database: Path,
+    *,
+    provenance: dict[str, Any],
+    proj_version: str,
+    reference: Path,
+    esri: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     """Check a bundled OSDU proj.db, opened read-only as PROJ opens it.
 
@@ -117,6 +137,7 @@ def check_database(
         provenance: The bundled catalogue's ``.source.json``.
         proj_version: The PROJ release the package pins.
         reference: That release's own proj.db, the one the build started from.
+        esri: The ``source.json`` of each bundled release of Esri's data.
 
     Returns:
         A summary of what it holds.
@@ -138,7 +159,7 @@ def check_database(
     try:
         with closing(read_only(database)) as connection:
             return _check_contents(
-                connection, provenance=provenance, expected=expected
+                connection, provenance=provenance, expected=expected, esri=esri
             ) | {"reference": str(reference)}
     except sqlite3.Error as error:
         raise ValueError(f"the bundled proj.db cannot be read: {error}") from error
@@ -157,6 +178,7 @@ def _check_contents(
     *,
     provenance: dict[str, Any],
     expected: dict[str, str],
+    esri: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
     # A WAL database needs a writable directory even to be read, and
     # site-packages often is not one.
@@ -196,6 +218,7 @@ def _check_contents(
         _IDENTIFIER_TABLE,
         _REFERENCE_TABLE,
         _BOUND_CRS_TABLE,
+        _ESRI_TABLE,
     ):
         if table not in tables:
             raise ValueError(f"the bundled proj.db has no {table} table")
@@ -212,6 +235,50 @@ def _check_contents(
     empty = sorted(table for table, count in counts.items() if not count)
     if empty:
         raise ValueError(f"the bundled proj.db has no OSDU rows in {', '.join(empty)}")
+
+    # The ESRI WKT of the one Esri release its ESRI objects come from.
+    esri_version = metadata.get("ESRI.VERSION")
+    matching = [
+        release
+        for release in esri
+        if f"ArcGIS Pro {release.get('arcgis_pro')}" == esri_version
+    ]
+    if not matching:
+        raise ValueError(
+            f"no bundled release of Esri's projection engine data documents "
+            f"{esri_version}, which the bundled proj.db's ESRI objects come from"
+        )
+    # The latest by number, as a build takes it: 3.6.10 after 3.6.2.
+    latest = max(
+        matching,
+        key=lambda release: tuple(
+            int(number) for number in re.findall(r"\d+", str(release.get("release")))
+        ),
+    )
+    expected_esri = (
+        str(latest.get("release")),
+        f"{_ESRI_PROJECT}@{latest.get('commit')}",
+    )
+    recorded_esri = [
+        (str(release), str(source))
+        for release, source in connection.execute(
+            f"SELECT DISTINCT release, source FROM {_ESRI_TABLE}"
+        )
+    ]
+    if recorded_esri != [expected_esri]:
+        raise ValueError(
+            f"the bundled proj.db records the ESRI WKT of {recorded_esri or 'none'}, "
+            f"not of Esri's release {expected_esri[0]} ({expected_esri[1]})"
+        )
+    esri_columns = {
+        str(column[1])
+        for column in connection.execute(f"PRAGMA table_info({_ESRI_TABLE})")
+    }
+    if "wkt2" not in esri_columns:
+        raise ValueError(f"the bundled proj.db's {_ESRI_TABLE} records no WKT 2")
+    counts[_ESRI_TABLE] = connection.execute(
+        f"SELECT count(*) FROM {_ESRI_TABLE}"
+    ).fetchone()[0]
 
     reports = [
         json.loads(report)
@@ -243,6 +310,10 @@ def _check_contents(
         raise ValueError(
             f"the bundled proj.db was built on {report.get('base_proj_db')}, not "
             "the pinned pyproj wheel's own proj.db"
+        )
+    if (report.get("esri_definitions") or {}).get("recorded") != counts[_ESRI_TABLE]:
+        raise ValueError(
+            "the bundled proj.db's build report does not record the ESRI WKT it holds"
         )
     return {
         "proj_version": proj_version,
@@ -288,6 +359,7 @@ def check_wheel(path: Path, reference: Path | None = None) -> dict[str, Any]:
         catalog = wheel.read(_CATALOG)
         metadata = json.loads(wheel.read(_PROVENANCE))
         database = wheel.read(_DATABASE)
+        esri = _wheel_esri_releases(wheel, names)
     proj_version = wheel_pins(path).proj_version
     digest = hashlib.sha256(catalog).hexdigest()
     if not isinstance(metadata, dict) or metadata.get("sha256") != digest:
@@ -305,6 +377,7 @@ def check_wheel(path: Path, reference: Path | None = None) -> dict[str, Any]:
                 provenance=metadata,
                 proj_version=proj_version,
                 reference=reference,
+                esri=esri,
             )
         finally:
             extracted.chmod(0o644)
@@ -312,6 +385,35 @@ def check_wheel(path: Path, reference: Path | None = None) -> dict[str, Any]:
         "sha256": hashlib.sha256(database).hexdigest(),
         "size": len(database),
     }
+
+
+def _wheel_esri_releases(
+    wheel: zipfile.ZipFile, names: list[str]
+) -> list[dict[str, Any]]:
+    """The Esri releases a wheel ships, each verified against its source.json.
+
+    Raises:
+        ValueError: If it ships none, or one without its licence or with a file
+            that is missing or does not match the digest recorded for it.
+    """
+    releases = []
+    for name in sorted(names):
+        if (match := _ESRI_RELEASE.fullmatch(name)) is None:
+            continue
+        directory = f"{_ESRI}{match[1]}/"
+        provenance = json.loads(wheel.read(name))
+        if f"{directory}license.txt" not in names:
+            raise ValueError(f"{directory} must hold Esri's license.txt")
+        for file, recorded in sorted((provenance.get("files") or {}).items()):
+            if f"{directory}{file}" not in names:
+                raise ValueError(f"{directory} lacks {file}, which source.json lists")
+            digest = hashlib.sha256(wheel.read(f"{directory}{file}")).hexdigest()
+            if digest != recorded.get("sha256"):
+                raise ValueError(f"{directory}{file} does not match its source.json")
+        releases.append(provenance)
+    if not releases:
+        raise ValueError(f"the wheel ships no release of Esri's data in {_ESRI}")
+    return releases
 
 
 def check_sdist(path: Path, database_sha256: str) -> None:
@@ -362,7 +464,8 @@ def main() -> None:
         f"{summary['source_version']}, {counts['geodetic_crs']} geodetic and "
         f"{counts['projected_crs']} projected OSDU CRSs, "
         f"{counts[_IDENTIFIER_TABLE]} OSDU ids, "
-        f"{counts[_REFERENCE_TABLE]} persistable references"
+        f"{counts[_REFERENCE_TABLE]} persistable references, "
+        f"{counts[_ESRI_TABLE]} Esri definitions"
     )
     if args.sdist is not None:
         try:

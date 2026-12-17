@@ -278,8 +278,12 @@ temperature, raises
 {func}`~geodetic_engine.persistablereference.to_persistable_reference` writes a
 CRS (bound or not) or a transformation as a payload, in the current format.
 PROJ writes ESRI WKT for CRSs only. For a bound CRS it silently drops the
-transformation. So the `GEOGTRAN` is assembled by this package from PROJ's
-definition, with ESRI's method names and each parameter in ESRI's units:
+transformation. So a transformation's `GEOGTRAN` is Esri's own, where the
+database records Esri's projection engine data ({ref}`esri-wkt`) and Esri's
+definition reads back as the same transformation, and is otherwise assembled
+by this package from PROJ's definition, with ESRI's method names and each
+parameter in ESRI's units. Either way the payload describes the transformation
+PROJ applies; Esri's text adds Esri's names, as the OSDU catalogue states them:
 
 ```{code-cell} python
 from pyproj import CRS
@@ -291,8 +295,28 @@ payload = to_persistable_reference(CoordinateOperation.from_epsg(1612))
 print(payload[:260], "...")
 ```
 
-No authority code or version is written unless you supply one. A code is a
-claim about a register, and the package will not make it for you:
+A payload states the codes its definition states, where an OSDU catalogue
+states them. The ESRI WKT of a CRS ends with `AUTHORITY` from the CRS's own id,
+as a `GEOGTRAN` ends with the transformation's. Each step of a concatenated
+transformation, and the CRS and the transformation of a bound CRS, states its
+own id as its `authCode`. A part with no id states none. Members are written in
+alphabetical order, as the catalogue writes them:
+
+```{code-cell} python
+payload = json.loads(to_persistable_reference(CoordinateOperation.from_epsg(8517)))
+print(list(payload), [step["authCode"]["code"] for step in payload["cts"]])
+print(json.loads(to_persistable_reference(CRS.from_epsg(23032)))["wkt"][-50:])
+```
+
+PROJ reads that `AUTHORITY` as the CRS's id. On a geographic CRS it also takes
+the registered axis order, so `EPSG:4326` written and read back declares
+latitude first, as the catalogue's own string does. Coordinate values are in
+`xy` order either way.
+
+The `authCode` of the payload as a whole, and its version, are written only
+when you supply them; a version is stated on every part, as the catalogue
+states it. The code a payload is published under is a claim about a register,
+and the package will not make it for you:
 
 ```{code-cell} python
 payload = to_persistable_reference(
@@ -331,8 +355,10 @@ checks and the catalogue's own string first, use
 :class: tip
 
 A generated payload describes the same CRS as the one an OSDU catalogue
-publishes for it, but it is not the same string: names, version and
-`authCode` differ. To write the catalogue's own string into an OSDU record,
+publishes for it, but it is not always the same string: a CRS's names and the
+`authCode` and version, unless you supply them, differ. A transformation
+written in Esri's words, with its `authCode` and version supplied, is often
+the catalogue's string byte for byte. To write the catalogue's own string into an OSDU record,
 look it up in a `proj.db` built from that catalogue with
 {func}`~geodetic_engine.persistablereference.persistable_reference_from_catalog`, or
 {meth}`CoordinateReferenceSystem.persistable_reference_from_catalog()
@@ -342,14 +368,43 @@ lays any payload out for reading. See {doc}`catalog`.
 ```
 
 {func}`~geodetic_engine.persistablereference.geogtran` builds just the
-`GEOGTRAN` element as a tree, and
-{func}`~geodetic_engine.persistablereference.esriwkt.write` serialises it:
+`GEOGTRAN` element as a tree, from PROJ's definition, and
+{func}`~geodetic_engine.persistablereference.esriwkt.write` serialises it;
+{func}`~geodetic_engine.persistablereference.esri_geogtran` gives Esri's, where
+the payload would use it:
 
 ```{code-cell} python
 from geodetic_engine.persistablereference import geogtran
 from geodetic_engine.persistablereference.esriwkt import write
 
 print(write(geogtran(CoordinateOperation.from_epsg(1612)))[:200], "...")
+```
+
+(migrating-to-0.6)=
+### Migrating from 0.5
+
+0.6 writes generated payloads the way the OSDU catalogue writes its own, so a
+payload written by 0.5 and one written now differ as strings:
+
+- Members are in alphabetical order. Compare payloads as JSON, not as text.
+- The ESRI WKT of a CRS ends with its `AUTHORITY`, and each part of a `CT` or
+  `EBC` states its own `authCode`. Code that reads the parts gains the codes.
+- Where the database records Esri's projection engine data, as the database
+  the package ships does, a transformation is written as Esri states it: its
+  name, `GEOGTRAN` and accuracy are Esri's. Pass `name=` to state another
+  name. With a database that records none, such as PROJ's own, the
+  `GEOGTRAN` is assembled from PROJ's definition as before.
+- A geographic CRS read back from a generated payload declares the
+  registered axis order, latitude first for `EPSG:4326`. This package keeps
+  coordinate values `xy`; when handing the CRS to pyproj directly, transform
+  with `always_xy=True` or read its axis order.
+- `version=` is stated on every part, not only on the payload.
+
+```{code-cell} python
+payload = json.loads(
+    to_persistable_reference(CoordinateOperation.from_epsg(1612), version="PE_10_9_1")
+)
+print(list(payload), payload["name"])
 ```
 
 ## Supported and refused methods

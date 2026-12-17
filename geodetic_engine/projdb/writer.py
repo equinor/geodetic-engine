@@ -39,6 +39,9 @@ from geodetic_engine.projdb.schema import (
     BOUND_CRS_COLUMNS,
     BOUND_CRS_DDL,
     BOUND_CRS_TABLE,
+    ESRI_DEFINITION_COLUMNS,
+    ESRI_DEFINITION_DDL,
+    ESRI_DEFINITION_TABLE,
     FOREIGN_AUTHORITY_ALLOWED,
     IDENTIFIER_COLUMNS,
     IDENTIFIER_DDL,
@@ -969,6 +972,60 @@ class ProjDbWriter:
         if written:
             self.inserted[BOUND_CRS_TABLE] += written
         return written, unchanged
+
+    def write_esri_definitions(self, rows: Sequence[Row]) -> tuple[int, int]:
+        """Replace the ESRI WKT recorded for objects with one Esri release's.
+
+        The table holds one release of Esri's projection engine data, so every
+        row an earlier build recorded is removed first, whatever release it
+        came from. Like an identifier, a definition annotates an object of any
+        authority, EPSG's and ESRI's above all, so the authority guard does not
+        apply; the table's trigger refuses one for an object proj.db does not
+        hold.
+
+        The table is made again each time, so that one of an earlier layout,
+        without ``wkt2`` or with another index, is replaced by the current one.
+
+        Args:
+            rows: Mappings with every column of ``ESRI_DEFINITION_COLUMNS``.
+
+        Returns:
+            How many definitions were written, and how many an earlier build
+            had recorded and were removed.
+
+        Raises:
+            MissingReferencedObjectError: If a row names an object the database
+                does not hold.
+        """
+        removed = 0
+        if self._table_exists(ESRI_DEFINITION_TABLE):
+            (removed,) = self.connection.execute(
+                f"SELECT count(*) FROM {ESRI_DEFINITION_TABLE}"
+            ).fetchone()
+            # Its index and trigger go with it.
+            self.connection.execute(f"DROP TABLE {ESRI_DEFINITION_TABLE}")
+        for statement in ESRI_DEFINITION_DDL:
+            self.connection.execute(statement)
+        columns = ", ".join(ESRI_DEFINITION_COLUMNS)
+        placeholders = ", ".join("?" * len(ESRI_DEFINITION_COLUMNS))
+        written = 0
+        for row in rows:
+            try:
+                self.connection.execute(
+                    f"INSERT INTO {ESRI_DEFINITION_TABLE} ({columns}) "
+                    f"VALUES ({placeholders})",
+                    tuple(row.get(column) for column in ESRI_DEFINITION_COLUMNS),
+                )
+            except sqlite3.IntegrityError as exc:
+                raise MissingReferencedObjectError(
+                    f"an Esri definition was given for {row.get('table_name')} "
+                    f"{row.get('auth_name')}:{row.get('code')}, which this "
+                    f"database does not hold, or twice: {exc}"
+                ) from exc
+            written += 1
+        if written:
+            self.inserted[ESRI_DEFINITION_TABLE] += written
+        return written, max(removed, 0)
 
     def records_binding(
         self,

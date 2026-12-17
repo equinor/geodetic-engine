@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pygeodetic-engine"
-version = "0.5.3"
+version = "0.6.0"
 description = "Geodetic transformation engine built on PROJ, with provenance and quality control"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -93,6 +93,8 @@ packages = ["geodetic_engine"]
 ".devcontainer/pins.env" = "geodetic_engine/_pins.env"
 "catalogs/osdu/CRS_CT_osdu_official_crs_catalog.json" = "geodetic_engine/osdudb/_data/CRS_CT_osdu_official_crs_catalog.json"
 "catalogs/osdu/CRS_CT_osdu_official_crs_catalog.source.json" = "geodetic_engine/osdudb/_data/CRS_CT_osdu_official_crs_catalog.source.json"
+# Esri's projection engine data, each release with its licence and source.json.
+"catalogs/esri" = "geodetic_engine/osdudb/_data/esri"
 
 [tool.ruff]
 line-length = 88

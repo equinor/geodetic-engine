@@ -14,6 +14,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import pytest
+from pyproj import CRS
 
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
@@ -22,6 +23,7 @@ from geodetic_engine.geodesy import (
     UnresolvableCRSError,
     transform,
 )
+from geodetic_engine.persistablereference import to_persistable_reference
 from tests.persistablereference.utils.legacy_vectors import (
     Conversion,
     conversions,
@@ -271,3 +273,22 @@ def test_a_broken_legacy_payload_fails_as_a_crs_would() -> None:
     data["LB_CRS"] = "%7Bnot%20json"
     with pytest.raises(UnresolvableCRSError, match="states LB_CRS as text"):
         transform(encoded(data), "EPSG:4326", (-62.0, 9.8))
+
+
+def test_a_reference_states_its_auth_code_and_is_given_none_it_does_not_state() -> None:
+    """PROJ identifies the ESRI definition as a CRS with the other axis order."""
+    registered = CRS.from_epsg(27398)  # NGO 1948 (Oslo) / NGO zone VIII
+    # Its ESRI WKT read back states no ID, so the payload states no code at all.
+    payload = to_persistable_reference(CRS.from_wkt(registered.to_wkt("WKT1_ESRI")))
+    unstated = CoordinateReferenceSystem.from_persistable_reference(payload)
+    assert unstated.authority_code == "EPSG:27398"
+    assert not unstated.crs.equals(registered)
+    assert unstated.stated_authority_code is None
+    stating = json.dumps(
+        json.loads(payload) | {"authCode": {"auth": "EPSG", "code": "27398"}}
+    )
+    for stated in (
+        CoordinateReferenceSystem.from_persistable_reference(stating),
+        CoordinateReferenceSystem.from_user_input(stating),
+    ):
+        assert stated.stated_authority_code == "EPSG:27398"

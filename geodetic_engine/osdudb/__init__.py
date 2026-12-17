@@ -4,7 +4,9 @@ The catalogue is a single OSDU manifest file holding
 ``reference-data--CoordinateReferenceSystem`` and
 ``reference-data--CoordinateTransformation`` records, so a build needs no
 credentials and no network. :func:`download_official_catalog` fetches the one
-OSDU publishes.
+OSDU publishes. A build can also record the ESRI WKT of Esri's projection
+engine data, from the release :func:`download_esri_release` fetches for the
+PROJ release this package pins.
 
 The database this produces is the same artefact the Georepository workflow in
 :mod:`geodetic_engine.projdb` produces, written by the same writer against the
@@ -42,6 +44,7 @@ from geodetic_engine.osdudb.errors import (
     UnreadableDefinitionError,
     UnsupportedMethodError,
 )
+from geodetic_engine.osdudb.esri_download import EsriDownload, download_esri_release
 from geodetic_engine.projdb.settings import AuthorityPreference
 from geodetic_engine.projdb.validate import validate
 
@@ -52,6 +55,7 @@ __all__ = [
     "CatalogDownload",
     "CatalogDownloadError",
     "ConfigurationError",
+    "EsriDownload",
     "ForeignAuthorityCollision",
     "MissingReferencedObjectError",
     "OsduBuildConfig",
@@ -63,6 +67,7 @@ __all__ = [
     "UnsupportedMethodError",
     "active_database",
     "build",
+    "download_esri_release",
     "download_official_catalog",
     "load_config",
     "use_bundled_database",

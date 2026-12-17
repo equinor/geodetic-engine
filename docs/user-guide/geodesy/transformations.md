@@ -310,7 +310,9 @@ print(transform("EPSG:5800", "EPSG:4221", (10000.0, 20000.0), operation="EPSG:10
 ### Bound CRS: the CRS names its own transformation
 
 A {term}`bound CRS` carries its transformation to a hub, so no operation needs
-naming. It can be built with pyproj, parsed from an OSDU payload
+naming. It can be built with pyproj, bound from a CRS and a transformation
+named by code with {func}`~geodetic_engine.geodesy.bound_crs`
+({ref}`bound-crs-of-a-pair`), parsed from an OSDU payload
 ({doc}`/persistable-reference/usage`), or looked up by code or by
 {term}`OSDU record id` in a {doc}`custom database </user-guide/projdb>`:
 
@@ -372,6 +374,7 @@ transform(bound, wgs84, [(500000.0, 6600000.0)]).operation.authority_code
 The operation an id names is then applied and checked like one named by its
 code. An id that names a CRS rather than a transformation is refused with a
 `ValueError`; one the database does not record raises
+{class}`~geodetic_engine.geodesy.OperationNotFoundError`, an
 {class}`~geodetic_engine.geodesy.OperationNotAvailableError`.
 
 ```{important}
@@ -382,6 +385,53 @@ above is not run on this page. See {ref}`osdu-record-ids`, and section 8 of the
 {doc}`worked examples notebook </examples/notebooks/geodetic-engine-examples>`,
 which runs it against a small database built on the spot.
 ```
+
+### Reading an operation without applying it
+
+{class}`~geodetic_engine.geodesy.Operation` is to an operation what
+{class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` is to a CRS.
+{meth}`Operation.from_user_input
+<geodetic_engine.geodesy.Operation.from_user_input>` reads one operation
+reference the way `operation=` reads it, and gives the operation itself
+without a CRS pair to apply it to; `from_authority`, `from_osdu_id` and
+`from_persistable_reference` read only that kind of reference. That is what
+exporting a transformation named by identifier needs: the definition, and the
+code to read it back by.
+
+```{code-cell} python
+from geodetic_engine.geodesy import Operation
+
+found = Operation.from_user_input("urn:ogc:def:coordinateOperation:EPSG::8517")
+print(found.stated_authority_code, "|", found.operation.type_name)
+print(found.to_wkt()[:60])
+```
+
+- A code, an OGC URN or the id of an OSDU `CoordinateTransformation` record
+  gives the operation as PROJ registers it. A concatenated operation is the
+  chain, not a collapsed step.
+- A `persistableReference` payload, an ESRI `GEOGTRAN` or a
+  {class}`pyproj.crs.CoordinateOperation` gives the operation as stated.
+- An `Operation` can be given back as `operation=`: one read from a code or
+  an OSDU id is applied as that code is, one stated outright as its
+  definition.
+- `stated_authority_code` is the code looked up, as the database spells it;
+  else the `authCode` of a payload or the `ID` an operation object carries;
+  else `None`. Like a CRS's
+  {ref}`stated code <stated-authority-code>`, it is never worked out by
+  comparing definitions.
+
+An operation given by name, or as a PROJ pipeline, is refused with a
+`ValueError`: a name picks an operation only among those PROJ offers between
+two CRSs. An identifier that names nothing raises
+{class}`~geodetic_engine.geodesy.OperationNotFoundError`, and one that names
+another kind of object, such as a CRS,
+{class}`~geodetic_engine.geodesy.NotAnOperationError`.
+
+{meth}`~geodetic_engine.geodesy.Operation.to_wkt` exports the
+operation in any WKT version: PROJ's WKT 2, an ESRI `GEOGTRAN` assembled from
+PROJ's definition (`"WKT1_ESRI"`), which PROJ does not write, or the one
+ArcGIS states for the code, from Esri's own data (`"WKT1_ESRI_PE"`); see
+{ref}`esri-wkt`.
 
 ## Choosing between `transform` and `Transformation`
 

@@ -3,6 +3,168 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## 0.6.0 - 2026-12-17
+
+### Breaking changes
+
+The public API only grows, but what some released functions return changes:
+
+- **Generated persistable references are written differently.**
+  `to_persistable_reference()`, and `bound_persistable_reference()` for a pair
+  no catalogue record publishes, write the members in alphabetical order
+  (`authCode` first), end the ESRI WKT of a CRS with its `AUTHORITY`, state an
+  `authCode` on each part of a `CT` or `EBC`, and state a `version=` on every
+  part. A string compared with one written by 0.5 differs, though as JSON it
+  states the same definition apart from the added codes.
+- **A transformation is written in Esri's words where the database records
+  Esri's data**, as the bundled database and `build/proj.db` now do: Esri's
+  `GEOGTRAN`, name and `OPERATIONACCURACY`, `ED_1950_To_WGS_1984_23` rather
+  than `ED50 to WGS 84 (23)`, wherever Esri's definition reads back as the same
+  transformation. `name=` still sets the name.
+- **A geographic CRS read back from a generated payload declares the
+  registered axis order**: PROJ reads the `AUTHORITY` now stated, so
+  `EPSG:4326` declares latitude first, as the catalogue's own string does.
+  Coordinate values through this package stay `xy`; a caller handing the CRS
+  to pyproj directly sees the declared order.
+- **`geodetic-osdudb build --official` records Esri's data**, and refuses a
+  base proj.db whose `ESRI.VERSION` no bundled Esri release documents, as one
+  of another PROJ release than the pinned one would be.
+- `BoundPersistableReference` has two more fields, `crs` and
+  `transformation`, so code constructing one has to give them; it is returned,
+  not usually built.
+
+The persistable reference guide, under "Writing payloads", says what to
+change: "Migrating from 0.5".
+
+### Added
+
+- `bound_persistable_reference()` returns the bound CRS and the transformation
+  with the string, as pyproj objects: `BoundPersistableReference.crs` and
+  `.transformation`. For a catalogue record, `crs` is the `BOUNDCRS` the
+  database stores for it. For a generated reference it is the bound CRS the
+  string was written from, which keeps the authority code of its
+  transformation; the string read back builds the transformation from its
+  parameters, without it. `transformation` is the operation as registered, a
+  concatenated one as the chain. A catalogue record whose bound CRS the
+  database no longer stores raises `CatalogDatabaseError` (#83).
+- `geodesy.bound_crs(crs, transformation)` gives the bound CRS of a pair as a
+  `CoordinateReferenceSystem`, for a caller that exports or transforms with
+  the CRS and has no use for its persistable reference. The pair is found and
+  checked as `bound_persistable_reference()` finds and checks it, so the two
+  agree on the bound CRS: the catalogue's bound record for the pair gives
+  that record's bound CRS, stating its code, and otherwise the CRS is bound
+  from PROJ's definitions. No persistable reference is written, so a pair ESRI
+  WKT cannot state, such as NTF bound by `EPSG:9327`, is bound all the same
+  (#83).
+- `bound_pair(crs)` gives the CRS and the transformation a catalogue's bound
+  CRS record binds, as `AUTH:CODE`, for a record named by its code or its
+  OSDU id: `bound_pair("OSDU:23032015")` is `EPSG:23032` and `EPSG:8047`. It
+  is `None` when no bound record publishes the CRS, and raises
+  `CatalogDatabaseError` when the database cannot tell (#83).
+- `CoordinateReferenceSystem.stated_authority_code` is the code a CRS was
+  looked up by, spelled as the database spells it, else the code its
+  definition states: the `authCode` of a persistable reference or the `ID` of
+  the CRS PROJ built. It is never found by comparing definitions, so a bound
+  CRS looked up by `OSDU:23031023`, or by the id of its record, states
+  `OSDU:23031023`, and a definition stating no code states `None`.
+  `authority_code` is documented as PROJ's identification, which can give the
+  code of a CRS that differs from the one it is asked of, for example in axis
+  order (#83).
+- `Operation`, the counterpart of `CoordinateReferenceSystem` for a
+  coordinate operation on its own: `Operation.from_user_input(value)` reads
+  one operation reference, as `Transformation(operation=...)` reads it, into
+  the operation and its stated authority code, without a CRS pair. A code, an
+  OGC URN or an OSDU transformation id gives the operation as registered, and
+  a persistable reference, an ESRI `GEOGTRAN` or a `CoordinateOperation` the
+  one stated. An operation given by name or as a PROJ pipeline is refused.
+  `from_authority`, `from_osdu_id` and `from_persistable_reference` read only
+  that kind of reference, as the `CoordinateReferenceSystem` constructors of
+  those names do; `from_authority` takes every code `from_user_input` does,
+  such as PROJ's `ETRS89_TO_ETRS89-DEU[ETRS89/DREF91/2016]`. An `Operation`
+  is accepted as `operation=` wherever one is
+  named: read from a code or an OSDU id, it is applied as that code is;
+  stated outright, as its definition (#83).
+- `CRSNotFoundError` and `NotACRSError` tell an authority code or OSDU record
+  id that names nothing from one that names another kind of object, where
+  both raised `UnresolvableCRSError` with PROJ's "crs not found".
+  `OperationNotFoundError` and `NotAnOperationError` do the same for
+  `Operation`, and an OSDU transformation id the database does not
+  record raises `OperationNotFoundError` wherever an operation is named. Each
+  is a subclass of the error raised before. A CRS given as an OGC URN,
+  `urn:ogc:def:crs:EPSG::1612`, is told apart as one given as `AUTH:CODE`
+  is, and `bound_crs()` raises these four for a CRS or a transformation that
+  names nothing or the other kind of object (#83).
+- ESRI WKT 1 from Esri's own data, for exporting a CRS or transformation as
+  ArcGIS states it. Esri's
+  [projection-engine-db-doc](https://github.com/Esri/projection-engine-db-doc)
+  (Apache-2.0, © Esri) is committed in `catalogs/esri/<release>/` and ships in
+  the wheel, at the release PROJ took its ESRI objects from: 3.6.0 for PROJ
+  9.9.0. `geodetic-osdudb download-esri` adds the release the pinned PROJ
+  names, each file checked against GitHub's blob and recorded with its SHA-256
+  in `source.json`.
+- `geodetic-osdudb build --esri DIR` (`esri_release`,
+  `GEODETIC_ENGINE_ESRI_RELEASE`) records Esri's WKT against the proj.db
+  object of each code, with Esri's WKT 2 beside it, in
+  `geodetic_engine_esri_definition`, with the code
+  Esri moved a superseded one to; `--official`, the bundled database and
+  `scripts/install-osdu-projdb.sh` use the committed release, unless `--esri`
+  or `esri_release` names another; of several releases for one ArcGIS Pro
+  version, the latest by number is taken. A release for another ArcGIS Pro
+  version than the database's is refused. An entry Esri states in WKT 2 alone,
+  such as the velocity grids of NAD83(CSRS) from `EPSG:10708`, is recorded
+  without ESRI WKT 1. The build report lists the entries left out, `inspect`
+  counts the definitions, and validation refuses one whose object the database
+  no longer defines. `download-esri` reads PROJ's `esri.sql` at the tag of the
+  release asked for, and refuses a release missing any list a build reads.
+- `CoordinateReferenceSystem.to_wkt(version=...)` and
+  `Operation.to_wkt(version=...)` export in every WKT version
+  pyproj writes, `WKT2_2019` by default, and in two more, typed by
+  `WktVersionName`: `WKT1_ESRI_PE` and `WKT2_ESRI_PE`, the ESRI WKT 1 and
+  WKT 2 Esri's Projection Engine states for the code the object was resolved
+  from, verbatim from the database. Esri's WKT 2 keeps Esri's method and
+  parameter names, so PROJ reads a projected CRS or a transformation stated
+  in it with a method it does not know. `WKT1_ESRI` of a transformation, which
+  PROJ does not write, is this package's `GEOGTRAN`; of a bound CRS, of which
+  PROJ writes the base CRS alone, it is refused. A bound CRS, an engineering
+  CRS, a conversion and other objects ESRI WKT cannot state raise
+  `UnsupportedEsriObjectError`, an object Esri does not list
+  `NoEsriDefinitionError`, and a database without Esri's data
+  `EsriDataUnavailableError`. Esri's text is given only for the object
+  registered under the code stated: a CRS that states no code, or is not the
+  CRS registered under the one it states, raises `UnsupportedEsriObjectError`
+  rather than taking the code PROJ identifies it with. An operation applying a
+  datum step inverted, as some registered chains such as `EPSG:4837` do,
+  raises `ValueError` for every version but the `_PE` ones: WKT states the
+  step's forward parameters, so it would read back reversed.
+
+### Changed
+
+- `to_persistable_reference()` writes a transformation, each step of a chain
+  and the transformation of a bound CRS in Esri's words, Esri's `GEOGTRAN`
+  and name with `AUTHORITY` added, where the database records Esri's data and
+  Esri's definition reads back as the same transformation, as
+  `esri_geogtran()` gives it. 325 of the official catalogue's 350
+  transformation strings are then generated byte for byte; elsewhere the
+  `GEOGTRAN` is assembled from PROJ's definition, as before. A `version=` is
+  stated on every part, as the catalogue states it.
+- `to_persistable_reference()` identifies the parts of a payload where an OSDU
+  catalogue does. The ESRI WKT of a CRS ends with `AUTHORITY` from the CRS's
+  own id, as a `GEOGTRAN` already did from the transformation's, so the WKT of
+  `EPSG:23031` is the catalogue's. Each step of a `CT`, and the
+  `lateBoundCRS` and `singleCT` of an `EBC`, state their own id as their
+  `authCode`, so the bound CRS `bound_persistable_reference()` generates for
+  `EPSG:23029` and `EPSG:1612` names both, as the catalogue's bound records
+  name theirs. A
+  part with no id, such as a collapsed chain or a CRS from WKT without `ID`,
+  states none, nor does ESRI WKT of two elements (a compound or projected 3D
+  CRS) or a CRS PROJ would read back as another with its `AUTHORITY`, such as
+  `EPSG:8352`, whose coordinates it would swap. The payload's own `authCode`
+  is still written only when
+  `authority=` is given. Members are written in alphabetical order, as all of
+  the catalogue's strings have them. PROJ reads a geographic CRS's
+  `AUTHORITY` with the registered axis order, so a generated `EPSG:4326`
+  reads back latitude first, as the catalogue's does.
+
 ## 0.5.3 - 2026-12-16
 
 ### Added

@@ -16,6 +16,7 @@ import pytest
 
 from geodetic_engine.osdudb.__main__ import main, sidecar
 from geodetic_engine.osdudb.catalog import GEODETIC_CRS
+from geodetic_engine.osdudb.config import OsduBuildConfig
 from geodetic_engine.projdb.settings import recorded_authorities
 from tests.support import URI_SYNTAX_DIRECTORIES
 
@@ -127,6 +128,58 @@ def test_official_build_records_the_bundled_catalogue_version(
     assert main(["build", "--official", "--output", str(output)]) == 0
     report = json.loads(sidecar(output, ".report.json").read_text(encoding="utf-8"))
     assert report["source_version"] == "osdu/data/data-definitions@abc123"
+
+
+@pytest.mark.parametrize(
+    ("given", "configured", "used"),
+    [
+        (None, None, "bundled"),
+        ("given", None, "given"),
+        (None, "configured", "configured"),
+        ("given", "configured", "given"),
+    ],
+)
+def test_an_official_build_takes_an_esri_release_set_before_the_bundled_one(
+    catalog: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    given: str | None,
+    configured: str | None,
+    used: str,
+) -> None:
+    """--esri, then the esri_release setting, then the release bundled."""
+
+    @contextmanager
+    def official_catalog():
+        yield catalog, "osdu/data/data-definitions@abc123"
+
+    opened: list[Path] = []
+
+    @contextmanager
+    def official_esri_releases():
+        opened.append(tmp_path / "bundled")
+        yield tmp_path / "bundled"
+
+    built: list[OsduBuildConfig] = []
+    module = "geodetic_engine.osdudb.__main__"
+    monkeypatch.setattr(f"{module}.official_catalog", official_catalog)
+    monkeypatch.setattr(f"{module}.official_esri_releases", official_esri_releases)
+    monkeypatch.setattr(
+        f"{module}.run_build", lambda config, *_, **__: built.append(config) or 0
+    )
+    monkeypatch.delenv("GEODETIC_ENGINE_ESRI_RELEASE", raising=False)
+    if configured is not None:
+        monkeypatch.setenv("GEODETIC_ENGINE_ESRI_RELEASE", str(tmp_path / configured))
+    argv = ["build", "--official", "--output", str(tmp_path / "proj.db")]
+    if given is not None:
+        argv += ["--esri", str(tmp_path / given)]
+
+    assert main(argv) == 0
+
+    (config,) = built
+    assert config.esri_release == tmp_path / used
+    # Not even looked for when another is used.
+    assert opened == ([tmp_path / "bundled"] if used == "bundled" else [])
 
 
 def test_official_and_explicit_catalogue_are_mutually_exclusive(

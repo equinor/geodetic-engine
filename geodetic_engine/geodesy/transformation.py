@@ -80,6 +80,7 @@ from geodetic_engine.geodesy.operation import (
     AreaOfUse,
     CombinedOperation,
     GridUsage,
+    Operation,
     OperationCandidate,
     OperationReference,
     OperationRequest,
@@ -420,6 +421,7 @@ class Transformation:
             | OperationReference
             | StatedOperation
             | CoordinateOperation
+            | Operation
             | CombinedOperation
             | Sequence[
                 str
@@ -427,6 +429,7 @@ class Transformation:
                 | OperationReference
                 | StatedOperation
                 | CoordinateOperation
+                | Operation
                 | CombinedOperation
             ]
             | None
@@ -441,7 +444,9 @@ class Transformation:
                 WKT, a PROJ string or a :class:`pyproj.CRS`.
             target_crs: CRS to produce coordinates in.
             operation: EPSG coordinate operation to apply, as ``"EPSG:15670"``,
-                a bare code, an OGC URN, an operation name, or an
+                a bare code, an OGC URN, an operation name, an
+                :class:`~geodetic_engine.geodesy.Operation`, applied as the
+                code it was read by or as the definition it states, or an
                 :class:`~geodetic_engine.geodesy.operation.OperationCandidate`
                 from :func:`available_operations` -- the latter is the only
                 way to pin down a candidate PROJ built with no EPSG id of its
@@ -1299,6 +1304,7 @@ def transform(
         | OperationReference
         | StatedOperation
         | CoordinateOperation
+        | Operation
         | CombinedOperation
         | Sequence[
             str
@@ -1306,6 +1312,7 @@ def transform(
             | OperationReference
             | StatedOperation
             | CoordinateOperation
+            | Operation
             | CombinedOperation
         ]
         | None

@@ -30,6 +30,8 @@ Each issue links to its full entry below.
 | [EPSG's reversible polynomial is not implemented](#epsgs-reversible-polynomial-is-not-implemented) | Restates the series as PROJ's `horner` operation |
 | [A grid is reported missing when PROJ reads a renamed copy](#a-grid-is-reported-missing-when-proj-reads-a-renamed-copy) | Checks the grid files the compiled pipeline will read |
 | [PROJ reads no ESRI `GEOGTRAN`, and writes none](#proj-reads-no-esri-geogtran-and-writes-none) | Parses and writes ESRI WKT itself |
+| [PROJ writes a bound CRS's ESRI WKT as its base CRS alone](#proj-writes-a-bound-crss-esri-wkt-as-its-base-crs-alone) | Refuses ESRI WKT for a bound CRS |
+| [An `AUTHORITY` can change the CRS PROJ reads from ESRI WKT](#an-authority-can-change-the-crs-proj-reads-from-esri-wkt) | Adds the `AUTHORITY` only when the CRS reads back the same |
 | [PROJJSON drops nested identifiers and unit codes](#projjson-drops-nested-identifiers-and-unit-codes) | Reads the codes from pyproj's sub-objects instead |
 | [pyproj reports an engineering CRS as a plain CRS](#pyproj-reports-an-engineering-crs-as-a-plain-crs) | Reads each CRS's kind from `proj.db` |
 | [The CRS search lists a CRS once per usage](#the-crs-search-lists-a-crs-once-per-usage) | Lists each CRS once, with every area of use |
@@ -388,13 +390,17 @@ What the package does
   `geodetic_engine/_referencing/projjson.py`). In that case
   {meth}`AppliedOperation.to_wkt <geodetic_engine.geodesy.AppliedOperation.to_wkt>`
   and {meth}`OperationCandidate.to_wkt <geodetic_engine.geodesy.OperationCandidate.to_wkt>`
-  return None, `to_persistable_reference` refuses, and chain collapse refuses.
+  return None, {meth}`Operation.to_wkt <geodetic_engine.geodesy.Operation.to_wkt>`
+  raises for every version but Esri's own, `to_persistable_reference` refuses,
+  and chain collapse refuses. Esri's `GEOGTRAN` for the step's code is not
+  written for it.
   When reading ESRI chains, a reversed Helmert is written out as the forward
   Helmert of its exact inverse.
 
 Code
 : `geodetic_engine/_referencing/projjson.py`,
   `geodetic_engine/geodesy/operation.py`,
+  `operation_wkt` in `geodetic_engine/geodesy/_wkt.py`,
   `geodetic_engine/persistablereference/emit.py`,
   `_reversed` in `geodetic_engine/persistablereference/reference.py`.
 
@@ -523,17 +529,83 @@ What the package does
 : Parses and writes ESRI WKT itself, translating method and parameter names and
   units through fixed tables. Anything that cannot be stated exactly is
   refused ({doc}`/persistable-reference/usage`).
+  {meth}`Operation.to_wkt("WKT1_ESRI") <geodetic_engine.geodesy.Operation.to_wkt>`
+  writes the `GEOGTRAN` a persistableReference would carry, where pyproj's
+  `CoordinateOperation.to_wkt("WKT1_ESRI")` returns None.
 
 Code
 : `geodetic_engine/persistablereference/esriwkt.py`,
   `geodetic_engine/persistablereference/methods.py`,
-  `geodetic_engine/persistablereference/emit.py`.
+  `geodetic_engine/persistablereference/emit.py`,
+  `operation_wkt` in `geodetic_engine/geodesy/_wkt.py`.
 
 Upstream
 : Not a defect. None referenced.
 
 Remove when
 : Permanent. PROJ still neither reads nor writes a `GEOGTRAN`.
+
+### PROJ writes a bound CRS's ESRI WKT as its base CRS alone
+
+Symptom
+: `CRS.to_wkt("WKT1_ESRI")` of a bound CRS, such as `EPSG:23029` bound by
+  `EPSG:1612`, writes the `PROJCS` of the base CRS without the transformation,
+  and says nothing. Read back, the CRS is not bound, so the datum shift it
+  settled is a choice again.
+
+Cause
+: ESRI WKT 1 has no element binding a CRS to a transformation: Esri states a
+  `GEOGTRAN` on its own. PROJ writes the part it can state.
+
+What the package does
+: {meth}`CoordinateReferenceSystem.to_wkt <geodetic_engine.geodesy.CoordinateReferenceSystem.to_wkt>`
+  refuses `WKT1_ESRI` for a bound CRS with
+  {class}`~geodetic_engine.geodesy.UnsupportedEsriObjectError`, and names
+  what can be exported instead: the CRS and the transformation each, or the
+  pair's persistableReference. It refuses `WKT1_ESRI_PE` and `WKT2_ESRI_PE`
+  too, as Esri's data defines no WKT for a bound CRS.
+
+Code
+: `crs_wkt` in `geodetic_engine/geodesy/_wkt.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: Permanent while ESRI WKT has no bound CRS. PROJ still writes the base CRS
+  alone.
+
+### An `AUTHORITY` can change the CRS PROJ reads from ESRI WKT
+
+Symptom
+: PROJ writes a CRS's ESRI WKT without an `AUTHORITY`, and the OSDU catalogue
+  ends each persistableReference's WKT with one. With
+  `AUTHORITY["EPSG",8352]` added, PROJ reads S-JTSK [JTSK03] / Krovak's ESRI
+  WKT with its axes east and north, not south and west as the WKT states, so
+  coordinates come back swapped.
+
+Cause
+: Reading ESRI WKT, PROJ takes the `AUTHORITY` as the CRS's id, and for a few
+  CRSs takes the coordinate system registered under it as well.
+
+What the package does
+: {func}`~geodetic_engine.persistablereference.to_persistable_reference` adds
+  the `AUTHORITY` only when PROJ reads the WKT as the same CRS with it, and
+  otherwise writes the WKT without it. Only the axis order of a geographic CRS
+  may change, since its ESRI WKT states none. Each answer is kept per
+  database PROJ reads.
+
+Code
+: `_identified` and `_reads_alike` in
+  `geodetic_engine/persistablereference/emit.py`.
+
+Upstream
+: None referenced.
+
+Remove when
+: `test_an_authority_that_would_change_the_crs_read_back_is_not_written` in
+  `tests/persistablereference/test_emit.py` fails because the `AUTHORITY` is
+  written. PROJ still reads `EPSG:8352` back east and north.
 
 ### PROJJSON drops nested identifiers and unit codes
 

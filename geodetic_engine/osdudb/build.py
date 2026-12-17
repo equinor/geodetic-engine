@@ -14,6 +14,7 @@ import logging
 from geodetic_engine.osdudb import (
     bound,
     crs,
+    esri,
     identifier,
     operation,
     persistable_reference,
@@ -98,11 +99,14 @@ def build(
         identifiers = identifier.collect_identifiers(context)
         # Once the ids exist: a reference is recorded against the record's id.
         references = persistable_reference.collect_persistable_references(context)
+        # Once every object exists: a definition is recorded against one.
+        esri_definitions = esri.collect_esri_definitions(context)
         preferences = common.write_authority_preferences(context)
 
         report = _report(config, context, catalog)
         report.identifiers = identifiers
         report.persistable_references = references
+        report.esri_definitions = esri_definitions
         report.overrides = writer.overrides()
         report.authority_preferences = preferences
         report.rows_by_table = dict(sorted(writer.inserted.items()))

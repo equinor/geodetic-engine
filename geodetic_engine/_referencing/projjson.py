@@ -2,7 +2,8 @@
 
 Shared by ``geodesy``, which checks what PROJ applies, and by
 ``persistablereference`` and the Helmert algebra, which must not export an
-operation PROJ applies inverted.
+operation PROJ applies inverted. :func:`stated_authority_code` reads the code an
+exported object states of itself, a CRS as much as an operation.
 """
 
 from __future__ import annotations
@@ -92,3 +93,42 @@ def operation_nodes(definition: object) -> Iterator[dict[str, Any]]:
     elif isinstance(definition, list):
         for item in definition:
             yield from operation_nodes(item)
+
+
+def stated_authority_code(definition: object) -> str | None:
+    """``"AUTH:CODE"`` of the ``id`` a PROJJSON object carries itself, if any.
+
+    The ``ID`` of the object as a whole, not of a part of it. PROJ keeps the
+    one a definition states and gives an object it looked up in its database
+    that object's, so reading it compares nothing: it is what the object says
+    it is, not what it resembles. An authority PROJ wraps, such as
+    ``INVERSE(EPSG)`` for an operation it applies backwards or
+    ``DERIVED_FROM(EPSG)`` for one it changed, names no registered object, so
+    it is no code to read the object back by.
+
+    Args:
+        definition: PROJJSON of a CRS or a coordinate operation, as a dict.
+
+    Returns:
+        The code, the first where the object states several, or None.
+
+    Example:
+        >>> stated_authority_code({"type": "Transformation",
+        ...              "id": {"authority": "EPSG", "code": 1612}})
+        'EPSG:1612'
+        >>> stated_authority_code({"type": "BoundCRS", "source_crs": {
+        ...     "id": {"authority": "EPSG", "code": 23031}}}) is None
+        True
+        >>> stated_authority_code({"type": "Transformation",
+        ...     "id": {"authority": "INVERSE(EPSG)", "code": 1612}}) is None
+        True
+    """
+    if not isinstance(definition, dict):
+        return None
+    stated = definition.get("id") or next(iter(definition.get("ids") or ()), None)
+    if not isinstance(stated, dict):
+        return None
+    authority, code = stated.get("authority"), stated.get("code")
+    if authority is None or code is None or "(" in str(authority):
+        return None
+    return f"{authority}:{code}"

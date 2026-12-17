@@ -1,4 +1,4 @@
-"""Access the official OSDU catalogue included with a release."""
+"""Access the official OSDU catalogue and Esri data included with a release."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from geodetic_engine.osdudb.download import (
     provenance_path,
 )
 from geodetic_engine.osdudb.errors import ConfigurationError
+from geodetic_engine.osdudb.esri_download import DEFAULT_ESRI_DESTINATION
 
 
 def _source_version(catalog: Path) -> str:
@@ -55,3 +56,25 @@ def official_catalog() -> Generator[tuple[Path, str]]:
             "the official OSDU catalogue is missing from this installation"
         )
     yield catalog, _source_version(catalog)
+
+
+@contextmanager
+def official_esri_releases() -> Generator[Path]:
+    """Yield the directory of Esri releases included with this release.
+
+    A build given it uses the release PROJ took its ESRI objects from, and
+    verifies it against its ``source.json``.
+    """
+    bundled = files("geodetic_engine.osdudb").joinpath("_data", "esri")
+    if bundled.is_dir():
+        with as_file(bundled) as directory:
+            yield directory
+        return
+
+    root = Path(__file__).resolve().parents[2]
+    directory = root / DEFAULT_ESRI_DESTINATION
+    if not (root / "pyproject.toml").is_file() or not directory.is_dir():
+        raise ConfigurationError(
+            "Esri's projection engine data is missing from this installation"
+        )
+    yield directory

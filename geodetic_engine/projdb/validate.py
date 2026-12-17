@@ -43,6 +43,7 @@ from geodetic_engine._sqlite import read_only
 from geodetic_engine.projdb.errors import ProjDbBuildError
 from geodetic_engine.projdb.schema import (
     BOUND_CRS_TABLE,
+    ESRI_DEFINITION_TABLE,
     IDENTIFIER_TABLE,
     PERSISTABLE_REFERENCE_TABLE,
     identifier_alias_source,
@@ -166,9 +167,10 @@ def _validate_in_process(
         identifiers = _check_identifiers(connection)
         references = _check_persistable_references(connection)
         pairs = _check_bound_crs_pairs(connection)
+        esri = _check_esri_definitions(connection)
         logger.info(
-            "integrity, foreign key, identifier, persistable reference and bound "
-            "CRS pair checks passed"
+            "integrity, foreign key, identifier, persistable reference, bound "
+            "CRS pair and Esri definition checks passed"
         )
         if imported is None:
             crs_keys = _custom_objects(connection, _CRS_TABLES, authority_list)
@@ -201,6 +203,7 @@ def _validate_in_process(
         "identifiers_checked": identifiers,
         "persistable_references_checked": references,
         "bound_crs_pairs_checked": pairs,
+        "esri_definitions_checked": esri,
         "grids": grids,
         "missing_grids": missing,
     }
@@ -280,6 +283,42 @@ def _check_identifiers(connection: sqlite3.Connection) -> int:
             f"mirror: {'; '.join(stray[:5])}"
         )
     (count,) = connection.execute(f"SELECT COUNT(*) FROM {IDENTIFIER_TABLE}").fetchone()
+    return int(count)
+
+
+def _check_esri_definitions(connection: sqlite3.Connection) -> int:
+    """Check every recorded ESRI WKT is of an object the database defines.
+
+    As for identifiers, the insert trigger refuses a dangling row, but a later
+    build appending to the database can replace or remove the object one is
+    of, and the WKT would then be given for whatever takes its code.
+
+    Returns:
+        How many definitions were checked; 0 when the database records none.
+    """
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (ESRI_DEFINITION_TABLE,),
+    ).fetchone():
+        return 0
+    dangling = connection.execute(
+        f"SELECT e.table_name, e.auth_name, e.code, e.name "
+        f"FROM {ESRI_DEFINITION_TABLE} e WHERE NOT EXISTS (SELECT 1 FROM "
+        "object_view o WHERE o.table_name = e.table_name "
+        "AND o.auth_name = e.auth_name AND o.code = e.code)"
+    ).fetchall()
+    if dangling:
+        sample = "; ".join(
+            f"{name!r} -> {table} {auth}:{code}"
+            for table, auth, code, name in dangling[:5]
+        )
+        raise ProjDbBuildError(
+            f"{len(dangling)} ESRI WKT definitions are of objects the database "
+            f"does not define: {sample}"
+        )
+    (count,) = connection.execute(
+        f"SELECT COUNT(*) FROM {ESRI_DEFINITION_TABLE}"
+    ).fetchone()
     return int(count)
 
 

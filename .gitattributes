@@ -8,3 +8,6 @@ Dockerfile text eol=lf
 # Committed byte for byte as OSDU publishes it, CRLF included, so its SHA-256
 # matches the one recorded beside it.
 catalogs/osdu/*.json -text
+# Esri's release files, likewise, are verified against the digests in their
+# source.json.
+catalogs/esri/** -text

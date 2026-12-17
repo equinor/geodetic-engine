@@ -39,7 +39,20 @@ METADATA = {
     "DATABASE.LAYOUT.VERSION.MAJOR": "1",
     "DATABASE.LAYOUT.VERSION.MINOR": "7",
     "EPSG.VERSION": "v13.102",
+    "ESRI.VERSION": "ArcGIS Pro 3.6",
 }
+ESRI_DATA = b'{"GeographicCoordinateSystems": []}'
+ESRI_COMMIT = "3d731f6b37e1cfa50d235886f6a26973ae17201b"
+ESRI_SOURCE = {
+    "release": "3.6.0",
+    "arcgis_pro": "3.6",
+    "commit": ESRI_COMMIT,
+    "files": {
+        "license.txt": {"sha256": hashlib.sha256(b"").hexdigest()},
+        "pe_list_geogcs.json": {"sha256": hashlib.sha256(ESRI_DATA).hexdigest()},
+    },
+}
+ESRI = "geodetic_engine/osdudb/_data/esri/3.6.0/"
 
 
 def _pins(proj_version: str) -> bytes:
@@ -74,6 +87,8 @@ def _database(path: Path, **changes: Any) -> bytes:
         "osdu_crs": True,
         "reference_table": True,
         "bound_crs_table": True,
+        "esri": ("3.6.0", f"Esri/projection-engine-db-doc@{ESRI_COMMIT}"),
+        "esri_columns": "release TEXT, source TEXT, wkt2 TEXT",
         "builds": 1,
         "journal": "delete",
         "report": {
@@ -85,6 +100,7 @@ def _database(path: Path, **changes: Any) -> bytes:
                 f"{metadata['DATABASE.LAYOUT.VERSION.MINOR']}"
             ),
             "base_proj_db": WHEEL_BASE,
+            "esri_definitions": {"recorded": 1},
         },
     } | changes
     with closing(sqlite3.connect(path)) as connection, connection:
@@ -104,6 +120,15 @@ def _database(path: Path, **changes: Any) -> bytes:
         for table in tables:
             connection.execute(f"CREATE TABLE {table} (scheme TEXT)")
             connection.execute(f"INSERT INTO {table} VALUES ('OSDU')")
+        connection.execute(
+            f"CREATE TABLE geodetic_engine_esri_definition ({settings['esri_columns']})"
+        )
+        if settings["esri"]:
+            connection.execute(
+                "INSERT INTO geodetic_engine_esri_definition (release, source) "
+                "VALUES (?, ?)",
+                settings["esri"],
+            )
         connection.execute(
             "CREATE TABLE geodetic_engine_build_history "
             "(sequence INTEGER PRIMARY KEY, report TEXT)"
@@ -127,6 +152,7 @@ def _wheel(
     legacy_license_paths: bool = False,
     pinned: str = "9.9.0",
     pins: bytes | None = None,
+    esri: dict[str, bytes] | None = None,
 ) -> Path:
     contents = {
         _CATALOG: catalog,
@@ -134,10 +160,18 @@ def _wheel(
         _PINS: _pins(pinned) if pins is None else pins,
         _DATABASE: database,
     }
+    if esri is None:
+        esri = {
+            f"{ESRI}source.json": json.dumps(ESRI_SOURCE).encode(),
+            f"{ESRI}license.txt": b"",
+            f"{ESRI}pe_list_geogcs.json": ESRI_DATA,
+        }
     with zipfile.ZipFile(path, "w") as archive:
         for name in (*_REQUIRED, *extra):
             if name != missing:
                 archive.writestr(name, contents.get(name, b""))
+        for name, content in esri.items():
+            archive.writestr(name, content)
         for name in ("LICENSE", "NOTICE"):
             if name != missing:
                 directory = "pygeodetic_engine-0.1.0.dist-info"
@@ -315,6 +349,16 @@ def test_release_wheel_keeps_the_database_alone_in_its_directory(
             },
             "pinned pyproj wheel's own proj.db",
         ),
+        ({"esri": None}, "records the ESRI WKT of none"),
+        ({"esri_columns": "release TEXT, source TEXT"}, "records no WKT 2"),
+        (
+            {"esri": ("3.5.0", "Esri/projection-engine-db-doc@0000")},
+            "not of Esri's release 3.6.0",
+        ),
+        (
+            {"metadata": METADATA | {"ESRI.VERSION": "ArcGIS Pro 3.7"}},
+            "ESRI.VERSION='ArcGIS Pro 3.7', not 'ArcGIS Pro 3.6'",
+        ),
         ({"journal": "wal"}, "WAL|cannot be read"),
     ],
 )
@@ -323,6 +367,50 @@ def test_release_wheel_rejects_a_database_not_built_from_the_pins(
 ) -> None:
     database = _database(tmp_path / "proj.db", **changes)
     wheel = _wheel(tmp_path / "package.whl", database=database)
+    with pytest.raises(ValueError, match=message):
+        check_wheel(wheel, reference)
+
+
+@pytest.mark.parametrize(
+    ("esri", "message"),
+    [
+        ({}, "ships no release of Esri's data"),
+        (
+            {
+                f"{ESRI}source.json": json.dumps(ESRI_SOURCE).encode(),
+                f"{ESRI}pe_list_geogcs.json": ESRI_DATA,
+            },
+            "must hold Esri's license.txt",
+        ),
+        (
+            {
+                f"{ESRI}source.json": json.dumps(ESRI_SOURCE).encode(),
+                f"{ESRI}license.txt": b"",
+                f"{ESRI}pe_list_geogcs.json": b"[]",
+            },
+            "pe_list_geogcs.json does not match its source.json",
+        ),
+        (
+            {
+                f"{ESRI}source.json": json.dumps(
+                    ESRI_SOURCE | {"arcgis_pro": "3.5"}
+                ).encode(),
+                f"{ESRI}license.txt": b"",
+                f"{ESRI}pe_list_geogcs.json": ESRI_DATA,
+            },
+            "no bundled release of Esri's projection engine data documents "
+            "ArcGIS Pro 3.6",
+        ),
+    ],
+)
+def test_release_wheel_rejects_esri_data_it_cannot_vouch_for(
+    tmp_path: Path,
+    database: bytes,
+    reference: Path,
+    esri: dict[str, bytes],
+    message: str,
+) -> None:
+    wheel = _wheel(tmp_path / "package.whl", database=database, esri=esri)
     with pytest.raises(ValueError, match=message):
         check_wheel(wheel, reference)
 

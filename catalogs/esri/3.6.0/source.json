@@ -1,0 +1,134 @@
+{
+  "project": "https://github.com/Esri/projection-engine-db-doc",
+  "license": "Apache-2.0",
+  "copyright": "Copyright © 2010-2025 Esri",
+  "ref": "v3.6.0",
+  "commit": "3d731f6b37e1cfa50d235886f6a26973ae17201b",
+  "release": "3.6.0",
+  "arcgis_pro": "3.6",
+  "epsg": "12.028",
+  "proj_version": "9.9.0",
+  "proj_esri_version": "ArcGIS Pro 3.6",
+  "files": {
+    "README.md": {
+      "path": "README.md",
+      "git_blob": "6511711f0548b0183703c47c30f7b22a2d59bae1",
+      "sha256": "1ff703b5b200ce79c8ffc1d0c233a9989eef7e74b2ed2e6274f63a2d9a8286a1",
+      "size": 4534
+    },
+    "license.txt": {
+      "path": "license.txt",
+      "git_blob": "0f2d5f35e6bd160097e8c7262c38384efe7aac4e",
+      "sha256": "0f0b36b3b0cfd0e515475992a95b105623d9c6e9d99d20c7ac48ee8d16c851bc",
+      "size": 11385
+    },
+    "pe_list_angunit.json": {
+      "path": "json/pe_list_angunit.json",
+      "git_blob": "92a2af8b2ec08c03d77220ebb47058a6b2a826d7",
+      "sha256": "d3136db06475ff3981134144c6e75ea030a508663bbf32b394c9d8bcf3d041a9",
+      "size": 3808
+    },
+    "pe_list_areaunit.json": {
+      "path": "json/pe_list_areaunit.json",
+      "git_blob": "367a23c55b6c39576f3da3c5884ed41cc249b6a9",
+      "sha256": "baea6a6449d3b6881d62914e5ae703d07a018b8692b4bd169de08074464fa288",
+      "size": 21496
+    },
+    "pe_list_datum.json": {
+      "path": "json/pe_list_datum.json",
+      "git_blob": "8ff9f3eaec9f545913b85d1ece7d10a2d979f5a6",
+      "sha256": "4ca6fdf34343b9bdef70aef0ee49ce474cc5dd721aa6f6ce1594453556dfe074",
+      "size": 464176
+    },
+    "pe_list_geogcs.json": {
+      "path": "json/pe_list_geogcs.json",
+      "git_blob": "25c5fce4e44574409fbd8a6a06a4ff6448198f4c",
+      "sha256": "eabd2baaabeffb68276fa0adbf6307887b30a59201e9b261121dbf9deb3a9018",
+      "size": 1257761
+    },
+    "pe_list_geogtran.json": {
+      "path": "json/pe_list_geogtran.json",
+      "git_blob": "b47b44cd391b99f7ca191cbaebe084edb3e4824a",
+      "sha256": "ee5bebe3002c253c644426dda6331e1914f9956701f7f9d921ed1dee9ea0be2c",
+      "size": 4694898
+    },
+    "pe_list_gxyzcs.json": {
+      "path": "json/pe_list_gxyzcs.json",
+      "git_blob": "972f2725ced0847d6bf43aa3382161549faf19f1",
+      "sha256": "dfe29d572e6b5bd4d7e73fcf7747b8d8f68b7ec397ce2d023577e2ff75a2e27c",
+      "size": 199925
+    },
+    "pe_list_hvcoordsys.json": {
+      "path": "json/pe_list_hvcoordsys.json",
+      "git_blob": "2547bd34bdbfad52e8b2c7a322f944d504c960ec",
+      "sha256": "4a065b8fcd0a4af50c2d7e269fd81fcaa6956a67cb98befba8e32e9f3667c6ae",
+      "size": 915027
+    },
+    "pe_list_linunit.json": {
+      "path": "json/pe_list_linunit.json",
+      "git_blob": "94df09ec7f401f86f389cfd7c272ac33fedf8b0d",
+      "sha256": "7ecdd82a876b46b547951d36629ca7d552ef072902566b4dd7bcaed279150d9a",
+      "size": 22249
+    },
+    "pe_list_method.json": {
+      "path": "json/pe_list_method.json",
+      "git_blob": "fe0c607a9dd40e00337f791b75d82e494c354a8c",
+      "sha256": "c0abc08dcf33a7e3df8f9dc06b0de78fafa171140770de113432364a99055c8f",
+      "size": 6463
+    },
+    "pe_list_parameter.json": {
+      "path": "json/pe_list_parameter.json",
+      "git_blob": "377e11aae1b4023c94bf28494d148652262e9497",
+      "sha256": "bf1a6239b8d26ba0f71582a5e958fbc49675f7e15418ab4bc7af41ad73bf15c6",
+      "size": 18855
+    },
+    "pe_list_primem.json": {
+      "path": "json/pe_list_primem.json",
+      "git_blob": "dc76cf9cbcf9bbfc3126bf68fbb43b50036fc38a",
+      "sha256": "275084fccd85c4710425f3ca16912b931ec27dd94745912b5bc6fafd48a4470f",
+      "size": 5279
+    },
+    "pe_list_projcs.json": {
+      "path": "json/pe_list_projcs.json",
+      "git_blob": "4cce006efe7443d076f47993fc763fa53d524f75",
+      "sha256": "2bacd3acd1da08801537778ce38f6f6e4d9f590476cdd61028d31f1ca95d95f3",
+      "size": 13474879
+    },
+    "pe_list_projection.json": {
+      "path": "json/pe_list_projection.json",
+      "git_blob": "0026e887cb7149ea6204b51849fc549d85af5251",
+      "sha256": "014d0ee083d812559f4460eb71226e0135b4bd712e09b0c02850d96e4b47d59c",
+      "size": 36204
+    },
+    "pe_list_spheroid.json": {
+      "path": "json/pe_list_spheroid.json",
+      "git_blob": "097129c3d2c8dec0a751d782209a5a6f6c4c80f4",
+      "sha256": "f9917b2dcdd5b85a412b92204ae1bd2962a4cacf5e4106a6d8dfd375d52da0e9",
+      "size": 125182
+    },
+    "pe_list_vdatum.json": {
+      "path": "json/pe_list_vdatum.json",
+      "git_blob": "0c0ecef00e8f291958df016ab9eaaab893f2f2f0",
+      "sha256": "5eacae55ff59fa349f226e749b54c9ad5ba0db96916d10642773a34ef78f408a",
+      "size": 97926
+    },
+    "pe_list_vertcs.json": {
+      "path": "json/pe_list_vertcs.json",
+      "git_blob": "fe848b7d93991cfeebe2835197561005b55874f7",
+      "sha256": "25354022c9c933f011e32c6244c5e64e238b313a4d5378ec23a9720635bcfc55",
+      "size": 422575
+    },
+    "pe_list_verttran.json": {
+      "path": "json/pe_list_verttran.json",
+      "git_blob": "4eb1c854e5dbc100d44f9a9f7a324408848bff50",
+      "sha256": "787d780e981b0e871533345455c86055bc0b324ed63a77b3ac2835fb7942f128",
+      "size": 1014514
+    },
+    "pe_list_vtmethod.json": {
+      "path": "json/pe_list_vtmethod.json",
+      "git_blob": "f50d28380f9927e29b9c5ca188f4da3c36885f8e",
+      "sha256": "2f2fde20949634f22d262138598e22ca7119d200dd329babf25a6f67a9c95e9a",
+      "size": 4937
+    }
+  }
+}

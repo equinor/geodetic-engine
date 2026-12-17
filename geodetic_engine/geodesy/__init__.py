@@ -8,8 +8,12 @@ Public entry points:
   offers between two CRSs, to choose an operation from.
 * :func:`combined` -- give a horizontal and a vertical operation together
   where they are not codes to join with ``+``.
+* :class:`Operation` -- a coordinate operation on its own, read from a code,
+  an OSDU record id or a stated definition, to inspect or export as WKT.
 * :class:`CoordinateReferenceSystem` -- resolve a CRS and read the axis roles
   and units the EPSG dataset declares for it.
+* :func:`bound_crs` -- the CRS bound to a transformation, both named by
+  identifier and checked to belong together.
 * :class:`TransformationResult` -- coordinates with the provenance that
   produced them.
 * :func:`projection_factors` -- grid convergence and point scale factor of a
@@ -46,22 +50,35 @@ from typing import TYPE_CHECKING, Any
 # Loaded with the package, as before they moved to _referencing.
 from geodetic_engine.geodesy import database as database
 from geodetic_engine.geodesy import osdu_id as osdu_id
-from geodetic_engine.geodesy.crs import AxisSpec, CoordinateReferenceSystem
+from geodetic_engine.geodesy._wkt import WktVersionName
+from geodetic_engine.geodesy.crs import (
+    AxisSpec,
+    CoordinateReferenceSystem,
+    bound_crs,
+)
 from geodetic_engine.geodesy.errors import (
     AmbiguousOperationError,
     BallparkTransformationError,
     CoordinateOutOfRangeError,
+    CRSNotFoundError,
+    EsriDataUnavailableError,
+    EsriDefinitionError,
     GeodesyError,
     GeometryError,
     GeometryValidityWarning,
     MissingCoordinateEpochError,
     MissingGridError,
+    NoEsriDefinitionError,
+    NotACRSError,
+    NotAnOperationError,
     NotCollapsibleError,
     OperationNotAvailableError,
+    OperationNotFoundError,
     TransformationFailedError,
     UnembeddableOperationError,
     UnresolvableCRSError,
     UnsupportedCRSError,
+    UnsupportedEsriObjectError,
 )
 from geodetic_engine.geodesy.factors import ProjectionFactors, projection_factors
 from geodetic_engine.geodesy.operation import (
@@ -69,6 +86,7 @@ from geodetic_engine.geodesy.operation import (
     AreaOfUse,
     CombinedOperation,
     GridUsage,
+    Operation,
     OperationCandidate,
     OperationRequest,
     OperationRoute,
@@ -107,19 +125,27 @@ __all__ = [
     "ArrayTransformationResult",
     "AxisSpec",
     "BallparkTransformationError",
+    "CRSNotFoundError",
     "CombinedOperation",
     "CoordinateOutOfRangeError",
     "CoordinateReferenceSystem",
     "Coordinates",
+    "EsriDataUnavailableError",
+    "EsriDefinitionError",
     "GeodesyError",
     "GeometryError",
     "GeometryValidityWarning",
     "GridUsage",
     "MissingCoordinateEpochError",
     "MissingGridError",
+    "NoEsriDefinitionError",
+    "NotACRSError",
+    "NotAnOperationError",
     "NotCollapsibleError",
+    "Operation",
     "OperationCandidate",
     "OperationNotAvailableError",
+    "OperationNotFoundError",
     "OperationRequest",
     "OperationRoute",
     "OperationStep",
@@ -131,7 +157,10 @@ __all__ = [
     "UnembeddableOperationError",
     "UnresolvableCRSError",
     "UnsupportedCRSError",
+    "UnsupportedEsriObjectError",
+    "WktVersionName",
     "available_operations",
+    "bound_crs",
     "combined",
     "cut_antimeridian",
     "projection_factors",

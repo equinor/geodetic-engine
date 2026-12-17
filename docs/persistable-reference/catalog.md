@@ -271,9 +271,12 @@ no bound record for the pair, the pair is checked and one generated:
 - A CRS that is already bound, or that is neither geographic nor projected, is
   refused.
 
-A generated one states no `authCode` and no `ver`, and is read back before it
-is returned. It describes the same bound CRS but is not a catalogue's string,
-so `record` is `None`. Every refusal raises
+A generated one states no `ver`, and no `authCode` of its own, since no
+register has a code for the pair. Its `lateBoundCRS` and `singleCT` state the
+codes of the CRS and the transformation, as the catalogue's bound records do,
+except a chain collapsed into one step, which is no registered object. It is
+read back before it is returned. It describes the same bound CRS but is not a
+catalogue's string, so `record` is `None`. Every refusal raises
 {class}`~geodetic_engine.persistablereference.BindingError`, and an identifier
 that names nothing raises `ValueError`.
 
@@ -322,6 +325,106 @@ A generated reference is kept for each pair and database, so asking again costs
 well under a millisecond. Collapsing a chain takes tens of milliseconds the
 first time, since the collapsed step is checked against PROJ's own rendering of
 the chain.
+
+### The bound CRS and the transformation, as PROJ states them
+
+Either kind comes with the bound CRS itself, a {class}`pyproj.crs.CRS`, and
+with the transformation as it is registered, a
+{class}`pyproj.crs.CoordinateOperation`:
+
+```python
+generated = bound_persistable_reference("EPSG:23029", "EPSG:1612")
+generated.crs.is_bound  # True
+wkt = generated.crs.to_wkt()
+'ID["EPSG",23029]' in wkt, 'ID["EPSG",1612]' in wkt  # (True, True)
+generated.transformation.name  # 'ED50 to WGS 84 (23)'
+
+# The string read back states the same bound CRS, without the transformation's code.
+read = generated.parse().to_crs()
+generated.crs.equals(read, ignore_axis_order=True)  # True
+'ID["EPSG",23029]' in read.to_wkt(), 'ID["EPSG",1612]' in read.to_wkt()  # (True, False)
+
+# A chain is the chain here; the bound CRS carries the one step it collapsed into.
+chain = bound_persistable_reference("EPSG:4160", "EPSG:8517")
+chain.transformation.type_name  # 'Concatenated Operation'
+chain.crs.coordinate_operation.name
+# 'Chos Malal 1914 to WGS 84 (1) (collapsed to a single step)'
+```
+
+- For a catalogue record, `crs` is the `BOUNDCRS` the database stores for it,
+  which is what the record's id resolves to:
+  `CoordinateReferenceSystem.from_osdu_id(reference.record.identifier).crs`.
+- For a generated reference, `crs` is the bound CRS the string was written
+  from, built from PROJ's definitions of the pair. The string states the code
+  of the transformation, but reading it back builds the transformation from
+  its parameters, without the code. ESRI WKT also states the geographic CRS a
+  projected CRS is based on longitude first, so the bound CRS read back
+  compares equal only with `ignore_axis_order=True`. Use `crs` to export WKT 2
+  or PROJJSON of the pair.
+- `transformation` is read from the database PROJ reads, as every definition
+  is. With a `database=` that PROJ does not read, a transformation only that
+  file defines names no object, and the call raises `ValueError`.
+
+Two results are equal when their strings and records are.
+
+When only the bound CRS is wanted, to export or to transform with, and not its
+persistable reference, {func}`~geodetic_engine.geodesy.bound_crs` gives it as
+a {class}`~geodetic_engine.geodesy.CoordinateReferenceSystem`. It finds and
+checks the pair the same way, so the two agree on the bound CRS, but writes no
+persistable reference. So it also binds a pair ESRI WKT cannot state, and it
+takes a catalogue record whose reference is missing or not early bound. An
+identifier that names nothing, or the other kind of object, raises what
+{class}`~geodetic_engine.geodesy.CoordinateReferenceSystem` and
+{class}`~geodetic_engine.geodesy.Operation` raise for it, such as
+{class}`~geodetic_engine.geodesy.CRSNotFoundError`, rather than `ValueError`:
+
+```python
+from geodetic_engine.geodesy import bound_crs
+
+bound_crs("EPSG:23029", "EPSG:1612").to_wkt(pretty=True)
+bound_crs("EPSG:23031", "EPSG:1612").stated_authority_code  # 'OSDU:23031023'
+```
+
+(bound-pair)=
+### The pair a bound record binds
+
+{func}`~geodetic_engine.persistablereference.bound_pair` goes the other way:
+from a bound CRS record, named by its code or its id, to the codes of the CRS
+and the transformation it binds.
+
+```python
+from geodetic_engine.persistablereference import bound_pair
+
+bound_pair("OSDU:23032015")
+# BoundPair(crs='EPSG:23032', transformation='EPSG:8047')
+bound_pair(
+    "opendes:reference-data--CoordinateReferenceSystem:"
+    "BoundProjected:EPSG::23032_EPSG::8047:"
+)
+# BoundPair(crs='EPSG:23032', transformation='EPSG:8047')
+
+bound_pair("EPSG:23032")  # None: no bound record publishes it
+```
+
+The pair is what the build recorded of the record, in
+`geodetic_engine_osdu_bound_crs`. It is not read from the spelling of the id,
+which is a convention and no guarantee, nor from the `BOUNDCRS` the database
+stores: there `EPSG:8047`, a chain, is one collapsed step with no code. So this
+is how to name the transformation of a bound CRS, and to give it as registered:
+{meth}`Operation.from_user_input
+<geodetic_engine.geodesy.Operation.from_user_input>` reads the code into the
+operation.
+
+`None` means no bound record publishes the CRS: it is not bound, is a bound CRS
+of another source than an OSDU catalogue, or the database records no such id
+or code. When the database cannot tell, the lookup raises
+{class}`~geodetic_engine.persistablereference.CatalogDatabaseError`, as a
+lookup by pair does: it cannot be read, it records the bound record without
+its pair, or the code names a bound CRS of the catalogue with a bound record
+under no recorded id. A code that several active bound records publish with
+different pairs raises
+{class}`~geodetic_engine.persistablereference.AmbiguousCatalogReferenceError`;
+name the record by its id.
 
 ## Listing and exporting
 

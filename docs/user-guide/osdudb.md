@@ -742,6 +742,65 @@ The same error is raised for a pair whose bound record has no early bound
 reference recorded, and for a database that cannot be read; see
 {ref}`bound-persistable-reference`.
 
+(osdu-esri-definitions)=
+## Esri's ESRI WKT
+
+A build given a release of Esri's projection engine data, `--esri DIR`, the
+`esri_release` key or `GEODETIC_ENGINE_ESRI_RELEASE`, records the ESRI WKT 1
+and WKT 2 Esri states for each CRS and transformation the database holds, so
+that `to_wkt("WKT1_ESRI_PE")` and `to_wkt("WKT2_ESRI_PE")` can give them back
+and generated persistable references can use it; see {ref}`esri-wkt`, which also credits
+Esri's data and its licence. `--official` uses the release committed in
+`catalogs/esri/`, as `scripts/install-osdu-projdb.sh` does, unless `--esri`,
+the `esri_release` key or `GEODETIC_ENGINE_ESRI_RELEASE` names another. `DIR` is a
+release, or a directory of releases, of which the one the database's
+`ESRI.VERSION` names is taken; any other is refused, as is a file that does not
+match its `source.json`.
+
+```sql
+CREATE TABLE geodetic_engine_esri_definition(
+    table_name TEXT NOT NULL,         -- object_view vocabulary, e.g. projected_crs
+    auth_name TEXT NOT NULL,          -- EPSG or ESRI
+    code INTEGER_OR_TEXT NOT NULL,
+    esri_type TEXT NOT NULL,          -- the Esri list: geogcs, projcs, geogtran...
+    wkid INTEGER NOT NULL,            -- the code Esri lists it under
+    latest_auth_name TEXT NOT NULL,   -- the code Esri lists it under now:
+    latest_code TEXT NOT NULL,        --   this object's, unless Esri moved it
+    name TEXT NOT NULL,               -- Esri's name
+    wkt TEXT,                         -- Esri's ESRI WKT 1, verbatim; NULL for none
+    wkt2 TEXT,                        -- Esri's WKT 2, verbatim; NULL for none
+    esri_version TEXT,                -- the PE version Esri added it in
+    deprecated BOOLEAN NOT NULL,      -- Esri marks it deprecated or superseded
+    release TEXT NOT NULL,            -- e.g. 3.6.0
+    source TEXT,                      -- Esri/projection-engine-db-doc@<commit>
+    PRIMARY KEY (table_name, auth_name, code),
+    CHECK (wkt IS NOT NULL OR wkt2 IS NOT NULL)
+);
+-- The lookup by code, which compares the authority without case.
+CREATE INDEX idx_geodetic_engine_esri_definition_code
+    ON geodetic_engine_esri_definition(auth_name COLLATE NOCASE, code, table_name);
+```
+
+- **Keyed by the object.** Esri states one definition per code, so a row is
+  the object's, like an alias. A trigger, PROJ's own for `alias_name`, refuses
+  a row for an object the database does not hold.
+- **Matched by code and kind.** An entry Esri lists under its current code
+  (`wkid` equal to `latestWkid`) names the object of that code, EPSG's when
+  Esri's `authority` is EPSG and ESRI's otherwise, in the tables its list is
+  of. An entry Esri superseded names the object of its old code, where proj.db
+  still has one.
+- **One release.** A build that records a release replaces every row of the
+  table, and a table of an earlier layout, such as one without `wkt2`; one
+  that records none, such as a custom catalogue built on top with `--append`,
+  leaves it as it was.
+- **Either WKT.** An entry Esri states in one WKT only is recorded with the
+  other `NULL`: `to_wkt` raises for the one missing, and names the other.
+- **Reported.** The build report's `esri_definitions` gives the release, the
+  counts by Esri list, and every entry left out and why: most are Esri's
+  vertical transformations, which PROJ does not import.
+
+`geodetic-osdudb inspect` counts the definitions by release.
+
 ## Errors
 
 On top of the {doc}`projdb` errors it shares:

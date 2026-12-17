@@ -67,6 +67,8 @@ readonly STALE_DB="${BUILT_DB}.stale"
 readonly BUILT_DB_LINK="../../build/proj.db"
 readonly DEFAULT_CATALOG="${REPO_ROOT}/catalogs/osdu/CRS_CT_osdu_official_crs_catalog.json"
 readonly CUSTOM_DIR="${REPO_ROOT}/local/catalogs/custom"
+# The committed releases of Esri's projection engine data, one directory each.
+readonly ESRI_DIR="${REPO_ROOT}/catalogs/esri"
 readonly INSTALLED_DB="/usr/local/share/proj/proj.db"
 # The source_version a build of the official catalogue records.
 readonly OFFICIAL_SOURCE="osdu/data/data-definitions"
@@ -350,6 +352,47 @@ holds_version() {
     [[ "$(query "$1" "SELECT count(*) FROM (SELECT report FROM geodetic_engine_build_history WHERE report LIKE '%\"source_version\": \"${OFFICIAL_SOURCE}@%' ORDER BY sequence DESC LIMIT 1) WHERE report LIKE '%\"source_version\": \"$2\"%'")" -gt 0 ]]
 }
 
+# The committed release of Esri's projection engine data that a database's ESRI
+# objects come from, the ESRI.VERSION PROJ records in its metadata, such as
+# "ArcGIS Pro 3.6": its source as a build records it, then its directory, on
+# one line, the latest release last, by number. Empty when none is committed
+# for it.
+esri_release_for() {
+    [[ -n "$1" && -d "$ESRI_DIR" ]] || return 0
+    local version
+    version="$(query "$1" "SELECT value FROM metadata WHERE key = 'ESRI.VERSION'")"
+    [[ -n "$version" ]] || return 0
+    python3 - "$ESRI_DIR" "$version" <<'EOF'
+import json
+import re
+import sys
+from pathlib import Path
+
+found = []
+for provenance in Path(sys.argv[1]).glob("*/source.json"):
+    try:
+        stated = json.loads(provenance.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        continue
+    if f"ArcGIS Pro {stated.get('arcgis_pro')}" == sys.argv[2]:
+        release = str(stated.get("release") or provenance.parent.name)
+        source = f"Esri/projection-engine-db-doc@{stated.get('commit')}"
+        found.append(
+            (tuple(map(int, re.findall(r"\d+", release))), f"{source} {provenance.parent}")
+        )
+for _, line in sorted(found):
+    print(line)
+EOF
+}
+
+# Whether a database records the ESRI WKT of one Esri release, and no other,
+# in the current layout: with its WKT 2, and an ESRI WKT 1 that may be NULL,
+# which a database built before either lacks.
+holds_esri_release() {
+    [[ "$(query "$1" "SELECT count(*) FROM pragma_table_info('geodetic_engine_esri_definition') WHERE name = 'wkt2' OR (name = 'wkt' AND \"notnull\" = 0)")" == 2 ]] \
+        && [[ "$(query "$1" "SELECT group_concat(DISTINCT source) FROM geodetic_engine_esri_definition")" == "$2" ]]
+}
+
 # The code spaces a catalogue publishes its own records under, one per line:
 # every one but EPSG, whose objects PROJ's database already defines.
 code_spaces() {
@@ -539,6 +582,12 @@ if $check_only; then
             echo "note: build/proj.db was built before the pairs bound CRSs bind" \
                 "were recorded; run scripts/install-osdu-projdb.sh to import the" \
                 "OSDU catalogue again" >&2
+        elif read -r esri_source esri_release \
+            < <(esri_release_for "$(stock_db)" | tail -n 1) \
+            && ! holds_esri_release "$BUILT_DB" "$esri_source"; then
+            echo "note: build/proj.db does not hold Esri's projection engine data" \
+                "${esri_release#"${REPO_ROOT}/"}; run scripts/install-osdu-projdb.sh" \
+                "to import it" >&2
         else
             note_unpaired_elsewhere "$BUILT_DB" "$DEFAULT_CATALOG"
         fi
@@ -569,19 +618,39 @@ if $update; then
     fi
 fi
 
+# Esri's ESRI WKT is recorded with the official catalogue, from the committed
+# release PROJ took its ESRI objects from.
+esri_release=""
+esri_source=""
+read -r esri_source esri_release < <(esri_release_for "$(stock_db)" | tail -n 1) || true
+if [[ -z "$esri_release" ]]; then
+    echo "warn: no release of Esri's projection engine data is committed in" \
+        "catalogs/esri/ for this PROJ; ESRI WKT from Esri is not recorded. Add it" \
+        "with geodetic-osdudb download-esri" >&2
+fi
+holds_esri() {
+    [[ -z "$esri_release" ]] || holds_esri_release "$1" "$esri_source"
+}
+
 catalog="${catalog:-$DEFAULT_CATALOG}"
 if [[ ! -f "$catalog" ]]; then
     failure="The official OSDU catalogue ${catalog#"${REPO_ROOT}/"} does not exist."
 else
     version="$(version_of "$catalog")"
     if ! $force && holds_version "$BUILT_DB" "$version" \
-        && records_bound_pairs "$BUILT_DB" "$catalog"; then
+        && records_bound_pairs "$BUILT_DB" "$catalog" && holds_esri "$BUILT_DB"; then
         echo "build/proj.db already holds the official OSDU catalogue (${version});" \
             "--force imports it again"
     else
         if ! $force && holds_version "$BUILT_DB" "$version"; then
-            echo "build/proj.db holds the official OSDU catalogue (${version})," \
-                "but not the pairs its bound CRSs bind; importing it again"
+            if ! records_bound_pairs "$BUILT_DB" "$catalog"; then
+                echo "build/proj.db holds the official OSDU catalogue (${version})," \
+                    "but not the pairs its bound CRSs bind; importing it again"
+            else
+                echo "build/proj.db holds the official OSDU catalogue (${version})," \
+                    "but not Esri's projection engine data" \
+                    "${esri_release#"${REPO_ROOT}/"}; importing it again"
+            fi
         fi
         build=(--source osdu --catalog "$catalog")
         # Keep what other sources imported. A changed official catalogue
@@ -590,6 +659,7 @@ else
         [[ -f "$BUILT_DB" ]] && build+=(--append --overwrite-rows)
         echo "==> building the official OSDU catalogue (${version}) into build/proj.db"
         if ! GEODETIC_ENGINE_OSDU_CATALOG_VERSION="$version" \
+            GEODETIC_ENGINE_ESRI_RELEASE="$esri_release" \
             bash "${REPO_ROOT}/scripts/build-projdb.sh" "${build[@]}"; then
             failure="Building the OSDU catalogue into build/proj.db failed; see the log above and build/proj.db.log."
         fi
