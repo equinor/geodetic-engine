@@ -1302,9 +1302,9 @@ def _find_enclosed_by_tree(
             representative=containment == "representative",
         ):
             pos = positions[q]
-            valid = target_ids[o] != candidates[pos]
-            if containment != "representative":
-                valid &= target_areas[o] > cand_areas[pos]
+            valid = (target_ids[o] != candidates[pos]) & (
+                target_areas[o] > cand_areas[pos]
+            )
             enclosed.update(candidates[np.unique(pos[valid])].tolist())
 
     all_pos = list(range(len(cand_ids)))
@@ -1365,6 +1365,7 @@ def _pair_feature_rings(
     containment: Containment = "covers",
     shortest: bool = False,
     locked: NDArray[np.bool_] | None = None,
+    keep_zero_area: bool = False,
 ) -> _PairedFeature:
     """Classify and pair one polygon feature's rings per component.
 
@@ -1392,6 +1393,7 @@ def _pair_feature_rings(
             area_sign=area_sign,
             containment=containment,
             shortest=shortest,
+            keep_zero_area=keep_zero_area,
         )
         if strict and first_bad is not None:
             raise GeometryError(
@@ -1589,6 +1591,7 @@ def _pair_feature_rings(
         area_sign=area_sign,
         containment=containment,
         shortest=shortest,
+        keep_zero_area=keep_zero_area,
     )
     if strict and first_bad is not None:
         raise GeometryError(
@@ -1631,6 +1634,7 @@ def _try_pair_rings(
     area_sign: float = 1.0,
     containment: Containment = "covers",
     shortest: bool = False,
+    keep_zero_area: bool = False,
 ) -> tuple[list[tuple[int, list[int]]], int | None, int, dict[int, float]]:
     """Pair holes with outers, returning groups, error info, and matched hole shifts."""
     ring_count = len(work_offsets) - 1
@@ -1646,12 +1650,25 @@ def _try_pair_rings(
         raise GeometryError(f"ring {orig_indices[bad]} is not a ring: zero area")
     outer_idx = np.flatnonzero(areas2 < 0)
     hole_idx = np.flatnonzero(areas2 > 0)
+    zero_idx = (
+        np.flatnonzero(areas2 == 0)
+        if keep_zero_area and not strict
+        else np.empty(0, dtype=np.intp)
+    )
 
     if len(hole_idx) == 0:
-        return [(int(o), []) for o in outer_idx], None, 0, {}
+        groups: list[tuple[int, list[int]]] = [(int(o), []) for o in outer_idx]
+        if len(zero_idx):
+            groups.extend((int(z), []) for z in zero_idx)
+            groups.sort(key=lambda item: item[0])
+        return groups, None, 0, {}
     if len(outer_idx) == 0:
         if not strict:
-            return [(int(i), []) for i in hole_idx], None, 0, {}
+            groups = [(int(i), []) for i in hole_idx]
+            if len(zero_idx):
+                groups.extend((int(z), []) for z in zero_idx)
+                groups.sort(key=lambda item: item[0])
+            return groups, None, 0, {}
         return [], orig_indices[int(hole_idx[0])], len(hole_idx), {}
 
     all_polys = (
@@ -1702,11 +1719,9 @@ def _try_pair_rings(
                         ring = orig_indices[int(hole_idx[coincident[0]])]
                         raise GeometryError(f"ring {ring} coincides with its exterior")
                     duplicates.update(coincident.tolist())
-            better = (area < best_area[h]) | (
-                (area == best_area[h]) & (o < best_outer[h])
-            )
-            if containment != "representative":
-                better &= area > inner
+            better = (
+                (area < best_area[h]) | ((area == best_area[h]) & (o < best_outer[h]))
+            ) & (area > inner)
             h, o, area = h[better], o[better], area[better]
             if not len(h):
                 continue
@@ -1818,8 +1833,12 @@ def _try_pair_rings(
             promoted.append(h_ring)
 
     groups = list(holes_by_outer.items())
-    for extra in promoted:
-        groups.append((extra, []))
+    if promoted:
+        groups.extend((extra, []) for extra in promoted)
+    if len(zero_idx):
+        groups.extend((int(z), []) for z in zero_idx)
+    if promoted or len(zero_idx):
+        groups.sort(key=lambda item: item[0])
     return groups, first_bad, len(promoted), hole_shifts
 
 
@@ -3243,6 +3262,77 @@ class EsriBatch:
             _closing=None,
         )
 
+    def group_rings(
+        self,
+        *,
+        rings: EsriRings = "strict",
+        containment: Containment = "covers",
+        edges: GeographicEdges | None = None,
+    ) -> EsriBatch:
+        """Group polygon rings into parts without closing or seam-cutting rings.
+
+        Computes winding, area, and hole ownership on temporary closed/geographic
+        working copies while packing the original unmodified ring coordinates.
+        Returns a batch with ``preserve=True`` so open ring vertex counts are
+        preserved and ``preserve=False`` closed-ring invariants stay strict.
+
+        Under ``rings="lenient"``, rings with fewer than 3 vertices are dropped,
+        rings with at least 3 vertices and zero signed area are retained as
+        standalone parts, and promoted unenclosed counterclockwise rings keep
+        their original input part order relative to clockwise shells. Under
+        geographic edge policies (``"auto"`` or ``"shortest"``), polar caps and
+        polar holes are grouped into ``(outer, hole)`` parts without seam
+        cutting or merging.
+
+        Args:
+            rings: ``"strict"`` raises
+                :class:`~geodetic_engine.geodesy.GeometryError` on unenclosed
+                counterclockwise rings or degenerate/zero-area rings;
+                ``"lenient"`` promotes unenclosed counterclockwise rings,
+                retains ``>= 3``-vertex zero-area rings as standalone parts,
+                and drops rings with fewer than 3 vertices.
+            containment: Polygon hole-ownership policy: ``"covers"`` requires
+                full shell coverage, ``"representative"`` checks the bounding
+                box, an interior point, and larger shell area, and ``"valid"``
+                also rejects invalid polygons (validated on closed working
+                copies).
+            edges: Geographic edge interpretation (``"auto"``, ``"planar"`` or
+                ``"shortest"``), or ``None`` to keep the read-time policy.
+
+        Returns:
+            A grouped :class:`EsriBatch` with ``preserve=True``.
+
+        Raises:
+            GeometryError: If the batch was not read with ``preserve=True``, is
+                not a polygon batch, contains non-finite horizontal
+                coordinates, fails ring validation, or cannot preserve
+                post-transform provenance.
+            ValueError: If ``rings``, ``containment`` or ``edges`` is invalid.
+        """
+        if not self.preserve:
+            raise GeometryError("group_rings requires a batch read with preserve=True")
+        if self.kind != "polygon":
+            raise GeometryError("group_rings requires a polygon batch")
+        if edges is None:
+            edges = self._edges
+        _validate_policies(rings, containment, edges)
+        info = _geographic_axis_info(self.crs)
+        if not np.isfinite(self.coordinates[:, :2]).all():
+            axes = "longitudes and latitudes" if info else "XY coordinates"
+            raise GeometryError(f"ring grouping requires finite {axes}")
+        if edges == "shortest" and info is None:
+            raise GeometryError("shortest edges require a geographic CRS")
+        if edges == "shortest":
+            assert self.crs is not None
+            self._check_source_range(self.crs)
+        return _group_polygon_rings(
+            self,
+            axis_info=None if edges == "planar" else info,
+            strict=rings == "strict",
+            containment=containment,
+            edges=edges,
+        )
+
     def _projected_offsets(self) -> OffsetArray:
         if self._provenance_offsets is not None:
             return self._provenance_offsets
@@ -3903,6 +3993,7 @@ class EsriBatch:
         error_metric: ErrorMetric = "euclidean",
         max_vertices: int | None = None,
         max_refinements: int = 12,
+        wrap_longitude: bool | None = None,
     ) -> EsriBatch:
         """Transform every vertex in this batch through ``transformation``.
 
@@ -3947,6 +4038,13 @@ class EsriBatch:
             max_vertices: Total output vertex limit across the batch; defaults
                 to the input count plus 1,000,000 when refining.
             max_refinements: Maximum adaptive bisections per edge.
+            wrap_longitude: Whether adaptive refinement wraps target longitude
+                deltas across the antimeridian. Defaults to ``None``, which
+                wraps for normalized batches and for ``preserve=True`` batches
+                transforming from a non-geographic source CRS (keeping
+                ``preserve=True`` output longitudes in ``[-180, 180]`` without
+                seam splits), while retaining planar deltas for raw geographic
+                batches. Pass ``True`` or ``False`` to override explicitly.
 
         Returns:
             A new :class:`EsriBatch` in ``transformation.target_crs`` carrying
@@ -3958,14 +4056,25 @@ class EsriBatch:
                 ``transformation.source_crs``, the target axis count does not
                 match the geometry width, a seam split encounters M values, or
                 a vertex/refinement budget is exceeded.
-            ValueError: If a step, error, metric or budget parameter is invalid.
+            ValueError: If a step, error, metric, budget, or ``wrap_longitude``
+                parameter is invalid.
             TransformationFailedError: If any position fails to transform.
         """
+        if wrap_longitude is not None and not isinstance(wrap_longitude, bool):
+            raise ValueError("wrap_longitude must be a boolean or None")
+        effective_wrap = (
+            wrap_longitude
+            if wrap_longitude is not None
+            else (
+                not self.preserve
+                or _geographic_horizontal_axes(transformation.source_crs) is None
+            )
+        )
         budget = Refinement(
             max_error,
             max_vertices,
             max_refinements,
-            wrap_longitude=not self.preserve,
+            wrap_longitude=effective_wrap,
             max_source_step=max_source_step,
             max_target_step=max_target_step,
             max_longitude_step=max_longitude_step,
@@ -5268,6 +5377,358 @@ def _normalize_polygons(
         has_z,
         has_m,
         crs,
+    )
+
+
+def _close_working_rings(
+    coords: FloatArray,
+    offsets: OffsetArray,
+    feat_indices: list[int],
+    orig_indices: list[int],
+    *,
+    strict: bool,
+) -> tuple[FloatArray, OffsetArray, NDArray[np.bool_]]:
+    """Build temporary closed working rings for non-mutating ring grouping.
+
+    Under ``strict=True``, rings whose closed length is below 4 raise
+    :class:`GeometryError`. Under ``strict=False``, rings with fewer than 3
+    vertices are dropped; rings with 3 closed vertices are padded to 4 in the
+    working copy (retaining zero signed area) so Shapely accepts them safely.
+    """
+    ring_count = len(offsets) - 1
+    starts = offsets[:-1]
+    ends = offsets[1:]
+    lengths = ends - starts
+    unclosed = (lengths == 0) | np.any(
+        coords[starts, :2] != coords[ends - 1, :2], axis=1
+    )
+    closed_lengths = lengths + unclosed.astype(np.int64)
+    if strict:
+        too_short = closed_lengths < 4
+        if too_short.any():
+            bad = int(np.flatnonzero(too_short)[0])
+            raise GeometryError(
+                f"geometry {feat_indices[bad]}: ring {orig_indices[bad]} is not a "
+                "ring: a closed ring needs at least 4 positions"
+            )
+        valid_mask = np.ones(ring_count, dtype=np.bool_)
+        pad_extra = unclosed.astype(np.int64)
+    else:
+        valid_mask = lengths >= 3
+        if not valid_mask.any():
+            return (
+                np.empty((0, coords.shape[1]), dtype=np.float64),
+                np.zeros(1, dtype=np.int64),
+                valid_mask,
+            )
+        # Pad open rings by 1 (to close) and 3-vertex closed rings by 1 (to 4).
+        pad_extra = (unclosed | (closed_lengths < 4)).astype(np.int64)
+
+    if valid_mask.all() and not pad_extra.any():
+        return coords, offsets, valid_mask
+
+    work_lengths = (lengths + pad_extra)[valid_mask]
+    work_offsets = np.empty(len(work_lengths) + 1, dtype=np.int64)
+    work_offsets[0] = 0
+    np.cumsum(work_lengths, out=work_offsets[1:])
+    work_coords = np.empty((int(work_offsets[-1]), coords.shape[1]), dtype=np.float64)
+    dst = 0
+    for idx in np.flatnonzero(valid_mask).tolist():
+        s, e = int(starts[idx]), int(ends[idx])
+        n = e - s
+        work_coords[dst : dst + n] = coords[s:e]
+        if pad_extra[idx]:
+            work_coords[dst + n] = coords[s]
+            dst += n + 1
+        else:
+            dst += n
+    return work_coords, work_offsets, valid_mask
+
+
+def _group_polygon_rings(
+    batch: EsriBatch,
+    *,
+    axis_info: tuple[int, float, float] | None,
+    strict: bool,
+    containment: Containment,
+    edges: GeographicEdges,
+) -> EsriBatch:
+    """Group rings of a ``preserve=True`` polygon batch without mutating vertices."""
+    orig_coords = batch.coordinates
+    orig_offsets, orig_parts, orig_features = batch.offsets
+    n_items = batch.feature_count
+    width = orig_coords.shape[1]
+    raw_total_rings = len(orig_offsets) - 1
+    shortest = edges == "shortest"
+
+    feat_ring_counts = np.diff(orig_parts[orig_features])
+    ring_feat_idx = np.repeat(np.arange(n_items), feat_ring_counts).tolist()
+    ring_orig_idx = (
+        np.arange(raw_total_rings) - orig_parts[orig_features[ring_feat_idx]]
+    ).tolist()
+
+    raw_starts = orig_offsets[:-1]
+    raw_lengths = np.diff(orig_offsets)
+    locked = (
+        _unchanged_edges(orig_coords[:, axis_info[0]], orig_offsets, batch._resolved)
+        if shortest and axis_info is not None
+        else None
+    )
+    closing = batch._closing
+    if shortest and closing is not None and axis_info is not None:
+        lon = orig_coords[:, axis_info[0]]
+        direction, first, last = closing.T
+        unchanged = (lon[orig_offsets[:-1]] == first) & (
+            lon[orig_offsets[1:] - 1] == last
+        )
+        closing = np.where(unchanged, direction, np.nan)
+
+    work_coords, work_offsets, kept_mask = _close_working_rings(
+        orig_coords, orig_offsets, ring_feat_idx, ring_orig_idx, strict=strict
+    )
+    kept_raw_indices = np.flatnonzero(kept_mask)
+    if not kept_mask.all():
+        ring_orig_idx = [
+            idx
+            for idx, keep in zip(ring_orig_idx, kept_mask.tolist(), strict=True)
+            if keep
+        ]
+        ring_feat_idx = [
+            idx
+            for idx, keep in zip(ring_feat_idx, kept_mask.tolist(), strict=True)
+            if keep
+        ]
+        feat_ring_counts = np.bincount(
+            np.asarray(ring_feat_idx, dtype=np.intp), minlength=n_items
+        ).astype(np.int64)
+
+    total_rings = len(work_offsets) - 1
+    if total_rings == 0:
+        empty = np.empty((0, width), dtype=np.float64)
+        zero = np.zeros(1, dtype=np.int64)
+        out_prov = batch.provenance
+        if out_prov is not None:
+            if batch._provenance_offsets is not None:
+                raise GeometryError(
+                    "polygon ring grouping would misalign provenance; "
+                    "group rings before transforming"
+                )
+            out_prov = replace(out_prov, columns=tuple(c[:0] for c in out_prov.columns))
+        return EsriBatch(
+            "polygon",
+            empty,
+            (zero, zero, np.zeros(n_items + 1, dtype=np.int64)),
+            batch.has_z,
+            batch.has_m,
+            batch.crs,
+            provenance=out_prov,
+            preserve=True,
+            _edges=edges,
+        )
+
+    if locked is not None and (not kept_mask.all() or len(work_coords) != len(locked)):
+        mapped = np.zeros(len(work_coords), dtype=bool)
+        for src_s, src_n, dst_s in zip(
+            raw_starts[kept_mask].tolist(),
+            raw_lengths[kept_mask].tolist(),
+            work_offsets[:-1].tolist(),
+            strict=True,
+        ):
+            mapped[dst_s : dst_s + src_n] = locked[src_s : src_s + src_n]
+        locked = mapped
+
+    feat_ring_offsets = np.empty(n_items + 1, dtype=np.int64)
+    feat_ring_offsets[0] = 0
+    np.cumsum(feat_ring_counts, out=feat_ring_offsets[1:])
+
+    swap_lonlat = axis_info is not None and axis_info[0] == 1
+    geographic = None if axis_info is None else (axis_info[1], axis_info[2])
+
+    xy = np.ascontiguousarray(
+        work_coords[:, [1, 0]] if swap_lonlat else work_coords[:, :2]
+    )
+    if shortest and closing is not None and geographic is not None:
+        half = geographic[0]
+        original = closing[kept_mask]
+        active = ~np.isnan(original)
+        nonzero = active & (original != 0)
+        if nonzero.any():
+            idx = work_offsets[1:][nonzero] - 1
+            delta = xy[idx, 0] - xy[idx - 1, 0]
+            turns = np.rint((original[nonzero] - delta) / (2 * half))
+            if turns.any():
+                xy = xy.copy()
+                xy[idx, 0] += turns * (2 * half)
+            if locked is None:
+                locked = np.zeros(len(xy), dtype=bool)
+            locked[idx] = True
+        exact_zero = active & (original == 0)
+        if exact_zero.any():
+            full = 2 * half
+            copied = False
+            for r in np.flatnonzero(exact_zero).tolist():
+                s = int(work_offsets[r])
+                e = int(work_offsets[r + 1])
+                if e - s < 2:
+                    continue
+                first_x = float(xy[s, 0])
+                old_last = float(xy[e - 2, 0])
+                snapped = first_x + round((old_last - first_x) / full) * full
+                if old_last == snapped:
+                    continue
+                if not copied:
+                    xy = xy.copy()
+                    copied = True
+                j = e - 2
+                while j > s and xy[j - 1, 0] == old_last:
+                    j -= 1
+                xy[j : e - 1, 0] = snapped
+
+    area_sign = -1.0 if swap_lonlat else 1.0
+    planar_areas2 = _signed_areas2(xy, work_offsets) * area_sign
+    needs_pair_ring = planar_areas2 >= 0.0
+    if not strict:
+        needs_pair_ring &= feat_ring_counts[ring_feat_idx] > 1
+    if geographic is not None:
+        jump_flags = _ring_jump_flags(xy, work_offsets, half=geographic[0])
+        overhang_flags = _ring_overhang_flags(xy, work_offsets, half=geographic[0])
+        needs_pair_ring = needs_pair_ring | jump_flags | overhang_flags
+
+    feat_needs_pair = np.zeros(n_items, dtype=np.bool_)
+    if needs_pair_ring.any():
+        feat_needs_pair[np.asarray(ring_feat_idx, dtype=np.intp)[needs_pair_ring]] = (
+            True
+        )
+
+    part_counts = feat_ring_counts.copy()
+    ring_order: list[int] = []
+    part_ring_counts: list[int] = []
+    cursor = 0
+
+    def append_run(stop: int) -> None:
+        if stop > cursor:
+            ring_order.extend(range(cursor, stop))
+            part_ring_counts.extend([1] * (stop - cursor))
+
+    for f_idx in np.flatnonzero(feat_needs_pair).tolist():
+        rs, re = int(feat_ring_offsets[f_idx]), int(feat_ring_offsets[f_idx + 1])
+        append_run(rs)
+        cursor = re
+        vs, ve = int(work_offsets[rs]), int(work_offsets[re])
+        sub_xy = xy[vs:ve]
+        sub_off = work_offsets[rs : re + 1] - vs
+        sub_orig_idx = ring_orig_idx[rs:re]
+        sub_coords_work = (
+            _swap_xy_coords(work_coords[vs:ve]) if swap_lonlat else work_coords[vs:ve]
+        )
+        try:
+            paired = _pair_feature_rings(
+                sub_xy,
+                sub_off,
+                sub_orig_idx,
+                geographic=geographic,
+                strict=strict,
+                invert_winding=swap_lonlat,
+                full_coords=sub_coords_work
+                if batch.has_z and not batch.has_m
+                else None,
+                containment=containment,
+                shortest=shortest,
+                locked=None if locked is None else locked[vs:ve],
+                keep_zero_area=not strict,
+            )
+        except GeometryError as error:
+            raise GeometryError(f"geometry {f_idx}: {error}") from error
+        for outer_local, holes_local in paired.groups:
+            ring_order.append(rs + outer_local)
+            ring_order.extend(rs + h for h in holes_local)
+            part_ring_counts.append(1 + len(holes_local))
+        part_counts[f_idx] = len(paired.groups)
+    append_run(total_rings)
+
+    order_arr = np.asarray(ring_order, dtype=np.intp)
+    src_rings = kept_raw_indices[order_arr]
+    out_part_offsets = _offsets(np.asarray(part_ring_counts, dtype=np.int64))
+    out_feat_offsets = _offsets(part_counts)
+
+    if containment == "valid":
+        w_coords, w_rings = _gather_slices(
+            work_coords, work_offsets[order_arr], work_offsets[order_arr + 1]
+        )
+        closed_batch = EsriBatch(
+            "polygon",
+            w_coords,
+            (w_rings, out_part_offsets, out_feat_offsets),
+            batch.has_z,
+            batch.has_m,
+            batch.crs,
+            preserve=False,
+            _edges=edges,
+        )
+        _validated(closed_batch, containment, edges)
+
+    unchanged_order = len(src_rings) == raw_total_rings and np.array_equal(
+        src_rings, np.arange(raw_total_rings, dtype=np.intp)
+    )
+    if unchanged_order:
+        out_coords = orig_coords
+        out_ring_offsets = orig_offsets
+        out_prov = batch.provenance
+        out_resolved = batch._resolved
+        out_closing = batch._closing
+        out_extended = batch._extended
+    else:
+        out_coords, out_ring_offsets = _gather_slices(
+            orig_coords, orig_offsets[src_rings], orig_offsets[src_rings + 1]
+        )
+        out_closing = None if batch._closing is None else batch._closing[src_rings]
+        out_prov = batch.provenance
+        out_resolved = batch._resolved
+        out_extended = batch._extended
+        if out_prov is not None or out_resolved is not None or out_extended is not None:
+            row_indices = (
+                np.concatenate(
+                    [
+                        np.arange(
+                            int(orig_offsets[r]),
+                            int(orig_offsets[r + 1]),
+                            dtype=np.intp,
+                        )
+                        for r in src_rings.tolist()
+                    ]
+                )
+                if len(src_rings)
+                else np.empty(0, dtype=np.intp)
+            )
+            if out_prov is not None:
+                if batch._provenance_offsets is not None:
+                    raise GeometryError(
+                        "polygon ring grouping would misalign provenance; "
+                        "group rings before transforming"
+                    )
+                out_prov = replace(
+                    out_prov,
+                    columns=tuple(c[row_indices] for c in out_prov.columns),
+                )
+            if out_resolved is not None:
+                out_resolved = out_resolved[row_indices]
+            if out_extended is not None:
+                out_extended = out_extended[row_indices]
+
+    return EsriBatch(
+        "polygon",
+        out_coords,
+        (out_ring_offsets, out_part_offsets, out_feat_offsets),
+        batch.has_z,
+        batch.has_m,
+        batch.crs,
+        provenance=out_prov,
+        preserve=True,
+        _provenance_offsets=batch._provenance_offsets,
+        _edges=edges,
+        _resolved=out_resolved,
+        _closing=out_closing,
+        _extended=out_extended,
     )
 
 

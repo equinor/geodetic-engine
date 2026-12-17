@@ -3,6 +3,31 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Added
+
+- `EsriBatch.group_rings(rings=..., containment=..., edges=...)` groups
+  `preserve=True` polygon rings into `(outer, hole)` parts without closing open
+  rings or seam-cutting polar annuli, retaining `>= 3`-vertex zero-signed-area
+  rings as standalone parts under `rings="lenient"` while keeping
+  `preserve=True` on the returned batch (#85).
+- `EsriBatch.transform()` accepts an optional `wrap_longitude: bool | None = None`
+  parameter and enables antimeridian-wrapped target longitude deltas during
+  adaptive refinement by default for `preserve=True` batches transforming from
+  a non-geographic source CRS (keeping output longitudes in `[-180, 180]`
+  without seam splits, while raw geographic batches retain planar deltas by
+  default) (#85).
+
+### Changed
+
+- Under `rings="lenient"`, promoted unenclosed counterclockwise rings keep their
+  original Esri JSON part order relative to clockwise shells in both
+  `EsriBatch.normalize()` and `EsriBatch.group_rings()` (#85).
+- `containment="representative"` now enforces `outer_area > hole_area` so a
+  smaller clockwise shell cannot claim a larger counterclockwise ring as its
+  hole (#85).
+
 ## 0.6.1 - 2026-12-17
 
 ### Fixed
