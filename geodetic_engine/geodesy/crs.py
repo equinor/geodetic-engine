@@ -873,11 +873,11 @@ def _rebound(
     the stored definition back gives an object that can say which operation it
     carries. See :mod:`geodetic_engine.geodesy.database`.
 
-    The code is tried first, then the name. A bound CRS over another authority's
-    base comes back identifying itself as that base, so its own code cannot
-    be recovered from it, and the name is the only thing that survives the
-    unwrapping. A caller that looked the CRS up by code already knows it, and
-    passes it as ``known``.
+    A caller that looked the CRS up by code already knows it and passes it as
+    ``known``, so only that code is checked. Otherwise the identified code is
+    tried first, then the name: a bound CRS over another authority's base comes
+    back identifying itself as that base, so its own code cannot be recovered
+    from it, and the name is the only thing that survives the unwrapping.
 
     Returns:
         The CRS, restored where the database defines it bound, and then the

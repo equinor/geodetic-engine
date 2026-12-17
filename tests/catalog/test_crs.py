@@ -625,6 +625,33 @@ def test_bound_crs_export_and_resolve_use_known_code(tmp_path: Path) -> None:
 
         unbound = catalog.crs(code="TEST:unbound-same-name").one().resolve()
         assert not unbound.crs.is_bound
+        assert unbound.stated_authority_code == "TEST:unbound-same-name"
         assert unbound.crs.to_json_dict() == by_code["unbound-same-name"]
 
     reading_proj_data(tmp_path, check)
+
+
+def test_to_json_dict_falls_back_when_bound_wkt_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import dataclasses
+    import logging
+
+    from geodetic_engine.catalog import _crs as crs_catalog
+
+    entry = catalog.crs(code="EPSG:25832").one()
+    expected = pyproj.CRS.from_epsg(25832).to_json_dict()
+    marked_bound = dataclasses.replace(entry, bound=True)
+
+    monkeypatch.setattr(
+        crs_catalog, "bound_definition", lambda _auth, _code: "BOUNDCRS[unreadable"
+    )
+    with caplog.at_level(logging.WARNING, logger="geodetic_engine.catalog._crs"):
+        assert marked_bound.to_json_dict() == expected
+    assert "could not be read back" in caplog.text
+
+    unbound_wkt = pyproj.CRS.from_epsg(4326).to_wkt()
+    monkeypatch.setattr(
+        crs_catalog, "bound_definition", lambda _auth, _code: unbound_wkt
+    )
+    assert marked_bound.to_json_dict() == expected
