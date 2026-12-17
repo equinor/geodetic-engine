@@ -748,6 +748,57 @@ def test_group_rings_groups_polar_annuli_without_seam_cutting(
     assert planar.vertex_count == 2 * expected_n
 
 
+def test_group_rings_geographic_valid_south_pole_and_normalize_chain() -> None:
+    # Dateline polygon + hole under containment="valid" validates materialized
+    # working footprints while preserving original open raw ring coordinates.
+    dl_outer = [[170, 0], [170, 10], [-170, 10], [-170, 0]]
+    dl_hole = [[175, 2], [-175, 2], [-175, 8], [175, 8]]
+    dl_batch = read_esri_batch(
+        [{"rings": [dl_hole, dl_outer]}], kind="polygon", crs=4326, preserve=True
+    )
+    for edge_policy in ("auto", "shortest"):
+        grouped = dl_batch.group_rings(containment="valid", edges=edge_policy)
+        assert grouped.preserve is True
+        assert grouped.offsets[1].tolist() == [0, 2]
+        assert grouped.offsets[0].tolist() == [0, 4, 8]
+        assert grouped.coordinates[0].tolist() == [170.0, 0.0]
+
+    # South Pole polar annulus + polar island without seam cutting.
+    sp_cap = [[lon, -70.0] for lon in (-150, -90, -30, 30, 90, 150, -150)]
+    sp_hole = [[lon, -80.0] for lon in (150, 90, 30, -30, -90, -150, 150)]
+    sp_island = [[lon, -85.0] for lon in (-150, -90, -30, 30, 90, 150, -150)]
+    sp_batch = read_esri_batch(
+        [{"rings": [sp_cap, sp_hole, sp_island]}],
+        kind="polygon",
+        crs=4326,
+        preserve=True,
+    )
+    sp_grouped = sp_batch.group_rings(
+        rings="lenient", containment="valid", edges="auto"
+    )
+    assert sp_grouped.offsets[1].tolist() == [0, 2, 3]
+    assert sp_grouped.vertex_count == 21
+
+    # Chaining preserve=True + edges="shortest" -> group_rings() -> normalize()
+    # preserves ring metadata alignment after reordering.
+    open_hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    open_shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    chained = (
+        read_esri_batch(
+            [{"rings": [open_hole, open_shell]}],
+            kind="polygon",
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        .group_rings()
+        .normalize()
+    )
+    assert chained.preserve is False
+    assert chained.offsets[1].tolist() == [0, 2]
+    assert chained.vertex_count == 10
+
+
 def test_representative_bounds_follow_each_query_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

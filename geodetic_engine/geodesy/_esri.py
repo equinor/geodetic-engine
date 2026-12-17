@@ -5143,6 +5143,100 @@ def _batch_polygons(
     )
 
 
+def _shortest_edge_state(
+    orig_coords: FloatArray,
+    orig_offsets: OffsetArray,
+    axis_info: tuple[int, float, float] | None,
+    shortest: bool,
+    closing: FloatArray | None,
+    resolved: FloatArray | None,
+) -> tuple[NDArray[np.bool_] | None, FloatArray | None]:
+    """Capture unchanged-edge masks and closing directions before ring filtering."""
+    if not shortest or axis_info is None:
+        return None, closing
+    lon = orig_coords[:, axis_info[0]]
+    locked = _unchanged_edges(lon, orig_offsets, resolved)
+    if closing is not None:
+        direction, first, last = closing.T
+        unchanged = (lon[orig_offsets[:-1]] == first) & (
+            lon[orig_offsets[1:] - 1] == last
+        )
+        closing = np.where(unchanged, direction, np.nan)
+    return locked, closing
+
+
+def _apply_shortest_closing(
+    work_coords: FloatArray,
+    work_offsets: OffsetArray,
+    raw_starts: OffsetArray,
+    raw_lengths: OffsetArray,
+    kept_mask: NDArray[np.bool_],
+    axis_info: tuple[int, float, float] | None,
+    shortest: bool,
+    locked: NDArray[np.bool_] | None,
+    closing: FloatArray | None,
+    *,
+    update_coords: bool,
+) -> tuple[FloatArray, FloatArray, NDArray[np.bool_] | None]:
+    """Map locked edges onto closed working rings and apply shortest closing turns."""
+    if locked is not None and (not kept_mask.all() or len(work_coords) != len(locked)):
+        mapped = np.zeros(len(work_coords), dtype=bool)
+        for src_s, src_n, dst_s in zip(
+            raw_starts[kept_mask].tolist(),
+            raw_lengths[kept_mask].tolist(),
+            work_offsets[:-1].tolist(),
+            strict=True,
+        ):
+            mapped[dst_s : dst_s + src_n] = locked[src_s : src_s + src_n]
+        locked = mapped
+
+    swap_lonlat = axis_info is not None and axis_info[0] == 1
+    xy = np.ascontiguousarray(
+        work_coords[:, [1, 0]] if swap_lonlat else work_coords[:, :2]
+    )
+    if shortest and closing is not None and axis_info is not None:
+        lon_col, half, _ = axis_info
+        original = closing[kept_mask]
+        active = ~np.isnan(original)
+        nonzero = active & (original != 0)
+        if nonzero.any():
+            idx = work_offsets[1:][nonzero] - 1
+            delta = xy[idx, 0] - xy[idx - 1, 0]
+            turns = np.rint((original[nonzero] - delta) / (2 * half))
+            if turns.any():
+                xy = xy.copy()
+                xy[idx, 0] += turns * (2 * half)
+            if locked is None:
+                locked = np.zeros(len(xy), dtype=bool)
+            locked[idx] = True
+        exact_zero = active & (original == 0)
+        if exact_zero.any():
+            full = 2 * half
+            copied = False
+            for r in np.flatnonzero(exact_zero).tolist():
+                s = int(work_offsets[r])
+                e = int(work_offsets[r + 1])
+                if e - s < 2:
+                    continue
+                first_x = float(xy[s, 0])
+                old_last = float(xy[e - 2, 0])
+                snapped = first_x + round((old_last - first_x) / full) * full
+                if old_last == snapped:
+                    continue
+                if not copied:
+                    xy = xy.copy()
+                    if update_coords:
+                        work_coords = work_coords.copy()
+                    copied = True
+                j = e - 2
+                while j > s and xy[j - 1, 0] == old_last:
+                    j -= 1
+                xy[j : e - 1, 0] = snapped
+                if update_coords:
+                    work_coords[j : e - 1, lon_col] = snapped
+    return xy, work_coords, locked
+
+
 def _normalize_polygons(
     orig_coords: FloatArray,
     orig_offsets: OffsetArray,
@@ -5165,18 +5259,9 @@ def _normalize_polygons(
 
     raw_starts = orig_offsets[:-1]
     raw_lengths = np.diff(orig_offsets)
-    locked = (
-        _unchanged_edges(orig_coords[:, axis_info[0]], orig_offsets, resolved)
-        if shortest and axis_info is not None
-        else None
+    locked, closing = _shortest_edge_state(
+        orig_coords, orig_offsets, axis_info, shortest, closing, resolved
     )
-    if shortest and closing is not None and axis_info is not None:
-        lon = orig_coords[:, axis_info[0]]
-        direction, first, last = closing.T
-        unchanged = (lon[orig_offsets[:-1]] == first) & (
-            lon[orig_offsets[1:] - 1] == last
-        )
-        closing = np.where(unchanged, direction, np.nan)
 
     orig_coords, orig_offsets, kept_mask = _close_and_filter_batch_rings(
         orig_coords, orig_offsets, ring_feat_idx, ring_orig_idx, strict=strict
@@ -5209,67 +5294,24 @@ def _normalize_polygons(
             crs,
         )
 
-    if locked is not None and (not kept_mask.all() or len(orig_coords) != len(locked)):
-        mapped = np.zeros(len(orig_coords), dtype=bool)
-        for src_s, src_n, dst_s in zip(
-            raw_starts[kept_mask].tolist(),
-            raw_lengths[kept_mask].tolist(),
-            orig_offsets[:-1].tolist(),
-            strict=True,
-        ):
-            mapped[dst_s : dst_s + src_n] = locked[src_s : src_s + src_n]
-        locked = mapped
-
     feat_ring_offsets = np.empty(n_items + 1, dtype=np.int64)
     feat_ring_offsets[0] = 0
     np.cumsum(feat_ring_counts, out=feat_ring_offsets[1:])
 
     swap_lonlat = axis_info is not None and axis_info[0] == 1
     geographic = None if axis_info is None else (axis_info[1], axis_info[2])
-
-    xy = np.ascontiguousarray(
-        orig_coords[:, [1, 0]] if swap_lonlat else orig_coords[:, :2]
+    xy, orig_coords, locked = _apply_shortest_closing(
+        orig_coords,
+        orig_offsets,
+        raw_starts,
+        raw_lengths,
+        kept_mask,
+        axis_info,
+        shortest,
+        locked,
+        closing,
+        update_coords=True,
     )
-    if shortest and closing is not None and geographic is not None:
-        half = geographic[0]
-        original = closing[kept_mask]
-        active = ~np.isnan(original)
-        nonzero = active & (original != 0)
-        if nonzero.any():
-            idx = orig_offsets[1:][nonzero] - 1
-            delta = xy[idx, 0] - xy[idx - 1, 0]
-            turns = np.rint((original[nonzero] - delta) / (2 * half))
-            if turns.any():
-                xy = xy.copy()
-                xy[idx, 0] += turns * (2 * half)
-            if locked is None:
-                locked = np.zeros(len(xy), dtype=bool)
-            locked[idx] = True
-        exact_zero = active & (original == 0)
-        if exact_zero.any():
-            assert axis_info is not None
-            lon_col = axis_info[0]
-            full = 2 * half
-            copied = False
-            for r in np.flatnonzero(exact_zero).tolist():
-                s = int(orig_offsets[r])
-                e = int(orig_offsets[r + 1])
-                if e - s < 2:
-                    continue
-                first_x = float(xy[s, 0])
-                old_last = float(xy[e - 2, 0])
-                snapped = first_x + round((old_last - first_x) / full) * full
-                if old_last == snapped:
-                    continue
-                if not copied:
-                    xy = xy.copy()
-                    orig_coords = orig_coords.copy()
-                    copied = True
-                j = e - 2
-                while j > s and xy[j - 1, 0] == old_last:
-                    j -= 1
-                xy[j : e - 1, 0] = snapped
-                orig_coords[j : e - 1, lon_col] = snapped
     area_sign = -1.0 if swap_lonlat else 1.0
     planar_areas2 = _signed_areas2(xy, orig_offsets) * area_sign
     needs_pair_ring = planar_areas2 >= 0.0
@@ -5469,19 +5511,9 @@ def _group_polygon_rings(
 
     raw_starts = orig_offsets[:-1]
     raw_lengths = np.diff(orig_offsets)
-    locked = (
-        _unchanged_edges(orig_coords[:, axis_info[0]], orig_offsets, batch._resolved)
-        if shortest and axis_info is not None
-        else None
+    locked, closing = _shortest_edge_state(
+        orig_coords, orig_offsets, axis_info, shortest, batch._closing, batch._resolved
     )
-    closing = batch._closing
-    if shortest and closing is not None and axis_info is not None:
-        lon = orig_coords[:, axis_info[0]]
-        direction, first, last = closing.T
-        unchanged = (lon[orig_offsets[:-1]] == first) & (
-            lon[orig_offsets[1:] - 1] == last
-        )
-        closing = np.where(unchanged, direction, np.nan)
 
     work_coords, work_offsets, kept_mask = _close_working_rings(
         orig_coords, orig_offsets, ring_feat_idx, ring_orig_idx, strict=strict
@@ -5526,63 +5558,24 @@ def _group_polygon_rings(
             _edges=edges,
         )
 
-    if locked is not None and (not kept_mask.all() or len(work_coords) != len(locked)):
-        mapped = np.zeros(len(work_coords), dtype=bool)
-        for src_s, src_n, dst_s in zip(
-            raw_starts[kept_mask].tolist(),
-            raw_lengths[kept_mask].tolist(),
-            work_offsets[:-1].tolist(),
-            strict=True,
-        ):
-            mapped[dst_s : dst_s + src_n] = locked[src_s : src_s + src_n]
-        locked = mapped
-
     feat_ring_offsets = np.empty(n_items + 1, dtype=np.int64)
     feat_ring_offsets[0] = 0
     np.cumsum(feat_ring_counts, out=feat_ring_offsets[1:])
 
     swap_lonlat = axis_info is not None and axis_info[0] == 1
     geographic = None if axis_info is None else (axis_info[1], axis_info[2])
-
-    xy = np.ascontiguousarray(
-        work_coords[:, [1, 0]] if swap_lonlat else work_coords[:, :2]
+    xy, work_coords, locked = _apply_shortest_closing(
+        work_coords,
+        work_offsets,
+        raw_starts,
+        raw_lengths,
+        kept_mask,
+        axis_info,
+        shortest,
+        locked,
+        closing,
+        update_coords=False,
     )
-    if shortest and closing is not None and geographic is not None:
-        half = geographic[0]
-        original = closing[kept_mask]
-        active = ~np.isnan(original)
-        nonzero = active & (original != 0)
-        if nonzero.any():
-            idx = work_offsets[1:][nonzero] - 1
-            delta = xy[idx, 0] - xy[idx - 1, 0]
-            turns = np.rint((original[nonzero] - delta) / (2 * half))
-            if turns.any():
-                xy = xy.copy()
-                xy[idx, 0] += turns * (2 * half)
-            if locked is None:
-                locked = np.zeros(len(xy), dtype=bool)
-            locked[idx] = True
-        exact_zero = active & (original == 0)
-        if exact_zero.any():
-            full = 2 * half
-            copied = False
-            for r in np.flatnonzero(exact_zero).tolist():
-                s = int(work_offsets[r])
-                e = int(work_offsets[r + 1])
-                if e - s < 2:
-                    continue
-                first_x = float(xy[s, 0])
-                old_last = float(xy[e - 2, 0])
-                snapped = first_x + round((old_last - first_x) / full) * full
-                if old_last == snapped:
-                    continue
-                if not copied:
-                    xy = xy.copy()
-                    copied = True
-                j = e - 2
-                while j > s and xy[j - 1, 0] == old_last:
-                    j -= 1
-                xy[j : e - 1, 0] = snapped
 
     area_sign = -1.0 if swap_lonlat else 1.0
     planar_areas2 = _signed_areas2(xy, work_offsets) * area_sign
@@ -5603,12 +5596,23 @@ def _group_polygon_rings(
     part_counts = feat_ring_counts.copy()
     ring_order: list[int] = []
     part_ring_counts: list[int] = []
+    validate = containment == "valid"
+    val_part_counts = feat_ring_counts.copy() if validate else None
+    val_chunks: list[FloatArray] = []
+    val_lengths: list[OffsetArray] = []
+    val_ring_counts: list[OffsetArray] = []
     cursor = 0
 
     def append_run(stop: int) -> None:
         if stop > cursor:
             ring_order.extend(range(cursor, stop))
             part_ring_counts.extend([1] * (stop - cursor))
+            if validate:
+                val_chunks.append(
+                    work_coords[work_offsets[cursor] : work_offsets[stop]]
+                )
+                val_lengths.append(np.diff(work_offsets[cursor : stop + 1]))
+                val_ring_counts.append(np.ones(stop - cursor, dtype=np.int64))
 
     for f_idx in np.flatnonzero(feat_needs_pair).tolist():
         rs, re = int(feat_ring_offsets[f_idx]), int(feat_ring_offsets[f_idx + 1])
@@ -5637,6 +5641,31 @@ def _group_polygon_rings(
                 locked=None if locked is None else locked[vs:ve],
                 keep_zero_area=not strict,
             )
+            if validate:
+                assert val_part_counts is not None
+                if paired.normalized:
+                    assert geographic is not None
+                    rings_out, lengths, counts = _materialize_paired_rings(
+                        sub_coords_work,
+                        sub_off,
+                        paired,
+                        has_z=batch.has_z,
+                        has_m=batch.has_m,
+                        geographic=geographic,
+                        swap_output_xy=swap_lonlat,
+                    )
+                    val_chunks.extend(rings_out)
+                    val_lengths.append(np.asarray(lengths, dtype=np.int64))
+                    val_ring_counts.append(np.asarray(counts, dtype=np.int64))
+                    val_part_counts[f_idx] = len(counts)
+                else:
+                    v_coords, v_rings, v_parts = _pack_groups(
+                        work_coords[vs:ve], sub_off, paired.groups
+                    )
+                    val_chunks.append(v_coords)
+                    val_lengths.append(np.diff(v_rings))
+                    val_ring_counts.append(np.diff(v_parts))
+                    val_part_counts[f_idx] = len(paired.groups)
         except GeometryError as error:
             raise GeometryError(f"geometry {f_idx}: {error}") from error
         for outer_local, holes_local in paired.groups:
@@ -5651,14 +5680,20 @@ def _group_polygon_rings(
     out_part_offsets = _offsets(np.asarray(part_ring_counts, dtype=np.int64))
     out_feat_offsets = _offsets(part_counts)
 
-    if containment == "valid":
-        w_coords, w_rings = _gather_slices(
-            work_coords, work_offsets[order_arr], work_offsets[order_arr + 1]
-        )
+    if validate:
+        assert val_part_counts is not None
         closed_batch = EsriBatch(
             "polygon",
-            w_coords,
-            (w_rings, out_part_offsets, out_feat_offsets),
+            np.vstack(val_chunks) if val_chunks else work_coords[:0],
+            (
+                _offsets(np.concatenate(val_lengths))
+                if val_lengths
+                else np.zeros(1, dtype=np.int64),
+                _offsets(np.concatenate(val_ring_counts))
+                if val_ring_counts
+                else np.zeros(1, dtype=np.int64),
+                _offsets(val_part_counts),
+            ),
             batch.has_z,
             batch.has_m,
             batch.crs,
