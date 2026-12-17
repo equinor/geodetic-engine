@@ -67,7 +67,8 @@ from geodetic_engine.geodesy._crs_tools import (
     axis_permutation,
     integer_code,
     label,
-    same_crs,
+    matches_source_crs,
+    prefer_bound_crs,
 )
 from geodetic_engine.geodesy._esri import (
     _HELMERT_HEIGHT_LIMIT,
@@ -124,6 +125,7 @@ from geodetic_engine.geodesy.errors import (
     GeometryValidityWarning,
     TransformationFailedError,
 )
+from geodetic_engine.geodesy.operation import AppliedOperation, GridUsage
 from geodetic_engine.geodesy.result import ArrayTransformationResult
 from geodetic_engine.geodesy.transformation import _require_in_range
 
@@ -372,11 +374,15 @@ def read_geometry(
         esri_rings=esri_rings,
         axis_order=axis_order,
     )
-    if stated is not None and given is not None and not same_crs(stated, given):
+    if (
+        stated is not None
+        and given is not None
+        and not matches_source_crs(stated, given)
+    ):
         raise GeometryError(
             f"the geometry states {label(stated)}, not crs, {label(given)}"
         )
-    known = stated if stated is not None else given
+    known = prefer_bound_crs(stated, given)
     if edges == "shortest":
         if known is None or _geographic_axis_info(known) is None:
             raise GeometryError("shortest edges require a geographic CRS")
@@ -737,6 +743,11 @@ class GeometryResult:
             None when None was transformed.
         source_crs: The CRS it was transformed from.
         target_crs: The CRS it is in.
+        operation: The coordinate operation that was applied.
+        grids: Grid files the applied operation depended on.
+        coordinate_epoch: Decimal year supplied with the input, if any.
+        pipeline: The applied PROJ pipeline definition, or None when it cannot
+            be written as a single pipeline.
         transformation: The provenance: CRSs, operation, grids, epoch and
             pipeline, as
             :meth:`~geodetic_engine.geodesy.ArrayTransformationResult.metadata_json_dict`
@@ -749,6 +760,26 @@ class GeometryResult:
     target_crs: CoordinateReferenceSystem
     _provenance: ArrayTransformationResult = field(repr=False)
     axis_order: AxisOrder = "xy"
+
+    @property
+    def operation(self) -> AppliedOperation:
+        """The coordinate operation that was applied."""
+        return self._provenance.operation
+
+    @property
+    def grids(self) -> tuple[GridUsage, ...]:
+        """Grid files the applied operation depended on."""
+        return self._provenance.grids
+
+    @property
+    def coordinate_epoch(self) -> float | None:
+        """Decimal year supplied with the input, if any."""
+        return self._provenance.coordinate_epoch
+
+    @property
+    def pipeline(self) -> str | None:
+        """The applied PROJ pipeline definition, or None."""
+        return self._provenance.pipeline
 
     @property
     def transformation(self) -> dict[str, Any]:
@@ -812,6 +843,11 @@ class GeometryResults:
             container. A GeoSeries comes back as one, with the target CRS set.
         source_crs: The CRS they were transformed from.
         target_crs: The CRS they are in.
+        operation: The coordinate operation that was applied.
+        grids: Grid files the applied operation depended on.
+        coordinate_epoch: Decimal year supplied with the input, if any.
+        pipeline: The applied PROJ pipeline definition, or None when it cannot
+            be written as a single pipeline.
         transformation: The provenance, shared by every geometry, written out
             each time it is read.
         axis_order: The axis order the encodings are written in.
@@ -824,6 +860,26 @@ class GeometryResults:
     axis_order: AxisOrder = "xy"
     _array: ObjectArray = field(default_factory=lambda: _objects([]), repr=False)
     _container: _Container | None = field(default=None, repr=False)
+
+    @property
+    def operation(self) -> AppliedOperation:
+        """The coordinate operation that was applied."""
+        return self._provenance.operation
+
+    @property
+    def grids(self) -> tuple[GridUsage, ...]:
+        """Grid files the applied operation depended on."""
+        return self._provenance.grids
+
+    @property
+    def coordinate_epoch(self) -> float | None:
+        """Decimal year supplied with the input, if any."""
+        return self._provenance.coordinate_epoch
+
+    @property
+    def pipeline(self) -> str | None:
+        """The applied PROJ pipeline definition, or None."""
+        return self._provenance.pipeline
 
     @property
     def transformation(self) -> dict[str, Any]:
@@ -985,7 +1041,7 @@ def _transform(
         order_crs=source if axis_order == "crs" else None,
     )
     _require_source(stated, source)
-    if stated_all is not None and not same_crs(stated_all, source):
+    if stated_all is not None and not matches_source_crs(stated_all, source):
         raise GeometryError(
             f"the GeoSeries is in {label(stated_all)}, but the transformation "
             f"is from {label(source)}"
@@ -1444,7 +1500,7 @@ def _require_source(
             continue
         same = checked.get(id(crs))
         if same is None:
-            same = checked[id(crs)] = same_crs(crs, source)
+            same = checked[id(crs)] = matches_source_crs(crs, source)
         if not same:
             raise GeometryError(
                 f"geometry {index} is in {label(crs)}, but the transformation "
@@ -2556,7 +2612,8 @@ def _round(
         raise ValueError("give decimals or grid_size, not both")
     if grid_size is not None:
         if (
-            not isinstance(grid_size, int | float)
+            isinstance(grid_size, bool)
+            or not isinstance(grid_size, int | float)
             or not math.isfinite(grid_size)
             or grid_size <= 0
         ):
@@ -2565,8 +2622,10 @@ def _round(
             raise GeometryError("geometries with M values cannot be snapped to a grid")
         return shapely.set_precision(geometries, grid_size, mode="valid_output")
 
+    parsed_decimals = _validate_geometry_decimals(decimals)
+
     def change(coordinates: FloatArray, has_z: bool, has_m: bool) -> FloatArray:
-        places = _geometry_decimals(decimals, has_z, has_m)
+        places = _geometry_decimals(parsed_decimals, has_z, has_m)
         rounded = coordinates.copy()
         for column, number in enumerate(places):
             if number is not None:
@@ -2590,14 +2649,32 @@ def _round(
     return rounded
 
 
+def _validate_geometry_decimals(decimals: Decimals) -> tuple[int | None, ...]:
+    """Validate ``decimals`` eagerly for geometry rounding.
+
+    Returns 2 to 4 per-axis values in ``(x, y, z, m)`` order. A single integer
+    applies to all four axes.
+    """
+    if isinstance(decimals, int):
+        return axis_decimals(decimals, 4)
+    if isinstance(decimals, str | bytes) or not isinstance(decimals, Sequence):
+        raise ValueError(
+            "decimals is a number, one per axis, or None, not "
+            f"{type(decimals).__name__}"
+        )
+    if not 2 <= len(decimals) <= 4:
+        raise ValueError(
+            f"decimals gives {len(decimals)} numbers; give between 2 and 4 "
+            "(for x, y, z, m), or one number for every axis"
+        )
+    return axis_decimals(decimals, len(decimals))
+
+
 def _geometry_decimals(
-    decimals: Decimals, has_z: bool, has_m: bool
+    given: tuple[int | None, ...], has_z: bool, has_m: bool
 ) -> tuple[int | None, ...]:
     """Decimals per coordinate column: x, y, then z and m where present."""
     axes = [0, 1] + ([2] if has_z else []) + ([3] if has_m else [])
-    if decimals is None or isinstance(decimals, int):
-        return axis_decimals(decimals, len(axes))
-    given = axis_decimals(decimals, min(len(decimals), 4)) if len(decimals) else ()
     places = []
     for axis in axes:
         if axis >= len(given):

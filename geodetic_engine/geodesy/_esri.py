@@ -25,6 +25,8 @@ from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
+from pyproj import CRS
+from pyproj.exceptions import CRSError
 
 from geodetic_engine._referencing.database import DatabaseIdentity, database_identity
 from geodetic_engine.geodesy._antimeridian import (
@@ -45,6 +47,8 @@ from geodetic_engine.geodesy._crs_tools import (
     half_turn,
     integer_code,
     label,
+    matches_source_crs,
+    prefer_bound_crs,
     same_crs,
 )
 from geodetic_engine.geodesy._extent import (
@@ -169,7 +173,13 @@ def _cached_spatial_reference(
 ) -> CoordinateReferenceSystem:
     del identity
     if wkt is not None:
-        horizontal = CoordinateReferenceSystem.from_user_input(wkt)
+        try:
+            parsed = CRS.from_wkt(wkt)
+        except CRSError as error:
+            raise UnresolvableCRSError(
+                f"could not resolve Esri spatialReference WKT as a CRS: {error}"
+            ) from error
+        horizontal = CoordinateReferenceSystem.from_user_input(parsed)
     else:
         assert wkid is not None
         # ArcGIS uses 102113 for Web Mercator metres. The retired registry
@@ -3974,7 +3984,9 @@ class EsriBatch:
         )
         budget.validate_target(transformation.target_crs)
         budget.reserve_input(self.vertex_count)
-        if self.crs is not None and not same_crs(self.crs, transformation.source_crs):
+        if self.crs is not None and not matches_source_crs(
+            self.crs, transformation.source_crs
+        ):
             raise GeometryError(
                 f"the batch is in {label(self.crs)}, but the transformation is "
                 f"from {label(transformation.source_crs)}"
@@ -4584,7 +4596,7 @@ def read_esri_batch(
             )
         item_crs = spatial_reference(item.get("spatialReference"))
         if item_crs is not None:
-            if given_crs is not None and not same_crs(item_crs, given_crs):
+            if given_crs is not None and not matches_source_crs(item_crs, given_crs):
                 raise GeometryError(
                     f"geometry {index} states {label(item_crs)}, not crs, "
                     f"{label(given_crs)}"
@@ -4639,7 +4651,7 @@ def read_esri_batch(
             )
         decoded.append(item)
 
-    resolved_crs = stated_crs if stated_crs is not None else given_crs
+    resolved_crs = prefer_bound_crs(stated_crs, given_crs)
     final_kind: EsriKind = detected_kind or "point"
     final_z = empty_z if has_z is None else has_z
     final_m = empty_m if has_m is None else has_m

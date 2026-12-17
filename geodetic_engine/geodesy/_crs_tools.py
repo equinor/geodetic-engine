@@ -53,6 +53,73 @@ def _same_definitions(first: str, second: str) -> bool:
     )
 
 
+def is_bound_crs(crs: CRS) -> bool:
+    """Whether ``crs`` is bound, or a compound CRS with a bound component."""
+    return crs.is_bound or (
+        crs.is_compound and any(sub.is_bound for sub in crs.sub_crs_list)
+    )
+
+
+def _unbound(crs: CRS) -> CRS | None:
+    """``crs`` with any bound wrapper stripped, or None if already unbound."""
+    if crs.is_bound:
+        return crs.source_crs
+    if crs.is_compound and any(sub.is_bound for sub in crs.sub_crs_list):
+        components = [
+            sub.source_crs if sub.is_bound and sub.source_crs is not None else sub
+            for sub in crs.sub_crs_list
+        ]
+        try:
+            return CompoundCRS(name=crs.name, components=components)
+        except CRSError:
+            return None
+    return None
+
+
+def matches_source_crs(
+    stated: CoordinateReferenceSystem, source: CoordinateReferenceSystem
+) -> bool:
+    """Whether a geometry's stated CRS agrees with ``source``.
+
+    Exact matches by :func:`same_crs` always agree. When ``source`` is a bound
+    CRS (or a compound CRS with a bound component) and ``stated`` is unbound,
+    ``stated`` also agrees when it matches ``source``'s unbound base CRS:
+    encodings such as PostGIS EWKT/EWKB and Esri JSON WKIDs state only the base
+    CRS and cannot carry an OSDU or PROJ binding.
+
+    A differently bound ``stated`` CRS (for example a WKT carrying another
+    ``TOWGS84``) never agrees, nor does a bound ``stated`` CRS against an
+    unbound ``source``.
+    """
+    if same_crs(stated, source):
+        return True
+    if is_bound_crs(stated.crs):
+        return False
+    base = _unbound(source.crs)
+    if base is None:
+        return False
+    return _same_definitions(stated.crs.to_json(), base.to_json())
+
+
+def prefer_bound_crs(
+    stated: CoordinateReferenceSystem | None,
+    given: CoordinateReferenceSystem | None,
+) -> CoordinateReferenceSystem | None:
+    """Choose the effective CRS after :func:`matches_source_crs` succeeded.
+
+    Preserves ``given`` when it carries a binding that an unbound ``stated``
+    encoding cannot express; otherwise prefers ``stated`` so aliases such as
+    legacy Web Mercator are retained.
+    """
+    if (
+        given is not None
+        and is_bound_crs(given.crs)
+        and (stated is None or not is_bound_crs(stated.crs))
+    ):
+        return given
+    return stated if stated is not None else given
+
+
 def compound(
     horizontal: CoordinateReferenceSystem, vertical: CoordinateReferenceSystem
 ) -> CoordinateReferenceSystem:

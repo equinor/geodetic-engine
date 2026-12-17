@@ -63,17 +63,21 @@ print(result.geojson(decimals=2))
 print(result.esrijson(decimals=2))
 ```
 
-and its provenance, as for points:
+and its provenance, directly on the result (`operation`, `grids`,
+`coordinate_epoch`, `pipeline`) or serialised as a dict via `transformation`:
 
 ```{code-cell} python
-result.transformation["operation"]["name"], result.transformation["operation"]["applied"]
+result.operation.name, result.operation.authority_code, result.pipeline
 ```
 
 An SRID or Esri `spatialReference` must name the transformation's source CRS;
 a geometry stating another is refused with
-{class}`~geodetic_engine.geodesy.GeometryError`. SRID 0 means unknown. An
-SRID is a bare integer, so `srid_authority` says which authority it is a code
-of: `"EPSG"` by default, or any other in the active `proj.db`, such as
+{class}`~geodetic_engine.geodesy.GeometryError`. When the source CRS is an
+early-bound CRS (such as an OSDU bound CRS), an unbound geometry SRID or Esri
+WKID naming its underlying base CRS is also accepted, since those encodings
+cannot carry a binding; a differently bound CRS is still refused. SRID 0 means
+unknown. An SRID is a bare integer, so `srid_authority` says which authority it
+is a code of: `"EPSG"` by default, or any other in the active `proj.db`, such as
 `"ESRI"` or one a custom database adds. EWKT and EWKB are written with the
 target CRS's integer code in its own authority; a CRS without one, such as an
 early-bound CRS, cannot be written as EWKT or EWKB.
