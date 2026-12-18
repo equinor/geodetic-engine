@@ -46,6 +46,19 @@ All notable changes to this project are documented here. The format follows
   stored transformation of another bound CRS that goes by the same name. Only
   the code asked for is looked up. The name is still used for a CRS given
   without a code, such as WKT or a `pyproj.CRS` (#76).
+- Reading, writing, rounding, cutting, and transforming geometries now raise
+  `GeometryError` instead of raw Python or Shapely exceptions on unsupported
+  and malformed inputs: curved sub-geometries nested inside a
+  `GeometryCollection` (`NotImplementedError` / `GEOSException`), malformed
+  GeoJSON `GeometryCollection` members, unhashable GeoJSON types, and GeoJSON
+  or Esri JSON nested too deeply to read (`AttributeError` / `TypeError` /
+  `RecursionError`), and JSON integers outside `float64` range or Python's
+  integer-string limit in GeoJSON and Esri JSON (`OverflowError` /
+  `ValueError`). An Esri `spatialReference` WKID too large to name any CRS
+  raises `CRSNotFoundError` instead of `ValueError` (#94).
+- Writing a `MultiPoint` containing an `EMPTY` point member (directly or inside
+  a `GeometryCollection`) as GeoJSON omits the empty member points instead of
+  raising `IndexError`, matching `esrijson` and `shapely.to_geojson` (#94).
 
 ## 0.6.2 - 2026-12-18
 

@@ -2712,6 +2712,61 @@ def test_a_geoseries_is_checked_and_comes_back_with_the_target_crs(
         )
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0))",
+        "GEOMETRYCOLLECTION (CIRCULARSTRING EMPTY)",
+        "GEOMETRYCOLLECTION (POINT (3 60), GEOMETRYCOLLECTION (CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))))",
+        shapely.from_wkt("GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0))"),
+        {"type": "GeometryCollection", "geometries": [None]},
+        {"type": "GeometryCollection", "geometries": [{"type": None}]},
+        {"type": "Point", "coordinates": [10**400, 60]},
+        {"type": "Point", "coordinates": [3, 60, 10**400]},
+        {"type": "LineString", "coordinates": [[10**400, 60], [3, 60]]},
+        {"x": 10**400, "y": 60},
+        {"x": 3, "y": 60, "z": 10**400},
+        {"paths": [[[10**400, 60], [3, 60]]]},
+    ],
+)
+def test_untrusted_batch_inputs_raise_geometry_error(bad: Any) -> None:
+    utm = Transformation("EPSG:4326", "EPSG:32631")
+    with pytest.raises(GeometryError, match="geometry 1"):
+        utm.transform_geometries(["POINT (3 60)", bad])
+
+
+def test_curved_collection_hitting_projection_seam_raises_geometry_error() -> None:
+    merc = Transformation("EPSG:4326", "EPSG:3857")
+    with pytest.raises(GeometryError, match="geometry 0: curved"):
+        merc.transform_geometries(
+            [
+                "GEOMETRYCOLLECTION (CIRCULARSTRING (500000 6600000, 500100 6600100, 500200 6600000))"
+            ]
+        )
+
+
+def test_multipoint_with_empty_member_transforms_to_geojson() -> None:
+    utm = Transformation("EPSG:4326", "EPSG:32631")
+    results = utm.transform_geometries(
+        [
+            "MULTIPOINT (EMPTY)",
+            "MULTIPOINT (EMPTY, (3 60))",
+            "GEOMETRYCOLLECTION (MULTIPOINT (EMPTY, (3 60)))",
+        ]
+    )
+    geojson = results.geojson(decimals=2)
+    assert geojson == [
+        {"type": "MultiPoint", "coordinates": []},
+        {"type": "MultiPoint", "coordinates": [[500000.0, 6651411.19]]},
+        {
+            "type": "GeometryCollection",
+            "geometries": [
+                {"type": "MultiPoint", "coordinates": [[500000.0, 6651411.19]]}
+            ],
+        },
+    ]
+
+
 _LONGITUDE = st.floats(min_value=0.5, max_value=5.5)
 _LATITUDE = st.floats(min_value=56.0, max_value=71.0)
 

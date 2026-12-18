@@ -89,6 +89,7 @@ from geodetic_engine.geodesy._esri import (
     _projection_window,
     _seam_adjustment,
     _sheet_offsets,
+    _shown,
     _source_vertex,
     _SpatialReferences,
     _split_unwrapped_path,
@@ -456,8 +457,10 @@ def write_geometry(
         >>> write_geometry(point, "wkt", decimals=3)
         'POINT (10.123 60.988)'
     """
+    array = _objects([geometry])
+    _reject_curved(array)
     return _encode(
-        _objects([geometry]),
+        array,
         format,
         crs=None if crs is None else CoordinateReferenceSystem.from_user_input(crs),
         decimals=decimals,
@@ -508,6 +511,7 @@ def round_geometry(
     """
     single = geometry is None or isinstance(geometry, shapely.Geometry)
     array = _objects([geometry] if single else list(geometry))
+    _reject_curved(array)
     rounded = _round(array, decimals, grid_size, validate)
     return rounded[0] if single else rounded
 
@@ -581,6 +585,7 @@ def cut_antimeridian(
 
     single = geometry is None or isinstance(geometry, shapely.Geometry)
     array = _objects([geometry] if single else list(geometry))
+    _reject_curved(array)
     srids = shapely.get_srid(array)
     if col:
         array = _swap_axes(array)
@@ -1619,8 +1624,12 @@ def _read_batch(
                     stated.append((index, item_crs))
             already_xy[index] = item_xy
 
+    if from_geometry:
+        assert geometries is not None
+        _reject_curved(geometries[from_geometry])
     if wkb:
         parsed_wkb = shapely.from_wkb(np.array(wkb, dtype=object))
+        _reject_curved(parsed_wkb)
         if len(wkb) == count:
             geometries = parsed_wkb
             srid = shapely.get_srid(geometries)
@@ -1631,6 +1640,7 @@ def _read_batch(
             from_geometry.extend(wkb_at)
     if wkt:
         parsed_wkt = shapely.from_wkt(np.array(wkt, dtype=object))
+        _reject_curved(parsed_wkt)
         if len(wkt) == count:
             geometries = parsed_wkt
         else:
@@ -3181,7 +3191,7 @@ def _detect(
     spatial_refs: _SpatialReferences | None = None,
 ) -> tuple[shapely.Geometry | None, CoordinateReferenceSystem | None, bool]:
     if isinstance(value, shapely.Geometry):
-        return value, srids(int(shapely.get_srid(value))), False
+        return _reject_curved_one(value), srids(int(shapely.get_srid(value))), False
     if isinstance(value, bytes | bytearray | memoryview):
         geom, stated = _from_wkb(bytes(value), srids)
         return geom, stated, False
@@ -3248,13 +3258,39 @@ def _from_json(
     )
 
 
+def _reject_curved(geometries: ObjectArray) -> None:
+    """Refuse GeometryCollections holding nonlinear sub-geometries.
+
+    GEOS 3.14 parses nonlinear members inside a ``GEOMETRYCOLLECTION`` without
+    error, deferring Shapely's ``NotImplementedError`` until parts are accessed
+    and raising an empty ``GEOSException`` on coordinate extraction.
+    """
+    collections = geometries[shapely.get_type_id(geometries) == 7]
+    while len(collections):
+        try:
+            parts = shapely.get_parts(collections)
+        except NotImplementedError as error:
+            raise GeometryError(
+                f"curved geometries are not supported: {error}"
+            ) from error
+        collections = parts[shapely.get_type_id(parts) == 7]
+
+
+def _reject_curved_one(geometry: shapely.Geometry) -> shapely.Geometry:
+    """Refuse a GeometryCollection holding nonlinear sub-geometries."""
+    if shapely.get_type_id(geometry) == 7:
+        _reject_curved(_objects([geometry]))
+    return geometry
+
+
 def _from_wkt(text: str) -> shapely.Geometry:
     try:
-        return shapely.from_wkt(text)
+        geometry = shapely.from_wkt(text)
     except NotImplementedError as error:
         raise GeometryError(f"curved geometries are not supported: {error}") from error
     except shapely.errors.ShapelyError as error:
         raise GeometryError(f"not WKT: {error}") from error
+    return _reject_curved_one(geometry)
 
 
 def _from_wkb(
@@ -3266,13 +3302,16 @@ def _from_wkb(
         raise GeometryError(f"curved geometries are not supported: {error}") from error
     except shapely.errors.ShapelyError as error:
         raise GeometryError(f"not WKB: {error}") from error
-    return geometry, srids(int(shapely.get_srid(geometry)))
+    return _reject_curved_one(geometry), srids(int(shapely.get_srid(geometry)))
 
 
 def _from_ewkt(
     match: re.Match[str], srids: _Srids
 ) -> tuple[shapely.Geometry, CoordinateReferenceSystem | None]:
-    srid = int(match.group(1))
+    try:
+        srid = int(match.group(1))
+    except ValueError as error:
+        raise GeometryError(f"not an SRID: {error}") from error
     if srid < 0:
         raise GeometryError(f"an SRID is not negative: {srid}")
     return _from_wkt(match.group(2)), srids(srid)
@@ -3306,13 +3345,18 @@ def _srid_crs(srid: int, authority: str) -> CoordinateReferenceSystem | None:
 
 def _from_geojson(data: Mapping[str, Any]) -> shapely.Geometry:
     kind = data.get("type")
-    if kind not in _GEOJSON_TYPES:
+    if not isinstance(kind, str) or kind not in _GEOJSON_TYPES:
         hint = ""
         if isinstance(kind, str) and (
             kind.startswith("AnyCrs") or kind in ("Feature", "FeatureCollection")
         ):
             hint = "; convert documents with geodetic_engine.geojson.convert_geojson"
-        raise GeometryError(f"{kind!r} is not a GeoJSON geometry type{hint}")
+        raise GeometryError(f"{_shown(kind)} is not a GeoJSON geometry type{hint}")
+    if kind == "GeometryCollection":
+        try:
+            return _from_geojson_collection(data)
+        except RecursionError:
+            raise GeometryError("not a GeoJSON geometry: nests too deeply") from None
     try:
         return shapely.geometry.shape(dict(data))
     except (
@@ -3321,7 +3365,35 @@ def _from_geojson(data: Mapping[str, Any]) -> shapely.Geometry:
         TypeError,
         KeyError,
         IndexError,
+        AttributeError,
+        OverflowError,
+        RecursionError,
     ) as error:
+        raise GeometryError(f"not a GeoJSON geometry: {error}") from error
+
+
+def _from_geojson_collection(data: Mapping[str, Any]) -> shapely.Geometry:
+    if "geometries" not in data:
+        raise GeometryError(
+            "not a GeoJSON geometry: GeometryCollection has no geometries"
+        )
+    raw = data["geometries"]
+    if not isinstance(raw, list | tuple):
+        raise GeometryError(
+            "not a GeoJSON geometry: GeometryCollection geometries must be a "
+            f"list, not {type(raw).__name__}"
+        )
+    parts: list[shapely.Geometry] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            raise GeometryError(
+                "not a GeoJSON geometry: GeometryCollection member must be a "
+                f"JSON object, not {type(item).__name__}"
+            )
+        parts.append(_from_geojson(item))
+    try:
+        return shapely.GeometryCollection(parts)
+    except (shapely.errors.ShapelyError, ValueError, TypeError) as error:
         raise GeometryError(f"not a GeoJSON geometry: {error}") from error
 
 
@@ -3342,8 +3414,11 @@ def _text(value: object, format: str) -> str:
 def _json(value: str | bytes | bytearray) -> Any:
     try:
         return json.loads(value)
-    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+    except ValueError as error:
+        # Also an integer longer than sys.get_int_max_str_digits() digits.
         raise GeometryError(f"not JSON: {error}") from error
+    except RecursionError:
+        raise GeometryError("not JSON: nests too deeply to be read") from None
 
 
 def _detected_esri(value: object) -> object:
