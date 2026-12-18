@@ -15,10 +15,11 @@ import shapely
 from hypothesis import given
 from hypothesis import strategies as st
 from pyproj import CRS
-from pyproj.crs import BoundCRS, CoordinateOperation
+from pyproj.crs import BoundCRS, CompoundCRS, CoordinateOperation
 
 from geodetic_engine.geodesy import (
     AmbiguousOperationError,
+    ArrayTransformationResult,
     CoordinateOutOfRangeError,
     GeometryError,
     MissingCoordinateEpochError,
@@ -1321,15 +1322,114 @@ def test_list_transform_while_pandas_is_partially_imported(
 
 
 @pytest.mark.parametrize("limit", ["max_target_step", "max_longitude_step"])
-def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
+def test_raw_projected_target_steps_wrap_unless_disabled(limit: str) -> None:
     batch = read_esri_batch(
         [{"paths": [[[600000, 7000000], [800000, 7000000]]]}], crs=32660, preserve=True
     )
     tfm = Transformation(32660, 4326)
+    # Default wrap_longitude=None wraps target longitude deltas for projected
+    # preserve=True batches while keeping longitudes in [-180, 180].
+    wrapped = batch.transform(tfm, **{limit: 1})
+    assert np.all(np.abs(wrapped.coordinates[:, 0]) <= 180.0)
+    diffs = np.diff(wrapped.coordinates[:, 0])
+    wrapped_diffs = (diffs + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(wrapped_diffs)) <= 1.0
+    # Passing wrap_longitude=False explicitly enforces raw planar deltas.
     with pytest.raises(GeometryError, match="max_refinements"):
-        batch.transform(tfm, **{limit: 1})
+        batch.transform(tfm, wrap_longitude=False, **{limit: 1})
     continuous = batch.normalize().transform(tfm, **{limit: 1})
     assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
+    # Normalized batches rely on wrapping, so they cannot opt out.
+    with pytest.raises(ValueError, match="preserve=True"):
+        batch.normalize().transform(tfm, wrap_longitude=False, **{limit: 1})
+
+
+@pytest.mark.parametrize(
+    ("epsg", "lats"),
+    [(3832, [-18.0, -18.0]), (3031, [-75.0, -75.0])],
+)
+@pytest.mark.parametrize("kind", ["polyline", "polygon"])
+def test_preserve_projected_batches_wrap_antimeridian_refinement(
+    epsg: int, lats: list[float], kind: str
+) -> None:
+    inv = Transformation(4326, epsg)
+    if kind == "polyline":
+        lons = [175.0, -175.0]
+        xs, ys = inv.transform_arrays(np.array(lons), np.array(lats)).columns[:2]
+        raw: dict[str, Any] = {
+            "paths": [[[float(x), float(y)] for x, y in zip(xs, ys, strict=True)]]
+        }
+    else:
+        lons = [175.0, 175.0, -175.0, -175.0]
+        lat0 = lats[0]
+        poly_lats = [lat0, lat0 + 2.0, lat0 + 2.0, lat0]
+        xs, ys = inv.transform_arrays(np.array(lons), np.array(poly_lats)).columns[:2]
+        raw = {"rings": [[[float(x), float(y)] for x, y in zip(xs, ys, strict=True)]]}
+
+    tr = Transformation(epsg, 4326)
+    batch = read_esri_batch([raw], kind=kind, crs=epsg, preserve=True)  # type: ignore[arg-type]
+    if kind == "polygon":
+        batch = batch.group_rings(rings="lenient", containment="representative")
+    moved = batch.transform(
+        tr,
+        max_error=0.01,
+        max_longitude_step=15.0,
+        max_latitude_step=15.0,
+        error_metric="geographic",
+        max_refinements=12,
+    )
+    assert moved.preserve is True
+    assert len(moved.offsets[0]) == 2  # single uncut path/ring
+    assert np.all(np.abs(moved.coordinates[:, 0]) <= 180.0 + 1e-9)
+    diffs = np.diff(moved.coordinates[:, 0])
+    wrapped_diffs = (diffs + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(wrapped_diffs)) <= 15.0 + 1e-9
+
+    # Explicit wrap_longitude=False fails on the 360-degree jump.
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(
+            tr,
+            max_error=0.01,
+            max_longitude_step=15.0,
+            max_latitude_step=15.0,
+            error_metric="geographic",
+            max_refinements=12,
+            wrap_longitude=False,
+        )
+
+
+def test_wrap_longitude_default_for_geographic_preserve_and_validation() -> None:
+    # Geographic edges="planar" preserve=True batches retain planar deltas by default.
+    raw = read_esri_batch(
+        [{"paths": [[[175.0, 0.0], [-175.0, 0.0]]]}],
+        kind="polyline",
+        crs=4326,
+        preserve=True,
+        edges="planar",
+    )
+    identity = Transformation(4326, 4326)
+    planar = raw.transform(identity, max_longitude_step=50.0)
+    assert planar.vertex_count > 2
+    assert np.any(np.abs(planar.coordinates[:, 0]) < 100.0)
+
+    # A geographic preserve=True batch crossing the target antimeridian (under
+    # prime-meridian shift to Paris, EPSG:4807) keeps planar deltas by default
+    # and wraps when wrap_longitude=True is passed explicitly.
+    crossing = read_esri_batch(
+        [{"paths": [[[-179.0, 50.0], [-176.0, 50.0]]]}],
+        kind="polyline",
+        crs=4326,
+        preserve=True,
+        edges="planar",
+    )
+    to_paris = Transformation(4326, 4807, operation=8094)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        crossing.transform(to_paris, max_longitude_step=10.0)
+    wrapped = crossing.transform(to_paris, max_longitude_step=10.0, wrap_longitude=True)
+    assert wrapped.vertex_count == 2
+    # Non-boolean wrap_longitude is rejected.
+    with pytest.raises(ValueError, match="wrap_longitude"):
+        raw.transform(identity, wrap_longitude="auto")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("direction", [1, -1])
@@ -2080,6 +2180,33 @@ def test_the_provenance_is_written_out_when_read(ed50_to_utm: Transformation) ->
     assert all(not len(column) for column in results._provenance.columns)
 
 
+def test_provenance_properties_avoid_metadata_serialization(
+    ed50_to_utm: Transformation, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    expected = ed50_to_utm.transform_arrays(
+        np.array([[2.0, 60.0]]), coordinate_epoch=2020.5
+    )
+    single = ed50_to_utm.transform_geometry("POINT (2 60)", coordinate_epoch=2020.5)
+    batch = ed50_to_utm.transform_geometries(
+        ["POINT (2 60)", None], coordinate_epoch=2020.5
+    )
+    empty_single = ed50_to_utm.transform_geometry(None, coordinate_epoch=2020.5)
+    empty_batch = ed50_to_utm.transform_geometries(
+        [None, "POINT EMPTY"], coordinate_epoch=2020.5
+    )
+
+    def _forbidden(self: ArrayTransformationResult) -> dict[str, Any]:
+        raise AssertionError("metadata_json_dict should not be called")
+
+    monkeypatch.setattr(ArrayTransformationResult, "metadata_json_dict", _forbidden)
+    for result in (single, batch, batch[0], empty_single, empty_batch):
+        assert result.operation == expected.operation
+        assert result.grids == expected.grids
+        assert result.coordinate_epoch == 2020.5
+        assert result.pipeline == expected.pipeline
+        assert result.pipeline is not None
+
+
 def test_large_measured_batch_preserves_input_and_independent_provenance() -> None:
     n = 131_073
     rows = np.column_stack(
@@ -2182,6 +2309,166 @@ def test_an_srid_must_be_the_source_crs(ed50_to_utm: Transformation) -> None:
     with pytest.raises(GeometryError, match="geometry 1"):
         ed50_to_utm.transform_geometries(["POINT (2 60)", "SRID=4326;POINT (2 60)"])
     assert ed50_to_utm.transform_geometry("SRID=0;POINT (2 60)").geometry is not None
+
+
+def test_vectorized_point_batch_matches_single_geometry_encodings(
+    ed50_to_utm: Transformation,
+) -> None:
+    items: list[Any] = [
+        {"type": "Point", "coordinates": [2.5, 63.5]},
+        {"type": "Point", "coordinates": [2.5, 63.5, 10.0]},
+        {"type": "Point", "coordinates": []},
+        {"x": 2.5, "y": 63.5, "spatialReference": {"wkid": 4230}},
+        {"x": 2.5, "y": 63.5, "z": 12.5, "spatialReference": {"wkid": 4230}},
+        {"x": None, "spatialReference": {"wkid": 4230}},
+        "POINT M (2.5 63.5 7.5)",
+        "POINT ZM (2.5 63.5 10 7.5)",
+        "POINT Z EMPTY",
+        None,
+    ]
+    batch = ed50_to_utm.transform_geometries(items)
+    singles = [ed50_to_utm.transform_geometry(item) for item in items]
+    for fmt in ("wkt", "ewkt", "esrijson"):
+        assert getattr(batch, fmt)(decimals=2) == [
+            getattr(single, fmt)(decimals=2) for single in singles
+        ]
+
+    # GeoJSON has no M values; test all non-M items against single encoding.
+    no_m = [item for item in items if not isinstance(item, str) or "M" not in item]
+    batch_gj = ed50_to_utm.transform_geometries(no_m)
+    singles_gj = [ed50_to_utm.transform_geometry(item) for item in no_m]
+    assert batch_gj.geojson(decimals=2) == [
+        single.geojson(decimals=2) for single in singles_gj
+    ]
+
+    # Mismatched SRID/spatialReference still names the first failing geometry.
+    with pytest.raises(GeometryError, match="geometry 2"):
+        ed50_to_utm.transform_geometries(
+            [
+                {"x": 2.5, "y": 63.5, "spatialReference": {"wkid": 4230}},
+                {"x": 2.6, "y": 63.6, "spatialReference": {"wkid": 4230}},
+                {"x": 2.7, "y": 63.7, "spatialReference": {"wkid": 4326}},
+            ]
+        )
+    with pytest.raises(GeometryError, match="geometry 1"):
+        ed50_to_utm.transform_geometries(
+            [
+                shapely.to_wkb(
+                    shapely.set_srid(shapely.Point(2.5, 63.5), 4230),
+                    flavor="extended",
+                    include_srid=True,
+                ),
+                shapely.to_wkb(
+                    shapely.set_srid(shapely.Point(2.6, 63.6), 4326),
+                    flavor="extended",
+                    include_srid=True,
+                ),
+            ]
+        )
+
+    # axis_order="crs" on a point batch matches single-geometry encoding.
+    to_geog = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1612")
+    pts = ["POINT (500000 6650000)", "POINT Z (500000 6650000 25)"]
+    batch_crs = to_geog.transform_geometries(pts, axis_order="crs")
+    singles_crs = [to_geog.transform_geometry(p, axis_order="crs") for p in pts]
+    for fmt in ("wkt", "ewkt", "geojson", "esrijson"):
+        assert getattr(batch_crs, fmt)(decimals=4) == [
+            getattr(single, fmt)(decimals=4) for single in singles_crs
+        ]
+
+
+def test_unbound_srid_and_wkid_match_early_bound_source_crs() -> None:
+    bound_1612 = BoundCRS(
+        CRS.from_epsg(23031),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 1612),
+    )
+    bound_1133 = BoundCRS(
+        CRS.from_epsg(23031),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 1133),
+    )
+    tfm = Transformation(bound_1612, "EPSG:4326")
+    expected = tfm.transform((500000.0, 6650000.0)).coordinates[0]
+
+    ewkb = shapely.to_wkb(
+        shapely.set_srid(shapely.Point(500000.0, 6650000.0), 23031),
+        flavor="extended",
+        include_srid=True,
+    )
+    esri = {
+        "x": 500000.0,
+        "y": 6650000.0,
+        "spatialReference": {"wkid": 23031},
+    }
+    for geom in ("SRID=23031;POINT (500000 6650000)", ewkb, esri):
+        assert tfm.transform_geometry(geom).geometry.coords[0] == expected
+
+    batch = read_esri_batch([esri])
+    assert tuple(batch.transform(tfm).coordinates[0]) == expected
+
+    # A GeoSeries stating the unbound base CRS is also accepted.
+    class _FakeGeoSeries(pd.Series):
+        __module__ = "geopandas.geoseries"
+
+        def __init__(self, data: Any, *, crs: Any = None, **kwargs: Any) -> None:
+            super().__init__(data, **kwargs)
+            self.crs = crs
+
+    geo_series = _FakeGeoSeries([shapely.Point(500000.0, 6650000.0)], crs="EPSG:23031")
+    moved_series = tfm.transform_geometries(geo_series)
+    assert moved_series.geometries.iloc[0].coords[0] == expected
+    assert moved_series.geometries.crs == CRS.from_epsg(4326)
+    with pytest.raises(GeometryError, match="GeoSeries"):
+        tfm.transform_geometries(
+            _FakeGeoSeries([shapely.Point(500000.0, 6650000.0)], crs=bound_1133)
+        )
+
+    # Wrong base CRS and differently bound stated CRSs are still refused.
+    with pytest.raises(GeometryError, match="EPSG:23032"):
+        tfm.transform_geometry("SRID=23032;POINT (500000 6650000)")
+    with pytest.raises(GeometryError):
+        tfm.transform_geometry(
+            {
+                "x": 500000.0,
+                "y": 6650000.0,
+                "spatialReference": {"wkt2": bound_1133.to_wkt("WKT2_2019")},
+            }
+        )
+
+    # A bound stated CRS is never accepted when source_crs is unbound.
+    unbound_tfm = Transformation("EPSG:23031", "EPSG:4326", operation="EPSG:1612")
+    with pytest.raises(GeometryError):
+        unbound_tfm.transform_geometry(
+            {
+                "x": 500000.0,
+                "y": 6650000.0,
+                "spatialReference": {"wkt2": bound_1612.to_wkt("WKT2_2019")},
+            }
+        )
+
+    # A compound source with a bound horizontal component accepts the matching
+    # unbound compound CRS, while still rejecting a 2D-only SRID.
+    compound_bound = CompoundCRS(
+        name="ED50 UTM 31N (1612) + EGM96",
+        components=[bound_1612, CRS.from_epsg(5773)],
+    )
+    compound_target = CompoundCRS(
+        name="WGS 84 + EGM96",
+        components=[CRS.from_epsg(4326), CRS.from_epsg(5773)],
+    )
+    compound_tfm = Transformation(compound_bound, compound_target)
+    esri_3d = {
+        "x": 500000.0,
+        "y": 6650000.0,
+        "z": 50.0,
+        "spatialReference": {"wkid": 23031, "vcsWkid": 5773},
+    }
+    moved_3d = compound_tfm.transform_geometry(esri_3d)
+    expected_3d = compound_tfm.transform((500000.0, 6650000.0, 50.0)).coordinates[0]
+    assert moved_3d.geometry.coords[0] == expected_3d
+    with pytest.raises(GeometryError, match="EPSG:23031"):
+        compound_tfm.transform_geometry("SRID=23031;POINT Z (500000 6650000 50)")
 
 
 def test_a_batch_reads_each_geometry_as_it_reads_one(

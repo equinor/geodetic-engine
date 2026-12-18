@@ -255,6 +255,16 @@ def test_a_place_in_wgs84_is_written_as_the_geometry() -> None:
     assert feature["geometry"]["coordinates"][0] == pytest.approx(9.0)
 
 
+@pytest.mark.parametrize("member", ["place", "coordRefSys"])
+@pytest.mark.parametrize("output", ["geojson", "jsonfg", "anycrs"])
+def test_a_null_json_fg_member_in_plain_geojson_is_not_written(
+    member: str, output: str
+) -> None:
+    source = _collection(_feature(_point(9.0, 60.0), **{member: None}))
+    result = convert_geojson(source, "EPSG:4326", output=output)
+    assert member not in result.document["features"][0]
+
+
 def test_the_nearest_coord_ref_sys_applies() -> None:
     projected = Transformation("OGC:CRS84", "EPSG:32632").transform((9.0, 60.0))
     source = _collection(

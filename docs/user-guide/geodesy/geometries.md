@@ -63,17 +63,22 @@ print(result.geojson(decimals=2))
 print(result.esrijson(decimals=2))
 ```
 
-and its provenance, as for points:
+and its provenance, directly on the result (`operation`, `grids`,
+`coordinate_epoch`, `pipeline`) or serialised as a dict via `transformation`:
 
 ```{code-cell} python
-result.transformation["operation"]["name"], result.transformation["operation"]["applied"]
+print(result.operation.name, result.operation.authority_code)
+print(result.pipeline)
 ```
 
 An SRID or Esri `spatialReference` must name the transformation's source CRS;
 a geometry stating another is refused with
-{class}`~geodetic_engine.geodesy.GeometryError`. SRID 0 means unknown. An
-SRID is a bare integer, so `srid_authority` says which authority it is a code
-of: `"EPSG"` by default, or any other in the active `proj.db`, such as
+{class}`~geodetic_engine.geodesy.GeometryError`. When the source CRS is an
+early-bound CRS (such as an OSDU bound CRS), an unbound geometry SRID or Esri
+WKID naming its underlying base CRS is also accepted, since those encodings
+cannot carry a binding; a differently bound CRS is still refused. SRID 0 means
+unknown. An SRID is a bare integer, so `srid_authority` says which authority it
+is a code of: `"EPSG"` by default, or any other in the active `proj.db`, such as
 `"ESRI"` or one a custom database adds. EWKT and EWKB are written with the
 target CRS's integer code in its own authority; a CRS without one, such as an
 early-bound CRS, cannot be written as EWKT or EWKB.
@@ -418,16 +423,27 @@ assert len(polygon.exterior.coords) == 5
 
 Raw transformation maps the supplied vertices without splitting projection
 seams, closing caps or unwrapping the target. This also applies when
-`edges="shortest"` has unwrapped the source over multiple turns. Refinement
-tests the actual uncut chord. If a jump from 179° to −179° cannot meet a requested step or
-error limit, the transformation raises `GeometryError` rather than measuring
-it as a 2° step. Raw bounds cover supplied runs only.
+`edges="shortest"` has unwrapped the source over multiple turns. For raw
+geographic batches, refinement tests the actual uncut chord by default: if a
+jump from 179° to −179° cannot meet a requested step or error limit, the
+transformation raises `GeometryError` rather than measuring it as a 2° step.
+For raw batches transforming from a non-geographic (e.g. projected) source CRS,
+refinement measures a short edge across the antimeridian as a short step by
+default, while keeping output longitudes in `[-180, 180]` without seam splits.
+Pass `wrap_longitude` to `EsriBatch.transform` to choose either behaviour for
+a raw batch. Normalized batches always wrap, so they reject
+`wrap_longitude=False`. Raw bounds cover supplied runs only.
 
 Call `normalize()` **before** transforming for conventional source-CRS
-ownership and seam handling. After transformation, polygon normalization
-rejects changes to vertex rows or feature boundaries that would misalign
-provenance. Lenient path filtering removes the corresponding provenance
-rows. Raw lines and polygons must be normalized before `to_shapely()`.
+ownership and seam handling. To group polygon rings into `(outer, hole)` parts
+without closing open rings, dropping `>= 3`-vertex zero-area rings (under
+`rings="lenient"`), or seam-cutting polar annuli, call `group_rings()` instead;
+it returns a grouped batch with `preserve=True`. With `containment="valid"` it
+skips the zero-area rings that `rings="lenient"` keeps. After transformation,
+polygon normalization rejects changes to vertex rows or feature boundaries that
+would misalign provenance. Lenient path filtering removes the corresponding
+provenance rows. Raw lines and polygons must be normalized before
+`to_shapely()`.
 
 `normalize()` uses the edge policy selected at read time unless you pass
 an explicit override. This includes rechecking edited point and multipoint
@@ -467,17 +483,18 @@ it does not restore the original JSON.
   `read_esri_batch` to keep such a path continuous.
   Use planar for intentional whole-turn edges.
 - `containment="covers"` checks the entire hole, including its boundary.
-  `"representative"` instead checks its bounding box and one point on its
-  surface. It can accept a hole crossing a concave notch even when the
-  hole has greater area than the shell. Both choose the smallest qualifying
-  shell and can produce invalid geometry.
+  `"representative"` instead checks its bounding box, one point on its surface,
+  and that the shell has strictly larger area than the hole (so a smaller
+  concave shell cannot claim a larger counterclockwise ring). Both choose the
+  smallest qualifying shell and can produce invalid geometry.
   `"valid"` uses full coverage and also rejects invalid polygon results,
   including overlapping parts. With `edges="shortest"` it checks across
   whole turns without moving the returned coordinates. Distinct parts may
   touch at isolated points but cannot share a boundary segment. It materializes
   Shapely objects. Use
   `rings="lenient"` on batches (or `esri_rings="lenient"` on the single
-  reader) to promote unowned holes. Raw reads defer ownership entirely.
+  reader) to promote unowned holes in their original input part order. Raw
+  reads defer ownership entirely.
 
 ### Array-native processing and page boundaries
 

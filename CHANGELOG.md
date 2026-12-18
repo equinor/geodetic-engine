@@ -5,6 +5,34 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `EsriBatch.group_rings(rings=..., containment=..., edges=...)` groups
+  `preserve=True` polygon rings into `(outer, hole)` parts without closing open
+  rings or seam-cutting polar annuli, retaining `>= 3`-vertex zero-signed-area
+  rings as standalone parts under `rings="lenient"` while keeping
+  `preserve=True` on the returned batch. `containment="valid"` skips those
+  zero-area rings (#85).
+- `EsriBatch.transform(wrap_longitude=...)` chooses whether adaptive refinement
+  on a raw (`preserve=True`) batch measures a short edge across the
+  antimeridian as a short step. Normalized batches always wrap and reject
+  `wrap_longitude=False` (#85).
+
+### Changed
+
+- `EsriBatch.transform()` on a raw (`preserve=True`) batch from a
+  non-geographic source CRS now measures a short edge across the antimeridian
+  as a short step by default. Step or error limits that used to raise
+  `GeometryError` on the 360° jump are now met, and output longitudes stay in
+  `[-180, 180]` without seam splits. Pass `wrap_longitude=False` for the
+  previous behaviour. Raw geographic batches are unchanged (#85).
+- Under `rings="lenient"`, promoted unenclosed counterclockwise rings keep their
+  original Esri JSON part order relative to clockwise shells in both
+  `EsriBatch.normalize()` and `EsriBatch.group_rings()` (#85).
+- `containment="representative"` now enforces `outer_area > hole_area` so a
+  smaller clockwise shell cannot claim a larger counterclockwise ring as its
+  hole (#85).
+
 ### Fixed
 
 - `CrsEntry.to_json_dict()` and `Listing.to_json_dict(include_definitions=True)`
@@ -15,6 +43,40 @@ All notable changes to this project are documented here. The format follows
   `CrsEntry.resolve()` now delegates to
   `CoordinateReferenceSystem.from_authority()`, passing the known authority and
   code directly (#76).
+
+## 0.6.2 - 2026-12-18
+
+### Added
+
+- `GeometryResult` and `GeometryResults` expose read-only `.operation`,
+  `.grids`, `.coordinate_epoch`, and `.pipeline` properties forwarding directly
+  from the underlying `ArrayTransformationResult`, avoiding the WKT/PROJJSON
+  serialisation cost of `.transformation` when callers only need the applied
+  operation or PROJ pipeline (#90).
+- Geometry CRS checks (`transform_geometry`, `transform_geometries`,
+  `read_geometry`, `read_esri_batch`, and `EsriBatch.transform`) accept an
+  unbound geometry SRID or Esri `spatialReference` matching the base CRS of an
+  early-bound source CRS (or a compound CRS with a bound component), while
+  still refusing differently bound or mismatched CRSs (#90).
+
+### Changed
+
+- Layers of points are read, transformed and written several times as fast.
+  For 20 000 points, `read_esri_batch` and `transform_geometries` of Esri JSON
+  with a `spatialReference` take tens of milliseconds where they took about
+  2 s, as the active `proj.db` is checked once per batch rather than once per
+  feature. `transform_geometries` of GeoJSON points, the `wkt`, `ewkt`,
+  `geojson` and `esrijson` encodings of point results, and `convert_geojson`
+  of a `FeatureCollection` of points take a third of the time or less (#90).
+
+### Fixed
+
+- `round_geometry` and geometry format writers validate `decimals` eagerly
+  (including for `None` and empty geometries, rejecting sequences shorter than
+  2 or longer than 4 entries) and reject booleans for `grid_size` (#90).
+- Esri JSON `spatialReference.wkt` and `wkt2` are parsed strictly as WKT with
+  `pyproj.CRS.from_wkt`, raising `UnresolvableCRSError` on PROJ strings,
+  authority codes, and other non-WKT inputs (#90).
 
 ## 0.6.1 - 2026-12-17
 
