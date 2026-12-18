@@ -206,7 +206,24 @@ class CrsEntry(LocatedEntry):
         Raises:
             UnresolvableCRSError: If PROJ cannot build it.
         """
-        return CoordinateReferenceSystem.from_user_input(self.authority_code)
+        return CoordinateReferenceSystem.from_authority(self.auth_name, self.code)
+
+    def _raw_crs(self) -> CRS:
+        if self.bound:
+            wkt = bound_definition(self.auth_name, self.code)
+            if wkt is not None:
+                try:
+                    rebound = CRS.from_wkt(wkt)
+                except CRSError as error:
+                    logger.warning(
+                        "%s is stored as a bound CRS that could not be read back: %s",
+                        self.authority_code,
+                        error,
+                    )
+                else:
+                    if rebound.is_bound:
+                        return rebound
+        return CRS.from_authority(self.auth_name, self.code)
 
     def to_json_dict(self) -> dict[str, Any]:
         """The CRS's full PROJJSON, exactly as PROJ exports it.
@@ -216,7 +233,7 @@ class CrsEntry(LocatedEntry):
             >>> catalog.crs(code="EPSG:25832").one().to_json_dict()["type"]
             'ProjectedCRS'
         """
-        definition: dict[str, Any] = self.resolve().crs.to_json_dict()
+        definition: dict[str, Any] = self._raw_crs().to_json_dict()
         return definition
 
     def _summary(self) -> dict[str, Any]:

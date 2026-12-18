@@ -5,8 +5,47 @@ All notable changes to this project are documented here. The format follows
 
 ## Unreleased
 
+### Added
+
+- `EsriBatch.group_rings(rings=..., containment=..., edges=...)` groups
+  `preserve=True` polygon rings into `(outer, hole)` parts without closing open
+  rings or seam-cutting polar annuli, retaining `>= 3`-vertex zero-signed-area
+  rings as standalone parts under `rings="lenient"` while keeping
+  `preserve=True` on the returned batch. `containment="valid"` skips those
+  zero-area rings (#85).
+- `EsriBatch.transform(wrap_longitude=...)` chooses whether adaptive refinement
+  on a raw (`preserve=True`) batch measures a short edge across the
+  antimeridian as a short step. Normalized batches always wrap and reject
+  `wrap_longitude=False` (#85).
+
+### Changed
+
+- `EsriBatch.transform()` on a raw (`preserve=True`) batch from a
+  non-geographic source CRS now measures a short edge across the antimeridian
+  as a short step by default. Step or error limits that used to raise
+  `GeometryError` on the 360° jump are now met, and output longitudes stay in
+  `[-180, 180]` without seam splits. Pass `wrap_longitude=False` for the
+  previous behaviour. Raw geographic batches are unchanged (#85).
+- Under `rings="lenient"`, promoted unenclosed counterclockwise rings keep their
+  original Esri JSON part order relative to clockwise shells in both
+  `EsriBatch.normalize()` and `EsriBatch.group_rings()` (#85).
+- `containment="representative"` now enforces `outer_area > hole_area` so a
+  smaller clockwise shell cannot claim a larger counterclockwise ring as its
+  hole (#85).
+- Exporting catalogue CRS definitions with `CrsEntry.to_json_dict()` or
+  `Listing.to_json_dict(include_definitions=True)` is about four times as fast
+  and no longer evicts the CRSs cached for transformations. Each definition is
+  built by PROJ directly: a full catalogue of some 14,000 CRSs, 1,900 of them
+  bound, takes about 4 s where it took 17 s, with the same output.
+  `CrsEntry.resolve()` no longer searches for the code it already has (#76).
+
 ### Fixed
 
+- `CoordinateReferenceSystem.from_authority()`, `from_user_input()` of an
+  authority code or URN, and `CrsEntry.resolve()` no longer give a CRS the
+  stored transformation of another bound CRS that goes by the same name. Only
+  the code asked for is looked up. The name is still used for a CRS given
+  without a code, such as WKT or a `pyproj.CRS` (#76).
 - Reading, writing, rounding, cutting, and transforming geometries now raise
   `GeometryError` instead of raw Python or Shapely exceptions on unsupported
   and malformed inputs: curved sub-geometries nested inside a

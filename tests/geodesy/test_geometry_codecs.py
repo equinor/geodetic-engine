@@ -834,7 +834,9 @@ def test_single_empty_keeps_the_selected_edge_policy() -> None:
     assert shape is not None and shape.is_empty and shape.geom_type == "Polygon"
 
 
-def test_representative_ownership_does_not_require_a_larger_shell_area() -> None:
+def test_representative_ownership_requires_a_larger_shell_area() -> None:
+    # A thin concave CW shell (area 36.3) must not claim a larger CCW ring
+    # (area 57.0) even when the hole's representative point lies in the shell.
     shell = [
         [0, 0],
         [0, 10],
@@ -849,9 +851,228 @@ def test_representative_ownership_does_not_require_a_larger_shell_area() -> None
     data = {"rings": [shell, hole]}
     with pytest.raises(GeometryError, match="inside no clockwise"):
         read_esri_batch([data])
-    assert read_esri_batch([data], containment="representative").offsets[
-        1
-    ].tolist() == [0, 2]
+    with pytest.raises(GeometryError, match="inside no clockwise"):
+        read_esri_batch([data], containment="representative")
+
+    # Reproducer from #85 Gap 5: valid concave CW shell (area 45.5) vs larger
+    # CCW ring (area 64.0) with representative point (5, 5) inside the shell.
+    cw_thin = [
+        [0, 0],
+        [0, 10],
+        [10, 10],
+        [10, 0],
+        [9, 0],
+        [9, 4],
+        [4, 4],
+        [4, 6],
+        [9, 6],
+        [9, 9],
+        [1, 9],
+        [1, 1],
+        [8.5, 1],
+        [8.5, 0],
+        [0, 0],
+    ]
+    ccw_big = [[1, 1], [9, 1], [9, 9], [1, 9], [1, 1]]
+    raw = read_esri_batch(
+        [{"rings": [cw_thin, ccw_big]}], kind="polygon", preserve=True
+    )
+    for grouped in (
+        raw.normalize(rings="lenient", containment="representative", edges="planar"),
+        raw.group_rings(rings="lenient", containment="representative", edges="planar"),
+    ):
+        assert grouped.offsets[1].tolist() == [0, 1, 2]
+
+
+def test_promoted_ccw_rings_preserve_input_part_order() -> None:
+    raw = {
+        "rings": [
+            [[20, 0], [30, 0], [30, 10], [20, 10], [20, 0]],  # unenclosed CCW
+            [[0, 0], [0, 10], [10, 10], [10, 0], [0, 0]],  # CW shell
+            [[40, 0], [50, 0], [50, 10], [40, 10], [40, 0]],  # unenclosed CCW
+        ]
+    }
+    batch = read_esri_batch([raw], kind="polygon", preserve=True)
+    for res in (
+        batch.normalize(rings="lenient", containment="representative", edges="planar"),
+        batch.group_rings(
+            rings="lenient", containment="representative", edges="planar"
+        ),
+    ):
+        r_off, p_off, _ = res.offsets
+        first_xs = [
+            float(res.coordinates[r_off[p_off[i]], 0]) for i in range(len(p_off) - 1)
+        ]
+        assert first_xs == [20.0, 0.0, 40.0]
+
+
+def test_group_rings_preserves_open_and_zero_area_rings() -> None:
+    # Gap 1: open ring vertex count is preserved without appending closing vertex.
+    open_ring = {"rings": [[[0, 0], [0, 10], [10, 10], [10, 0]]]}
+    b1 = read_esri_batch([open_ring], kind="polygon", preserve=True)
+    g1 = b1.group_rings(rings="lenient", containment="representative", edges="planar")
+    assert g1.preserve is True
+    assert g1.vertex_count == 4
+    assert g1.offsets[0].tolist() == [0, 4]
+    assert g1.offsets[1].tolist() == [0, 1]
+    with pytest.raises(GeometryError, match="require normalization"):
+        g1.to_shapely()
+    # Idempotent on an already-grouped preserve=True batch.
+    assert g1.group_rings(rings="lenient", edges="planar").vertex_count == 4
+
+    # Gap 2: >= 3-vertex zero-area rings (open collinear, bowtie, closed 3-pt)
+    # are retained as standalone parts under rings="lenient", while < 3-vertex
+    # rings are dropped; strict rejects them.
+    zero_area = {
+        "rings": [
+            [[0, 0], [5, 0], [10, 0]],
+            [[0, 0], [2, 2], [2, 0], [0, 2], [0, 0]],
+            [[0, 0], [5, 0], [0, 0]],
+            [[0, 0], [1, 0]],
+        ]
+    }
+    b2 = read_esri_batch([zero_area], kind="polygon", preserve=True)
+    g2 = b2.group_rings(rings="lenient", containment="representative", edges="planar")
+    assert g2.offsets[1].tolist() == [0, 1, 2, 3]
+    assert g2.offsets[0].tolist() == [0, 3, 8, 11]
+    assert g2.vertex_count == 11
+    with pytest.raises(GeometryError):
+        b2.group_rings(rings="strict", edges="planar")
+    # "valid" skips the zero-area rings lenient grouping keeps, whether they
+    # share a feature with other rings or stand alone.
+    lone = {"rings": [[[0, 0], [5, 0], [10, 0]]]}
+    valid = read_esri_batch(
+        [zero_area, lone, {"rings": [_ESRI_SQUARE]}], kind="polygon", preserve=True
+    ).group_rings(rings="lenient", containment="valid", edges="planar")
+    assert valid.offsets[1].tolist() == [0, 1, 2, 3, 4, 5]
+    assert valid.offsets[2].tolist() == [0, 3, 4, 5]
+
+    # Open shell + open hole in reversed order are paired without closing either.
+    open_hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    open_shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    b3 = read_esri_batch(
+        [{"rings": [open_hole, open_shell]}], kind="polygon", crs=4326, preserve=True
+    )
+    g3 = b3.group_rings(rings="strict", containment="covers", edges="planar")
+    assert g3.offsets[1].tolist() == [0, 2]
+    assert g3.offsets[0].tolist() == [0, 4, 8]
+    assert g3.coordinates[0].tolist() == [0.0, 0.0]
+    assert g3.coordinates[4].tolist() == [2.0, 2.0]
+
+    # Post-transform group_rings keeps provenance columns aligned after reorder.
+    moved = b3.transform(Transformation(4326, 3857))
+    grouped_moved = moved.group_rings(rings="strict", containment="covers")
+    assert grouped_moved.provenance is not None
+    np.testing.assert_array_equal(
+        grouped_moved.coordinates, grouped_moved.provenance.to_numpy()
+    )
+
+    # Validation and precondition errors.
+    with pytest.raises(GeometryError, match="preserve=True"):
+        b1.normalize().group_rings()
+    with pytest.raises(GeometryError, match="polygon batch"):
+        read_esri_batch(
+            [{"paths": [[[0, 0], [1, 1]]]}], kind="polyline", preserve=True
+        ).group_rings()
+    overlap = read_esri_batch(
+        [{"rings": [_ESRI_SQUARE, [[x + 1, y] for x, y in _ESRI_SQUARE]]}],
+        kind="polygon",
+        preserve=True,
+    )
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        overlap.group_rings(containment="valid", edges="planar")
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        overlap.group_rings(rings="lenient", containment="valid", edges="planar")
+
+    # Empty polygon batch passes through cleanly.
+    empty_b = read_esri_batch([None], kind="polygon", preserve=True)
+    empty_g = empty_b.group_rings(rings="lenient", edges="planar")
+    assert empty_g.preserve is True and empty_g.vertex_count == 0
+
+
+@pytest.mark.parametrize("open_rings", [False, True])
+@pytest.mark.parametrize("reversed_order", [False, True])
+@pytest.mark.parametrize("edges", ["auto", "shortest"])
+def test_group_rings_groups_polar_annuli_without_seam_cutting(
+    open_rings: bool, reversed_order: bool, edges: Any
+) -> None:
+    cap = [[lon, 70.0] for lon in (150, 90, 30, -30, -90, -150)]
+    hole = [[lon, 80.0] for lon in (-150, -90, -30, 30, 90, 150)]
+    if not open_rings:
+        cap.append(cap[0])
+        hole.append(hole[0])
+    rings = [hole, cap] if reversed_order else [cap, hole]
+    batch = read_esri_batch([{"rings": rings}], kind="polygon", crs=4326, preserve=True)
+    grouped = batch.group_rings(
+        rings="lenient", containment="representative", edges=edges
+    )
+    expected_n = len(cap)
+    assert grouped.preserve is True
+    assert grouped.offsets[2].tolist() == [0, 1]
+    assert grouped.offsets[1].tolist() == [0, 2]
+    assert grouped.offsets[0].tolist() == [0, expected_n, 2 * expected_n]
+    assert grouped.vertex_count == 2 * expected_n
+    # Outer ring (lat 70) precedes hole ring (lat 80) with original coordinates intact.
+    assert np.all(grouped.coordinates[:expected_n, 1] == 70.0)
+    assert np.all(grouped.coordinates[expected_n:, 1] == 80.0)
+
+    # Under edges="planar", both constant-latitude rings are zero-area and retained.
+    planar = batch.group_rings(
+        rings="lenient", containment="representative", edges="planar"
+    )
+    assert planar.offsets[1].tolist() == [0, 1, 2]
+    assert planar.vertex_count == 2 * expected_n
+
+
+def test_group_rings_geographic_valid_south_pole_and_normalize_chain() -> None:
+    # Dateline polygon + hole under containment="valid" validates materialized
+    # working footprints while preserving original open raw ring coordinates.
+    dl_outer = [[170, 0], [170, 10], [-170, 10], [-170, 0]]
+    dl_hole = [[175, 2], [-175, 2], [-175, 8], [175, 8]]
+    dl_batch = read_esri_batch(
+        [{"rings": [dl_hole, dl_outer]}], kind="polygon", crs=4326, preserve=True
+    )
+    for edge_policy in ("auto", "shortest"):
+        grouped = dl_batch.group_rings(containment="valid", edges=edge_policy)
+        assert grouped.preserve is True
+        assert grouped.offsets[1].tolist() == [0, 2]
+        assert grouped.offsets[0].tolist() == [0, 4, 8]
+        assert grouped.coordinates[0].tolist() == [170.0, 0.0]
+
+    # South Pole polar annulus + polar island without seam cutting.
+    sp_cap = [[lon, -70.0] for lon in (-150, -90, -30, 30, 90, 150, -150)]
+    sp_hole = [[lon, -80.0] for lon in (150, 90, 30, -30, -90, -150, 150)]
+    sp_island = [[lon, -85.0] for lon in (-150, -90, -30, 30, 90, 150, -150)]
+    sp_batch = read_esri_batch(
+        [{"rings": [sp_cap, sp_hole, sp_island]}],
+        kind="polygon",
+        crs=4326,
+        preserve=True,
+    )
+    sp_grouped = sp_batch.group_rings(
+        rings="lenient", containment="valid", edges="auto"
+    )
+    assert sp_grouped.offsets[1].tolist() == [0, 2, 3]
+    assert sp_grouped.vertex_count == 21
+
+    # Chaining preserve=True + edges="shortest" -> group_rings() -> normalize()
+    # preserves ring metadata alignment after reordering.
+    open_hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
+    open_shell = [[0, 0], [0, 10], [10, 10], [10, 0]]
+    chained = (
+        read_esri_batch(
+            [{"rings": [open_hole, open_shell]}],
+            kind="polygon",
+            crs=4326,
+            preserve=True,
+            edges="shortest",
+        )
+        .group_rings()
+        .normalize()
+    )
+    assert chained.preserve is False
+    assert chained.offsets[1].tolist() == [0, 2]
+    assert chained.vertex_count == 10
 
 
 def test_representative_bounds_follow_each_query_block(
