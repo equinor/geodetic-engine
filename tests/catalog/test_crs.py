@@ -628,6 +628,19 @@ def test_bound_crs_export_and_resolve_use_known_code(tmp_path: Path) -> None:
         assert unbound.stated_authority_code == "TEST:unbound-same-name"
         assert unbound.crs.to_json_dict() == by_code["unbound-same-name"]
 
+        # from_user_input agrees with from_authority on a code written as such.
+        for written in (
+            "TEST:unbound-same-name",
+            "urn:ogc:def:crs:TEST::unbound-same-name",
+        ):
+            by_input = CoordinateReferenceSystem.from_user_input(written)
+            assert not by_input.crs.is_bound
+            assert by_input.stated_authority_code == "TEST:unbound-same-name"
+        for code in ("shared-1612", "shared-1626"):
+            by_input = CoordinateReferenceSystem.from_user_input(f"TEST:{code}")
+            assert by_input.stated_authority_code == f"TEST:{code}"
+            assert by_input.crs.to_json_dict() == by_code[code]
+
     reading_proj_data(tmp_path, check)
 
 

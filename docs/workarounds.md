@@ -305,9 +305,10 @@ Cause
 
 What the package does
 : Reads the stored `text_definition` back out of `proj.db` and rebuilds the
-  bound CRS from it, by code first and then by name. Only `BOUNDCRS` rows are
-  read, once per PROJ data directory. This is the only direct read of `proj.db`
-  at runtime.
+  bound CRS from it, by the code the CRS was looked up by. A CRS given without
+  a code, such as WKT or a `pyproj.CRS`, goes by its identified code and then
+  by its name. Only `BOUNDCRS` rows are read, once per PROJ data directory.
+  This is the only direct read of `proj.db` at runtime.
 
 Code
 : `_rebound` in `geodetic_engine/geodesy/crs.py`; `CrsEntry._raw_crs` and

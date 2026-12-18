@@ -743,7 +743,11 @@ def _cached(definition: str, identity: DatabaseIdentity) -> CoordinateReferenceS
         crs = CRS.from_user_input(definition)
     except CRSError as error:
         raise _unresolved(definition, error) from error
-    crs, restored = _rebound(crs)
+    # A code given as such is the one to restore: going by the name instead
+    # could bind it to another CRS that happens to share it.
+    named = _AUTHORITY_CODE.fullmatch(definition) or _CRS_URN.fullmatch(definition)
+    known = None if named is None else (named["auth"], named["code"])
+    crs, restored = _rebound(crs, known=known)
     return CoordinateReferenceSystem(crs, definition)._looked_up_by(restored)
 
 

@@ -32,17 +32,20 @@ All notable changes to this project are documented here. The format follows
 - `containment="representative"` now enforces `outer_area > hole_area` so a
   smaller clockwise shell cannot claim a larger counterclockwise ring as its
   hole (#85).
+- Exporting catalogue CRS definitions with `CrsEntry.to_json_dict()` or
+  `Listing.to_json_dict(include_definitions=True)` is about four times as fast
+  and no longer evicts the CRSs cached for transformations. Each definition is
+  built by PROJ directly: a full catalogue of some 14,000 CRSs, 1,900 of them
+  bound, takes about 4 s where it took 17 s, with the same output.
+  `CrsEntry.resolve()` no longer searches for the code it already has (#76).
 
 ### Fixed
 
-- `CrsEntry.to_json_dict()` and `Listing.to_json_dict(include_definitions=True)`
-  build PROJJSON directly from `pyproj.CRS` (or the stored `BOUNDCRS` WKT for
-  bound CRSs) instead of routing through
-  `CoordinateReferenceSystem.from_user_input()`, avoiding the unqualified
-  identification scan and leaving the conversion CRS LRU caches untouched.
-  `CrsEntry.resolve()` now delegates to
-  `CoordinateReferenceSystem.from_authority()`, passing the known authority and
-  code directly (#76).
+- `CoordinateReferenceSystem.from_authority()`, `from_user_input()` of an
+  authority code or URN, and `CrsEntry.resolve()` no longer give a CRS the
+  stored transformation of another bound CRS that goes by the same name. Only
+  the code asked for is looked up. The name is still used for a CRS given
+  without a code, such as WKT or a `pyproj.CRS` (#76).
 
 ## 0.6.2 - 2026-12-18
 
