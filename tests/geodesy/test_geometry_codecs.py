@@ -569,7 +569,7 @@ def test_single_empty_keeps_the_selected_edge_policy() -> None:
 
 
 def test_representative_ownership_requires_a_larger_shell_area() -> None:
-    # A thin concave CW shell (area ~35.6) must not claim a larger CCW ring
+    # A thin concave CW shell (area 36.3) must not claim a larger CCW ring
     # (area 57.0) even when the hole's representative point lies in the shell.
     shell = [
         [0, 0],
@@ -672,6 +672,14 @@ def test_group_rings_preserves_open_and_zero_area_rings() -> None:
     assert g2.vertex_count == 11
     with pytest.raises(GeometryError):
         b2.group_rings(rings="strict", edges="planar")
+    # "valid" skips the zero-area rings lenient grouping keeps, whether they
+    # share a feature with other rings or stand alone.
+    lone = {"rings": [[[0, 0], [5, 0], [10, 0]]]}
+    valid = read_esri_batch(
+        [zero_area, lone, {"rings": [_ESRI_SQUARE]}], kind="polygon", preserve=True
+    ).group_rings(rings="lenient", containment="valid", edges="planar")
+    assert valid.offsets[1].tolist() == [0, 1, 2, 3, 4, 5]
+    assert valid.offsets[2].tolist() == [0, 3, 4, 5]
 
     # Open shell + open hole in reversed order are paired without closing either.
     open_hole = [[2, 2], [8, 2], [8, 8], [2, 8]]
@@ -707,6 +715,8 @@ def test_group_rings_preserves_open_and_zero_area_rings() -> None:
     )
     with pytest.raises(GeometryError, match="invalid polygon"):
         overlap.group_rings(containment="valid", edges="planar")
+    with pytest.raises(GeometryError, match="invalid polygon"):
+        overlap.group_rings(rings="lenient", containment="valid", edges="planar")
 
     # Empty polygon batch passes through cleanly.
     empty_b = read_esri_batch([None], kind="polygon", preserve=True)

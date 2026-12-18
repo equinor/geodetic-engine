@@ -2946,8 +2946,9 @@ class EsriBatch:
     An empty or ``None`` feature has an empty span in ``feature_offsets``.
     Compatible writable C-contiguous ``float64`` coordinates are used in place.
     Structural offsets are copied to read-only ``int64`` arrays.
-    With ``preserve=True`` the rings are ungrouped (one per part), may be
-    open or degenerate and are not implicitly repaired or cut on transform.
+    With ``preserve=True`` the rings are ungrouped (one per part) until
+    :meth:`group_rings` groups them, may be open or degenerate and are not
+    implicitly repaired or cut on transform.
 
     Attributes:
         kind: Geometry kind (``"point"``, ``"multipoint"``, ``"polyline"`` or
@@ -3295,7 +3296,8 @@ class EsriBatch:
                 full shell coverage, ``"representative"`` checks the bounding
                 box, an interior point, and larger shell area, and ``"valid"``
                 also rejects invalid polygons (validated on closed working
-                copies).
+                copies). ``"valid"`` skips the zero-area rings that
+                ``rings="lenient"`` keeps as standalone parts.
             edges: Geographic edge interpretation (``"auto"``, ``"planar"`` or
                 ``"shortest"``), or ``None`` to keep the read-time policy.
 
@@ -4038,13 +4040,17 @@ class EsriBatch:
             max_vertices: Total output vertex limit across the batch; defaults
                 to the input count plus 1,000,000 when refining.
             max_refinements: Maximum adaptive bisections per edge.
-            wrap_longitude: Whether adaptive refinement wraps target longitude
-                deltas across the antimeridian. Defaults to ``None``, which
-                wraps for normalized batches and for ``preserve=True`` batches
-                transforming from a non-geographic source CRS (keeping
-                ``preserve=True`` output longitudes in ``[-180, 180]`` without
-                seam splits), while retaining planar deltas for raw geographic
-                batches. Pass ``True`` or ``False`` to override explicitly.
+            wrap_longitude: Whether adaptive refinement follows each edge's
+                route in a geographic target. When ``True``, a short edge
+                across the antimeridian is measured as a short step, and an
+                edge whose midpoint shows it runs the long way round is refined
+                along that route. When ``False``, steps are plain differences
+                of the output longitudes, so a jump from 179° to -179° counts
+                as 358°. ``None`` (the default) wraps for normalized batches
+                and for raw batches from a non-geographic source CRS (output
+                longitudes stay in ``[-180, 180]`` without seam splits), and
+                uses plain differences for raw geographic batches. Normalized
+                batches always wrap, so they reject ``False``.
 
         Returns:
             A new :class:`EsriBatch` in ``transformation.target_crs`` carrying
@@ -4057,11 +4063,16 @@ class EsriBatch:
                 match the geometry width, a seam split encounters M values, or
                 a vertex/refinement budget is exceeded.
             ValueError: If a step, error, metric, budget, or ``wrap_longitude``
-                parameter is invalid.
+                parameter is invalid, or ``wrap_longitude=False`` is passed for
+                a normalized batch.
             TransformationFailedError: If any position fails to transform.
         """
         if wrap_longitude is not None and not isinstance(wrap_longitude, bool):
             raise ValueError("wrap_longitude must be a boolean or None")
+        if wrap_longitude is False and not self.preserve:
+            raise ValueError(
+                "wrap_longitude=False requires a batch read with preserve=True"
+            )
         effective_wrap = (
             wrap_longitude
             if wrap_longitude is not None
@@ -5175,10 +5186,12 @@ def _apply_shortest_closing(
     shortest: bool,
     locked: NDArray[np.bool_] | None,
     closing: FloatArray | None,
-    *,
-    update_coords: bool,
 ) -> tuple[FloatArray, FloatArray, NDArray[np.bool_] | None]:
-    """Map locked edges onto closed working rings and apply shortest closing turns."""
+    """Map locked edges onto closed working rings and apply shortest closing turns.
+
+    Snapped closing longitudes are written to copies of both ``xy`` and
+    ``work_coords``, never to the caller's buffers.
+    """
     if locked is not None and (not kept_mask.all() or len(work_coords) != len(locked)):
         mapped = np.zeros(len(work_coords), dtype=bool)
         for src_s, src_n, dst_s in zip(
@@ -5225,15 +5238,13 @@ def _apply_shortest_closing(
                     continue
                 if not copied:
                     xy = xy.copy()
-                    if update_coords:
-                        work_coords = work_coords.copy()
+                    work_coords = work_coords.copy()
                     copied = True
                 j = e - 2
                 while j > s and xy[j - 1, 0] == old_last:
                     j -= 1
                 xy[j : e - 1, 0] = snapped
-                if update_coords:
-                    work_coords[j : e - 1, lon_col] = snapped
+                work_coords[j : e - 1, lon_col] = snapped
     return xy, work_coords, locked
 
 
@@ -5310,7 +5321,6 @@ def _normalize_polygons(
         shortest,
         locked,
         closing,
-        update_coords=True,
     )
     area_sign = -1.0 if swap_lonlat else 1.0
     planar_areas2 = _signed_areas2(xy, orig_offsets) * area_sign
@@ -5574,7 +5584,6 @@ def _group_polygon_rings(
         shortest,
         locked,
         closing,
-        update_coords=False,
     )
 
     area_sign = -1.0 if swap_lonlat else 1.0
@@ -5682,18 +5691,38 @@ def _group_polygon_rings(
 
     if validate:
         assert val_part_counts is not None
+        val_coords = np.vstack(val_chunks) if val_chunks else work_coords[:0]
+        val_rings = (
+            _offsets(np.concatenate(val_lengths))
+            if val_lengths
+            else np.zeros(1, dtype=np.int64)
+        )
+        val_parts = (
+            _offsets(np.concatenate(val_ring_counts))
+            if val_ring_counts
+            else np.zeros(1, dtype=np.int64)
+        )
+        val_features = _offsets(val_part_counts)
+        if not strict and len(val_parts) > 1:
+            # Lenient grouping keeps zero-area rings as standalone parts on
+            # purpose, and GEOS would reject every one of them.
+            areas2 = _canonical_signed_areas2(
+                np.ascontiguousarray(val_coords[:, :2]), val_rings
+            )
+            degenerate = (np.diff(val_parts) == 1) & (areas2[val_parts[:-1]] == 0)
+            if degenerate.any():
+                kept_parts = np.flatnonzero(~degenerate)
+                part_owners = np.repeat(np.arange(n_items), np.diff(val_features))
+                val_coords, val_rings, val_parts = _gather_two_level(
+                    val_coords, val_rings, val_parts, kept_parts
+                )
+                val_features = _offsets(
+                    np.bincount(part_owners[kept_parts], minlength=n_items)
+                )
         closed_batch = EsriBatch(
             "polygon",
-            np.vstack(val_chunks) if val_chunks else work_coords[:0],
-            (
-                _offsets(np.concatenate(val_lengths))
-                if val_lengths
-                else np.zeros(1, dtype=np.int64),
-                _offsets(np.concatenate(val_ring_counts))
-                if val_ring_counts
-                else np.zeros(1, dtype=np.int64),
-                _offsets(val_part_counts),
-            ),
+            val_coords,
+            (val_rings, val_parts, val_features),
             batch.has_z,
             batch.has_m,
             batch.crs,
@@ -5713,42 +5742,23 @@ def _group_polygon_rings(
         out_closing = batch._closing
         out_extended = batch._extended
     else:
-        out_coords, out_ring_offsets = _gather_slices(
-            orig_coords, orig_offsets[src_rings], orig_offsets[src_rings + 1]
+        rows, out_ring_offsets = _slice_rows(
+            orig_offsets[src_rings], orig_offsets[src_rings + 1]
         )
+        out_coords = np.ascontiguousarray(orig_coords[rows])
         out_closing = None if batch._closing is None else batch._closing[src_rings]
         out_prov = batch.provenance
-        out_resolved = batch._resolved
-        out_extended = batch._extended
-        if out_prov is not None or out_resolved is not None or out_extended is not None:
-            row_indices = (
-                np.concatenate(
-                    [
-                        np.arange(
-                            int(orig_offsets[r]),
-                            int(orig_offsets[r + 1]),
-                            dtype=np.intp,
-                        )
-                        for r in src_rings.tolist()
-                    ]
+        if out_prov is not None:
+            if batch._provenance_offsets is not None:
+                raise GeometryError(
+                    "polygon ring grouping would misalign provenance; "
+                    "group rings before transforming"
                 )
-                if len(src_rings)
-                else np.empty(0, dtype=np.intp)
+            out_prov = replace(
+                out_prov, columns=tuple(c[rows] for c in out_prov.columns)
             )
-            if out_prov is not None:
-                if batch._provenance_offsets is not None:
-                    raise GeometryError(
-                        "polygon ring grouping would misalign provenance; "
-                        "group rings before transforming"
-                    )
-                out_prov = replace(
-                    out_prov,
-                    columns=tuple(c[row_indices] for c in out_prov.columns),
-                )
-            if out_resolved is not None:
-                out_resolved = out_resolved[row_indices]
-            if out_extended is not None:
-                out_extended = out_extended[row_indices]
+        out_resolved = None if batch._resolved is None else batch._resolved[rows]
+        out_extended = None if batch._extended is None else batch._extended[rows]
 
     return EsriBatch(
         "polygon",
@@ -6209,18 +6219,23 @@ def _compact_offsets(offsets: OffsetArray, kept: NDArray[np.intp]) -> OffsetArra
     return out
 
 
+def _slice_rows(
+    starts: OffsetArray, ends: OffsetArray
+) -> tuple[NDArray[np.int64], OffsetArray]:
+    """Row indices gathering consecutive ``[start, end)`` spans, and their offsets."""
+    lengths = ends - starts
+    out_off = _offsets(lengths)
+    rows = np.repeat(starts - out_off[:-1], lengths) + np.arange(
+        int(out_off[-1]), dtype=np.int64
+    )
+    return rows, out_off
+
+
 def _gather_slices(
     coords: FloatArray, starts: OffsetArray, ends: OffsetArray
 ) -> tuple[FloatArray, OffsetArray]:
-    lengths = ends - starts
-    out_off = np.empty(len(lengths) + 1, dtype=np.int64)
-    out_off[0] = 0
-    np.cumsum(lengths, out=out_off[1:])
-    total = int(out_off[-1])
-    gather = np.repeat(starts - out_off[:-1], lengths) + np.arange(
-        total, dtype=np.int64
-    )
-    return np.ascontiguousarray(coords[gather]), out_off
+    rows, out_off = _slice_rows(starts, ends)
+    return np.ascontiguousarray(coords[rows]), out_off
 
 
 def _gather_two_level(

@@ -423,19 +423,22 @@ geographic batches, refinement tests the actual uncut chord by default: if a
 jump from 179° to −179° cannot meet a requested step or error limit, the
 transformation raises `GeometryError` rather than measuring it as a 2° step.
 For raw batches transforming from a non-geographic (e.g. projected) source CRS,
-refinement wraps target longitude deltas across the antimeridian by default
-while keeping output longitudes in `[-180, 180]` without seam splits; pass
-`wrap_longitude=True` or `wrap_longitude=False` to `EsriBatch.transform` to
-override explicitly. Raw bounds cover supplied runs only.
+refinement measures a short edge across the antimeridian as a short step by
+default, while keeping output longitudes in `[-180, 180]` without seam splits.
+Pass `wrap_longitude` to `EsriBatch.transform` to choose either behaviour for
+a raw batch. Normalized batches always wrap, so they reject
+`wrap_longitude=False`. Raw bounds cover supplied runs only.
 
 Call `normalize()` **before** transforming for conventional source-CRS
 ownership and seam handling. To group polygon rings into `(outer, hole)` parts
 without closing open rings, dropping `>= 3`-vertex zero-area rings (under
 `rings="lenient"`), or seam-cutting polar annuli, call `group_rings()` instead;
-it returns a grouped batch with `preserve=True`. After transformation, polygon
-normalization rejects changes to vertex rows or feature boundaries that would
-misalign provenance. Lenient path filtering removes the corresponding provenance
-rows. Raw lines and polygons must be normalized before `to_shapely()`.
+it returns a grouped batch with `preserve=True`. With `containment="valid"` it
+skips the zero-area rings that `rings="lenient"` keeps. After transformation,
+polygon normalization rejects changes to vertex rows or feature boundaries that
+would misalign provenance. Lenient path filtering removes the corresponding
+provenance rows. Raw lines and polygons must be normalized before
+`to_shapely()`.
 
 `normalize()` uses the edge policy selected at read time unless you pass
 an explicit override. This includes rechecking edited point and multipoint

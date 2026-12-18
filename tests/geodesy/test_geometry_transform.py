@@ -1321,7 +1321,7 @@ def test_list_transform_while_pandas_is_partially_imported(
 
 
 @pytest.mark.parametrize("limit", ["max_target_step", "max_longitude_step"])
-def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
+def test_raw_projected_target_steps_wrap_unless_disabled(limit: str) -> None:
     batch = read_esri_batch(
         [{"paths": [[[600000, 7000000], [800000, 7000000]]]}], crs=32660, preserve=True
     )
@@ -1338,6 +1338,9 @@ def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
         batch.transform(tfm, wrap_longitude=False, **{limit: 1})
     continuous = batch.normalize().transform(tfm, **{limit: 1})
     assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
+    # Normalized batches rely on wrapping, so they cannot opt out.
+    with pytest.raises(ValueError, match="preserve=True"):
+        batch.normalize().transform(tfm, wrap_longitude=False, **{limit: 1})
 
 
 @pytest.mark.parametrize(

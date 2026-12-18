@@ -11,16 +11,21 @@ All notable changes to this project are documented here. The format follows
   `preserve=True` polygon rings into `(outer, hole)` parts without closing open
   rings or seam-cutting polar annuli, retaining `>= 3`-vertex zero-signed-area
   rings as standalone parts under `rings="lenient"` while keeping
-  `preserve=True` on the returned batch (#85).
-- `EsriBatch.transform()` accepts an optional `wrap_longitude: bool | None = None`
-  parameter and enables antimeridian-wrapped target longitude deltas during
-  adaptive refinement by default for `preserve=True` batches transforming from
-  a non-geographic source CRS (keeping output longitudes in `[-180, 180]`
-  without seam splits, while raw geographic batches retain planar deltas by
-  default) (#85).
+  `preserve=True` on the returned batch. `containment="valid"` skips those
+  zero-area rings (#85).
+- `EsriBatch.transform(wrap_longitude=...)` chooses whether adaptive refinement
+  on a raw (`preserve=True`) batch measures a short edge across the
+  antimeridian as a short step. Normalized batches always wrap and reject
+  `wrap_longitude=False` (#85).
 
 ### Changed
 
+- `EsriBatch.transform()` on a raw (`preserve=True`) batch from a
+  non-geographic source CRS now measures a short edge across the antimeridian
+  as a short step by default. Step or error limits that used to raise
+  `GeometryError` on the 360° jump are now met, and output longitudes stay in
+  `[-180, 180]` without seam splits. Pass `wrap_longitude=False` for the
+  previous behaviour. Raw geographic batches are unchanged (#85).
 - Under `rings="lenient"`, promoted unenclosed counterclockwise rings keep their
   original Esri JSON part order relative to clockwise shells in both
   `EsriBatch.normalize()` and `EsriBatch.group_rings()` (#85).
