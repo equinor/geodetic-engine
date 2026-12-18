@@ -1322,15 +1322,114 @@ def test_list_transform_while_pandas_is_partially_imported(
 
 
 @pytest.mark.parametrize("limit", ["max_target_step", "max_longitude_step"])
-def test_raw_target_step_cannot_hide_a_discontinuity(limit: str) -> None:
+def test_raw_projected_target_steps_wrap_unless_disabled(limit: str) -> None:
     batch = read_esri_batch(
         [{"paths": [[[600000, 7000000], [800000, 7000000]]]}], crs=32660, preserve=True
     )
     tfm = Transformation(32660, 4326)
+    # Default wrap_longitude=None wraps target longitude deltas for projected
+    # preserve=True batches while keeping longitudes in [-180, 180].
+    wrapped = batch.transform(tfm, **{limit: 1})
+    assert np.all(np.abs(wrapped.coordinates[:, 0]) <= 180.0)
+    diffs = np.diff(wrapped.coordinates[:, 0])
+    wrapped_diffs = (diffs + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(wrapped_diffs)) <= 1.0
+    # Passing wrap_longitude=False explicitly enforces raw planar deltas.
     with pytest.raises(GeometryError, match="max_refinements"):
-        batch.transform(tfm, **{limit: 1})
+        batch.transform(tfm, wrap_longitude=False, **{limit: 1})
     continuous = batch.normalize().transform(tfm, **{limit: 1})
     assert np.max(np.abs(np.diff(continuous.coordinates[:, 0]))) <= 1
+    # Normalized batches rely on wrapping, so they cannot opt out.
+    with pytest.raises(ValueError, match="preserve=True"):
+        batch.normalize().transform(tfm, wrap_longitude=False, **{limit: 1})
+
+
+@pytest.mark.parametrize(
+    ("epsg", "lats"),
+    [(3832, [-18.0, -18.0]), (3031, [-75.0, -75.0])],
+)
+@pytest.mark.parametrize("kind", ["polyline", "polygon"])
+def test_preserve_projected_batches_wrap_antimeridian_refinement(
+    epsg: int, lats: list[float], kind: str
+) -> None:
+    inv = Transformation(4326, epsg)
+    if kind == "polyline":
+        lons = [175.0, -175.0]
+        xs, ys = inv.transform_arrays(np.array(lons), np.array(lats)).columns[:2]
+        raw: dict[str, Any] = {
+            "paths": [[[float(x), float(y)] for x, y in zip(xs, ys, strict=True)]]
+        }
+    else:
+        lons = [175.0, 175.0, -175.0, -175.0]
+        lat0 = lats[0]
+        poly_lats = [lat0, lat0 + 2.0, lat0 + 2.0, lat0]
+        xs, ys = inv.transform_arrays(np.array(lons), np.array(poly_lats)).columns[:2]
+        raw = {"rings": [[[float(x), float(y)] for x, y in zip(xs, ys, strict=True)]]}
+
+    tr = Transformation(epsg, 4326)
+    batch = read_esri_batch([raw], kind=kind, crs=epsg, preserve=True)  # type: ignore[arg-type]
+    if kind == "polygon":
+        batch = batch.group_rings(rings="lenient", containment="representative")
+    moved = batch.transform(
+        tr,
+        max_error=0.01,
+        max_longitude_step=15.0,
+        max_latitude_step=15.0,
+        error_metric="geographic",
+        max_refinements=12,
+    )
+    assert moved.preserve is True
+    assert len(moved.offsets[0]) == 2  # single uncut path/ring
+    assert np.all(np.abs(moved.coordinates[:, 0]) <= 180.0 + 1e-9)
+    diffs = np.diff(moved.coordinates[:, 0])
+    wrapped_diffs = (diffs + 180.0) % 360.0 - 180.0
+    assert np.max(np.abs(wrapped_diffs)) <= 15.0 + 1e-9
+
+    # Explicit wrap_longitude=False fails on the 360-degree jump.
+    with pytest.raises(GeometryError, match="max_refinements"):
+        batch.transform(
+            tr,
+            max_error=0.01,
+            max_longitude_step=15.0,
+            max_latitude_step=15.0,
+            error_metric="geographic",
+            max_refinements=12,
+            wrap_longitude=False,
+        )
+
+
+def test_wrap_longitude_default_for_geographic_preserve_and_validation() -> None:
+    # Geographic edges="planar" preserve=True batches retain planar deltas by default.
+    raw = read_esri_batch(
+        [{"paths": [[[175.0, 0.0], [-175.0, 0.0]]]}],
+        kind="polyline",
+        crs=4326,
+        preserve=True,
+        edges="planar",
+    )
+    identity = Transformation(4326, 4326)
+    planar = raw.transform(identity, max_longitude_step=50.0)
+    assert planar.vertex_count > 2
+    assert np.any(np.abs(planar.coordinates[:, 0]) < 100.0)
+
+    # A geographic preserve=True batch crossing the target antimeridian (under
+    # prime-meridian shift to Paris, EPSG:4807) keeps planar deltas by default
+    # and wraps when wrap_longitude=True is passed explicitly.
+    crossing = read_esri_batch(
+        [{"paths": [[[-179.0, 50.0], [-176.0, 50.0]]]}],
+        kind="polyline",
+        crs=4326,
+        preserve=True,
+        edges="planar",
+    )
+    to_paris = Transformation(4326, 4807, operation=8094)
+    with pytest.raises(GeometryError, match="max_refinements"):
+        crossing.transform(to_paris, max_longitude_step=10.0)
+    wrapped = crossing.transform(to_paris, max_longitude_step=10.0, wrap_longitude=True)
+    assert wrapped.vertex_count == 2
+    # Non-boolean wrap_longitude is rejected.
+    with pytest.raises(ValueError, match="wrap_longitude"):
+        raw.transform(identity, wrap_longitude="auto")  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("direction", [1, -1])
