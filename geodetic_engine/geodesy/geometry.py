@@ -89,6 +89,7 @@ from geodetic_engine.geodesy._esri import (
     _projection_window,
     _seam_adjustment,
     _sheet_offsets,
+    _shown,
     _source_vertex,
     _SpatialReferences,
     _split_unwrapped_path,
@@ -1523,11 +1524,7 @@ def _read_batch(
                 ):
                     z = data.get("z")
                     if z is None:
-                        try:
-                            finite = isfinite(x) and isfinite(y)
-                        except OverflowError:
-                            finite = False
-                        if finite:
+                        if isfinite(x) and isfinite(y):
                             sr = data.get("spatialReference")
                             if sr is not None:
                                 item_crs = spatial_refs(sr)
@@ -1539,23 +1536,23 @@ def _read_batch(
                             pt2_at.append(index)
                             pt2.append((x, y))
                             continue
-                    elif type(z) is float or type(z) is int:
-                        try:
-                            finite = isfinite(x) and isfinite(y) and isfinite(z)
-                        except OverflowError:
-                            finite = False
-                        if finite:
-                            sr = data.get("spatialReference")
-                            if sr is not None:
-                                item_crs = spatial_refs(sr)
-                                if item_crs is not None:
-                                    crs_id = id(item_crs)
-                                    if crs_id not in seen_crs:
-                                        seen_crs.add(crs_id)
-                                        stated.append((index, item_crs))
-                            pt3_at.append(index)
-                            pt3.append((x, y, z))
-                            continue
+                    elif (
+                        (type(z) is float or type(z) is int)
+                        and isfinite(x)
+                        and isfinite(y)
+                        and isfinite(z)
+                    ):
+                        sr = data.get("spatialReference")
+                        if sr is not None:
+                            item_crs = spatial_refs(sr)
+                            if item_crs is not None:
+                                crs_id = id(item_crs)
+                                if crs_id not in seen_crs:
+                                    seen_crs.add(crs_id)
+                                    stated.append((index, item_crs))
+                        pt3_at.append(index)
+                        pt3.append((x, y, z))
+                        continue
             geom, item_crs, item_xy = _from_json(
                 data,
                 crs=crs,
@@ -1651,12 +1648,9 @@ def _read_batch(
                 geometries = np.empty(count, dtype=object)
             geometries[wkt_at] = parsed_wkt
     if pt2:
-        try:
-            built_pt2 = cast(
-                "ObjectArray", shapely.points(np.asarray(pt2, dtype=np.float64))
-            )
-        except OverflowError as error:
-            raise GeometryError(f"not a GeoJSON geometry: {error}") from error
+        built_pt2 = cast(
+            "ObjectArray", shapely.points(np.asarray(pt2, dtype=np.float64))
+        )
         if len(pt2) == count:
             geometries = built_pt2
         else:
@@ -1664,12 +1658,9 @@ def _read_batch(
                 geometries = np.empty(count, dtype=object)
             geometries[pt2_at] = built_pt2
     if pt3:
-        try:
-            built_pt3 = cast(
-                "ObjectArray", shapely.points(np.asarray(pt3, dtype=np.float64))
-            )
-        except OverflowError as error:
-            raise GeometryError(f"not a GeoJSON geometry: {error}") from error
+        built_pt3 = cast(
+            "ObjectArray", shapely.points(np.asarray(pt3, dtype=np.float64))
+        )
         if len(pt3) == count:
             geometries = built_pt3
         else:
@@ -3352,16 +3343,6 @@ def _srid_crs(srid: int, authority: str) -> CoordinateReferenceSystem | None:
     return CoordinateReferenceSystem.from_user_input(f"{authority.strip()}:{srid}")
 
 
-def _shown(value: object) -> str:
-    try:
-        text = repr(value)
-    except ValueError:
-        if isinstance(value, int):
-            return "a number too long to show"
-        return "a value that cannot be shown"
-    return text if len(text) <= 40 else f"{text[:37]}..."
-
-
 def _from_geojson(data: Mapping[str, Any]) -> shapely.Geometry:
     kind = data.get("type")
     if not isinstance(kind, str) or kind not in _GEOJSON_TYPES:
@@ -3433,8 +3414,11 @@ def _text(value: object, format: str) -> str:
 def _json(value: str | bytes | bytearray) -> Any:
     try:
         return json.loads(value)
-    except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
+    except ValueError as error:
+        # Also an integer longer than sys.get_int_max_str_digits() digits.
         raise GeometryError(f"not JSON: {error}") from error
+    except RecursionError:
+        raise GeometryError("not JSON: nests too deeply to be read") from None
 
 
 def _detected_esri(value: object) -> object:

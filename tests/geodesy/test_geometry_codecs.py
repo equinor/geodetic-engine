@@ -20,6 +20,7 @@ from geodetic_engine.geodesy import (
     AmbiguousOperationError,
     CoordinateOutOfRangeError,
     CoordinateReferenceSystem,
+    CRSNotFoundError,
     GeometryError,
     GeometryValidityWarning,
     Transformation,
@@ -271,6 +272,22 @@ def test_deeply_nested_geojson_collection_is_a_geometry_error() -> None:
         nested = {"type": "GeometryCollection", "geometries": [nested]}
     with pytest.raises(GeometryError, match="nests too deeply"):
         read_geometry(nested)
+
+
+def test_deeply_nested_json_text_is_a_geometry_error() -> None:
+    deep = "[" * 1_000_000 + "]" * 1_000_000
+    with pytest.raises(GeometryError):
+        read_geometry('{"type": "Point", "coordinates": ' + deep + "}")
+    with pytest.raises(GeometryError, match="geometry 0"):
+        read_esri_batch(['{"paths": ' + deep + "}"])
+
+
+def test_a_wkid_too_large_for_any_crs_is_not_found() -> None:
+    point = {"x": 3, "y": 60, "spatialReference": {"wkid": 10**5000}}
+    with pytest.raises(CRSNotFoundError, match="too large"):
+        read_geometry(point)
+    with pytest.raises(CRSNotFoundError, match="too large"):
+        read_esri_batch([point])
 
 
 @pytest.mark.parametrize(

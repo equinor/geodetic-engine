@@ -11,10 +11,12 @@ All notable changes to this project are documented here. The format follows
   `GeometryError` instead of raw Python or Shapely exceptions on unsupported
   and malformed inputs: curved sub-geometries nested inside a
   `GeometryCollection` (`NotImplementedError` / `GEOSException`), malformed
-  GeoJSON `GeometryCollection` members and unhashable or deeply nested GeoJSON
-  types (`AttributeError` / `TypeError` / `RecursionError`), and JSON integers
-  outside `float64` range or Python's integer-string limit in GeoJSON and Esri
-  JSON (`OverflowError` / `ValueError`) (#94).
+  GeoJSON `GeometryCollection` members, unhashable GeoJSON types, and GeoJSON
+  or Esri JSON nested too deeply to read (`AttributeError` / `TypeError` /
+  `RecursionError`), and JSON integers outside `float64` range or Python's
+  integer-string limit in GeoJSON and Esri JSON (`OverflowError` /
+  `ValueError`). An Esri `spatialReference` WKID too large to name any CRS
+  raises `CRSNotFoundError` instead of `ValueError` (#94).
 - Writing a `MultiPoint` containing an `EMPTY` point member (directly or inside
   a `GeometryCollection`) as GeoJSON omits the empty member points instead of
   raising `IndexError`, matching `esrijson` and `shapely.to_geojson` (#94).
