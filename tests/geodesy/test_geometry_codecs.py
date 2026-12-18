@@ -12,7 +12,7 @@ import shapely
 from hypothesis import given
 from hypothesis import strategies as st
 from pyproj import CRS
-from pyproj.crs import ProjectedCRS
+from pyproj.crs import BoundCRS, CoordinateOperation, ProjectedCRS
 from pyproj.crs.coordinate_operation import MercatorAConversion
 from pyproj.transformer import TransformerGroup
 
@@ -23,6 +23,7 @@ from geodetic_engine.geodesy import (
     GeometryError,
     GeometryValidityWarning,
     Transformation,
+    UnresolvableCRSError,
     _shapely,
     cut_antimeridian,
 )
@@ -289,6 +290,98 @@ def test_legacy_alias_keeps_vertical_crs_and_respects_wkt() -> None:
         Transformation("ESRI:102113", 4326)
 
 
+@pytest.mark.parametrize(
+    "reference",
+    [
+        {"wkt": "+proj=longlat +ellps=WGS84 +no_defs"},
+        {"wkt": "+proj=longlat +nadgrids=/etc/passwd"},
+        {"wkt2": "+proj=longlat +ellps=WGS84 +no_defs"},
+        {"wkt2": "", "wkt": "+proj=longlat +ellps=WGS84 +no_defs"},
+        {"wkt": "EPSG:4326"},
+        {"wkt2": "EPSG:4326"},
+        {"wkt": "/etc/passwd"},
+        {"wkt": '{"authCode":{"auth":"EPSG","code":"4326"},"wkt":"GEOGCS[...]"}'},
+        {"wkt": ""},
+        {"wkt": "   "},
+        {"wkt2": ""},
+        {"wkt2": "", "wkt": ""},
+    ],
+)
+def test_esri_spatial_reference_wkt_rejects_non_wkt(
+    reference: dict[str, Any],
+) -> None:
+    with pytest.raises(UnresolvableCRSError):
+        read_geometry({"x": 1, "y": 2, "spatialReference": reference})
+
+
+def test_esri_spatial_reference_wkt_type_and_empty_fallback() -> None:
+    for bad in ({"wkt2": 123, "wkt": "+proj=longlat"}, {"wkt": 123, "wkid": 4326}):
+        with pytest.raises(GeometryError, match="is text"):
+            read_geometry({"x": 1, "y": 2, "spatialReference": bad})
+    for fallback in ({"wkt": "", "wkid": 4326}, {"wkt2": "", "wkid": 4326}):
+        _, crs = read_geometry({"x": 1, "y": 2, "spatialReference": fallback})
+        assert crs is not None and crs.authority_code == "EPSG:4326"
+
+
+def test_read_preserves_caller_bound_crs_when_geometry_states_base_crs() -> None:
+    bound = BoundCRS(
+        CRS.from_epsg(23031),
+        CRS.from_epsg(4326),
+        CoordinateOperation.from_authority("EPSG", 1612),
+    )
+    geom, crs = read_geometry("SRID=23031;POINT (500000 6650000)", crs=bound)
+    assert geom is not None and crs is not None and crs.crs.is_bound
+    batch = read_esri_batch(
+        [{"x": 500000, "y": 6650000, "spatialReference": {"wkid": 23031}}],
+        crs=bound,
+    )
+    assert batch.crs is not None and batch.crs.crs.is_bound
+
+    # Mixing items stating the bound CRS and its unbound base CRS succeeds when
+    # the caller supplies the bound CRS, and still fails when crs is omitted.
+    mixed_items = [
+        {
+            "x": 500000,
+            "y": 6650000,
+            "spatialReference": {"wkt2": bound.to_wkt("WKT2_2019")},
+        },
+        {"x": 500001, "y": 6650001, "spatialReference": {"wkid": 23031}},
+    ]
+    mixed_batch = read_esri_batch(mixed_items, crs=bound)
+    assert mixed_batch.crs is not None and mixed_batch.crs.crs.is_bound
+    with pytest.raises(GeometryError, match="EPSG:23031"):
+        read_esri_batch(mixed_items)
+
+
+def test_esri_batch_resolves_database_identity_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import geodetic_engine.geodesy._esri as esri_module
+
+    calls = 0
+    real_identity = esri_module.database_identity
+
+    def counting_identity() -> Any:
+        nonlocal calls
+        calls += 1
+        return real_identity()
+
+    monkeypatch.setattr(esri_module, "database_identity", counting_identity)
+    items = [
+        {"x": 2.0 + i * 0.01, "y": 60.0, "spatialReference": {"wkid": 4230}}
+        for i in range(50)
+    ]
+    batch = read_esri_batch(items)
+    assert batch.feature_count == 50
+    assert calls == 1
+
+    calls = 0
+    tfm = Transformation("EPSG:4230", "EPSG:32631", operation="EPSG:1612")
+    moved = tfm.transform_geometries(items)
+    assert len(moved) == 50
+    assert calls == 1
+
+
 def test_esri_json_geometries_are_read() -> None:
     point, crs = read_geometry(
         {
@@ -465,13 +558,42 @@ def test_rounding_options_are_checked() -> None:
     point = shapely.Point(1, 2)
     with pytest.raises(ValueError, match="not both"):
         round_geometry(point, 2, grid_size=0.1)
+    with pytest.raises(ValueError, match="grid_size"):
+        round_geometry(point, grid_size=True)
     with pytest.raises(GeometryError, match="M values"):
         round_geometry(shapely.from_wkt("POINT M (1 2 3)"), grid_size=0.1)
     with pytest.raises(ValueError, match="m value"):
         round_geometry(shapely.from_wkt("POINT M (1 2 3)"), (2, 2, 2))
     assert round_geometry(None, 2) is None
+    assert round_geometry(None, (2, 2, None, 1)) is None
+    assert write_geometry(shapely.Point(), "wkt", decimals=(2, 2)) == "POINT EMPTY"
     rounded = round_geometry([point, None], 0)
     assert isinstance(rounded, np.ndarray) and rounded[1] is None
+
+
+@pytest.mark.parametrize(
+    "bad_decimals",
+    [
+        -1,
+        401,
+        True,
+        "2",
+        1.5,
+        [],
+        [2],
+        [2, 2, 2, 2, 2],
+        [2, 2, 2, 2, -1],
+        [2, -1],
+        [2, True],
+    ],
+)
+@pytest.mark.parametrize("target", [None, [None], shapely.Point()])
+def test_decimals_are_validated_eagerly(bad_decimals: Any, target: Any) -> None:
+    with pytest.raises(ValueError):
+        round_geometry(target, bad_decimals)
+    if not isinstance(target, list):
+        with pytest.raises(ValueError):
+            write_geometry(target, "wkt", decimals=bad_decimals)
 
 
 _FINITE = st.floats(allow_nan=False, allow_infinity=False, width=64)

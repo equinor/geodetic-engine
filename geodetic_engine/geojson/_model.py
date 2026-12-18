@@ -141,6 +141,16 @@ class Kind(StrEnum):
 
 
 _GEOMETRIES: Final = frozenset(Kind) - {Kind.FEATURE, Kind.FEATURE_COLLECTION}
+_FEATURE_KINDS: Final = frozenset({Kind.FEATURE})
+_FAST_FEATURE_KEYS: Final = frozenset({"type", "geometry", "properties", "id"})
+_TYPE_MAP: Final[dict[str, tuple[Kind, Flavour]]] = {
+    **{kind.value: (kind, Flavour.GEOJSON) for kind in Kind},
+    **{ANYCRS_PREFIX + kind.value: (kind, Flavour.ANYCRS) for kind in Kind},
+}
+_FLAVOUR_TYPE_NAMES: Final[dict[Flavour, dict[Kind, str]]] = {
+    flavour: {kind: kind.name_in(flavour) for kind in Kind} for flavour in Flavour
+}
+_SENTINEL: Final = object()
 _FLAVOUR_NAMES: Final = {
     Flavour.GEOJSON: "a plain GeoJSON document",
     Flavour.JSONFG: "a JSON-FG document",
@@ -179,26 +189,34 @@ class Geometry:
             than in a feature's ``geometry``, which is always WGS 84.
         scope: The nearest ``coordRefSys`` around it, as the path of the
             object stating it and its value, or None.
+        count: Number of positions.
+        dimension: Values per position: 2 or 3, or 0 for an empty geometry.
+
+    ``positions`` is held as an array, or, for a point read on the fast path,
+    as the tuple of its values, so that a layer of points makes one array, not
+    one each. Whoever builds one gives ``count`` and ``dimension`` to match.
     """
 
     path: str
     kind: Kind
     target: dict[str, Any]
-    positions: FloatArray
+    _positions: FloatArray | None
     shape: Shape
     feature: int | None
     placed: bool = False
     scope: tuple[str, Any] | None = None
+    _point: tuple[float, ...] | None = None
+    count: int = 0
+    dimension: int = 0
 
     @property
-    def count(self) -> int:
-        """Number of positions."""
-        return int(self.positions.shape[0])
-
-    @property
-    def dimension(self) -> int:
-        """Values per position: 2 or 3, or 0 for an empty geometry."""
-        return int(self.positions.shape[1]) if self.count else 0
+    def positions(self) -> FloatArray:
+        """Positions as a 2D float64 array."""
+        if self._positions is not None:
+            return self._positions
+        if self._point is not None:
+            return np.array([self._point], dtype=np.float64)
+        return _EMPTY
 
     def position_path(self, index: int) -> str:
         """JSON path of position ``index``, counted in document order."""
@@ -282,8 +300,10 @@ class Document:
     features: tuple[Feature, ...]
     bounding_boxes: tuple[BoundingBox, ...]
     typed: tuple[tuple[dict[str, Any], Kind], ...]
+    has_geometry_collection: bool = False
     _withdrawn: set[int] = field(default_factory=set, init=False, repr=False)
     _kinds: dict[int, Kind] = field(default_factory=dict, init=False, repr=False)
+    _type_flavour: list[Flavour] = field(default_factory=list, init=False, repr=False)
 
     @property
     def count(self) -> int:
@@ -302,8 +322,31 @@ class Document:
 
     def retype(self, flavour: Flavour) -> None:
         """Rename every ``type`` to its name in ``flavour``."""
-        for target, kind in self.typed:
-            target["type"] = self._kinds.get(id(target), kind).name_in(flavour)
+        target_flavour = (
+            Flavour.ANYCRS if flavour is Flavour.ANYCRS else Flavour.GEOJSON
+        )
+        current = (
+            self._type_flavour[0]
+            if self._type_flavour
+            else (Flavour.ANYCRS if self.flavour is Flavour.ANYCRS else Flavour.GEOJSON)
+        )
+        names = _FLAVOUR_TYPE_NAMES[target_flavour]
+        kinds = self._kinds
+        if current is target_flavour:
+            if not kinds:
+                return
+            for target, _ in self.typed:
+                rekinded = kinds.get(id(target))
+                if rekinded is not None:
+                    target["type"] = names[rekinded]
+            return
+        if not kinds:
+            for target, kind in self.typed:
+                target["type"] = names[kind]
+        else:
+            for target, kind in self.typed:
+                target["type"] = names[kinds.get(id(target), kind)]
+        self._type_flavour[:] = [target_flavour]
 
     def rekind(self, target: dict[str, Any], kind: Kind) -> None:
         """Make ``target`` a ``kind``, as cutting a polygon makes a multipolygon."""
@@ -370,6 +413,7 @@ def _read(value: object, write_coordinates: bool) -> Document:
         features=tuple(reader.features),
         bounding_boxes=tuple(reader.bounding_boxes),
         typed=tuple(reader.typed),
+        has_geometry_collection=reader.has_geometry_collection,
     )
 
 
@@ -383,6 +427,8 @@ class _Reader:
         # Parsed from JSON text here, so its member values need no copy.
         self._owned = owned
         self._write_coordinates = write_coordinates
+        limit = sys.get_int_max_str_digits()
+        self._int_bits = (limit * 3321928 // 1000000) if limit else 0
         # The feature being read, which holds the geometries read meanwhile.
         self._feature: int | None = None
         # Whether the geometry being read is in a feature's geometry member.
@@ -391,6 +437,7 @@ class _Reader:
         self._scopes: list[tuple[str, Any]] = []
         # Whether a JSON-FG member has been read.
         self.jsonfg = False
+        self.has_geometry_collection = False
         self.geometries: list[Geometry] = []
         self.features: list[Feature] = []
         self.bounding_boxes: list[BoundingBox] = []
@@ -408,15 +455,97 @@ class _Reader:
                     raise InvalidGeoJsonError(
                         f"{path}.features", f"must be an array, not {_shown(value)}"
                     )
-                out[key] = [
-                    self._feature_in(item, f"{path}.features[{index}]")
-                    for index, item in enumerate(value)
-                ]
+                out[key] = self._features_in(value, path)
             else:
                 out[key] = self._member(key, value, path, root=path == "$")
         self._leave(scoped)
         self._record(out, Kind.FEATURE_COLLECTION, path, first)
         return out
+
+    def _features_in(self, items: Sequence[object], path: str) -> list[dict[str, Any]]:
+        """Read a FeatureCollection's features, fast-pathing plain Point features."""
+        feature_type = _FLAVOUR_TYPE_NAMES[self._flavour][Kind.FEATURE]
+        point_type = _FLAVOUR_TYPE_NAMES[self._flavour][Kind.POINT]
+        owned = self._owned
+        write_coords = self._write_coordinates
+        int_bits = self._int_bits
+        scope = self._scopes[-1] if self._scopes else None
+        geometries = self.geometries
+        features = self.features
+        typed = self.typed
+        prefix = f"{path}.features["
+        result: list[dict[str, Any]] = []
+        append_result = result.append
+        append_geom = geometries.append
+        append_feat = features.append
+        append_typed = typed.append
+
+        for index, item in enumerate(items):
+            if type(item) is dict:
+                feat_dict: dict[str, Any] = item
+                if feat_dict.get("type") == feature_type:
+                    geom = feat_dict.get("geometry")
+                    if (
+                        type(geom) is dict
+                        and len(geom) == 2
+                        and geom.get("type") == point_type
+                        and "coordinates" in geom
+                    ):
+                        pt = _read_point_fast(geom["coordinates"])
+                        if pt is not None and _FAST_FEATURE_KEYS.issuperset(feat_dict):
+                            feat_out: dict[str, Any] = {}
+                            coord_val = list(pt) if write_coords else None
+                            geom_out: dict[str, Any] = (
+                                {"type": point_type, "coordinates": coord_val}
+                                if next(iter(geom)) == "type"
+                                else {"coordinates": coord_val, "type": point_type}
+                            )
+                            ok = True
+                            for k, v in feat_dict.items():
+                                if k == "type":
+                                    feat_out[k] = v
+                                elif k == "geometry":
+                                    feat_out[k] = geom_out
+                                elif owned:
+                                    feat_out[k] = v
+                                else:
+                                    copied = _fast_copy_json(v, int_bits)
+                                    if copied is _SENTINEL:
+                                        ok = False
+                                        break
+                                    feat_out[k] = copied
+                            if ok:
+                                feat_path = f"{prefix}{index}]"
+                                geom_idx = len(geometries)
+                                feat_idx = len(features)
+                                append_geom(
+                                    Geometry(
+                                        f"{feat_path}.geometry",
+                                        Kind.POINT,
+                                        geom_out,
+                                        None,
+                                        None,
+                                        feat_idx,
+                                        placed=False,
+                                        scope=scope,
+                                        _point=pt,
+                                        count=1,
+                                        dimension=len(pt),
+                                    )
+                                )
+                                append_typed((geom_out, Kind.POINT))
+                                append_feat(
+                                    Feature(
+                                        feat_path,
+                                        feat_out,
+                                        range(geom_idx, geom_idx + 1),
+                                    )
+                                )
+                                append_typed((feat_out, Kind.FEATURE))
+                                append_result(feat_out)
+                                continue
+            append_result(self._feature_in(item, f"{prefix}{index}]"))
+        return result
 
     def feature(self, data: Mapping[str, Any], path: str) -> dict[str, Any]:
         first = len(self.geometries)
@@ -450,9 +579,28 @@ class _Reader:
             return self._geometry_collection(data, path)
         if "coordinates" not in data:
             raise InvalidGeoJsonError(path, f"a {kind.value} has no coordinates")
-        positions, shape = _read_coordinates(
-            data["coordinates"], f"{path}.coordinates", kind
-        )
+        raw_coords = data["coordinates"]
+        point: tuple[float, ...] | None = None
+        positions: FloatArray | None = None
+        shape: Shape
+        if kind is Kind.POINT:
+            point = _read_point_fast(raw_coords)
+            if point is not None:
+                shape = None
+                count = 1
+                dimension = len(point)
+            else:
+                positions, shape = _read_coordinates(
+                    raw_coords, f"{path}.coordinates", kind
+                )
+                count = int(positions.shape[0])
+                dimension = int(positions.shape[1]) if count else 0
+        else:
+            positions, shape = _read_coordinates(
+                raw_coords, f"{path}.coordinates", kind
+            )
+            count = int(positions.shape[0])
+            dimension = int(positions.shape[1]) if count else 0
         first = len(self.geometries)
         scoped = self._enter(data, path)
         out: dict[str, Any] = {}
@@ -474,10 +622,16 @@ class _Reader:
             self._feature,
             placed=not self._in_geometry,
             scope=self._scopes[-1] if self._scopes else None,
+            _point=point,
+            count=count,
+            dimension=dimension,
         )
         self._leave(scoped)
         if self._write_coordinates:
-            geometry.write(positions.tolist() if geometry.count else [])
+            if point is not None:
+                out["coordinates"] = list(point)
+            else:
+                geometry.write(geometry.positions.tolist() if geometry.count else [])
         self.geometries.append(geometry)
         self._record(out, kind, path, first)
         return out
@@ -485,6 +639,7 @@ class _Reader:
     def _geometry_collection(
         self, data: Mapping[str, Any], path: str
     ) -> dict[str, Any]:
+        self.has_geometry_collection = True
         if "geometries" not in data:
             raise InvalidGeoJsonError(path, "a GeometryCollection has no geometries")
         first = len(self.geometries)
@@ -507,7 +662,7 @@ class _Reader:
         return out
 
     def _feature_in(self, data: object, path: str) -> dict[str, Any]:
-        self._expect(data, path, frozenset({Kind.FEATURE}), "a feature")
+        self._expect(data, path, _FEATURE_KINDS, "a feature")
         return self.feature(cast("Mapping[str, Any]", data), path)
 
     def _geometry_in(self, data: object, path: str) -> dict[str, Any]:
@@ -518,11 +673,11 @@ class _Reader:
         self, data: object, path: str, allowed: frozenset[Kind], role: str
     ) -> Kind:
         """What ``data`` is, refusing anything but ``allowed`` in this flavour."""
-        if not isinstance(data, Mapping):
+        if type(data) is not dict and not isinstance(data, Mapping):
             raise InvalidGeoJsonError(
                 path, f"{role} must be a JSON object, not {_shown(data)}"
             )
-        kind, flavour = _type(data, path)
+        kind, flavour = _type(cast("Mapping[str, Any]", data), path)
         if kind not in allowed:
             raise InvalidGeoJsonError(
                 f"{path}.type", f"{role} cannot be a {data['type']!r}"
@@ -543,33 +698,39 @@ class _Reader:
         if key == "bbox":
             # Refuses any integer too long to be a float, so any too long to read.
             return None if value is None else _read_bbox(value, f"{path}.{key}")
-        if not self._owned:
-            _refuse_long_integers({key: value}, path)
-        member = f"{path}.{key}"
-        if key == COORD_REF_SYS and value is not None:
-            self._jsonfg(member)
-            if self._in_geometry:
-                raise InvalidGeoJsonError(
-                    member,
-                    "a coordRefSys does not apply to a feature's geometry, which "
-                    "is WGS 84 longitude and latitude; JSON-FG states other CRSs "
-                    "for the feature's place",
-                )
-        if key == "conformsTo" and _is_array(value):
-            conformance = cast("Sequence[object]", value)
-            if any(
-                isinstance(uri, str) and uri.startswith(_JSONFG_CONFORMANCE)
-                for uri in conformance
-            ):
+        if self._owned:
+            copied: object = value
+        else:
+            copied = _fast_copy_json(value, self._int_bits)
+            if copied is _SENTINEL:
+                _refuse_long_integers({key: value}, path)
+                copied = copy.deepcopy(value)
+        if key != "properties" and key != "id":
+            if key == COORD_REF_SYS and value is not None:
+                member = f"{path}.{key}"
                 self._jsonfg(member)
-        stated = value is not None and value != ""
-        if (key in ANYCRS_MEMBERS or key == LEGACY_CRS) and not root and stated:
-            raise UnsupportedGeoJsonError(
-                member,
-                f"{key} is read only on the document's root, which states "
-                "the CRS of every position in it",
-            )
-        return value if self._owned else copy.deepcopy(value)
+                if self._in_geometry:
+                    raise InvalidGeoJsonError(
+                        member,
+                        "a coordRefSys does not apply to a feature's geometry, which "
+                        "is WGS 84 longitude and latitude; JSON-FG states other CRSs "
+                        "for the feature's place",
+                    )
+            elif key == "conformsTo" and _is_array(value):
+                conformance = cast("Sequence[object]", value)
+                if any(
+                    isinstance(uri, str) and uri.startswith(_JSONFG_CONFORMANCE)
+                    for uri in conformance
+                ):
+                    self._jsonfg(f"{path}.{key}")
+            elif not root and (key in ANYCRS_MEMBERS or key == LEGACY_CRS):
+                if value is not None and value != "":
+                    raise UnsupportedGeoJsonError(
+                        f"{path}.{key}",
+                        f"{key} is read only on the document's root, which states "
+                        "the CRS of every position in it",
+                    )
+        return copied
 
     def _record(self, out: dict[str, Any], kind: Kind, path: str, first: int) -> None:
         self.typed.append((out, kind))
@@ -634,27 +795,118 @@ def _load(value: object) -> tuple[Mapping[str, Any], bool]:
 
 def _type(data: Mapping[str, Any], path: str) -> tuple[Kind, Flavour]:
     """What an object is, and the flavour its ``type`` is written in."""
+    name = data.get("type")
+    if type(name) is str:
+        found = _TYPE_MAP.get(name)
+        if found is not None:
+            return found
     if "type" not in data:
         raise InvalidGeoJsonError(path, "has no type")
-    name = data["type"]
     if not isinstance(name, str):
         raise InvalidGeoJsonError(
             f"{path}.type", f"must be a string, not {_shown(name)}"
         )
-    flavour, plain = Flavour.GEOJSON, name
-    if name.startswith(ANYCRS_PREFIX):
-        flavour, plain = Flavour.ANYCRS, name.removeprefix(ANYCRS_PREFIX)
-    try:
-        return Kind(plain), flavour
-    except ValueError:
-        if plain in _JSONFG_TYPES:
-            raise UnsupportedGeoJsonError(
-                f"{path}.type",
-                f"{name!r} is a JSON-FG geometry type, which is not supported yet",
-            ) from None
-        raise InvalidGeoJsonError(
-            f"{path}.type", f"{name!r} is not a GeoJSON type"
-        ) from None
+    plain = name.removeprefix(ANYCRS_PREFIX) if name.startswith(ANYCRS_PREFIX) else name
+    if plain in _JSONFG_TYPES:
+        raise UnsupportedGeoJsonError(
+            f"{path}.type",
+            f"{name!r} is a JSON-FG geometry type, which is not supported yet",
+        )
+    raise InvalidGeoJsonError(f"{path}.type", f"{name!r} is not a GeoJSON type")
+
+
+def _read_point_fast(value: object) -> tuple[float, ...] | None:
+    """Fast path for a plain 2D/3D GeoJSON Point coordinate array."""
+    vt = type(value)
+    if vt is list or vt is tuple:
+        items: Any = value
+        n = len(items)
+        try:
+            if n == 2:
+                c0, c1 = items
+                if (
+                    (type(c0) is float or type(c0) is int)
+                    and (type(c1) is float or type(c1) is int)
+                    and math.isfinite(c0)
+                    and math.isfinite(c1)
+                ):
+                    return (float(c0), float(c1))
+            elif n == 3:
+                c0, c1, c2 = items
+                if (
+                    (type(c0) is float or type(c0) is int)
+                    and (type(c1) is float or type(c1) is int)
+                    and (type(c2) is float or type(c2) is int)
+                    and math.isfinite(c0)
+                    and math.isfinite(c1)
+                    and math.isfinite(c2)
+                ):
+                    return (float(c0), float(c1), float(c2))
+        except OverflowError:
+            return None
+    return None
+
+
+def _fast_copy_json(value: object, bits: int, depth: int = 0) -> object:
+    """Copy plain JSON values in one pass while checking for long integers.
+
+    Returns ``_SENTINEL`` when ``value`` holds an integer exceeding ``bits``,
+    a non-plain container or object, or nesting past the recursion guard, so
+    the caller falls back to :func:`_refuse_long_integers` and
+    :func:`copy.deepcopy`.
+    """
+    t = type(value)
+    if t is str or t is float or value is None or t is bool:
+        return value
+    if t is int:
+        if bits and cast("int", value).bit_length() > bits:
+            return _SENTINEL
+        return value
+    if depth >= 16:
+        return _SENTINEL
+    if t is dict:
+        out_dict: dict[Any, Any] = {}
+        d: dict[Any, Any] = value  # type: ignore[assignment]
+        for k, v in d.items():
+            kt = type(k)
+            if kt is str or kt is float or k is None or kt is bool:
+                pass
+            elif kt is int:
+                if bits and k.bit_length() > bits:
+                    return _SENTINEL
+            else:
+                return _SENTINEL
+            vt = type(v)
+            if vt is str or vt is float or v is None or vt is bool:
+                out_dict[k] = v
+            elif vt is int:
+                if bits and v.bit_length() > bits:
+                    return _SENTINEL
+                out_dict[k] = v
+            else:
+                copied = _fast_copy_json(v, bits, depth + 1)
+                if copied is _SENTINEL:
+                    return _SENTINEL
+                out_dict[k] = copied
+        return out_dict
+    if t is list:
+        out_list: list[Any] = []
+        lst: list[Any] = value  # type: ignore[assignment]
+        for item in lst:
+            it = type(item)
+            if it is str or it is float or item is None or it is bool:
+                out_list.append(item)
+            elif it is int:
+                if bits and item.bit_length() > bits:
+                    return _SENTINEL
+                out_list.append(item)
+            else:
+                copied = _fast_copy_json(item, bits, depth + 1)
+                if copied is _SENTINEL:
+                    return _SENTINEL
+                out_list.append(copied)
+        return out_list
+    return _SENTINEL
 
 
 def _read_coordinates(value: object, path: str, kind: Kind) -> tuple[FloatArray, Shape]:
