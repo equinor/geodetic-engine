@@ -229,6 +229,42 @@ def test_the_input_is_never_modified_and_not_shared() -> None:
     assert source == original
 
 
+def test_point_feature_fast_path_preserves_key_order_and_fallbacks() -> None:
+    reordered = _collection(
+        {
+            "type": "Feature",
+            "geometry": {"coordinates": [1, 2, 3], "type": "Point"},
+            "properties": {"name": "a"},
+        }
+    )
+    doc = read_document(reordered)
+    assert list(doc.root["features"][0]["geometry"].keys()) == ["coordinates", "type"]
+    assert doc.geometries[0].positions.tolist() == [[1.0, 2.0, 3.0]]
+
+    # Cyclic properties fall back to deepcopy without hitting RecursionError.
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    cyclic_doc = read_document(
+        _collection(
+            _feature({"type": "Point", "coordinates": [1, 2]}, properties=cyclic)
+        )
+    )
+    out_props = cyclic_doc.root["features"][0]["properties"]
+    assert out_props is not cyclic and out_props["self"] is out_props
+
+    # Long integers in properties still raise InvalidGeoJsonError via fallback.
+    too_big = 10 ** (sys.get_int_max_str_digits() + 1)
+    with pytest.raises(InvalidGeoJsonError, match="digits"):
+        read_document(
+            _collection(
+                _feature(
+                    {"type": "Point", "coordinates": [1, 2]},
+                    properties={"n": too_big},
+                )
+            )
+        )
+
+
 @pytest.mark.parametrize(
     "given",
     [

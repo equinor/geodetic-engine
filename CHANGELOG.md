@@ -33,6 +33,40 @@ All notable changes to this project are documented here. The format follows
   smaller clockwise shell cannot claim a larger counterclockwise ring as its
   hole (#85).
 
+## 0.6.2 - 2026-12-18
+
+### Added
+
+- `GeometryResult` and `GeometryResults` expose read-only `.operation`,
+  `.grids`, `.coordinate_epoch`, and `.pipeline` properties forwarding directly
+  from the underlying `ArrayTransformationResult`, avoiding the WKT/PROJJSON
+  serialisation cost of `.transformation` when callers only need the applied
+  operation or PROJ pipeline (#90).
+- Geometry CRS checks (`transform_geometry`, `transform_geometries`,
+  `read_geometry`, `read_esri_batch`, and `EsriBatch.transform`) accept an
+  unbound geometry SRID or Esri `spatialReference` matching the base CRS of an
+  early-bound source CRS (or a compound CRS with a bound component), while
+  still refusing differently bound or mismatched CRSs (#90).
+
+### Changed
+
+- Layers of points are read, transformed and written several times as fast.
+  For 20 000 points, `read_esri_batch` and `transform_geometries` of Esri JSON
+  with a `spatialReference` take tens of milliseconds where they took about
+  2 s, as the active `proj.db` is checked once per batch rather than once per
+  feature. `transform_geometries` of GeoJSON points, the `wkt`, `ewkt`,
+  `geojson` and `esrijson` encodings of point results, and `convert_geojson`
+  of a `FeatureCollection` of points take a third of the time or less (#90).
+
+### Fixed
+
+- `round_geometry` and geometry format writers validate `decimals` eagerly
+  (including for `None` and empty geometries, rejecting sequences shorter than
+  2 or longer than 4 entries) and reject booleans for `grid_size` (#90).
+- Esri JSON `spatialReference.wkt` and `wkt2` are parsed strictly as WKT with
+  `pyproj.CRS.from_wkt`, raising `UnresolvableCRSError` on PROJ strings,
+  authority codes, and other non-WKT inputs (#90).
+
 ## 0.6.1 - 2026-12-17
 
 ### Fixed
