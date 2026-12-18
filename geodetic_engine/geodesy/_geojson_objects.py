@@ -31,6 +31,10 @@ def geojson_object(geometry: None) -> None: ...
 def geojson_object(geometry: shapely.Geometry | None) -> dict[str, Any] | None:
     """``geometry`` as a GeoJSON geometry object; None for None.
 
+    Empty member points of a ``MultiPoint`` are omitted, as GeoJSON has no
+    empty position inside a ``MultiPoint`` (matching Esri JSON and
+    :func:`shapely.to_geojson`).
+
     Raises:
         GeometryError: If the geometry has M values, which GeoJSON has no
             place for.
@@ -43,6 +47,22 @@ def geojson_object(geometry: shapely.Geometry | None) -> dict[str, Any] | None:
         raise GeometryError(
             "GeoJSON positions have no place for M values; write wkt or wkb"
         )
+    return _object(geometry, shapely)
+
+
+def _object(geometry: shapely.Geometry, shapely: Any) -> dict[str, Any]:
+    if isinstance(geometry, shapely.MultiPoint):
+        return {
+            "type": "MultiPoint",
+            "coordinates": [
+                list(part.coords[0]) for part in geometry.geoms if not part.is_empty
+            ],
+        }
+    if isinstance(geometry, shapely.GeometryCollection):
+        return {
+            "type": "GeometryCollection",
+            "geometries": [_object(part, shapely) for part in geometry.geoms],
+        }
     interface = cast("BaseGeometry", geometry).__geo_interface__
     return cast("dict[str, Any]", _lists(interface))
 

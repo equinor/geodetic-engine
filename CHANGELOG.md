@@ -3,6 +3,22 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- Reading, writing, rounding, cutting, and transforming geometries now raise
+  `GeometryError` instead of raw Python or Shapely exceptions on unsupported
+  and malformed inputs: curved sub-geometries nested inside a
+  `GeometryCollection` (`NotImplementedError` / `GEOSException`), malformed
+  GeoJSON `GeometryCollection` members and unhashable or deeply nested GeoJSON
+  types (`AttributeError` / `TypeError` / `RecursionError`), and JSON integers
+  outside `float64` range or Python's integer-string limit in GeoJSON and Esri
+  JSON (`OverflowError` / `ValueError`) (#94).
+- Writing a `MultiPoint` containing an `EMPTY` point member (directly or inside
+  a `GeometryCollection`) as GeoJSON omits the empty member points instead of
+  raising `IndexError`, matching `esrijson` and `shapely.to_geojson` (#94).
+
 ## 0.6.2 - 2026-12-18
 
 ### Added

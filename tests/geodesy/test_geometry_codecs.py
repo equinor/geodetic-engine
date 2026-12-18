@@ -198,14 +198,97 @@ def test_a_crs_without_an_integer_code_has_no_srid() -> None:
     [
         "CIRCULARSTRING (0 0, 1 1, 2 0)",
         "010800000003000000" + "0" * 96,
+        "GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0))",
+        "GEOMETRYCOLLECTION (CIRCULARSTRING EMPTY)",
+        "GEOMETRYCOLLECTION (COMPOUNDCURVE ((0 0, 1 0), CIRCULARSTRING (1 0, 2 1, 3 0)))",
+        "GEOMETRYCOLLECTION (CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0)))",
+        "GEOMETRYCOLLECTION (MULTICURVE ((0 0, 5 5), CIRCULARSTRING (4 0, 4 4, 8 4)))",
+        "GEOMETRYCOLLECTION (MULTISURFACE (CURVEPOLYGON (CIRCULARSTRING (0 0, 4 0, 4 4, 0 4, 0 0))))",
+        "GEOMETRYCOLLECTION (POINT (0 0), GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0)))",
+        "010700000001000000010800000003000000" + "0" * 96,
         "POINT (1",
         {"type": "Feature", "geometry": None, "properties": {}},
+        {"type": []},
+        {"type": 10**5000},
+        {"type": "GeometryCollection"},
+        {"type": "GeometryCollection", "geometries": None},
+        {"type": "GeometryCollection", "geometries": "abc"},
+        {"type": "GeometryCollection", "geometries": [None]},
+        {"type": "GeometryCollection", "geometries": [{"type": None}]},
+        {"type": "GeometryCollection", "geometries": [{"type": []}]},
+        {
+            "type": "GeometryCollection",
+            "geometries": [{"type": "Feature", "geometry": None}],
+        },
+        {
+            "type": "GeometryCollection",
+            "geometries": [{"type": "GeometryCollection", "geometries": [None]}],
+        },
+        {"type": "Point", "coordinates": [10**400, 60]},
+        {"type": "Point", "coordinates": [-(10**400), 60]},
+        {"type": "Point", "coordinates": [3, 60, 10**400]},
+        {"type": "Point", "coordinates": [10**5000, 60]},
+        {"type": "LineString", "coordinates": [[10**400, 60], [3, 60]]},
+        {
+            "type": "GeometryCollection",
+            "geometries": [{"type": "Point", "coordinates": [10**400, 60]}],
+        },
+        {"x": 10**400, "y": 60},
+        {"x": 3, "y": -(10**400)},
+        {"x": 3, "y": 60, "z": 10**400},
+        {"x": 3, "y": 60, "m": 10**400},
+        {"x": 10**5000, "y": 60},
+        {"points": [[10**400, 60]]},
+        {"paths": [[[10**400, 60], [3, 60]]]},
+        {"rings": [[[10**400, 0], [1, 0], [1, 1], [10**400, 0]]]},
+        {"xmin": 10**400, "ymin": 0, "xmax": 1, "ymax": 1},
+        '{"type": "Point", "coordinates": [' + "9" * 5000 + ", 60]}",
+        '{"x": ' + "9" * 5000 + ', "y": 60}',
+        "SRID=" + "9" * 5000 + ";POINT (1 2)",
         {"paths": [], "curvePaths": []},
     ],
 )
 def test_what_cannot_be_read_is_a_geometry_error(value: object) -> None:
     with pytest.raises(GeometryError):
         read_geometry(value)
+
+
+def test_curved_collection_shapely_object_is_rejected() -> None:
+    curved = shapely.from_wkt("GEOMETRYCOLLECTION (CIRCULARSTRING (0 0, 1 1, 2 0))")
+    with pytest.raises(GeometryError, match="curved"):
+        read_geometry(curved)
+    with pytest.raises(GeometryError, match="curved"):
+        write_geometry(curved, "wkt")
+    with pytest.raises(GeometryError, match="curved"):
+        round_geometry(curved, 2)
+    with pytest.raises(GeometryError, match="curved"):
+        cut_antimeridian(curved)
+
+
+def test_deeply_nested_geojson_collection_is_a_geometry_error() -> None:
+    nested: dict[str, Any] = {"type": "Point", "coordinates": [1, 2]}
+    for _ in range(1500):
+        nested = {"type": "GeometryCollection", "geometries": [nested]}
+    with pytest.raises(GeometryError, match="nests too deeply"):
+        read_geometry(nested)
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [{"x": 3, "y": 60}, {"x": 10**400, "y": 60}],
+        [{"x": 3, "y": 60, "z": 10**400}],
+        [{"points": [[10**400, 60]]}],
+        [{"paths": [[[10**400, 60], [3, 60]]]}],
+        [{"rings": [[[10**400, 0], [1, 0], [1, 1], [10**400, 0]]]}],
+        ['{"x": ' + "9" * 5000 + ', "y": 60}'],
+    ],
+)
+def test_esri_batch_rejects_overflow_integers_as_geometry_error(
+    items: list[Any],
+) -> None:
+    with pytest.raises(GeometryError):
+        read_esri_batch(items)
 
 
 def test_a_feature_is_sent_to_convert_geojson() -> None:
@@ -538,6 +621,50 @@ def test_wkb_rewriting_writes_each_member_its_own_values() -> None:
 )
 def test_collections_of_empty_members_keep_them(wkt: str) -> None:
     assert write_geometry(shapely.from_wkt(wkt), "wkt") == wkt
+
+
+@pytest.mark.parametrize(
+    ("wkt", "expected"),
+    [
+        ("MULTIPOINT (EMPTY)", {"type": "MultiPoint", "coordinates": []}),
+        ("MULTIPOINT (EMPTY, EMPTY)", {"type": "MultiPoint", "coordinates": []}),
+        (
+            "MULTIPOINT (EMPTY, (3 60))",
+            {"type": "MultiPoint", "coordinates": [[3.0, 60.0]]},
+        ),
+        (
+            "MULTIPOINT ((3 60), EMPTY)",
+            {"type": "MultiPoint", "coordinates": [[3.0, 60.0]]},
+        ),
+        (
+            "MULTIPOINT Z (EMPTY, (3 60 10))",
+            {"type": "MultiPoint", "coordinates": [[3.0, 60.0, 10.0]]},
+        ),
+        (
+            "GEOMETRYCOLLECTION (MULTIPOINT (EMPTY), MULTIPOINT (EMPTY, (3 60)))",
+            {
+                "type": "GeometryCollection",
+                "geometries": [
+                    {"type": "MultiPoint", "coordinates": []},
+                    {"type": "MultiPoint", "coordinates": [[3.0, 60.0]]},
+                ],
+            },
+        ),
+    ],
+)
+def test_multipoint_with_empty_members_writes_geojson(
+    wkt: str, expected: dict[str, Any]
+) -> None:
+    written = write_geometry(shapely.from_wkt(wkt), "geojson")
+    assert written == expected
+    json.dumps(written, allow_nan=False)
+    read, _ = read_geometry(written)
+    assert read is not None
+
+
+def test_multipoint_with_empty_member_and_m_still_rejects_geojson() -> None:
+    with pytest.raises(GeometryError, match="M values"):
+        write_geometry(shapely.from_wkt("MULTIPOINT M (EMPTY, (3 60 1))"), "geojson")
 
 
 def test_rounding_reports_a_geometry_it_made_invalid() -> None:

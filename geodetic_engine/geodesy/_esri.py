@@ -4752,7 +4752,7 @@ def read_esri_batch(
         elif isinstance(raw, str | bytes | bytearray):
             try:
                 item = json.loads(raw)
-            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as error:
                 raise GeometryError(f"geometry {index}: not JSON: {error}") from error
             if type(item) is not dict and not isinstance(item, Mapping):
                 raise GeometryError(
@@ -4980,14 +4980,18 @@ def _batch_points(
             if not is_empty:
                 y: Any = item.get("y")
                 y_type = type(y)
-                if (
-                    not has_z
-                    and not has_m
-                    and (x_type is float or x_type is int)
-                    and (y_type is float or y_type is int)
-                    and isfinite(x)
-                    and isfinite(y)
-                ):
+                try:
+                    fast_ok = (
+                        not has_z
+                        and not has_m
+                        and (x_type is float or x_type is int)
+                        and (y_type is float or y_type is int)
+                        and isfinite(x)
+                        and isfinite(y)
+                    )
+                except OverflowError:
+                    fast_ok = False
+                if fast_ok:
                     coords[count, 0] = x
                     coords[count, 1] = y
                     count += 1
@@ -6033,16 +6037,31 @@ def _coords_2d_slow(items: list[Any], width: int) -> FloatArray:
     return np.array(rows, dtype=np.float64)
 
 
+def _shown(value: object) -> str:
+    try:
+        text = repr(value)
+    except ValueError:
+        if isinstance(value, int):
+            return "a number too long to show"
+        return "a value that cannot be shown"
+    return text if len(text) <= 40 else f"{text[:37]}..."
+
+
 def _array(value: object) -> list[Any]:
     if not isinstance(value, list | tuple):
-        raise GeometryError(f"expected a JSON array, not {value!r}")
+        raise GeometryError(f"expected a JSON array, not {_shown(value)}")
     return value if isinstance(value, list) else list(value)
 
 
 def _number(value: object) -> float:
     if isinstance(value, bool | np.bool_) or not isinstance(value, int | float):
-        raise GeometryError(f"{value!r} is not a number")
-    number = float(value)
+        raise GeometryError(f"{_shown(value)} is not a number")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise GeometryError(
+            f"{_shown(value)} cannot be held as a 64-bit float"
+        ) from error
     if not math.isfinite(number):
         raise GeometryError(f"{number!r} is not a finite number")
     return number
