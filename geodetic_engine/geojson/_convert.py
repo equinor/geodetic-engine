@@ -1058,10 +1058,11 @@ class _Converter:
     def _place_features(self, fallbacks: dict[int, Any]) -> None:
         """Put each feature's converted geometry where the output flavour wants it."""
         if not self._place and self._document.flavour is not Flavour.JSONFG:
+            # Outside JSON-FG a place can only be null, so the geometry stays.
             for feature in self._document.features:
                 target = feature.target
-                if "geometry" not in target:
-                    target["geometry"] = None
+                target.setdefault("geometry", None)
+                target.pop("place", None)
             return
         for number, feature in enumerate(self._document.features):
             target = feature.target
@@ -1207,10 +1208,10 @@ class _Converter:
             Flavour.ANYCRS if flavour is Flavour.ANYCRS else Flavour.GEOJSON
         )
         root.pop(LEGACY_CRS, None)
-        if document.flavour is Flavour.JSONFG:
-            for target, _ in document.typed:
-                if target is not root:
-                    target.pop(COORD_REF_SYS, None)
+        # Every document: a null coordRefSys does not make one JSON-FG.
+        for target, _ in document.typed:
+            if target is not root:
+                target.pop(COORD_REF_SYS, None)
         if flavour is not Flavour.JSONFG:
             _drop_jsonfg_conformance(root)
             root.pop(COORD_REF_SYS, None)

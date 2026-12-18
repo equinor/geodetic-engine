@@ -26,12 +26,16 @@ All notable changes to this project are documented here. The format follows
 - Esri JSON `spatialReference.wkt` and `wkt2` are parsed strictly as WKT with
   `pyproj.CRS.from_wkt`, raising `UnresolvableCRSError` on PROJ strings,
   authority codes, and other non-WKT inputs (#90).
-- Point-per-feature layer batches avoid per-feature `database_identity()`
-  filesystem checks, per-geometry Shapely `Point` construction/extraction,
-  redundant SRID validation loops, and per-feature `copy.deepcopy`,
-  `np.array`, nested-collection walk, and `axis_permutation()` overhead in
-  `read_esri_batch`, `transform_geometries`, geometry encoders (`wkt`, `ewkt`,
-  `geojson`, `esrijson`), and `convert_geojson` (#90).
+
+### Changed
+
+- Layers of points are read, transformed and written several times as fast.
+  For 20 000 points, `read_esri_batch` and `transform_geometries` of Esri JSON
+  with a `spatialReference` take tens of milliseconds where they took about
+  2 s, as the active `proj.db` is checked once per batch rather than once per
+  feature. `transform_geometries` of GeoJSON points, the `wkt`, `ewkt`,
+  `geojson` and `esrijson` encodings of point results, and `convert_geojson`
+  of a `FeatureCollection` of points take a third of the time or less (#90).
 
 ## 0.6.1 - 2026-12-17
 

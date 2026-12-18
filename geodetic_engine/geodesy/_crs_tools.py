@@ -91,14 +91,23 @@ def matches_source_crs(
     ``TOWGS84``) never agrees, nor does a bound ``stated`` CRS against an
     unbound ``source``.
     """
-    if same_crs(stated, source):
-        return True
-    if is_bound_crs(stated.crs):
+    stated_json = stated.crs.to_json()
+    source_json = source.crs.to_json()
+    return _same_definitions(stated_json, source_json) or _states_unbound_base(
+        stated_json, source_json
+    )
+
+
+@lru_cache(maxsize=128)
+def _states_unbound_base(stated: str, source: str) -> bool:
+    """Whether unbound ``stated`` is ``source``'s base, both given by PROJJSON.
+
+    Stripping the binding builds a CRS, so each pair is compared once.
+    """
+    base = _unbound(CRS.from_json(source))
+    if base is None or is_bound_crs(CRS.from_json(stated)):
         return False
-    base = _unbound(source.crs)
-    if base is None:
-        return False
-    return _same_definitions(stated.crs.to_json(), base.to_json())
+    return _same_definitions(stated, base.to_json())
 
 
 def prefer_bound_crs(

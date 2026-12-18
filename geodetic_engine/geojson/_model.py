@@ -189,6 +189,12 @@ class Geometry:
             than in a feature's ``geometry``, which is always WGS 84.
         scope: The nearest ``coordRefSys`` around it, as the path of the
             object stating it and its value, or None.
+        count: Number of positions.
+        dimension: Values per position: 2 or 3, or 0 for an empty geometry.
+
+    ``positions`` is held as an array, or, for a point read on the fast path,
+    as the tuple of its values, so that a layer of points makes one array, not
+    one each. Whoever builds one gives ``count`` and ``dimension`` to match.
     """
 
     path: str
