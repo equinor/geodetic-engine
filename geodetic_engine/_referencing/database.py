@@ -18,6 +18,7 @@ which is the authority on its own database.
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import logging
@@ -158,31 +159,92 @@ def stored_code(code: str) -> str:
         >>> stored_code("001"), stored_code("23031"), stored_code("LAMB93")
         ('1', '23031', 'LAMB93')
     """
-    (stored,) = (
-        _affinity()
-        .execute(
+    global _affinity_connection
+    with _AFFINITY_LOCK:
+        if not _affinity_forking and not _affinity_exiting:
+            if _affinity_connection is None:
+                _affinity_connection = _open_affinity()
+            return _query_affinity(_affinity_connection, code)
+    with closing(_open_affinity()) as connection:
+        return _query_affinity(connection, code)
+
+
+# A fork waits for the shared table, so avoid logging or importing under
+# this lock: another thread may be forking while holding those locks.
+_AFFINITY_LOCK = threading.RLock()
+_affinity_connection: sqlite3.Connection | None = None
+# Earlier-registered fork callbacks can re-enter stored_code() while the
+# forking thread holds the lock. Like late exit handlers, they must use a
+# short-lived connection rather than reopen the shared table.
+_affinity_forking = False
+_affinity_exiting = False
+
+
+def _open_affinity() -> sqlite3.Connection:
+    """Open an in-memory table with PROJ's code affinity."""
+    connection = sqlite3.connect(
+        ":memory:", isolation_level=None, check_same_thread=False
+    )
+    try:
+        connection.execute("CREATE TABLE stored(code INTEGER_OR_TEXT)")
+    except BaseException:
+        connection.close()
+        raise
+    return connection
+
+
+def _query_affinity(connection: sqlite3.Connection, code: str) -> str:
+    with closing(
+        connection.execute(
             "REPLACE INTO stored(rowid, code) VALUES (1, ?) RETURNING code", (code,)
         )
-        .fetchone()
-    )
+    ) as cursor:
+        (stored,) = cursor.fetchone()
     return str(stored)
 
 
-_AFFINITY = threading.local()
+def _close_affinity_locked() -> None:
+    global _affinity_connection
+    connection = _affinity_connection
+    _affinity_connection = None
+    if connection is not None:
+        connection.close()
 
 
-def _affinity() -> sqlite3.Connection:
-    """This thread's in-memory table with PROJ's code affinity, kept open.
+def _close_affinity() -> None:
+    global _affinity_exiting
+    with _AFFINITY_LOCK:
+        _affinity_exiting = True
+        _close_affinity_locked()
 
-    Opened again in a forked child: a connection is not to be used across a
-    fork.
-    """
-    kept = getattr(_AFFINITY, "kept", None)
-    if kept is None or kept[0] != os.getpid():
-        connection = sqlite3.connect(":memory:", isolation_level=None)
-        connection.execute("CREATE TABLE stored(code INTEGER_OR_TEXT)")
-        kept = _AFFINITY.kept = (os.getpid(), connection)
-    return kept[1]
+
+def _before_fork() -> None:
+    """Hold the lock through a fork, with the table closed."""
+    global _affinity_forking
+    _AFFINITY_LOCK.acquire()
+    _affinity_forking = True
+    _close_affinity_locked()
+
+
+def _after_fork_in_parent() -> None:
+    global _affinity_forking
+    _affinity_forking = False
+    _AFFINITY_LOCK.release()
+
+
+def _after_fork_in_child() -> None:
+    global _affinity_forking
+    _AFFINITY_LOCK._at_fork_reinit()  # type: ignore[attr-defined]
+    _affinity_forking = False
+
+
+atexit.register(_close_affinity)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_in_parent,
+        after_in_child=_after_fork_in_child,
+    )
 
 
 @lru_cache(maxsize=32)

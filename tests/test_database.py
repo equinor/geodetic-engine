@@ -9,6 +9,8 @@ import os
 import pickle
 import shutil
 import sqlite3
+import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,8 @@ from geodetic_engine.catalog import CatalogError, _registry
 from geodetic_engine.database import Authority, DatabaseError
 from geodetic_engine.errors import GeodeticEngineError
 from tests.support import installed_proj_db, reading_proj_data
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _first_proj_db() -> Path:
@@ -257,3 +261,206 @@ def test_a_proj_db_without_metadata_is_an_error(tmp_path: Path) -> None:
         "authorities": "DatabaseError",
         "listing": "CatalogError",
     }
+
+
+def _fresh_interpreter(script: str) -> str:
+    """Run a script in a fresh interpreter, and return what it printed.
+
+    A ResourceWarning given as an object is freed, or as the interpreter exits,
+    does not fail the script, so its stderr is read for one. Nor does an
+    exception in an exit handler: a script checks that by what it prints.
+    """
+    result = subprocess.run(
+        [sys.executable, "-W", "always::ResourceWarning", "-c", script],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ResourceWarning" not in result.stderr, result.stderr
+    return result.stdout
+
+
+def test_stored_code_from_worker_threads_emits_no_resource_warning() -> None:
+    """A thread that looked a code up leaves nothing open when it ends.
+
+    Thread pools end their idle workers: FastAPI, for one, runs a sync endpoint
+    on such a worker.
+    """
+    _fresh_interpreter(
+        """
+import gc
+import threading
+
+from geodetic_engine._referencing.database import stored_code
+from geodetic_engine.geodesy import CoordinateReferenceSystem
+
+found = {}
+together = threading.Barrier(4)
+
+
+def look_up(index):
+    together.wait()
+    CoordinateReferenceSystem.from_user_input("EPSG:23031")
+    codes = ("001", "1e3", "LAMB93", f"00{index + 10}")
+    found[index] = [stored_code(code) for code in codes]
+
+
+threads = [threading.Thread(target=look_up, args=(index,)) for index in range(4)]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+gc.collect()
+assert found == {i: ["1", "1000", "LAMB93", str(i + 10)] for i in range(4)}, found
+"""
+    )
+
+
+def test_stored_code_closes_connection_on_interpreter_exit() -> None:
+    """No connection is left open at exit, even by a code looked up after it began.
+
+    An exit handler registered before the module was imported runs after the
+    module's own has closed its table, and counts the connections still open:
+    one the module kept would be freed too late in the interpreter's exit for
+    its ResourceWarning to show. What the handler prints is also what shows it
+    ran, as an exception in an exit handler does not fail the script.
+    """
+    printed = _fresh_interpreter(
+        """
+import atexit
+import gc
+import sqlite3
+
+
+def still_open():
+    found = 0
+    for thing in gc.get_objects():
+        if isinstance(thing, sqlite3.Connection):
+            try:
+                thing.total_changes
+            except sqlite3.ProgrammingError:
+                continue
+            found += 1
+    return found
+
+
+def look_up_late():
+    from geodetic_engine._referencing.database import stored_code
+
+    print(stored_code("0042"), stored_code("1e3"), still_open())
+
+
+atexit.register(look_up_late)
+
+from geodetic_engine._referencing.database import stored_code
+from geodetic_engine.geodesy import CoordinateReferenceSystem
+
+CoordinateReferenceSystem.from_user_input("EPSG:23031")
+print(stored_code("001"), stored_code("LAMB93"))
+"""
+    )
+    assert printed.split() == ["1", "LAMB93", "42", "1000", "0"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_fork_callbacks_can_look_up_codes_without_reopening_the_table() -> None:
+    """Earlier registrations run inside our before and after hooks."""
+    _fresh_interpreter(
+        """
+import os
+import signal
+import sqlite3
+
+found = []
+
+
+def prepare():
+    signal.alarm(10)
+    try:
+        original.total_changes
+    except sqlite3.ProgrammingError:
+        found.append("closed")
+    found.append(database.stored_code("002"))
+
+
+def resume():
+    signal.alarm(10)
+    assert database._affinity_connection is None
+    found.append(database.stored_code("003"))
+
+
+os.register_at_fork(before=prepare, after_in_parent=resume, after_in_child=resume)
+
+from geodetic_engine._referencing import database
+
+assert database.stored_code("001") == "1"
+original = database._affinity_connection
+assert original is not None
+pid = os.fork()
+if pid:
+    assert os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) == 0
+
+# Exceptions in fork callbacks do not propagate, so check their results here.
+assert found == ["closed", "2", "3"], found
+assert database._affinity_connection is None
+assert database.stored_code("004") == "4"
+assert database._affinity_connection is not None
+signal.alarm(0)
+if not pid:
+    os._exit(0)
+"""
+    )
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_stored_code_across_fork_emits_no_resource_warning() -> None:
+    """Fork while another thread is looking up codes."""
+    _fresh_interpreter(
+        """
+import gc
+import multiprocessing
+import threading
+
+from geodetic_engine._referencing.database import stored_code
+
+
+def look_up_afresh():
+    stored_code.cache_clear()
+    found = [stored_code(code) for code in ("002", "1e3", "LAMB93")]
+    assert found == ["2", "1000", "LAMB93"], found
+    gc.collect()
+
+
+assert stored_code("001") == "1"
+stop, looking, stopped = threading.Event(), threading.Event(), threading.Event()
+
+
+def keep_looking_up():
+    number = 100
+    while not stop.is_set():
+        assert stored_code(f"00{number}") == str(number)
+        looking.set()
+        number += 1
+    stopped.set()
+
+
+thread = threading.Thread(target=keep_looking_up, daemon=True)
+thread.start()
+try:
+    assert looking.wait(timeout=10)
+    fork = multiprocessing.get_context("fork")
+    child = fork.Process(target=look_up_afresh, daemon=True)
+    child.start()
+    child.join(timeout=30)
+    assert child.exitcode == 0, child.exitcode
+finally:
+    stop.set()
+    thread.join(timeout=10)
+assert stopped.is_set()
+# The parent's table, closed for the fork, is opened again.
+assert stored_code("1e3") == "1000"
+"""
+    )

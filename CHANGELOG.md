@@ -3,6 +3,16 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- Looking up a CRS or operation by authority code no longer leaves an
+  in-memory SQLite connection open in each thread that does it.
+  `ResourceWarning: unclosed database` is no longer emitted when such a thread
+  exits (for example a retired thread-pool worker), in a forked child, or at
+  interpreter exit (#97).
+
 ## 0.6.3 - 2026-12-20
 
 ### Added
